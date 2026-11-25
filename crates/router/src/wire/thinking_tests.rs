@@ -247,6 +247,32 @@ fn responses_and_codex_effort() {
 }
 
 #[test]
+fn gpt_pro_is_the_base_model_in_pro_mode() {
+    let c = catalog();
+    let b = body(&c, "openai/gpt-5.6-luna-pro", Some(High));
+    assert_eq!(b["model"], "gpt-5.6-luna");
+    assert_eq!(
+        b["reasoning"],
+        json!({"effort": "high", "summary": "auto", "mode": "pro"})
+    );
+    assert!(b.get("temperature").is_none());
+    // `mode` rides along with no effort and with thinking off too.
+    assert_eq!(
+        body(&c, "openai/gpt-5.6-sol-pro", None)["reasoning"]["mode"],
+        "pro"
+    );
+    assert_eq!(
+        body(&c, "openai/gpt-5.6-terra-pro", Some(Off))["reasoning"],
+        json!({"effort": "none", "mode": "pro"})
+    );
+    assert!(
+        body(&c, "openai/gpt-5.6-luna", Some(High))["reasoning"]
+            .get("mode")
+            .is_none()
+    );
+}
+
+#[test]
 fn completions_dialects() {
     let c = catalog();
     // Plain reasoning_effort, with the host's own word for a level.

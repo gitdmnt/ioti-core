@@ -164,6 +164,15 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
             // Models without an effort dial (xAI Grok 4) take no `effort`.
             None => Some(json!({"summary": "auto"})),
         };
+        // GPT-5.6 Pro is the base model with `mode: pro`, at every level and with thinking off too.
+        let reasoning = match (reasoning, &compat.reasoning_mode) {
+            (Some(mut r), Some(mode)) => {
+                r["mode"] = json!(mode);
+                Some(r)
+            }
+            (None, Some(mode)) => Some(json!({"mode": mode})),
+            (r, None) => r,
+        };
         if let Some(reasoning) = reasoning {
             body.insert("reasoning".into(), reasoning);
         }
