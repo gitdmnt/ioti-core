@@ -14,6 +14,22 @@ use crate::{Core, now_ms};
 /// Keys not listed here are compared afterwards in name order.
 const SECTION_ORDER: &[&str] = &["tools", "system", "memory", "history", "tool_results"];
 
+/// Rate-limit header key prefix -> dimension name reported by `rate_limits`.
+const RATE_LIMIT_DIMENSIONS: &[(&str, &str)] = &[
+    ("requests", "requests"),
+    ("tokens", "tokens"),
+    ("input-tokens", "input_tokens"),
+    ("output-tokens", "output_tokens"),
+];
+
+/// Whether `key` is in the shared rate-limit key contract (`<prefix>-limit|remaining|reset`).
+fn is_rate_limit_key(key: &str) -> bool {
+    key.rsplit_once('-').is_some_and(|(prefix, suffix)| {
+        matches!(suffix, "limit" | "remaining" | "reset")
+            && RATE_LIMIT_DIMENSIONS.iter().any(|(p, _)| *p == prefix)
+    })
+}
+
 pub struct RequestRecord<'a> {
     pub thread_id: Option<i64>,
     pub attribution: &'a Attribution,
@@ -45,6 +61,7 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
     let sections = serde_json::to_string(r.sections)?;
     let hashes = serde_json::to_string(r.prefix_hashes)?;
 
+    let ts = now_ms();
     core.db.with(|c| {
         let tx = c.transaction()?;
         let mut epoch = None;
@@ -73,7 +90,7 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
                 context_window, sections, prefix_hashes, cache_break, cache_miss_cost)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
             rusqlite::params![
-                now_ms(),
+                ts,
                 r.thread_id,
                 epoch,
                 r.attribution.thread_kind,
@@ -107,6 +124,18 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
             ],
         )?;
         let id = tx.last_insert_rowid();
+        if !r.metrics.rate_limit.is_empty() {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO rate_limit_snapshots (provider, model, key, ts, value) VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT (provider, model, key) DO UPDATE SET ts = excluded.ts, value = excluded.value",
+            )?;
+            for (key, value) in &r.metrics.rate_limit {
+                let Ok(value) = value.parse::<i64>() else { continue };
+                if is_rate_limit_key(key) {
+                    st.execute(rusqlite::params![r.model.provider, r.model.id, key, ts, value])?;
+                }
+            }
+        }
         tx.commit()?;
         Ok(id)
     })
@@ -927,6 +956,94 @@ fn forecast(
         exhausts_at,
         exhausts_before_reset: exhausts_at.zip(resets_at).map(|(e, r)| e < r),
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RateLimitWindow {
+    /// requests | tokens | input_tokens | output_tokens
+    pub dimension: String,
+    pub limit: Option<i64>,
+    pub remaining: Option<i64>,
+    /// 1 - remaining/limit, clamped to 0..=1; None when limit or remaining is missing or limit is 0.
+    pub used_fraction: Option<f64>,
+    /// Unix ms.
+    pub reset_at: Option<i64>,
+    /// Snapshot time (latest of this window's keys).
+    pub ts: i64,
+    /// reset_at has passed: the window has reset since the snapshot, so used_fraction is no longer current.
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RateLimitStatus {
+    pub provider: String,
+    pub model: String,
+    /// Only dimensions the provider reported, in `RATE_LIMIT_DIMENSIONS` order.
+    pub windows: Vec<RateLimitWindow>,
+}
+
+/// Latest rate-limit header snapshot per provider/model.
+pub fn rate_limits(core: &Core) -> anyhow::Result<Vec<RateLimitStatus>> {
+    let rows: Vec<(String, String, String, i64, i64)> = query(
+        core,
+        "SELECT provider, model, key, ts, value FROM rate_limit_snapshots ORDER BY provider, model",
+        Vec::new(),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let now = now_ms();
+    let mut out = Vec::new();
+    for chunk in rows.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        let windows = RATE_LIMIT_DIMENSIONS
+            .iter()
+            .filter_map(|(prefix, dimension)| {
+                let get = |suffix: &str| {
+                    chunk.iter().find(|r| {
+                        r.2.strip_prefix(prefix).and_then(|s| s.strip_prefix('-')) == Some(suffix)
+                    })
+                };
+                let (limit, remaining, reset) = (get("limit"), get("remaining"), get("reset"));
+                let ts = [limit, remaining, reset]
+                    .into_iter()
+                    .flatten()
+                    .map(|r| r.3)
+                    .max()?;
+                let (limit, remaining) = (limit.map(|r| r.4), remaining.map(|r| r.4));
+                let reset_at = reset.map(|r| r.4);
+                Some(RateLimitWindow {
+                    dimension: (*dimension).to_owned(),
+                    limit,
+                    remaining,
+                    used_fraction: limit
+                        .zip(remaining)
+                        .filter(|(l, _)| *l > 0)
+                        .map(|(l, r)| (1.0 - r as f64 / l as f64).clamp(0.0, 1.0)),
+                    reset_at,
+                    ts,
+                    stale: reset_at.is_some_and(|r| r <= now),
+                })
+            })
+            .collect();
+        out.push(RateLimitStatus {
+            provider: chunk[0].0.clone(),
+            model: chunk[0].1.clone(),
+            windows,
+        });
+    }
+    Ok(out)
+}
+
+/// Subscription quota windows and per-model rate limits, for one usage view.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct UsageLimits {
+    pub quota: Vec<QuotaStatus>,
+    pub rate_limits: Vec<RateLimitStatus>,
+}
+
+pub fn usage_limits(core: &Core) -> anyhow::Result<UsageLimits> {
+    Ok(UsageLimits {
+        quota: quota(core)?,
+        rate_limits: rate_limits(core)?,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1935,6 +2052,80 @@ mod tests {
         .unwrap();
         let all = quota(&core).unwrap();
         assert_eq!((all.len(), all[0].used_fraction), (1, 0.3));
+    }
+
+    #[test]
+    fn rate_limit_snapshots() {
+        let core = core();
+        let metrics = |pairs: &[(&str, &str)]| RequestMetrics {
+            rate_limit: hashes(pairs),
+            ..Default::default()
+        };
+        let future = (now_ms() + 3_600_000).to_string();
+        let msg = assistant(1, 1, 0, 0, StopReason::Stop);
+        record(
+            &core,
+            None,
+            &msg,
+            &metrics(&[
+                ("requests-limit", "100"),
+                ("requests-remaining", "75"),
+                ("requests-reset", &future),
+                // No limit: used_fraction unknown. Reset in the past: stale.
+                ("tokens-remaining", "10"),
+                ("tokens-reset", "1"),
+                ("output-tokens-limit", "0"),
+                ("output-tokens-remaining", "0"),
+                // Outside the key contract or not a number: dropped.
+                ("retry-after", "5"),
+                ("input-tokens-limit", "abc"),
+            ]),
+            &BTreeMap::new(),
+        );
+        record(
+            &core,
+            None,
+            &msg,
+            &metrics(&[("requests-remaining", "40")]),
+            &BTreeMap::new(),
+        );
+        record(&core, None, &msg, &metrics(&[]), &BTreeMap::new());
+
+        let rows: i64 = core
+            .db
+            .with(|c| {
+                Ok(
+                    c.query_row("SELECT COUNT(*) FROM rate_limit_snapshots", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(rows, 7);
+
+        let all = usage_limits(&core).unwrap().rate_limits;
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            (all[0].provider.as_str(), all[0].model.as_str()),
+            ("anthropic", "claude")
+        );
+        let w = &all[0].windows;
+        let dims: Vec<_> = w.iter().map(|w| w.dimension.as_str()).collect();
+        assert_eq!(dims, ["requests", "tokens", "output_tokens"]);
+
+        // Upsert kept the latest remaining; untouched keys stay.
+        assert_eq!((w[0].limit, w[0].remaining), (Some(100), Some(40)));
+        assert!((w[0].used_fraction.unwrap() - 0.6).abs() < 1e-9);
+        assert_eq!(w[0].reset_at, future.parse().ok());
+        assert!(!w[0].stale);
+
+        assert_eq!((w[1].limit, w[1].used_fraction), (None, None));
+        assert!(w[1].stale);
+
+        assert_eq!(
+            (w[2].limit, w[2].used_fraction, w[2].stale),
+            (Some(0), None, false)
+        );
     }
 
     #[test]

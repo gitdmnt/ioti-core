@@ -61,6 +61,17 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
   resets_at INTEGER
 );
 
+-- Latest normalized rate-limit header value per provider/model/key (router::RequestMetrics.rate_limit).
+-- Resets are unix ms.
+CREATE TABLE IF NOT EXISTS rate_limit_snapshots (
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  key TEXT NOT NULL,                  -- e.g. requests-remaining, tokens-reset
+  ts INTEGER NOT NULL,
+  value INTEGER NOT NULL,
+  PRIMARY KEY (provider, model, key)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS memory_ops (
   ts INTEGER NOT NULL,
   bot_id INTEGER,
