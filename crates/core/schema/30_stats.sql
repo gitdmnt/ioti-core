@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS requests (
   id INTEGER PRIMARY KEY,
   ts INTEGER NOT NULL,
   thread_id INTEGER,
+  epoch INTEGER,                      -- threads.epoch at request time
   thread_kind TEXT NOT NULL,          -- bot|worker|forget|review|compaction|memory
   bot_id INTEGER,
   project_id INTEGER,
@@ -29,10 +30,12 @@ CREATE TABLE IF NOT EXISTS requests (
   context_window INTEGER NOT NULL,
   sections TEXT NOT NULL DEFAULT '{}',-- JSON {system,tools,memory,history,tool_results: est. tokens}
   prefix_hashes TEXT NOT NULL DEFAULT '{}', -- JSON {section: hash}
-  cache_break TEXT                    -- first section whose hash differs from the previous request on this thread
+  cache_break TEXT,                   -- first section whose hash differs from the previous request on this thread
+  cache_miss_cost REAL NOT NULL DEFAULT 0 -- $ lost because tokens cached by the previous request on this thread were not read
 );
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
 CREATE INDEX IF NOT EXISTS idx_requests_issue ON requests(issue_id);
+CREATE INDEX IF NOT EXISTS idx_requests_thread ON requests(thread_id, id);
 
 CREATE TABLE IF NOT EXISTS tool_calls (
   id INTEGER PRIMARY KEY,
@@ -72,10 +75,14 @@ CREATE TABLE IF NOT EXISTS notification_log (
   kind TEXT NOT NULL,
   channel TEXT NOT NULL,              -- os|discord
   issue_id INTEGER,
+  bot_id INTEGER,
   ok INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 1,
-  error TEXT
+  error TEXT,                         -- status/kind only, never message text
+  dedupe_key TEXT                     -- once-per-period alerts (budget, quota, escalation)
 );
+CREATE INDEX IF NOT EXISTS idx_notification_log_ts ON notification_log(ts);
+CREATE INDEX IF NOT EXISTS idx_notification_log_key ON notification_log(dedupe_key);
 
 -- Every issue state change (CoreIssues calls stats::record_issue_transition).
 CREATE TABLE IF NOT EXISTS issue_transitions (
