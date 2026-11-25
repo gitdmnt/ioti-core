@@ -167,7 +167,10 @@ async fn run_steps(
             return Ok(StopReason::Aborted);
         }
         write_journal(core, thread_id, step, p)?;
-        let (msg, metrics) = stream_step(core, thread_id, ctx, p, &opts, cancel).await;
+        let Some((msg, metrics)) = limited_step(core, thread_id, ctx, p, &opts, cancel).await?
+        else {
+            return Ok(StopReason::Aborted);
+        };
         thread::append_message(core, thread_id, &msg)?;
         ctx.messages.push(msg.clone());
         let request_id = record_request(core, thread_id, ctx, p, &msg, &metrics);
@@ -194,6 +197,40 @@ async fn run_steps(
         last = *stop_reason;
     }
     Ok(last)
+}
+
+/// `stream_step`, but a request refused by a usage limit waits for the reset and is sent again (`limits.rs`)
+/// instead of ending the turn. A wait left by the last run (the app stopped while waiting) is served first.
+/// The refused requests are recorded in stats, never appended to the thread. None when cancelled while waiting.
+async fn limited_step(
+    core: &Core,
+    thread_id: i64,
+    ctx: &Context,
+    p: &LoopParams,
+    opts: &StreamOptions,
+    cancel: &CancellationToken,
+) -> anyhow::Result<Option<(Message, RequestMetrics)>> {
+    let mut wait = crate::limits::get(core, thread_id)?;
+    loop {
+        if let Some(w) = &wait
+            && !crate::limits::sleep(core, w, cancel).await?
+        {
+            return Ok(None);
+        }
+        let (msg, metrics) = stream_step(core, thread_id, ctx, p, opts, cancel).await;
+        let Some(window) = crate::limits::hit(&msg, &metrics) else {
+            if wait.is_some() {
+                crate::limits::clear(core, thread_id)?;
+            }
+            return Ok(Some((msg, metrics)));
+        };
+        record_request(core, thread_id, ctx, p, &msg, &metrics);
+        let Message::Assistant { error, .. } = &msg else {
+            unreachable!()
+        };
+        let error = error.as_deref().unwrap_or_default();
+        wait = Some(crate::limits::enter(core, thread_id, window, error).await?);
+    }
 }
 
 /// One model request. Always yields an assistant message: failures and cancellation become
@@ -683,6 +720,65 @@ pub(crate) mod testutil {
         (core, inner, dir)
     }
 
+    /// `ScriptedLlm`, except that the first `refuse` requests are refused by a usage limit: HTTP 429 with the
+    /// window `test`/`5h` limited until `resets_at` (not recorded in `seen`).
+    pub struct Limited {
+        pub inner: Arc<ScriptedLlm>,
+        pub refuse: AtomicUsize,
+        pub resets_at: Option<i64>,
+    }
+
+    impl Llm for Limited {
+        fn stream(&self, model: &Model, ctx: &Context, opts: &StreamOptions) -> EventStream {
+            let refused = self
+                .refuse
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if !refused {
+                return self.inner.stream(model, ctx, opts);
+            }
+            let message = super::failed(
+                model,
+                router::StopReason::Error,
+                "HTTP 429: usage limit reached (test 5h)",
+                String::new(),
+            );
+            let metrics = router::RequestMetrics {
+                http_status: Some(429),
+                quota: vec![router::quota::QuotaWindow {
+                    provider: "test".into(),
+                    window: "5h".into(),
+                    used_fraction: 1.0,
+                    resets_at: self.resets_at,
+                    limited: true,
+                }],
+                ..Default::default()
+            };
+            Box::pin(futures::stream::iter([
+                router::Event::Start,
+                router::Event::Error { message, metrics },
+            ]))
+        }
+    }
+
+    /// `core`, but the first `refuse` requests are refused by a usage limit (see `Limited`).
+    pub fn core_limited(
+        turns: Vec<Vec<Content>>,
+        refuse: usize,
+        resets_at: Option<i64>,
+    ) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(ScriptedLlm::new(turns));
+        let llm = Arc::new(Limited {
+            inner: inner.clone(),
+            refuse: AtomicUsize::new(refuse),
+            resets_at,
+        });
+        let catalog = Arc::new(Catalog::from_models(vec![model(200_000)]));
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
+        (core, inner, dir)
+    }
+
     /// Polls `f` every 20ms for up to 10s.
     pub async fn eventually(mut f: impl FnMut() -> bool) {
         for _ in 0..500 {
@@ -899,5 +995,123 @@ mod tests {
             Message::ToolResult { tool_call_id, is_error: true, .. } if tool_call_id == "c9"));
         assert!(!dir.path().join("a.txt").exists());
         assert_eq!(thread::visible_text(&ctx.messages[3]), "resumed");
+    }
+
+    fn notices(core: &Core) -> i64 {
+        core.db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(DISTINCT dedupe_key) FROM notification_log WHERE kind = 'quota_exhausted'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_limit_waits_for_the_reset_then_sends_again() {
+        let reset = now_ms() + 300;
+        let (core, llm, dir) =
+            testutil::core_limited(vec![ScriptedLlm::text("hi")], 1, Some(reset));
+        let mut rx = core.events.subscribe();
+        let (thread_id, stop, ctx) = run_one(&core, dir.path().to_path_buf(), "hello").await;
+        assert_eq!(stop, StopReason::Stop);
+        assert!(now_ms() >= reset);
+        // The refused request is not in the thread; the retry is the only request the model saw.
+        assert_eq!(ctx.messages.len(), 2);
+        assert!(matches!(
+            &ctx.messages[1],
+            Message::Assistant { error: None, .. }
+        ));
+        assert_eq!(llm.seen.lock().unwrap().len(), 1);
+        assert_eq!(crate::limits::get(&core, thread_id).unwrap(), None);
+        assert_eq!(notices(&core), 1);
+        let mut waits = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::LimitWait { until, .. } = ev {
+                waits.push(until.is_some());
+            }
+        }
+        assert_eq!(waits, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn unknown_reset_retries_and_notifies_once() {
+        let (core, llm, dir) = testutil::core_limited(vec![ScriptedLlm::text("hi")], 3, None);
+        let (_, stop, _) = run_one(&core, dir.path().to_path_buf(), "hello").await;
+        assert_eq!(stop, StopReason::Stop);
+        assert_eq!(llm.seen.lock().unwrap().len(), 1);
+        assert_eq!(notices(&core), 1);
+        // The refused requests are in stats.
+        let errors: i64 = core
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM requests WHERE http_status = 429",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(errors, 3);
+    }
+
+    #[tokio::test]
+    async fn a_wait_left_by_the_last_run_is_served_first() {
+        let (core, llm, dir) = testutil::core(vec![ScriptedLlm::text("hi")], 200_000);
+        let thread_id = thread::create(&core, "worker", None, None).unwrap();
+        let until = now_ms() + 300;
+        core.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO limit_waits(thread_id, provider, window, resets_at, until, since, error)
+                     VALUES (?1, 'test', '5h', ?2, ?2, 1, 'refused')",
+                    params![thread_id, until],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let msg = user("hello");
+        thread::append_message(&core, thread_id, &msg).unwrap();
+        let p = params(&core, thread_id, dir.path().to_path_buf());
+        let mut ctx = Context {
+            system: vec![],
+            messages: vec![msg],
+            tools: tool_defs(&p.tools),
+        };
+        let stop = run(&core, thread_id, &mut ctx, &p).await.unwrap();
+        assert_eq!(stop, StopReason::Stop);
+        assert!(now_ms() >= until);
+        assert_eq!(llm.seen.lock().unwrap().len(), 1);
+        assert_eq!(crate::limits::get(&core, thread_id).unwrap(), None);
+        // Resuming a wait notifies nothing new.
+        assert_eq!(notices(&core), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_ends_the_wait() {
+        let (core, _llm, dir) = testutil::core_limited(vec![], 1, Some(now_ms() + 3_600_000));
+        let thread_id = thread::create(&core, "worker", None, None).unwrap();
+        let msg = user("hello");
+        thread::append_message(&core, thread_id, &msg).unwrap();
+        let p = params(&core, thread_id, dir.path().to_path_buf());
+        let cancel = p.tool_cx.cancel.clone();
+        let mut ctx = Context {
+            system: vec![],
+            messages: vec![msg],
+            tools: tool_defs(&p.tools),
+        };
+        let run = {
+            let core = core.clone();
+            tokio::spawn(async move { run(&core, thread_id, &mut ctx, &p).await.unwrap() })
+        };
+        testutil::eventually(|| crate::limits::get(&core, thread_id).unwrap().is_some()).await;
+        let w = crate::limits::get(&core, thread_id).unwrap().unwrap();
+        assert_eq!((w.provider.as_str(), w.window.as_str()), ("test", "5h"));
+        assert!(w.until > now_ms() + 3_000_000);
+        cancel.cancel();
+        assert_eq!(run.await.unwrap(), StopReason::Aborted);
+        assert_eq!(crate::limits::get(&core, thread_id).unwrap(), None);
     }
 }

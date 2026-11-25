@@ -179,6 +179,40 @@ pub(crate) fn quota_alert(
     Some((n, format!("{tag}:{}:{}:{period}", q.provider, q.window)))
 }
 
+/// A turn started waiting for a usage limit (`limits.rs`). Shares the dedupe key of `quota_alert`'s
+/// exhausted alert, so a window that stops several turns (or that the alert loop saw first) notifies once.
+pub(crate) async fn limit_wait(core: &Core, w: &crate::limits::LimitWait) -> anyhow::Result<()> {
+    let lang = i18n::lang(core);
+    let now = now_ms();
+    let resumes = w
+        .resets_at
+        .map(|r| (i18n::wait(lang, w.until - now), router::quota::fmt_iso(r)));
+    let retry = i18n::wait(lang, crate::limits::RETRY_MS);
+    let (provider, window) = (w.provider.as_str(), w.window.as_str());
+    let n = Notification {
+        kind: NotificationKind::QuotaExhausted,
+        title: Msg::QuotaExhausted { provider, window }.text(lang),
+        body: Msg::LimitWait {
+            resumes: resumes.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+            retry: &retry,
+        }
+        .text(lang),
+        link: Some("harness://stats".into()),
+        issue_id: None,
+        bot_id: None,
+    };
+    // Unknown reset: once per hour of waiting start, like quota_alert's hourly periods.
+    let key = match w.resets_at {
+        Some(r) => format!(
+            "quota_exhausted:{provider}:{window}:{}",
+            (r + 1_800_000) / 3_600_000
+        ),
+        None => format!("limit_wait:{provider}:{window}:{}", w.since / 3_600_000),
+    };
+    let channels = routes(core, n.kind)?;
+    deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await
+}
+
 /// needs_input unanswered longer than `escalate_after_min` -> Discord once per needs_input entry.
 async fn escalate(core: &Core) -> anyhow::Result<()> {
     if webhook_url(core)?.is_none() {

@@ -170,6 +170,17 @@ CREATE TABLE IF NOT EXISTS journal (
   updated_at INTEGER NOT NULL
 );
 
+-- A turn waiting for a subscription window to reset (limits.rs): it sends its request again at `until`.
+CREATE TABLE IF NOT EXISTS limit_waits (
+  thread_id INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  window TEXT NOT NULL,
+  resets_at INTEGER,
+  until INTEGER NOT NULL,
+  since INTEGER NOT NULL,
+  error TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS routines (
   id INTEGER PRIMARY KEY,
   bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,

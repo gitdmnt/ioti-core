@@ -156,6 +156,12 @@ pub enum Msg<'a> {
         pct: f64,
         resets: Option<(&'a str, &'a str)>,
     },
+    /// Body of the notice when a turn starts waiting for a usage limit: `resumes` is the wait and the ISO
+    /// time of the retry when the reset is known, else it retries every `retry`.
+    LimitWait {
+        resumes: Option<(&'a str, &'a str)>,
+        retry: &'a str,
+    },
     StillWaiting {
         id: i64,
         title: &'a str,
@@ -285,6 +291,16 @@ impl Msg<'_> {
                 (Ja, Some((wait, at))) => format!("{pct:.0}% 使用、{wait}後に回復 ({at})"),
                 (En, None) => format!("{pct:.0}% used"),
                 (En, Some((wait, at))) => format!("{pct:.0}% used, resets in {wait} ({at})"),
+            },
+            LimitWait { resumes, retry } => match (lang, resumes) {
+                (Ja, Some((wait, at))) => {
+                    format!("制限で止まった作業は {wait}後 ({at}) に自動で再開します")
+                }
+                (Ja, None) => format!("リセット時刻が不明なため、{retry}ごとに再試行します"),
+                (En, Some((wait, at))) => {
+                    format!("Work held by the limit resumes by itself in {wait} ({at})")
+                }
+                (En, None) => format!("Reset time unknown: retrying every {retry}"),
             },
             StillWaiting { id, title } => match lang {
                 Ja => format!("回答を待っています: #{id} {title}"),
@@ -450,6 +466,14 @@ mod tests {
             QuotaUsed {
                 pct: 91.0,
                 resets: Some(("2h 05m", "2026-01-01T10:00")),
+            },
+            LimitWait {
+                resumes: None,
+                retry: "10m",
+            },
+            LimitWait {
+                resumes: Some(("2h 05m", "2026-01-01T10:00")),
+                retry: "10m",
             },
             StillWaiting { id: 1, title: "t" },
             NeedsInputFor { minutes: 20 },

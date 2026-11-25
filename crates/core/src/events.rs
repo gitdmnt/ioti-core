@@ -55,6 +55,12 @@ pub enum CoreEvent {
     QuotaChanged {
         provider: String,
     },
+    /// A thread's turn waits for a usage limit to reset (`until`: when it sends the request again), or the
+    /// wait ended (`None`). The row is in `limit_waits` (`limits.rs`).
+    LimitWait {
+        thread_id: i64,
+        until: Option<i64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
