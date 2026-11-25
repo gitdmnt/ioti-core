@@ -2575,7 +2575,7 @@ mod tests {
     }
 }
 
-/// `cargo test -p harness-core --release stats::bench -- --ignored --nocapture`
+/// `cargo test --workspace --release stats::bench -- --ignored --nocapture`
 #[cfg(test)]
 mod bench {
     use std::sync::Arc;
