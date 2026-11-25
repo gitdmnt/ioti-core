@@ -430,7 +430,7 @@ fn google_level_and_budget() {
 }
 
 #[test]
-fn gemini_cli_routes_levels_to_their_ids() {
+fn antigravity_routes_levels_to_their_ids() {
     let c = catalog();
     let b = body(&c, "google-antigravity/gemini-3-pro", Some(High));
     assert_eq!(b["model"], "gemini-3-pro-high");
@@ -689,10 +689,8 @@ fn google_off() {
 }
 
 #[test]
-fn gemini_cli_off() {
+fn antigravity_off() {
     let c = catalog();
-    // ponytail: the Gemini CLI (`google-gemini-cli`) case went with its catalog rows (omp 19.1.0 dropped
-    // the provider); the adapter is removed in a separate task.
     let b = body(&c, "google-antigravity/claude-sonnet-4-5", Some(Off));
     assert_eq!(b["model"], "claude-sonnet-4-5");
     // Antigravity Gemini 3 re-applies its default without a config: explicit MINIMAL, `off` id.

@@ -1,4 +1,5 @@
-//! OWNER: RouterAuth. cloudcode-pa adapter for `api == "google-gemini-cli"` (Gemini CLI, Antigravity); genai cannot send it.
+//! OWNER: RouterAuth. cloudcode-pa adapter for `api == "google-gemini-cli"` (Antigravity, configured models;
+//! omp keeps the API id after dropping the Gemini CLI provider in 19.1.0); genai cannot send it.
 //! Ported from omp `providers/google-gemini-cli.ts` and the needed parts of `google-shared.ts`.
 
 use std::sync::LazyLock;
@@ -19,7 +20,7 @@ use crate::{
     StreamOptions, Usage,
 };
 
-const GEMINI_CLI_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
+const DEFAULT_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
 const ANTIGRAVITY_DAILY: &str = "https://daily-cloudcode-pa.googleapis.com";
 const ANTIGRAVITY_SANDBOX: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com";
 const MAX_RETRIES: u32 = 3;
@@ -180,7 +181,7 @@ impl Request {
                 ANTIGRAVITY_SANDBOX.to_string(),
             ]
         } else if base.is_empty() {
-            vec![GEMINI_CLI_ENDPOINT.to_string()]
+            vec![DEFAULT_ENDPOINT.to_string()]
         } else {
             vec![base]
         };
