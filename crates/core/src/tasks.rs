@@ -8,6 +8,7 @@
 //! with decisions goes into the report queue (`reports.rs`) and starts nothing.
 //!
 //! Status: `queued` → `thinking` (request streaming) / `working` (tools running) → `done` | `failed` | `cancelled`.
+//! A turn refused by a usage limit stays `thinking` with `limit_wait` set until the window resets (`limits.rs`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,6 +58,8 @@ pub struct Task {
     pub result: Option<String>,
     /// Tool the sub-agent is running right now (None unless status == "working").
     pub activity: Option<String>,
+    /// The turn waits for a usage limit to reset and then resumes by itself (`limits.rs`); active tasks only.
+    pub limit_wait: Option<crate::limits::LimitWait>,
     pub created_at: i64,
     pub updated_at: i64,
     pub finished_at: Option<i64>,
@@ -93,6 +96,7 @@ fn row(r: &Row) -> rusqlite::Result<Task> {
         instruction: String::new(),
         result: None,
         activity: None,
+        limit_wait: None,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
         finished_at: r.get(11)?,
@@ -103,7 +107,7 @@ fn is_active(status: &str) -> bool {
     matches!(status, "queued" | "thinking" | "working")
 }
 
-/// Fills `instruction`, `result` and `activity`.
+/// Fills `instruction`, `result`, `activity` and `limit_wait`.
 fn hydrate(core: &Core, c: &Connection, mut t: Task) -> anyhow::Result<Task> {
     let mut stmt = c.prepare_cached(
         "SELECT body FROM events WHERE thread_id = ?1 AND kind = 'message' ORDER BY id LIMIT 1",
@@ -152,6 +156,9 @@ fn hydrate(core: &Core, c: &Connection, mut t: Task) -> anyhow::Result<Task> {
     }
     if t.status == "working" {
         t.activity = lookup(core, t.id).and_then(|h| h.activity.lock().unwrap().clone());
+    }
+    if is_active(&t.status) {
+        t.limit_wait = crate::limits::get_in(c, t.thread_id)?;
     }
     Ok(t)
 }
@@ -670,6 +677,14 @@ fn watch_status(
         loop {
             let event = match rx.recv().await {
                 Ok(CoreEvent::Stream { thread_id, event }) if thread_id == thread => event,
+                // The task screen and tray re-read the task for its `limit_wait`.
+                Ok(CoreEvent::LimitWait { thread_id, .. }) if thread_id == thread => {
+                    if !cancel.is_cancelled() {
+                        let status = status(&core, h.id).unwrap_or_default();
+                        emit(&core, h.id, h.bot_id, &status);
+                    }
+                    continue;
+                }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
@@ -927,6 +942,30 @@ mod tests {
         assert_eq!((m.visibility.as_str(), m.stale), ("pinned", false));
         assert_eq!(memory::triggers(&core, untouched).unwrap().len(), 1);
         assert!(memory::triggers(&core, expire).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn usage_limit_holds_the_task_until_the_reset() {
+        let (core, _llm, _dir) = testutil::core_limited(
+            vec![
+                ScriptedLlm::text("Did it"),
+                filed("ok"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            1,
+            Some(now_ms() + 1_000),
+        );
+        let bot = new_bot(&core);
+        let t = new_task(&core, &bot, "Write");
+        eventually(|| get(&core, t.id).unwrap().limit_wait.is_some()).await;
+        let waiting = get(&core, t.id).unwrap();
+        assert_eq!(waiting.status, "thinking");
+        assert_eq!(waiting.limit_wait.unwrap().window, "5h");
+        eventually(|| status_is(&core, t.id, "done")).await;
+        let t = get(&core, t.id).unwrap();
+        assert_eq!((t.result.as_deref(), t.limit_wait), (Some("Did it"), None));
     }
 
     #[tokio::test(flavor = "multi_thread")]

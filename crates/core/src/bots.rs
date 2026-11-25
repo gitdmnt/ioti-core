@@ -51,7 +51,7 @@ pub struct Bot {
     /// Model roles (`roles.rs`). `model` is the `default` role's model; the table holds its effort and the
     /// other roles.
     pub model_roles: roles::Roles,
-    /// idle|thinking|working|waiting|blocked|done
+    /// idle|thinking|working|waiting|blocked|done|limited (waiting for a usage limit to reset, `limits.rs`)
     pub status: String,
     pub thread_id: i64,
     pub created_at: i64,
@@ -342,6 +342,9 @@ pub fn start(core: Arc<Core>) {
     if let Err(e) = memory::demote_expired(&core) {
         tracing::warn!("demote_expired failed: {e:#}");
     }
+    if let Err(e) = crate::limits::prune(&core) {
+        tracing::warn!("limit wait prune failed: {e:#}");
+    }
     let bots = match list(&core) {
         Ok(b) => b,
         Err(e) => return tracing::error!("bots runtime: {e:#}"),
@@ -589,6 +592,16 @@ fn watch_status(
         loop {
             let event = match rx.recv().await {
                 Ok(CoreEvent::Stream { thread_id, event }) if thread_id == thread => event,
+                // Waiting for a usage limit to reset (`limits.rs`), until the retry goes through.
+                Ok(CoreEvent::LimitWait { thread_id, until }) if thread_id == thread => {
+                    let status = if until.is_some() {
+                        "limited"
+                    } else {
+                        "thinking"
+                    };
+                    h.set_status_if(&core, bot_id, status, |_| !cancel.is_cancelled());
+                    continue;
+                }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
@@ -1133,6 +1146,31 @@ mod tests {
             statuses(&mut events),
             vec!["thinking", "waiting", "thinking", "done", "idle"]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn usage_limit_shows_limited_then_resumes() {
+        let (core, _llm, _dir) = testutil::core_limited(
+            (0..3).map(|_| ScriptedLlm::text(NOOP)).collect(),
+            1,
+            Some(crate::now_ms() + 500),
+        );
+        let bot = new_bot(&core);
+        let mut events = core.events.subscribe();
+        send_user_message(&core, bot.id, "first".into()).unwrap();
+        eventually(|| get(&core, bot.id).unwrap().status == "limited").await;
+        eventually(|| live(&core, &bot).len() == 2).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        // No error message in the thread: the refused request was sent again after the reset.
+        let msgs = live(&core, &bot);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(thread::visible_text(&msgs[1]), NOOP);
+        // The retry's `thinking` may land after the turn ended (the watcher stops then).
+        let seen = statuses(&mut events);
+        let (head, rest) = seen.split_at(2);
+        assert_eq!(head, ["thinking", "limited"]);
+        let rest: Vec<&String> = rest.iter().filter(|s| *s != "thinking").collect();
+        assert_eq!(rest, ["done", "idle"]);
     }
 
     fn statuses(events: &mut broadcast::Receiver<CoreEvent>) -> Vec<String> {
