@@ -316,7 +316,7 @@ fn ask_user_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["show", "withdraw"], "description": "show (default): show a new form. withdraw: close the open form `id` without an answer; its queue entry stays as it is." },
+            "action": { "type": "string", "enum": ["show", "withdraw"], "description": "show (default): show a new form, or add the questions to the entry's open form. withdraw: close the open form `id` without an answer; its queue entry stays as it is." },
             "id": { "type": "integer", "description": "withdraw: the form." },
             "title": { "type": "string", "description": "A short heading: what is being decided." },
             "entry_id": { "type": "integer", "description": "The report queue entry the questions come from, when there is one." },
@@ -358,7 +358,7 @@ impl AskUser {
                     Some(e) => forms::answered_for_entry(&self.core, e).unwrap_or_default(),
                     None => Vec::new(),
                 };
-                let f = forms::create(
+                let shown = forms::create(
                     &self.core,
                     self.bot_id,
                     &a.title,
@@ -367,11 +367,40 @@ impl AskUser {
                     &a.questions,
                 )
                 .map_err(fail)?;
-                let mut out = format!(
-                    "Form #{} is shown to the user ({} question(s)). It does not block: end your turn now; the \
-                     answers arrive later as <system-input>.",
-                    f.id,
-                    f.questions.len()
+                let f = &shown.form;
+                let ids = |v: &[String]| {
+                    v.iter()
+                        .map(|i| format!("`{i}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let mut out = match &shown.merged {
+                    None => format!(
+                        "Form #{} is shown to the user ({} question(s)).",
+                        f.id,
+                        f.questions.len()
+                    ),
+                    Some(m) => {
+                        let mut s = format!(
+                            "Appended to form #{}: queue entry #{} already had it open, so no new form was shown.",
+                            f.id,
+                            a.entry_id.unwrap_or_default()
+                        );
+                        if !m.added.is_empty() {
+                            s.push_str(&format!(" Added {}.", ids(&m.added)));
+                        }
+                        if !m.replaced.is_empty() {
+                            s.push_str(&format!(" Replaced {} (same id).", ids(&m.replaced)));
+                        }
+                        s.push_str(&format!(
+                            " The form now has {} question(s).",
+                            f.questions.len()
+                        ));
+                        s
+                    }
+                };
+                out.push_str(
+                    " It does not block: end your turn now; the answers arrive later as <system-input>.",
                 );
                 if !answered.is_empty() {
                     let ids: Vec<String> = answered.iter().map(|i| format!("#{i}")).collect();
@@ -416,9 +445,11 @@ impl Tool for AskUser {
                           the chat text carries the explanation, the form carries the questions, so do not repeat \
                           the options in prose. Every question automatically gets an \"Other\" free-text field: \
                           NEVER add your own \"Other\" option. It does not block: the tool returns at once, so end \
-                          your turn. The user's answers arrive later as <system-input>. One form per entry: a new \
-                          form for the same queue entry replaces the open one, an answer withdraws the entry's \
-                          other open forms, and resolving or dismissing the entry withdraws its open forms. \
+                          your turn. The user's answers arrive later as <system-input>. One form per entry: \
+                          asking again for a queue entry whose form is still open adds the questions to that form \
+                          (a question with the same id replaces its earlier version), an answer withdraws the \
+                          entry's other open forms, and resolving, dismissing or releasing the entry withdraws its \
+                          open forms. \
                           `action: \"withdraw\"` with the form `id` closes a form you no longer need (a duplicate, \
                           a question that became moot) without touching its queue entry; use `queue` release only \
                           when the entry itself should wait for later."

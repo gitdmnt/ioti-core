@@ -188,7 +188,7 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          not block. The answers arrive as <system-input>: pass them to the task with `task_message` (quoting the \
          decision ids; a finished task reopens), then `queue` resolve the entry. When the user \
          puts an entry off (later, not now), `queue` release it: it waits in the queue again. Show one form per \
-         entry and do not send it again once answered; withdraw a form you no longer need (a duplicate, a moot \
+         entry (asking again while it is open adds the questions to it) and do not send it again once answered; withdraw a form you no longer need (a duplicate, a moot \
          question) with `ask_user` withdraw, which leaves its entry as it is. When you need a decision \
          yourself, use `ask_user` for a choice between options and the chat for anything else. Be thorough and careful in replies to the user: explain fully and do not cut \
          things short; length is fine when it helps clarity. Answer simple conversational questions directly.",
