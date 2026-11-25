@@ -160,8 +160,12 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
                     _ => None,
                 }
             }
+            // Hosts that reject the summary (xAI) get the effort alone (omp
+            // `resolveReasoningSummaryOption`).
+            Some(plan) if compat.no_reasoning_summary => Some(json!({"effort": plan.wire(compat)})),
             Some(plan) => Some(json!({"summary": "auto", "effort": plan.wire(compat)})),
-            // Models without an effort dial (xAI Grok 4) take no `effort`.
+            None if compat.no_reasoning_summary => None,
+            // Models without an effort dial take no `effort`.
             None => Some(json!({"summary": "auto"})),
         };
         // GPT-5.6 Pro is the base model with `mode: pro`, at every level and with thinking off too.

@@ -76,6 +76,9 @@ pub struct Compat {
     /// Chat Completions compat overlay while thinking is on (pi-catalog `compat.whenThinking`).
     #[serde(default)]
     pub when_thinking: Option<WhenThinking>,
+    /// Responses host rejects `reasoning.summary` (xAI; pi-catalog `compat.supportsReasoningSummary`).
+    #[serde(default)]
+    pub no_reasoning_summary: bool,
     /// Responses `reasoning.mode` (pi-catalog `reasoningMode`): "pro" on GPT-5.6 Pro, which is sent as
     /// the base model.
     #[serde(default)]

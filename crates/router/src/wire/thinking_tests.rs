@@ -275,9 +275,26 @@ fn responses_and_codex_effort() {
         body(&c, "xai/grok-3-mini", Some(Minimal))["reasoning"]["effort"],
         "low"
     );
-    // Grok 4 has no effort dial.
-    let b = body(&c, "xai/grok-4", Some(High));
-    assert!(b["reasoning"].get("effort").is_none(), "{b}");
+    // xAI rejects `reasoning.summary`: the effort alone, and Grok 4, which has no effort dial, no
+    // `reasoning` at all.
+    assert_eq!(
+        body(&c, "xai/grok-3-mini", Some(High))["reasoning"],
+        json!({"effort": "high"})
+    );
+    assert_eq!(
+        body(&c, "xai-oauth/grok-4.3", Some(Low))["reasoning"],
+        json!({"effort": "low"})
+    );
+    for e in [None, Some(High)] {
+        let b = body(&c, "xai/grok-4", e);
+        assert!(b.get("reasoning").is_none(), "{b}");
+    }
+    assert!(body(&c, "xai/grok-3-mini", None).get("reasoning").is_none());
+    // Other hosts keep the summary.
+    assert_eq!(
+        body(&c, "openai/gpt-5.4", Some(High))["reasoning"],
+        json!({"effort": "high", "summary": "auto"})
+    );
     assert!(
         body(&c, "openai/gpt-5.4", None)["reasoning"]
             .get("effort")
