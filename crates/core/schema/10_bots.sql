@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS bots (
   model TEXT NOT NULL,                -- provider/id
   tools TEXT NOT NULL DEFAULT '[]',   -- JSON coding tool names; [] = all of tools::names()
   tools_tasks_only INTEGER NOT NULL DEFAULT 0, -- 1 = `tools` apply to sub-agent tasks only, not the bot's own thread
+  memory_consolidate_pending INTEGER NOT NULL DEFAULT 0, -- 1 = pinned memory passed 80% of its budget (M10 P2 consolidates)
   status TEXT NOT NULL DEFAULT 'idle', -- idle|thinking|working|waiting|blocked|done
   created_at INTEGER NOT NULL
 );
@@ -67,29 +68,55 @@ CREATE TABLE IF NOT EXISTS prefix_snapshots (
   hashes TEXT NOT NULL
 );
 
--- layer: profile (always in prompt) | log (dated events) | note (short-term, expires) | archive (search only)
+-- visibility: pinned (full text in the prompt) | indexed (title + id in the prompt, body via search/get) | search (not in the prompt)
 -- scope: bot memories have bot_id; project memories have project_id
+-- Memories are permanent; expires_at (explicit only) demotes to `search` when reached, it never deletes.
+-- source: user|self|update|worker|task|consolidation, optionally with a ref (`task:7`, `worker:issue:3`)
+-- title: one line for the index ('' = derived from text); invalidate_note: free text for a later LLM check
+-- stale: 1 = a `review` trigger fired; the memory needs a review
 CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY,
   bot_id INTEGER REFERENCES bots(id) ON DELETE CASCADE,
   project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
-  layer TEXT NOT NULL CHECK (layer IN ('profile','log','note','archive')),
+  visibility TEXT NOT NULL CHECK (visibility IN ('pinned','indexed','search')),
+  title TEXT NOT NULL DEFAULT '',
   text TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'self',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  expires_at INTEGER
+  expires_at INTEGER,
+  last_used_at INTEGER,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  invalidate_note TEXT NOT NULL DEFAULT '',
+  stale INTEGER NOT NULL DEFAULT 0
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, content='memories', content_rowid='id');
+CREATE INDEX IF NOT EXISTS memories_bot ON memories(bot_id, visibility);
+CREATE INDEX IF NOT EXISTS memories_project ON memories(project_id, visibility);
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, title, invalidate_note, content='memories', content_rowid='id');
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-  INSERT INTO memories_fts(rowid, text) VALUES (new.id, new.text);
+  INSERT INTO memories_fts(rowid, text, title, invalidate_note) VALUES (new.id, new.text, new.title, new.invalidate_note);
 END;
 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-  INSERT INTO memories_fts(memories_fts, rowid, text) VALUES ('delete', old.id, old.text);
+  INSERT INTO memories_fts(memories_fts, rowid, text, title, invalidate_note) VALUES ('delete', old.id, old.text, old.title, old.invalidate_note);
 END;
-CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-  INSERT INTO memories_fts(memories_fts, rowid, text) VALUES ('delete', old.id, old.text);
-  INSERT INTO memories_fts(rowid, text) VALUES (new.id, new.text);
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF text, title, invalidate_note ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, text, title, invalidate_note) VALUES ('delete', old.id, old.text, old.title, old.invalidate_note);
+  INSERT INTO memories_fts(rowid, text, title, invalidate_note) VALUES (new.id, new.text, new.title, new.invalidate_note);
 END;
+
+-- Machine-checked invalidation: when (target_kind, target_id) emits `event`, apply `action` to the memory once.
+-- target_kind task: done|failed|ended; issue: closed|merged|done; memory: changed|removed.
+-- action expire: visibility = search; review: stale = 1. The trigger row is deleted when it fires.
+CREATE TABLE IF NOT EXISTS memory_triggers (
+  id INTEGER PRIMARY KEY,
+  memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('task','issue','memory')),
+  target_id INTEGER NOT NULL,
+  event TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('expire','review'))
+);
+CREATE INDEX IF NOT EXISTS memory_triggers_target ON memory_triggers(target_kind, target_id, event);
+CREATE INDEX IF NOT EXISTS memory_triggers_memory ON memory_triggers(memory_id);
 
 -- Durable turn journal: lets a turn resume after a crash.
 CREATE TABLE IF NOT EXISTS journal (

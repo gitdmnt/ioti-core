@@ -293,10 +293,10 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
         .clone()
 }
 
-/// Resets stale statuses, purges expired notes and resumes turns interrupted by the last shutdown.
+/// Resets stale statuses, demotes expired memories and resumes turns interrupted by the last shutdown.
 pub fn start(core: Arc<Core>) {
-    if let Err(e) = memory::purge_expired(&core) {
-        tracing::warn!("purge_expired failed: {e:#}");
+    if let Err(e) = memory::demote_expired(&core) {
+        tracing::warn!("demote_expired failed: {e:#}");
     }
     let bots = match list(&core) {
         Ok(b) => b,
@@ -637,8 +637,8 @@ async fn run_turn(
     {
         tracing::warn!("bot {bot_id} compaction failed: {e:#}");
     }
-    if let Err(e) = memory::purge_expired(core) {
-        tracing::warn!("purge_expired failed: {e:#}");
+    if let Err(e) = memory::demote_expired(core) {
+        tracing::warn!("demote_expired failed: {e:#}");
     }
     Ok(())
 }
@@ -780,7 +780,8 @@ mod tests {
             .collect()
     }
 
-    const ORCHESTRATION: [&str; 7] = [
+    const ORCHESTRATION: [&str; 8] = [
+        "memory_get",
         "memory_search",
         "memory_write",
         "task_cancel",
@@ -962,7 +963,7 @@ mod tests {
             .unwrap();
         assert_eq!(issues::get(&core, issue.id).unwrap().state, "review");
 
-        let log = memory::list(&core, Scope::Project(project.id), Some("log")).unwrap();
+        let log = memory::list(&core, Scope::Project(project.id), Some("indexed")).unwrap();
         assert_eq!(log.len(), 1);
         assert!(
             log[0].text.contains(&format!("Issue #{}", issue.id))

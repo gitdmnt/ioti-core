@@ -300,6 +300,13 @@ fn set_status(core: &Core, id: i64, bot_id: i64, status: &str) -> anyhow::Result
     })?;
     if n > 0 {
         emit(core, id, bot_id, status);
+        let events: &[&str] = match status {
+            "done" => &["done", "ended"],
+            "failed" => &["failed", "ended"],
+            "cancelled" => &["ended"],
+            _ => &[],
+        };
+        crate::memory::fire_logged(core, "task", id, events);
     }
     Ok(n > 0)
 }
@@ -563,7 +570,7 @@ fn prepare(
     Ok((ctx, params, needs_model))
 }
 
-/// Coding tools (filtered by `bot.tools` when non-empty), `memory_search` and `task_progress`.
+/// Coding tools (filtered by `bot.tools` when non-empty), `memory_search`, `memory_get` and `task_progress`.
 fn task_tools(core: &Arc<Core>, bot: &bots::Bot, task_id: i64) -> Vec<Arc<dyn Tool>> {
     let mut all = tools::configured(&bot.tools);
     all.extend(tools::sub_agent_tools(core, bot.id, task_id));
@@ -709,6 +716,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn task_done_fires_memory_triggers() {
+        use crate::memory::{self, NewMemory, Scope, TriggerSpec};
+        // Plain text replies only, so it does not matter which turn (task, owner, memory pass) takes which.
+        let (core, _llm, _dir) =
+            testutil::core((0..12).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let bot = new_bot(&core);
+        let t = new_task(&core, &bot, "Deploy");
+        eventually(|| status_is(&core, t.id, "done")).await;
+        let trig = |event: &str, action: &str| TriggerSpec {
+            target: format!("task:{}", t.id),
+            event: event.into(),
+            action: action.into(),
+        };
+        let add = |text: &str, triggers: Vec<TriggerSpec>| {
+            memory::add(
+                &core,
+                Scope::Bot(bot.id),
+                &NewMemory {
+                    triggers,
+                    ..NewMemory::new("pinned", text, "self")
+                },
+            )
+            .unwrap()
+        };
+        let expire = add("deploy in progress", vec![trig("done", "expire")]);
+        let review = add("deploy plan", vec![trig("ended", "review")]);
+        let untouched = add("deploy failure notes", vec![trig("failed", "expire")]);
+
+        send(&core, t.id, "once more".into()).unwrap();
+        eventually(|| memory::get(&core, expire).unwrap().visibility == "search").await;
+        eventually(|| memory::get(&core, review).unwrap().stale).await;
+        let m = memory::get(&core, untouched).unwrap();
+        assert_eq!((m.visibility.as_str(), m.stale), ("pinned", false));
+        assert_eq!(memory::triggers(&core, untouched).unwrap().len(), 1);
+        assert!(memory::triggers(&core, expire).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn sub_agent_runs_and_reports_to_owner() {
         let (core, llm, _dir) = testutil::core(
             vec![
@@ -757,6 +802,7 @@ mod tests {
                 "edit",
                 "glob",
                 "grep",
+                "memory_get",
                 "memory_search",
                 "read",
                 "task_progress",

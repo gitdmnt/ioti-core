@@ -10,12 +10,9 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::Core;
 use crate::bots::Bot;
-use crate::memory::{self, Scope};
+use crate::memory;
 use crate::tasks::Task;
 use crate::thread;
-
-/// Relevant log memories rendered into the prefix.
-const LOG_LIMIT: usize = 30;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefix {
@@ -132,7 +129,8 @@ fn role_prompt(bot: &Bot) -> String {
     }
     s.push_str(
         ".\nYou are a persistent assistant: this conversation never resets. Older turns are summarized and \
-         durable facts are kept in your memory (shown below and searchable with `memory_search`). \
+         long-term memories are kept: pinned ones are shown below in full, indexed ones as an index of titles \
+         (read one with `memory_get`), and all of them are searchable with `memory_search`. \
          Your replies stream directly to the user's chat.\n\
          Messages wrapped in <system-input> come from routines, project workers or your tasks, not from the user.\n\n\
          # How you work\n\n",
@@ -196,25 +194,5 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
 }
 
 fn render_bot_memory(core: &Core, bot_id: i64, query: &str) -> anyhow::Result<String> {
-    let mut out = String::new();
-    let profile = memory::profile_text(core, Scope::Bot(bot_id))?;
-    if !profile.is_empty() {
-        out.push_str("# Profile (durable facts)\n\n");
-        out.push_str(&profile);
-        out.push('\n');
-    }
-    let log = memory::relevant_log(core, Scope::Bot(bot_id), query, LOG_LIMIT)?;
-    if !log.is_empty() {
-        out.push_str("\n# Log (dated events)\n\n");
-        out.push_str(&memory::render_items(&log));
-    }
-    for (pid, name) in memory::led_projects(core, bot_id)? {
-        let text = memory::render_for_prompt(core, Scope::Project(pid))?;
-        if !text.is_empty() {
-            out.push_str(&format!(
-                "\n# Project memory: {name} (project_id {pid})\n\n{text}"
-            ));
-        }
-    }
-    Ok(out.trim_end().to_string())
+    memory::render_bot(core, bot_id, query, &memory::budget(core))
 }

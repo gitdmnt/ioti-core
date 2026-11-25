@@ -30,10 +30,17 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", true)?;
         // Forget is a hard delete: freed pages must not keep plaintext.
         conn.pragma_update(None, "secure_delete", true)?;
+        // One transaction: a crash mid-migration leaves the old schema intact.
+        let tx = conn.unchecked_transaction()?;
+        let memories_v1 = memories_v2_prepare(&tx)?;
         for sql in SCHEMA {
-            conn.execute_batch(sql)?;
+            tx.execute_batch(sql)?;
         }
-        migrate(&conn)?;
+        migrate(&tx)?;
+        if memories_v1 {
+            memories_v2_copy(&tx)?;
+        }
+        tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -72,7 +79,87 @@ impl Db {
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("bots", "tools_tasks_only", "INTEGER NOT NULL DEFAULT 0"),
     ("events", "origin", "TEXT"),
+    (
+        "bots",
+        "memory_consolidate_pending",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
 ];
+
+/// M10: `memories.layer` became `visibility` plus new columns, and the FTS index gained `title` and
+/// `invalidate_note`. When the old table is present it is renamed to `memories_v1` (its FTS table and
+/// triggers dropped) so the schema creates the new ones; `memories_v2_copy` then moves the rows over.
+fn memories_v2_prepare(conn: &Connection) -> anyhow::Result<bool> {
+    let has = |col: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('memories') WHERE name = ?1",
+            [col],
+            |r| r.get(0),
+        )
+    };
+    if !has("layer")? || has("visibility")? {
+        return Ok(false);
+    }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS memories_ai;
+         DROP TRIGGER IF EXISTS memories_ad;
+         DROP TRIGGER IF EXISTS memories_au;
+         DROP TABLE IF EXISTS memories_fts;
+         ALTER TABLE memories RENAME TO memories_v1;",
+    )?;
+    Ok(true)
+}
+
+/// profile -> pinned; log -> indexed (title = truncated text); note -> pinned (keeps expires_at); archive -> search.
+/// Ids are kept, so ids quoted in threads and summaries stay valid.
+fn memories_v2_copy(conn: &Connection) -> anyhow::Result<()> {
+    type Old = (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        i64,
+        i64,
+        Option<i64>,
+    );
+    let rows: Vec<Old> = {
+        let mut st = conn.prepare(
+            "SELECT id, bot_id, project_id, layer, text, created_at, updated_at, expires_at FROM memories_v1 ORDER BY id",
+        )?;
+        st.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let mut ins = conn.prepare(
+        "INSERT INTO memories(id, bot_id, project_id, visibility, title, text, source, created_at, updated_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'migration', ?7, ?8, ?9)",
+    )?;
+    for (id, bot, project, layer, text, created, updated, expires) in rows {
+        let (visibility, title) = match layer.as_str() {
+            "profile" | "note" => ("pinned", String::new()),
+            "log" => ("indexed", crate::memory::derive_title(&text)),
+            _ => ("search", String::new()),
+        };
+        // Only notes ever had an expiry; keep it so their TTL semantics survive (now a demotion).
+        let expires = if layer == "note" { expires } else { None };
+        ins.execute(rusqlite::params![
+            id, bot, project, visibility, title, text, created, updated, expires
+        ])?;
+    }
+    conn.execute_batch("DROP TABLE memories_v1")?;
+    Ok(())
+}
 
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
     for (table, column, decl) in ADDED_COLUMNS {
@@ -112,5 +199,95 @@ mod tests {
             .with(|c| Ok(c.query_row("SELECT tools_tasks_only FROM bots", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(v, 0, "existing bots keep their tools on the main thread");
+    }
+
+    #[test]
+    fn migrates_memory_layers_to_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let long_log = format!("Shipped the release {}", "x".repeat(100));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bots (id INTEGER PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+                   avatar TEXT NOT NULL DEFAULT '', role_prompt TEXT NOT NULL DEFAULT '', model TEXT NOT NULL,
+                   tools TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'idle', created_at INTEGER NOT NULL);
+                 INSERT INTO bots(name, model, created_at) VALUES ('old', 'p/m', 0);
+                 CREATE TABLE memories (id INTEGER PRIMARY KEY, bot_id INTEGER REFERENCES bots(id) ON DELETE CASCADE,
+                   project_id INTEGER, layer TEXT NOT NULL CHECK (layer IN ('profile','log','note','archive')),
+                   text TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER);
+                 CREATE VIRTUAL TABLE memories_fts USING fts5(text, content='memories', content_rowid='id');
+                 CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+                   INSERT INTO memories_fts(rowid, text) VALUES (new.id, new.text);
+                 END;",
+            )
+            .unwrap();
+            for (id, layer, text, expires) in [
+                (3, "profile", "Likes green tea", None),
+                (5, "log", long_log.as_str(), None),
+                (
+                    8,
+                    "note",
+                    "Working on the zebra report",
+                    Some(9_999_999_999_999i64),
+                ),
+                (9, "archive", "Old address", None),
+            ] {
+                conn.execute(
+                    "INSERT INTO memories(id, bot_id, layer, text, created_at, updated_at, expires_at) VALUES (?1, 1, ?2, ?3, 10, 20, ?4)",
+                    rusqlite::params![id, layer, text, expires],
+                )
+                .unwrap();
+            }
+        }
+        // Twice: the second open must be a no-op.
+        for _ in 0..2 {
+            let db = super::Db::open(&path).unwrap();
+            let rows: Vec<(i64, String, String, String, Option<i64>, String)> = db
+                .with(|c| {
+                    let mut st = c.prepare(
+                        "SELECT id, visibility, title, text, expires_at, source FROM memories ORDER BY id",
+                    )?;
+                    let rows = st.query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    })?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            let got: Vec<(i64, &str, &str, Option<i64>)> = rows
+                .iter()
+                .map(|r| (r.0, r.1.as_str(), r.2.as_str(), r.4))
+                .collect();
+            let title = crate::memory::derive_title(&long_log);
+            assert!(title.ends_with('…') && title.chars().count() == 81);
+            assert_eq!(
+                got,
+                [
+                    (3, "pinned", "", None),
+                    (5, "indexed", title.as_str(), None),
+                    (8, "pinned", "", Some(9_999_999_999_999)),
+                    (9, "search", "", None),
+                ]
+            );
+            assert!(rows.iter().all(|r| r.5 == "migration"));
+            assert_eq!(rows[1].3, long_log, "text is kept in full");
+            let (fts, old): (i64, i64) = db
+                .with(|c| {
+                    Ok((
+                        c.query_row(
+                            "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zebra'",
+                            [],
+                            |r| r.get(0),
+                        )?,
+                        c.query_row(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'memories_v1'",
+                            [],
+                            |r| r.get(0),
+                        )?,
+                    ))
+                })
+                .unwrap();
+            assert_eq!((fts, old), (8, 0));
+        }
     }
 }

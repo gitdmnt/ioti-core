@@ -630,7 +630,7 @@ async fn send(
     }
 }
 
-/// Short report to the lead bot plus a project `log` memory.
+/// Short report to the lead bot plus an indexed project memory.
 fn report(core: &Arc<Core>, project: &Project, issue: &Issue, what: &str) {
     let text = format!(
         "Issue #{} \"{}\": {}",
@@ -638,7 +638,11 @@ fn report(core: &Arc<Core>, project: &Project, issue: &Issue, what: &str) {
         issue.title,
         head(what, 600)
     );
-    if let Err(e) = memory::add(core, Scope::Project(project.id), "log", &text, None) {
+    if let Err(e) = memory::add(
+        core,
+        Scope::Project(project.id),
+        &memory::NewMemory::new("indexed", &text, &format!("worker:issue:{}", issue.id)),
+    ) {
         tracing::warn!("project log memory: {e:#}");
     }
     if let Some(bot_id) = project.bot_id

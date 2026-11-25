@@ -193,16 +193,19 @@ mod tests {
         memory::add(
             &core,
             Scope::Bot(bot.id),
-            "profile",
-            "Likes green tea",
-            None,
+            &memory::NewMemory::new("pinned", "Likes green tea", "user"),
         )
         .unwrap();
 
         bots::send_user_message(&core, bot.id, "hello".into()).unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= 2).await; // turn + memory pass
         // Memory added mid-epoch must not change the frozen prefix.
-        memory::add(&core, Scope::Bot(bot.id), "profile", "Likes coffee", None).unwrap();
+        memory::add(
+            &core,
+            Scope::Bot(bot.id),
+            &memory::NewMemory::new("pinned", "Likes coffee", "user"),
+        )
+        .unwrap();
         bots::send_user_message(&core, bot.id, "again".into()).unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= 4).await;
 

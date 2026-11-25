@@ -1,4 +1,4 @@
-//! memory_search, memory_write.
+//! memory_search, memory_get, memory_write.
 
 use std::sync::Arc;
 
@@ -8,11 +8,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::parse;
-use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use crate::memory::{self, Memory, Scope};
+use crate::memory::{self, Memory, NewMemory, Patch, Scope, TriggerSpec};
+use crate::{Core, now_ms};
 
 pub const SEARCH: &str = "memory_search";
+pub const GET: &str = "memory_get";
 pub const WRITE: &str = "memory_write";
 
 /// The bot's own scope plus every project it leads.
@@ -31,7 +32,40 @@ fn line(m: &Memory) -> String {
         .project_id
         .map(|p| format!(", project {p}"))
         .unwrap_or_default();
-    format!("- (#{}, {}{scope}) {}", m.id, m.layer, m.text)
+    let stale = if m.stale { ", needs review" } else { "" };
+    let title = if m.title.is_empty() {
+        String::new()
+    } else {
+        format!("[{}] ", m.title)
+    };
+    format!(
+        "- (#{}, {}{scope}{stale}) {title}{}",
+        m.id, m.visibility, m.text
+    )
+}
+
+/// Loads memory `id` if it belongs to one of the bot's scopes.
+fn owned(core: &Core, bot_id: i64, id: i64) -> Result<Memory, ToolOutput> {
+    let scopes = scopes(core, bot_id)
+        .map_err(|e| ToolOutput::error(format!("Memory unavailable: {e:#}. Try again later.")))?;
+    let m = memory::get(core, id).map_err(|_| {
+        ToolOutput::error(format!(
+            "Memory #{id} does not exist. Find ids with `memory_search`."
+        ))
+    })?;
+    if Scope::of(&m).is_some_and(|s| scopes.contains(&s)) {
+        Ok(m)
+    } else {
+        Err(ToolOutput::error(format!(
+            "Memory #{id} is not yours. Find your memory ids with `memory_search`."
+        )))
+    }
+}
+
+fn touch(core: &Core, ids: &[i64]) {
+    if let Err(e) = memory::touch(core, ids) {
+        tracing::warn!("memory touch failed: {e:#}");
+    }
 }
 
 pub struct Search {
@@ -42,7 +76,7 @@ pub struct Search {
 #[derive(Deserialize)]
 struct SearchArgs {
     query: String,
-    layer: Option<String>,
+    visibility: Option<String>,
     limit: Option<usize>,
 }
 
@@ -50,8 +84,8 @@ fn search_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "query": { "type": "string", "description": "Words to look for (full-text search)." },
-            "layer": { "type": "string", "enum": memory::LAYERS, "description": "Restrict to one layer. Default: all." },
+            "query": { "type": "string", "description": "Words to look for (full-text search over text and titles)." },
+            "visibility": { "type": "string", "enum": memory::VISIBILITIES, "description": "Restrict to one visibility. Default: all." },
             "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10." }
         },
         "required": ["query"]
@@ -62,8 +96,8 @@ impl Tool for Search {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: SEARCH.into(),
-            description: "Search your long-term memory (all layers, including the archive that is not in your prompt) \
-                and the memory of projects you lead. Returns `(#id, layer) text` lines."
+            description: "Search your long-term memory (every visibility, including `search` memories that are not in \
+                your prompt) and the memory of projects you lead. Returns `(#id, visibility) [title] text` lines."
                 .into(),
             parameters: search_schema(),
         }
@@ -83,7 +117,7 @@ impl Tool for Search {
                         &self.core,
                         s,
                         &a.query,
-                        a.layer.as_deref(),
+                        a.visibility.as_deref(),
                         limit,
                     )?);
                 }
@@ -96,11 +130,91 @@ impl Tool for Search {
             }
             if found.is_empty() {
                 return ToolOutput::text(
-                    "No memories match. Try other words or drop the `layer` filter.",
+                    "No memories match. Try other words or drop the `visibility` filter.",
                 );
             }
             found.truncate(limit);
+            touch(&self.core, &found.iter().map(|m| m.id).collect::<Vec<_>>());
             ToolOutput::text(found.iter().map(line).collect::<Vec<_>>().join("\n"))
+        })
+    }
+}
+
+pub struct Get {
+    pub core: Arc<Core>,
+    pub bot_id: i64,
+}
+
+#[derive(Deserialize)]
+struct GetArgs {
+    id: i64,
+}
+
+fn get_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "id": { "type": "integer", "description": "The memory id (#id), e.g. from the memory index in your prompt." } },
+        "required": ["id"]
+    })
+}
+
+fn when(ms: Option<i64>) -> String {
+    ms.and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "never".into())
+}
+
+impl Tool for Get {
+    fn def(&self) -> ToolDef {
+        ToolDef {
+            name: GET.into(),
+            description: "Read one memory in full by id (body, title, visibility, expiry, triggers), e.g. an entry \
+                of the memory index in your prompt."
+                .into(),
+            parameters: get_schema(),
+        }
+    }
+
+    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let a: GetArgs = match parse(GET, args, &get_schema()) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            let m = match owned(&self.core, self.bot_id, a.id) {
+                Ok(m) => m,
+                Err(e) => return e,
+            };
+            touch(&self.core, &[m.id]);
+            let triggers = memory::triggers(&self.core, m.id).unwrap_or_default();
+            let mut out = format!(
+                "#{} ({}{})\ntitle: {}\nsource: {}\nupdated: {}\nexpires: {}\nused: {} times, last {}\n",
+                m.id,
+                m.visibility,
+                if m.stale { ", needs review" } else { "" },
+                m.index_title(),
+                m.source,
+                when(Some(m.updated_at)),
+                when(m.expires_at),
+                m.hit_count,
+                when(m.last_used_at),
+            );
+            if !m.invalidate_note.is_empty() {
+                out.push_str(&format!("invalid when: {}\n", m.invalidate_note));
+            }
+            for t in triggers {
+                out.push_str(&format!(
+                    "trigger: {}:{} {} -> {}\n",
+                    t.target_kind, t.target_id, t.event, t.action
+                ));
+            }
+            out.push('\n');
+            out.push_str(&m.text);
+            ToolOutput::text(out)
         })
     }
 }
@@ -111,42 +225,75 @@ pub struct Write {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum WriteArgs {
-    Add {
-        layer: String,
-        text: String,
-        project_id: Option<i64>,
-    },
-    Replace {
-        id: i64,
-        text: String,
-    },
-    Remove {
-        id: i64,
-    },
+struct WriteArgs {
+    action: String,
+    id: Option<i64>,
+    text: Option<String>,
+    visibility: Option<String>,
+    title: Option<String>,
+    project_id: Option<i64>,
+    expires_in: Option<String>,
+    expires_at: Option<String>,
+    #[serde(default)]
+    triggers: Vec<TriggerSpec>,
+    invalidate_note: Option<String>,
 }
 
 fn write_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["add", "replace", "remove"] },
-            "layer": { "type": "string", "enum": memory::LAYERS, "description": "add only. profile = durable facts (always in your prompt, capped); log = dated event; note = short-term (expires in 7 days); archive = search-only." },
-            "text": { "type": "string", "description": "add/replace: one self-contained fact." },
-            "id": { "type": "integer", "description": "replace/remove: the memory id (#id)." },
-            "project_id": { "type": "integer", "description": "add only: store in a project you lead instead of your own memory." }
+            "action": { "type": "string", "enum": ["add", "update", "remove"] },
+            "id": { "type": "integer", "description": "update/remove: the memory id (#id)." },
+            "text": { "type": "string", "description": "add (required) / update: one self-contained fact." },
+            "visibility": { "type": "string", "enum": memory::VISIBILITIES, "description":
+                "pinned = full text always in your prompt (durable facts about the user; small budget, keep few and short); \
+                 indexed = only the title is in your prompt, read the body with memory_get (default); \
+                 search = found only with memory_search." },
+            "title": { "type": "string", "description": "One short line shown in the memory index. Default: the first line of text." },
+            "project_id": { "type": "integer", "description": "add only: store in a project you lead instead of your own memory." },
+            "expires_in": { "type": "string", "description": "e.g. 30m, 12h, 7d, 2w; or `never` to clear. On expiry the memory moves to `search` (it is not deleted). Default: permanent." },
+            "expires_at": { "type": "string", "description": "Same as expires_in, as YYYY-MM-DD or RFC 3339." },
+            "triggers": {
+                "type": "array",
+                "description": "Machine-checked invalidation: when the target emits the event, `expire` moves this memory to `search` and `review` marks it as needing review. Events: task done|failed|ended, issue closed|merged|done, memory changed|removed.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "description": "task:<id>, issue:<id> or memory:<id>" },
+                        "event": { "type": "string" },
+                        "action": { "type": "string", "enum": memory::TRIGGER_ACTIONS }
+                    },
+                    "required": ["target", "event", "action"]
+                }
+            },
+            "invalidate_note": { "type": "string", "description": "When this stops being true, in words (e.g. `once the v3 API ships`). Checked later." }
         },
         "required": ["action"]
     })
+}
+
+/// expires_in / expires_at -> `Some(new expiry)`; `never` clears it.
+fn expiry(a: &WriteArgs) -> anyhow::Result<Option<Option<i64>>> {
+    if let Some(s) = a.expires_in.as_deref() {
+        if matches!(s.trim(), "never" | "") {
+            return Ok(Some(None));
+        }
+        return Ok(Some(Some(now_ms() + memory::parse_duration(s)?)));
+    }
+    a.expires_at
+        .as_deref()
+        .map(|s| memory::parse_time(s).map(Some))
+        .transpose()
 }
 
 impl Tool for Write {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: WRITE.into(),
-            description: "Add, replace or remove one long-term memory. Memory shown in your prompt is frozen until the \
-                conversation is next compacted, so changes appear there later (search sees them immediately)."
+            description: "Add, update or remove one long-term memory. Memories are permanent unless you set an expiry or \
+                a trigger. Memory shown in your prompt is frozen until the conversation is next compacted, so changes \
+                appear there later (search and memory_get see them immediately)."
                 .into(),
             parameters: write_schema(),
         }
@@ -159,71 +306,102 @@ impl Tool for Write {
                 Err(e) => return e,
             };
             let core = &self.core;
-            let scopes = match scopes(core, self.bot_id) {
-                Ok(s) => s,
-                Err(e) => {
+            let expires_at = match expiry(&a) {
+                Ok(e) => e,
+                Err(e) => return ToolOutput::error(format!("{e:#}.")),
+            };
+            let need_id = || {
+                a.id.ok_or_else(|| {
+                    ToolOutput::error(format!(
+                        "`{}` needs `id`. Find ids with `memory_search`.",
+                        a.action
+                    ))
+                })
+            };
+            let (op, visibility, result) = match a.action.as_str() {
+                "add" => {
+                    let Some(text) = a.text.clone() else {
+                        return ToolOutput::error("`add` needs `text`: the fact to store.");
+                    };
+                    let scope = a.project_id.map_or(Scope::Bot(self.bot_id), Scope::Project);
+                    match scopes(core, self.bot_id) {
+                        Ok(s) if s.contains(&scope) => {}
+                        Ok(_) => {
+                            return ToolOutput::error(
+                                "You can only write to projects you lead. Omit `project_id` to store it in your own memory.",
+                            );
+                        }
+                        Err(e) => {
+                            return ToolOutput::error(format!(
+                                "Memory unavailable: {e:#}. Try again later."
+                            ));
+                        }
+                    }
+                    let m = NewMemory {
+                        text,
+                        visibility: a.visibility.clone(),
+                        title: a.title.clone(),
+                        source: "self".into(),
+                        expires_at: expires_at.flatten(),
+                        invalidate_note: a.invalidate_note.clone(),
+                        triggers: a.triggers.clone(),
+                    };
+                    let r = memory::add(core, scope, &m).map(|id| format!("Stored as #{id}."));
+                    ("add", a.visibility.clone().unwrap_or("indexed".into()), r)
+                }
+                "update" | "replace" => {
+                    let id = match need_id() {
+                        Ok(id) => id,
+                        Err(e) => return e,
+                    };
+                    let m = match owned(core, self.bot_id, id) {
+                        Ok(m) => m,
+                        Err(e) => return e,
+                    };
+                    let p = Patch {
+                        text: a.text.clone(),
+                        visibility: a.visibility.clone(),
+                        title: a.title.clone(),
+                        expires_at,
+                        invalidate_note: a.invalidate_note.clone(),
+                        stale: None,
+                        triggers: a.triggers.clone(),
+                    };
+                    (
+                        "replace",
+                        a.visibility.clone().unwrap_or(m.visibility),
+                        memory::update(core, id, &p).map(|()| format!("Updated #{id}.")),
+                    )
+                }
+                "remove" => {
+                    let id = match need_id() {
+                        Ok(id) => id,
+                        Err(e) => return e,
+                    };
+                    match owned(core, self.bot_id, id) {
+                        Ok(m) => (
+                            "remove",
+                            m.visibility,
+                            memory::delete(core, id).map(|()| format!("Removed #{id}.")),
+                        ),
+                        Err(e) => return e,
+                    }
+                }
+                other => {
                     return ToolOutput::error(format!(
-                        "Memory unavailable: {e:#}. Try again later."
+                        "Unknown action `{other}`; use add, update or remove."
                     ));
                 }
             };
-            // Only memories in the bot's scopes may be changed.
-            let owned = |id: i64| -> Result<Memory, ToolOutput> {
-                let m = memory::get(core, id).map_err(|_| {
-                    ToolOutput::error(format!(
-                        "Memory #{id} does not exist. Find ids with `memory_search`."
-                    ))
-                })?;
-                let scope = m
-                    .bot_id
-                    .map(Scope::Bot)
-                    .or(m.project_id.map(Scope::Project));
-                if scope.is_some_and(|s| scopes.contains(&s)) {
-                    Ok(m)
-                } else {
-                    Err(ToolOutput::error(format!(
-                        "Memory #{id} is not yours. Find your memory ids with `memory_search`."
-                    )))
-                }
-            };
-            let (op, layer, result) = match a {
-                WriteArgs::Add {
-                    layer,
-                    text,
-                    project_id,
-                } => {
-                    let scope = project_id.map_or(Scope::Bot(self.bot_id), Scope::Project);
-                    if !scopes.contains(&scope) {
-                        return ToolOutput::error(
-                            "You can only write to projects you lead. Omit `project_id` to store it in your own memory.",
-                        );
-                    }
-                    let r = memory::add(core, scope, &layer, &text, None)
-                        .map(|id| format!("Stored as #{id}."));
-                    ("add", layer, r)
-                }
-                WriteArgs::Replace { id, text } => match owned(id) {
-                    Ok(m) => (
-                        "replace",
-                        m.layer,
-                        memory::update(core, id, &text).map(|()| format!("Replaced #{id}.")),
-                    ),
-                    Err(e) => return e,
-                },
-                WriteArgs::Remove { id } => match owned(id) {
-                    Ok(m) => (
-                        "remove",
-                        m.layer,
-                        memory::delete(core, id).map(|()| format!("Removed #{id}.")),
-                    ),
-                    Err(e) => return e,
-                },
-            };
             match result {
                 Ok(msg) => {
-                    if let Err(e) =
-                        crate::stats::record_memory_op(core, Some(self.bot_id), op, Some(&layer), 1)
-                    {
+                    if let Err(e) = crate::stats::record_memory_op(
+                        core,
+                        Some(self.bot_id),
+                        op,
+                        Some(&visibility),
+                        1,
+                    ) {
                         tracing::warn!("record_memory_op failed: {e:#}");
                     }
                     ToolOutput::text(msg)
@@ -231,5 +409,83 @@ impl Tool for Write {
                 Err(e) => ToolOutput::error(format!("{e:#}.")),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::testutil;
+    use crate::bots::{self, BotInput};
+
+    #[tokio::test]
+    async fn write_get_and_search_bump_usage() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "B".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+        let cx = ToolCx {
+            thread_id: 0,
+            cwd: std::env::temp_dir(),
+            cancel: Default::default(),
+            spill_dir: None,
+            web: None,
+        };
+        let write = Write {
+            core: core.clone(),
+            bot_id: bot,
+        };
+        let out = write
+            .call(
+                json!({"action": "add", "text": "Release is on Friday", "title": "Release date", "expires_in": "7d"}),
+                &cx,
+            )
+            .await;
+        assert!(!out.is_error, "{out:?}");
+        let m = memory::list(&core, Scope::Bot(bot), None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            (m.visibility.as_str(), m.title.as_str(), m.source.as_str()),
+            ("indexed", "Release date", "self")
+        );
+        assert!(m.expires_at.unwrap() > now_ms());
+        let bad = write
+            .call(
+                json!({"action": "add", "text": "x", "expires_in": "soon"}),
+                &cx,
+            )
+            .await;
+        assert!(bad.is_error);
+
+        let search = Search {
+            core: core.clone(),
+            bot_id: bot,
+        };
+        let out = search.call(json!({"query": "friday"}), &cx).await;
+        assert!(!out.is_error, "{out:?}");
+        let get = Get {
+            core: core.clone(),
+            bot_id: bot,
+        };
+        let out = get.call(json!({"id": m.id}), &cx).await;
+        assert!(!out.is_error, "{out:?}");
+        let m = memory::get(&core, m.id).unwrap();
+        assert_eq!(m.hit_count, 2);
+        assert!(m.last_used_at.is_some());
+
+        let out = write
+            .call(json!({"action": "update", "id": m.id, "visibility": "pinned", "expires_in": "never"}), &cx)
+            .await;
+        assert!(!out.is_error, "{out:?}");
+        let m = memory::get(&core, m.id).unwrap();
+        assert_eq!((m.visibility.as_str(), m.expires_at), ("pinned", None));
     }
 }

@@ -1,20 +1,32 @@
-//! OWNER: CoreBots. Layered memory: profile (always in prompt), log (dated), note (expires), archive (search only).
+//! OWNER: CoreBots. Long-term memory (M10 v2). Every memory is permanent and has a visibility:
+//! pinned (full text in the prompt), indexed (one title line in the prompt, body via search/get) or
+//! search (not in the prompt). `expires_at` and structured triggers demote or flag a memory; nothing
+//! here hard-deletes except `delete` (the user, the bot or forget).
 
 use std::collections::HashSet;
 
 use router::{Context, Message, Model, StreamOptions, SystemBlock};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, Attribution};
 use crate::{Core, now_ms, stats, thread};
 
-pub const LAYERS: [&str; 4] = ["profile", "log", "note", "archive"];
-pub const PROFILE_MAX_FACTS: usize = 100;
-pub const PROFILE_MAX_CHARS: usize = 4_000;
-const NOTE_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
-/// Log items shown in the prompt and to the update pass.
-const LOG_LIMIT: usize = 30;
+pub const VISIBILITIES: [&str; 3] = ["pinned", "indexed", "search"];
+/// Indexed memories ranked for the prompt body and shown to the update pass.
+pub const RELEVANT_LIMIT: usize = 30;
+/// Pinned usage (share of its budget) above which consolidation is marked pending.
+const CONSOLIDATE_AT: f64 = 0.8;
+/// Index title length (chars) when a memory has no explicit title.
+const TITLE_CHARS: usize = 80;
+
+/// Trigger events per target kind.
+pub const TRIGGER_EVENTS: [(&str, &[&str]); 3] = [
+    ("task", &["done", "failed", "ended"]),
+    ("issue", &["closed", "merged", "done"]),
+    ("memory", &["changed", "removed"]),
+];
+pub const TRIGGER_ACTIONS: [&str; 2] = ["expire", "review"];
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
@@ -34,6 +46,12 @@ impl Scope {
     fn bot_id(self) -> Option<i64> {
         self.ids().0
     }
+
+    pub fn of(m: &Memory) -> Option<Scope> {
+        m.bot_id
+            .map(Scope::Bot)
+            .or(m.project_id.map(Scope::Project))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -41,67 +59,279 @@ pub struct Memory {
     pub id: i64,
     pub bot_id: Option<i64>,
     pub project_id: Option<i64>,
-    pub layer: String,
+    pub visibility: String,
+    /// One line for the index; "" = derived from `text` (see `Memory::index_title`).
+    pub title: String,
     pub text: String,
+    /// user|self|update|worker|task|consolidation|migration, optionally `kind:ref` (e.g. `worker:issue:3`).
+    pub source: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Explicit only; when reached the memory is demoted to `search`.
     pub expires_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub hit_count: i64,
+    /// Free-text condition under which this memory stops being true (judged by an LLM in P3).
+    pub invalidate_note: String,
+    /// A `review` trigger fired.
+    pub stale: bool,
 }
 
-const COLS: &str =
-    "m.id, m.bot_id, m.project_id, m.layer, m.text, m.created_at, m.updated_at, m.expires_at";
-/// `?1` = bot_id, `?2` = project_id, `?3` = now.
-const SCOPE_LIVE: &str = "((?1 IS NOT NULL AND m.bot_id = ?1) OR (?2 IS NOT NULL AND m.project_id = ?2)) AND (m.expires_at IS NULL OR m.expires_at > ?3)";
+impl Memory {
+    pub fn index_title(&self) -> String {
+        if self.title.trim().is_empty() {
+            derive_title(&self.text)
+        } else {
+            self.title.trim().to_string()
+        }
+    }
+}
+
+/// First line of `text`, cut to 80 chars.
+pub fn derive_title(text: &str) -> String {
+    let first = text.trim().lines().next().unwrap_or_default().trim();
+    if first.chars().count() > TITLE_CHARS {
+        format!("{}…", first.chars().take(TITLE_CHARS).collect::<String>())
+    } else {
+        first.to_string()
+    }
+}
+
+const COLS: &str = "m.id, m.bot_id, m.project_id, m.visibility, m.title, m.text, m.source, m.created_at, m.updated_at, \
+                    m.expires_at, m.last_used_at, m.hit_count, m.invalidate_note, m.stale";
+/// `?1` = bot_id, `?2` = project_id.
+const SCOPE: &str =
+    "((?1 IS NOT NULL AND m.bot_id = ?1) OR (?2 IS NOT NULL AND m.project_id = ?2))";
 
 fn row(r: &Row) -> rusqlite::Result<Memory> {
     Ok(Memory {
         id: r.get(0)?,
         bot_id: r.get(1)?,
         project_id: r.get(2)?,
-        layer: r.get(3)?,
-        text: r.get(4)?,
-        created_at: r.get(5)?,
-        updated_at: r.get(6)?,
-        expires_at: r.get(7)?,
+        visibility: r.get(3)?,
+        title: r.get(4)?,
+        text: r.get(5)?,
+        source: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        expires_at: r.get(9)?,
+        last_used_at: r.get(10)?,
+        hit_count: r.get(11)?,
+        invalidate_note: r.get(12)?,
+        stale: r.get(13)?,
     })
 }
 
-fn check_layer(layer: &str) -> anyhow::Result<()> {
+fn check_visibility(v: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        LAYERS.contains(&layer),
-        "unknown memory layer `{layer}`; use one of: {}",
-        LAYERS.join(", ")
+        VISIBILITIES.contains(&v),
+        "unknown memory visibility `{v}`; use one of: {}",
+        VISIBILITIES.join(", ")
     );
     Ok(())
 }
 
-/// Adds a memory. Notes without `expires_at` expire after 7 days. Profile adds fail when the cap is reached.
-pub fn add(
-    core: &Core,
-    scope: Scope,
-    layer: &str,
-    text: &str,
-    expires_at: Option<i64>,
-) -> anyhow::Result<i64> {
-    check_layer(layer)?;
-    let text = text.trim();
+/// A structured trigger as written by a caller: `target` is `task:<id>`, `issue:<id>` or `memory:<id>`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TriggerSpec {
+    pub target: String,
+    pub event: String,
+    pub action: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Trigger {
+    pub id: i64,
+    pub memory_id: i64,
+    pub target_kind: String,
+    pub target_id: i64,
+    pub event: String,
+    pub action: String,
+}
+
+/// Parses and checks a trigger; the target must exist.
+fn resolve_trigger(c: &Connection, t: &TriggerSpec) -> anyhow::Result<(String, i64)> {
+    let (kind, id) = t
+        .target
+        .split_once(':')
+        .and_then(|(k, id)| {
+            Some((
+                k.trim(),
+                id.trim().trim_start_matches('#').parse::<i64>().ok()?,
+            ))
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "trigger target `{}` must look like task:7, issue:3 or memory:12",
+                t.target
+            )
+        })?;
+    let Some((_, events)) = TRIGGER_EVENTS.iter().find(|(k, _)| *k == kind) else {
+        anyhow::bail!("trigger target kind `{kind}` must be task, issue or memory");
+    };
+    anyhow::ensure!(
+        events.contains(&t.event.as_str()),
+        "trigger event `{}` is not valid for {kind}; use one of: {}",
+        t.event,
+        events.join(", ")
+    );
+    anyhow::ensure!(
+        TRIGGER_ACTIONS.contains(&t.action.as_str()),
+        "trigger action `{}` must be expire or review",
+        t.action
+    );
+    let table = match kind {
+        "task" => "tasks",
+        "issue" => "issues",
+        _ => "memories",
+    };
+    let exists = c
+        .query_row(
+            &format!("SELECT 1 FROM {table} WHERE id = ?1"),
+            [id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    anyhow::ensure!(exists, "trigger target {kind} {id} does not exist");
+    Ok((kind.to_string(), id))
+}
+
+fn insert_triggers(c: &Connection, memory_id: i64, triggers: &[TriggerSpec]) -> anyhow::Result<()> {
+    for t in triggers {
+        let (kind, target) = resolve_trigger(c, t)?;
+        c.execute(
+            "INSERT INTO memory_triggers(memory_id, target_kind, target_id, event, action) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![memory_id, kind, target, t.event, t.action],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn triggers(core: &Core, memory_id: i64) -> anyhow::Result<Vec<Trigger>> {
+    core.db.with(|c| {
+        let mut st = c.prepare(
+            "SELECT id, memory_id, target_kind, target_id, event, action FROM memory_triggers WHERE memory_id = ?1 ORDER BY id",
+        )?;
+        let rows = st.query_map([memory_id], |r| {
+            Ok(Trigger {
+                id: r.get(0)?,
+                memory_id: r.get(1)?,
+                target_kind: r.get(2)?,
+                target_id: r.get(3)?,
+                event: r.get(4)?,
+                action: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Fires the triggers waiting on `(kind, target_id)` for any of `events`: `expire` demotes the memory to
+/// `search`, `review` marks it stale. Fired triggers are deleted. Returns the number fired.
+/// ponytail: a demotion or stale flag does not itself emit `memory changed` (no cascades); only text edits and deletes do.
+pub fn fire(core: &Core, kind: &str, target_id: i64, events: &[&str]) -> anyhow::Result<usize> {
+    let now = now_ms();
+    core.db.with(|c| {
+        let tx = c.transaction()?;
+        let mut fired = 0;
+        for event in events {
+            let rows: Vec<(i64, i64, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT id, memory_id, action FROM memory_triggers WHERE target_kind = ?1 AND target_id = ?2 AND event = ?3",
+                )?;
+                st.query_map(params![kind, target_id, event], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            for (id, memory_id, action) in rows {
+                let sql = if action == "expire" {
+                    "UPDATE memories SET visibility = 'search', updated_at = ?2 WHERE id = ?1"
+                } else {
+                    "UPDATE memories SET stale = 1, updated_at = ?2 WHERE id = ?1"
+                };
+                tx.execute(sql, params![memory_id, now])?;
+                tx.execute("DELETE FROM memory_triggers WHERE id = ?1", [id])?;
+                tracing::info!("memory #{memory_id}: {kind} {target_id} {event} -> {action}");
+                fired += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(fired)
+    })
+}
+
+/// `fire`, logging instead of failing (state changes must not fail because of memory).
+pub fn fire_logged(core: &Core, kind: &str, target_id: i64, events: &[&str]) {
+    if let Err(e) = fire(core, kind, target_id, events) {
+        tracing::warn!("memory triggers for {kind} {target_id}: {e:#}");
+    }
+}
+
+/// A memory to add. `visibility` defaults to `indexed`, `source` to `self`.
+#[derive(Clone, Debug, Default)]
+pub struct NewMemory {
+    pub text: String,
+    pub visibility: Option<String>,
+    pub title: Option<String>,
+    pub source: String,
+    pub expires_at: Option<i64>,
+    pub invalidate_note: Option<String>,
+    pub triggers: Vec<TriggerSpec>,
+}
+
+impl NewMemory {
+    pub fn new(visibility: &str, text: &str, source: &str) -> Self {
+        Self {
+            text: text.into(),
+            visibility: Some(visibility.into()),
+            source: source.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Adds a memory. Never fails for budget reasons: passing 80% of the pinned budget marks consolidation pending.
+pub fn add(core: &Core, scope: Scope, m: &NewMemory) -> anyhow::Result<i64> {
+    let visibility = m.visibility.as_deref().unwrap_or("indexed");
+    check_visibility(visibility)?;
+    let text = m.text.trim();
     anyhow::ensure!(
         !text.is_empty(),
         "memory text is empty; provide the fact to store"
     );
     let now = now_ms();
-    let expires_at = expires_at.or((layer == "note").then_some(now + NOTE_TTL_MS));
     let (bot_id, project_id) = scope.ids();
-    core.db.with(|c| {
-        if layer == "profile" {
-            check_profile_cap(c, bot_id, project_id, None, text)?;
-        }
-        c.execute(
-            "INSERT INTO memories(bot_id, project_id, layer, text, created_at, updated_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-            params![bot_id, project_id, layer, text, now, expires_at],
+    let source = if m.source.is_empty() {
+        "self"
+    } else {
+        &m.source
+    };
+    let id = core.db.with(|c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO memories(bot_id, project_id, visibility, title, text, source, created_at, updated_at, expires_at, invalidate_note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
+            params![
+                bot_id,
+                project_id,
+                visibility,
+                m.title.as_deref().unwrap_or("").trim(),
+                text,
+                source,
+                now,
+                m.expires_at,
+                m.invalidate_note.as_deref().unwrap_or("").trim()
+            ],
         )?;
-        Ok(c.last_insert_rowid())
-    })
+        let id = tx.last_insert_rowid();
+        insert_triggers(&tx, id, &m.triggers)?;
+        tx.commit()?;
+        Ok(id)
+    })?;
+    check_budget(core, scope);
+    Ok(id)
 }
 
 pub fn get(core: &Core, id: i64) -> anyhow::Result<Memory> {
@@ -115,74 +345,134 @@ pub fn get(core: &Core, id: i64) -> anyhow::Result<Memory> {
     })
 }
 
-pub fn update(core: &Core, id: i64, text: &str) -> anyhow::Result<()> {
-    let text = text.trim();
-    anyhow::ensure!(
-        !text.is_empty(),
-        "memory text is empty; delete the memory instead"
-    );
-    let m = get(core, id)?;
-    core.db.with(|c| {
-        if m.layer == "profile" {
-            check_profile_cap(c, m.bot_id, m.project_id, Some(id), text)?;
+/// Field changes; `None` keeps the field. `triggers` are added to the existing ones.
+#[derive(Clone, Debug, Default)]
+pub struct Patch {
+    pub text: Option<String>,
+    pub visibility: Option<String>,
+    pub title: Option<String>,
+    /// `Some(None)` clears the expiry.
+    pub expires_at: Option<Option<i64>>,
+    pub invalidate_note: Option<String>,
+    pub stale: Option<bool>,
+    pub triggers: Vec<TriggerSpec>,
+}
+
+impl Patch {
+    pub fn text(text: &str) -> Self {
+        Self {
+            text: Some(text.into()),
+            ..Default::default()
         }
-        c.execute(
-            "UPDATE memories SET text = ?1, updated_at = ?2 WHERE id = ?3",
-            params![text, now_ms(), id],
-        )?;
-        Ok(())
-    })
+    }
+
+    pub fn visibility(visibility: &str) -> Self {
+        Self {
+            visibility: Some(visibility.into()),
+            ..Default::default()
+        }
+    }
 }
 
-pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
+/// Applies `p`. A text change fires `memory changed` triggers and moves a derived title along;
+/// re-promoting an expired memory clears its past expiry; any edit clears `stale` unless `p.stale` is set.
+pub fn update(core: &Core, id: i64, p: &Patch) -> anyhow::Result<()> {
+    let m = get(core, id)?;
+    let now = now_ms();
+    let text = match &p.text {
+        Some(t) => {
+            let t = t.trim();
+            anyhow::ensure!(
+                !t.is_empty(),
+                "memory text is empty; delete the memory instead"
+            );
+            t.to_string()
+        }
+        None => m.text.clone(),
+    };
+    let text_changed = text != m.text;
+    let visibility = p.visibility.clone().unwrap_or(m.visibility.clone());
+    check_visibility(&visibility)?;
+    let title = match &p.title {
+        Some(t) => t.trim().to_string(),
+        None if text_changed && m.title == derive_title(&m.text) => derive_title(&text),
+        None => m.title.clone(),
+    };
+    let mut expires_at = p.expires_at.unwrap_or(m.expires_at);
+    if p.expires_at.is_none() && visibility != "search" && expires_at.is_some_and(|e| e <= now) {
+        expires_at = None;
+    }
+    let note = p
+        .invalidate_note
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&m.invalidate_note)
+        .to_string();
+    let stale = p.stale.unwrap_or(false);
     core.db.with(|c| {
-        c.execute("DELETE FROM memories WHERE id = ?1", [id])?;
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE memories SET text = ?2, visibility = ?3, title = ?4, expires_at = ?5, invalidate_note = ?6, stale = ?7, updated_at = ?8 WHERE id = ?1",
+            params![id, text, visibility, title, expires_at, note, stale, now],
+        )?;
+        insert_triggers(&tx, id, &p.triggers)?;
+        tx.commit()?;
         Ok(())
-    })
-}
-
-fn check_profile_cap(
-    c: &Connection,
-    bot_id: Option<i64>,
-    project_id: Option<i64>,
-    replacing: Option<i64>,
-    text: &str,
-) -> anyhow::Result<()> {
-    let (n, chars): (i64, i64) = c.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(LENGTH(text)), 0) FROM memories m
-         WHERE m.layer = 'profile' AND ((?1 IS NOT NULL AND m.bot_id = ?1) OR (?2 IS NOT NULL AND m.project_id = ?2)) AND m.id IS NOT ?3",
-        params![bot_id, project_id, replacing],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if n as usize + 1 > PROFILE_MAX_FACTS
-        || chars as usize + text.chars().count() > PROFILE_MAX_CHARS
-    {
-        anyhow::bail!(
-            "profile is full ({PROFILE_MAX_FACTS} facts / {PROFILE_MAX_CHARS} chars). Replace or remove an outdated profile fact, \
-             or store this in the `log` or `archive` layer instead"
-        );
+    })?;
+    if text_changed {
+        fire_logged(core, "memory", id, &["changed"]);
+    }
+    if let Some(scope) = Scope::of(&m) {
+        check_budget(core, scope);
     }
     Ok(())
 }
 
-/// Live (unexpired) memories of a scope, oldest first.
-pub fn list(core: &Core, scope: Scope, layer: Option<&str>) -> anyhow::Result<Vec<Memory>> {
+/// Hard delete (user, bot or update pass). Fires the `memory removed` triggers of other memories.
+pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
+    core.db.with(|c| {
+        c.execute("DELETE FROM memories WHERE id = ?1", [id])?;
+        Ok(())
+    })?;
+    fire_logged(core, "memory", id, &["removed"]);
+    Ok(())
+}
+
+/// Bumps `hit_count` and `last_used_at` (search and get results an agent actually saw).
+pub fn touch(core: &Core, ids: &[i64]) -> anyhow::Result<()> {
+    let now = now_ms();
+    core.db.with(|c| {
+        let tx = c.transaction()?;
+        for id in ids {
+            tx.execute(
+                "UPDATE memories SET hit_count = hit_count + 1, last_used_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Memories of a scope, oldest first.
+pub fn list(core: &Core, scope: Scope, visibility: Option<&str>) -> anyhow::Result<Vec<Memory>> {
     let (bot_id, project_id) = scope.ids();
     core.db.with(|c| {
         let mut stmt = c.prepare(&format!(
-            "SELECT {COLS} FROM memories m WHERE {SCOPE_LIVE} AND (?4 IS NULL OR m.layer = ?4) ORDER BY m.created_at, m.id"
+            "SELECT {COLS} FROM memories m WHERE {SCOPE} AND (?3 IS NULL OR m.visibility = ?3) ORDER BY m.created_at, m.id"
         ))?;
-        let rows = stmt.query_map(params![bot_id, project_id, now_ms(), layer], row)?;
+        let rows = stmt.query_map(params![bot_id, project_id, visibility], row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
 }
 
-/// FTS5 search (bm25 order); falls back to substring match (CJK text has no word breaks for FTS).
+/// FTS5 search over text, title and invalidate_note (bm25 order); falls back to substring match
+/// (CJK text has no word breaks for FTS). Not counted as use: callers that show results to an agent `touch` them.
 pub fn search(
     core: &Core,
     scope: Scope,
     query: &str,
-    layer: Option<&str>,
+    visibility: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<Vec<Memory>> {
     let (bot_id, project_id) = scope.ids();
@@ -192,18 +482,19 @@ pub fn search(
         if !fts.is_empty() {
             let mut stmt = c.prepare(&format!(
                 "SELECT {COLS} FROM memories_fts f JOIN memories m ON m.id = f.rowid
-                 WHERE memories_fts MATCH ?5 AND {SCOPE_LIVE} AND (?4 IS NULL OR m.layer = ?4)
-                 ORDER BY bm25(memories_fts) LIMIT ?6"
+                 WHERE memories_fts MATCH ?4 AND {SCOPE} AND (?3 IS NULL OR m.visibility = ?3)
+                 ORDER BY bm25(memories_fts) LIMIT ?5"
             ))?;
-            let rows = stmt.query_map(params![bot_id, project_id, now_ms(), layer, fts, limit as i64], row)?;
+            let rows = stmt.query_map(params![bot_id, project_id, visibility, fts, limit as i64], row)?;
             out = rows.collect::<rusqlite::Result<_>>()?;
         }
         if out.is_empty() && !query.trim().is_empty() {
             let mut stmt = c.prepare(&format!(
-                "SELECT {COLS} FROM memories m WHERE instr(lower(m.text), lower(?5)) > 0 AND {SCOPE_LIVE} AND (?4 IS NULL OR m.layer = ?4)
-                 ORDER BY m.updated_at DESC LIMIT ?6"
+                "SELECT {COLS} FROM memories m
+                 WHERE (instr(lower(m.text), lower(?4)) > 0 OR instr(lower(m.title), lower(?4)) > 0) AND {SCOPE} AND (?3 IS NULL OR m.visibility = ?3)
+                 ORDER BY m.updated_at DESC LIMIT ?5"
             ))?;
-            let rows = stmt.query_map(params![bot_id, project_id, now_ms(), layer, query.trim(), limit as i64], row)?;
+            let rows = stmt.query_map(params![bot_id, project_id, visibility, query.trim(), limit as i64], row)?;
             out = rows.collect::<rusqlite::Result<_>>()?;
         }
         Ok(out)
@@ -213,7 +504,7 @@ pub fn search(
     } else {
         "search_hit"
     };
-    if let Err(e) = stats::record_memory_op(core, scope.bot_id(), op, layer, 1) {
+    if let Err(e) = stats::record_memory_op(core, scope.bot_id(), op, visibility, 1) {
         tracing::warn!("record_memory_op failed: {e:#}");
     }
     Ok(found)
@@ -230,87 +521,398 @@ fn fts_query(q: &str) -> String {
     words.join(" OR ")
 }
 
-/// Log items for the prompt: FTS matches for `query` first, then the most recent, up to `limit`; oldest first.
-pub fn relevant_log(
+/// Memories of one visibility ranked for `query`: FTS matches first, then the most recent, up to `limit`.
+pub fn relevant(
     core: &Core,
     scope: Scope,
+    visibility: &str,
     query: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<Memory>> {
     let (bot_id, project_id) = scope.ids();
     let fts = fts_query(query);
-    let mut items: Vec<Memory> = core.db.with(|c| {
+    core.db.with(|c| {
         let mut out: Vec<Memory> = Vec::new();
         if !fts.is_empty() {
             let mut stmt = c.prepare(&format!(
                 "SELECT {COLS} FROM memories_fts f JOIN memories m ON m.id = f.rowid
-                 WHERE memories_fts MATCH ?4 AND m.layer = 'log' AND {SCOPE_LIVE} ORDER BY bm25(memories_fts) LIMIT ?5"
+                 WHERE memories_fts MATCH ?4 AND m.visibility = ?3 AND {SCOPE} ORDER BY bm25(memories_fts) LIMIT ?5"
             ))?;
-            out = stmt.query_map(params![bot_id, project_id, now_ms(), fts, limit as i64], row)?.collect::<rusqlite::Result<_>>()?;
+            out = stmt
+                .query_map(params![bot_id, project_id, visibility, fts, limit as i64], row)?
+                .collect::<rusqlite::Result<_>>()?;
         }
-        let mut stmt =
-            c.prepare(&format!("SELECT {COLS} FROM memories m WHERE m.layer = 'log' AND {SCOPE_LIVE} ORDER BY m.created_at DESC, m.id DESC LIMIT ?4"))?;
-        for m in stmt.query_map(params![bot_id, project_id, now_ms(), limit as i64], row)? {
+        let mut stmt = c.prepare(&format!(
+            "SELECT {COLS} FROM memories m WHERE m.visibility = ?3 AND {SCOPE} ORDER BY m.created_at DESC, m.id DESC LIMIT ?4"
+        ))?;
+        for m in stmt.query_map(params![bot_id, project_id, visibility, limit as i64], row)? {
             let m = m?;
             if out.len() < limit && !out.iter().any(|o| o.id == m.id) {
                 out.push(m);
             }
         }
         Ok(out)
-    })?;
-    items.sort_by_key(|m| (m.created_at, m.id));
-    Ok(items)
+    })
 }
 
-/// Profile facts within the cap, one `- (#id) text` line each.
-pub fn profile_text(core: &Core, scope: Scope) -> anyhow::Result<String> {
-    let mut out = String::new();
-    let mut chars = 0;
-    for (i, m) in list(core, scope, Some("profile"))?.iter().enumerate() {
-        chars += m.text.chars().count();
-        if i >= PROFILE_MAX_FACTS || chars > PROFILE_MAX_CHARS {
-            break;
+/// Demotes memories whose `expires_at` has passed to `search` (they stay searchable). Returns how many.
+pub fn demote_expired(core: &Core) -> anyhow::Result<usize> {
+    core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE memories SET visibility = 'search', updated_at = ?1
+             WHERE expires_at IS NOT NULL AND expires_at <= ?1 AND visibility != 'search'",
+            [now_ms()],
+        )?)
+    })
+}
+
+// ---------- budget ----------
+
+/// Prompt budget in estimated tokens (settings `memory_budget_*` and `memory_project_full`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub total: usize,
+    pub pinned: usize,
+    pub index: usize,
+    /// Bodies of the indexed memories most relevant to the latest user message.
+    pub ranked: usize,
+    pub project: usize,
+    /// Led projects (most recently active first) whose pinned memories render in full.
+    pub project_full: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            total: 6_000,
+            pinned: 3_000,
+            index: 1_000,
+            ranked: 1_500,
+            project: 500,
+            project_full: 2,
         }
-        out.push_str(&format!("- (#{}) {}\n", m.id, m.text));
+    }
+}
+
+pub const BUDGET_KEYS: [&str; 6] = [
+    "memory_budget_total",
+    "memory_budget_pinned",
+    "memory_budget_index",
+    "memory_budget_ranked",
+    "memory_budget_project",
+    "memory_project_full",
+];
+
+pub fn budget(core: &Core) -> Budget {
+    let d = Budget::default();
+    let get = |key: &str, default: usize| -> usize {
+        core.db
+            .setting::<usize>(key)
+            .ok()
+            .flatten()
+            .unwrap_or(default)
+    };
+    Budget {
+        total: get(BUDGET_KEYS[0], d.total),
+        pinned: get(BUDGET_KEYS[1], d.pinned),
+        index: get(BUDGET_KEYS[2], d.index),
+        ranked: get(BUDGET_KEYS[3], d.ranked),
+        project: get(BUDGET_KEYS[4], d.project),
+        project_full: get(BUDGET_KEYS[5], d.project_full),
+    }
+}
+
+/// Estimated tokens: UTF-8 bytes / 4, as in `compaction::estimate` (close to one token per CJK char).
+pub fn tokens(s: &str) -> usize {
+    s.len().div_ceil(4)
+}
+
+/// Marks consolidation pending for the scope's bot (a project's lead bot) when its pinned memory
+/// passes 80% of its budget. Logs instead of failing: writes never fail for budget reasons.
+fn check_budget(core: &Core, scope: Scope) {
+    let r = (|| -> anyhow::Result<()> {
+        let b = budget(core);
+        let (bot, cap) = match scope {
+            Scope::Bot(id) => (Some(id), b.pinned),
+            Scope::Project(pid) => (
+                core.db.with(|c| {
+                    Ok(
+                        c.query_row("SELECT bot_id FROM projects WHERE id = ?1", [pid], |r| {
+                            r.get::<_, Option<i64>>(0)
+                        })
+                        .optional()?
+                        .flatten(),
+                    )
+                })?,
+                b.project,
+            ),
+        };
+        let Some(bot) = bot else { return Ok(()) };
+        let used: usize = list(core, scope, Some("pinned"))?
+            .iter()
+            .map(|m| tokens(&line_full(m)))
+            .sum();
+        if used as f64 > cap as f64 * CONSOLIDATE_AT {
+            core.db.with(|c| {
+                c.execute(
+                    "UPDATE bots SET memory_consolidate_pending = 1 WHERE id = ?1",
+                    [bot],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = r {
+        tracing::warn!("memory budget check: {e:#}");
+    }
+}
+
+/// Set by writes past 80% of the pinned budget; consolidation (M10 P2) clears it.
+pub fn consolidation_pending(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
+    core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT memory_consolidate_pending FROM bots WHERE id = ?1",
+            [bot_id],
+            |r| r.get(0),
+        )?)
+    })
+}
+
+// ---------- rendering ----------
+
+fn stale_mark(m: &Memory) -> &'static str {
+    if m.stale { " [needs review]" } else { "" }
+}
+
+fn line_full(m: &Memory) -> String {
+    format!("- (#{}) {}{}\n", m.id, m.text, stale_mark(m))
+}
+
+fn line_dated(m: &Memory) -> String {
+    format!(
+        "- (#{}, {}) {}{}\n",
+        m.id,
+        date(m.created_at),
+        m.text,
+        stale_mark(m)
+    )
+}
+
+fn line_index(m: &Memory) -> String {
+    format!("- #{} {}{}\n", m.id, m.index_title(), stale_mark(m))
+}
+
+fn date(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// Most valuable first: hit_count, then last use, then last update.
+fn by_priority(items: &mut [Memory]) {
+    items.sort_by(|a, b| {
+        (b.hit_count, b.last_used_at, b.updated_at, b.id).cmp(&(
+            a.hit_count,
+            a.last_used_at,
+            a.updated_at,
+            a.id,
+        ))
+    });
+}
+
+/// Takes items in order while their lines fit in `budget`; the first that does not fit and everything
+/// after it overflow (so overflow is always the lowest-priority tail). Returns (kept, overflow, used).
+fn fit(
+    items: Vec<Memory>,
+    budget: usize,
+    line: fn(&Memory) -> String,
+) -> (Vec<Memory>, Vec<Memory>, usize) {
+    let mut used = 0;
+    let mut kept = Vec::new();
+    let mut rest = items.into_iter();
+    while let Some(m) = rest.next() {
+        let t = tokens(&line(&m));
+        if used + t > budget {
+            let mut overflow = vec![m];
+            overflow.extend(rest);
+            return (kept, overflow, used);
+        }
+        used += t;
+        kept.push(m);
+    }
+    (kept, Vec::new(), used)
+}
+
+fn chronological(mut items: Vec<Memory>, line: fn(&Memory) -> String) -> String {
+    items.sort_by_key(|m| (m.created_at, m.id));
+    items.iter().map(line).collect()
+}
+
+const INDEX_HEADER: &str =
+    "# Memory index (titles only; read one with `memory_get`, or use `memory_search`)\n\n";
+
+fn more_line(n: usize) -> String {
+    format!("- ({n} more not shown; find them with `memory_search`)\n")
+}
+
+/// The bot's memory section of the frozen prefix, within `b`: pinned bodies (the overflow becomes index
+/// lines, lowest priority first), the indexed bodies most relevant to `query`, the index (id + title) of
+/// the other indexed memories, and project memory (the `project_full` most recently active led projects
+/// in full, the rest as index lines).
+pub fn render_bot(core: &Core, bot_id: i64, query: &str, b: &Budget) -> anyhow::Result<String> {
+    demote_expired(core)?;
+    let scope = Scope::Bot(bot_id);
+    let mut left = b.total;
+    let mut out = String::new();
+
+    let mut pinned = list(core, scope, Some("pinned"))?;
+    by_priority(&mut pinned);
+    let (kept, overflow, used) = fit(pinned, b.pinned.min(left), line_full);
+    left -= used;
+    if !kept.is_empty() {
+        out.push_str("# Pinned memory\n\n");
+        out.push_str(&chronological(kept, line_full));
+    }
+
+    let ranked = relevant(core, scope, "indexed", query, RELEVANT_LIMIT)?;
+    let (shown, _, used) = fit(ranked, b.ranked.min(left), line_dated);
+    left -= used;
+    let shown_ids: HashSet<i64> = shown.iter().map(|m| m.id).collect();
+    if !shown.is_empty() {
+        out.push_str("\n# Relevant memory (indexed)\n\n");
+        out.push_str(&chronological(shown, line_dated));
+    }
+
+    let mut indexed: Vec<Memory> = list(core, scope, Some("indexed"))?
+        .into_iter()
+        .filter(|m| !shown_ids.contains(&m.id))
+        .collect();
+    by_priority(&mut indexed);
+    let mut candidates = overflow;
+    candidates.extend(indexed);
+    let (lines, rest, used) = fit(candidates, b.index.min(left), line_index);
+    left -= used;
+    if !lines.is_empty() || !rest.is_empty() {
+        out.push('\n');
+        out.push_str(INDEX_HEADER);
+        out.push_str(&chronological(lines, line_index));
+        if !rest.is_empty() {
+            out.push_str(&more_line(rest.len()));
+        }
+    }
+
+    out.push_str(&render_projects(core, bot_id, b, b.project.min(left))?);
+    Ok(out.trim().to_string())
+}
+
+/// Led projects, most recently active first (issue activity or memory updates).
+fn projects_by_activity(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(i64, String)>> {
+    core.db.with(|c| {
+        let mut stmt = c.prepare(
+            "SELECT p.id, p.name FROM projects p WHERE p.bot_id = ?1 ORDER BY MAX(
+               COALESCE((SELECT MAX(MAX(i.created_at, COALESCE(i.started_at, 0), COALESCE(i.finished_at, 0)))
+                         FROM issues i WHERE i.project_id = p.id), 0),
+               COALESCE((SELECT MAX(m.updated_at) FROM memories m WHERE m.project_id = p.id), 0)
+             ) DESC, p.id",
+        )?;
+        let rows = stmt.query_map([bot_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+fn render_projects(core: &Core, bot_id: i64, b: &Budget, budget: usize) -> anyhow::Result<String> {
+    let mut out = String::new();
+    let mut left = budget;
+    for (i, (pid, name)) in projects_by_activity(core, bot_id)?.into_iter().enumerate() {
+        let scope = Scope::Project(pid);
+        let mut pinned = list(core, scope, Some("pinned"))?;
+        let mut indexed = list(core, scope, Some("indexed"))?;
+        if pinned.is_empty() && indexed.is_empty() {
+            continue;
+        }
+        let header = format!("\n# Project memory: {name} (project_id {pid})\n\n");
+        let Some(l) = left.checked_sub(tokens(&header)) else {
+            break;
+        };
+        left = l;
+        out.push_str(&header);
+        by_priority(&mut pinned);
+        by_priority(&mut indexed);
+        let (kept, mut candidates) = if i < b.project_full {
+            let (kept, overflow, used) = fit(pinned, left, line_full);
+            left -= used;
+            (kept, overflow)
+        } else {
+            (Vec::new(), pinned)
+        };
+        out.push_str(&chronological(kept, line_full));
+        candidates.extend(indexed);
+        let (lines, rest, used) = fit(candidates, left, line_index);
+        left -= used;
+        out.push_str(&chronological(lines, line_index));
+        if !rest.is_empty() {
+            out.push_str(&more_line(rest.len()));
+        }
     }
     Ok(out)
 }
 
-/// `- (#id, YYYY-MM-DD) text` lines.
-pub fn render_items(items: &[Memory]) -> String {
+/// One scope's pinned bodies plus the index of the rest (worker prompts), within the pinned and index budgets.
+pub fn render_for_prompt(core: &Core, scope: Scope) -> anyhow::Result<String> {
+    demote_expired(core)?;
+    let b = budget(core);
+    let mut pinned = list(core, scope, Some("pinned"))?;
+    by_priority(&mut pinned);
+    let (kept, overflow, _) = fit(pinned, b.pinned, line_full);
+    let mut indexed = list(core, scope, Some("indexed"))?;
+    by_priority(&mut indexed);
+    let mut candidates = overflow;
+    candidates.extend(indexed);
+    let (lines, rest, _) = fit(candidates, b.index, line_index);
+    let mut out = String::new();
+    if !kept.is_empty() {
+        out.push_str("## Pinned\n\n");
+        out.push_str(&chronological(kept, line_full));
+    }
+    if !lines.is_empty() || !rest.is_empty() {
+        out.push_str(if out.is_empty() {
+            "## Index\n\n"
+        } else {
+            "\n## Index\n\n"
+        });
+        out.push_str(&chronological(lines, line_index));
+        if !rest.is_empty() {
+            out.push_str(&more_line(rest.len()));
+        }
+    }
+    Ok(out)
+}
+
+/// `- (#id, visibility, YYYY-MM-DD) [title] text` lines (update pass input).
+fn render_items(items: &[Memory]) -> String {
     items
         .iter()
         .map(|m| {
-            let date = chrono::DateTime::from_timestamp_millis(m.created_at)
-                .map(|d| {
-                    d.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            format!("- (#{}, {date}) {}\n", m.id, m.text)
+            let title = if m.title.is_empty() {
+                String::new()
+            } else {
+                format!("[{}] ", m.title)
+            };
+            format!(
+                "- (#{}, {}, {}) {title}{}{}\n",
+                m.id,
+                m.visibility,
+                date(m.created_at),
+                m.text,
+                stale_mark(m)
+            )
         })
         .collect()
-}
-
-/// Profile + recent log of a scope as markdown ("" when empty).
-pub fn render_for_prompt(core: &Core, scope: Scope) -> anyhow::Result<String> {
-    let mut out = String::new();
-    let profile = profile_text(core, scope)?;
-    if !profile.is_empty() {
-        out.push_str("## Profile\n\n");
-        out.push_str(&profile);
-    }
-    let log = relevant_log(core, scope, "", LOG_LIMIT)?;
-    if !log.is_empty() {
-        out.push_str(if out.is_empty() {
-            "## Log\n\n"
-        } else {
-            "\n## Log\n\n"
-        });
-        out.push_str(&render_items(&log));
-    }
-    Ok(out)
 }
 
 /// Projects whose lead bot is `bot_id`: (id, name).
@@ -322,22 +924,43 @@ pub fn led_projects(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(i64, String
     })
 }
 
-/// Hard-deletes expired notes.
-pub fn purge_expired(core: &Core) -> anyhow::Result<usize> {
-    core.db.with(|c| {
-        Ok(c.execute(
-            "DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            [now_ms()],
-        )?)
-    })
+/// `30m`, `12h`, `7d`, `2w` -> milliseconds.
+pub fn parse_duration(s: &str) -> anyhow::Result<i64> {
+    let s = s.trim();
+    let bad = || anyhow::anyhow!("duration `{s}` must look like 30m, 12h, 7d or 2w");
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: i64 = n.parse().map_err(|_| bad())?;
+    let unit_ms = match unit.trim() {
+        "m" | "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 7 * 86_400_000,
+        _ => return Err(bad()),
+    };
+    Ok(n * unit_ms)
+}
+
+/// `YYYY-MM-DD` (local midnight) or RFC 3339 -> epoch ms.
+pub fn parse_time(s: &str) -> anyhow::Result<i64> {
+    let s = s.trim();
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(t.timestamp_millis());
+    }
+    let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| anyhow::anyhow!("time `{s}` must be YYYY-MM-DD or RFC 3339"))?;
+    d.and_hms_opt(0, 0, 0)
+        .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+        .map(|t| t.timestamp_millis())
+        .ok_or_else(|| anyhow::anyhow!("time `{s}` does not exist in the local time zone"))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdateReport {
     pub added: usize,
+    /// replace and set ops.
     pub replaced: usize,
     pub removed: usize,
-    /// Ops dropped: unseen ids, bad layers, cap overflow.
+    /// Ops dropped: unseen ids, bad visibilities.
     pub rejected: usize,
 }
 
@@ -350,21 +973,49 @@ struct Ops {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Op {
-    Add { layer: String, text: String },
-    Replace { id: i64, text: String },
-    Remove { id: i64 },
+    Add {
+        #[serde(default)]
+        visibility: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        text: String,
+        #[serde(default)]
+        expires_in: Option<String>,
+    },
+    Replace {
+        id: i64,
+        text: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    Set {
+        id: i64,
+        #[serde(default)]
+        visibility: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    Remove {
+        id: i64,
+    },
 }
 
 const UPDATE_PROMPT: &str = "You maintain the long-term memory of a persistent assistant. \
 Read the current memory items and the latest turn, then reply with ONLY a JSON object:\n\
-{\"ops\": [{\"op\": \"add\", \"layer\": \"profile|log|note\", \"text\": \"...\"}, {\"op\": \"replace\", \"id\": 12, \"text\": \"...\"}, {\"op\": \"remove\", \"id\": 7}]}\n\
-Layers: profile = durable facts about the user and their preferences (keep it short; max 100 facts / 4000 chars); \
-log = a dated event worth recalling later (one line); note = short-term context that stops mattering within days.\n\
-Rules: only replace/remove ids listed below; prefer replace over add when a fact changed; \
+{\"ops\": [{\"op\": \"add\", \"visibility\": \"pinned|indexed|search\", \"title\": \"...\", \"text\": \"...\"}, \
+{\"op\": \"replace\", \"id\": 12, \"text\": \"...\"}, {\"op\": \"set\", \"id\": 9, \"visibility\": \"indexed\", \"title\": \"...\"}, \
+{\"op\": \"remove\", \"id\": 7}]}\n\
+Memories are permanent. Visibility decides what the assistant sees without searching: \
+pinned = full text always in the prompt (durable facts about the user and their preferences; the space is small, keep these few and short); \
+indexed = only a one-line title is in the prompt, the body is fetched on demand (events, decisions, project details); \
+search = found only by searching (rarely needed detail). \
+Give indexed memories a short, specific title. Add `\"expires_in\": \"7d\"` only for context that stops mattering soon.\n\
+Items marked [needs review] may be outdated: replace, demote (set visibility) or remove them when the turn shows how.\n\
+Rules: only replace/set/remove ids listed below; prefer replace over add when a fact changed; \
 skip small talk and anything already stored; reply {\"ops\": []} when nothing is worth remembering.";
 
-/// Post-turn update pass: one LLM call shown the profile and recent log (with ids) plus the turn.
-/// Replace/remove ops may only target the ids that were shown.
+/// Post-turn update pass: one LLM call shown the pinned memories, the indexed ones relevant to the turn and
+/// the stale ones (with ids) plus the turn. Replace, set and remove ops may only target the ids that were shown.
 pub async fn update_pass(
     core: &Core,
     bot_id: i64,
@@ -372,28 +1023,44 @@ pub async fn update_pass(
     turn: &[Message],
 ) -> anyhow::Result<UpdateReport> {
     let scope = Scope::Bot(bot_id);
-    let profile = list(core, scope, Some("profile"))?;
+    let pinned = list(core, scope, Some("pinned"))?;
     let query: Vec<String> = turn
         .iter()
         .filter(|m| matches!(m, Message::User { .. }))
         .map(thread::visible_text)
         .collect();
-    let log = relevant_log(core, scope, &query.join(" "), LOG_LIMIT)?;
-    let shown: HashSet<i64> = profile.iter().chain(&log).map(|m| m.id).collect();
+    let mut related = relevant(core, scope, "indexed", &query.join(" "), RELEVANT_LIMIT)?;
+    related.sort_by_key(|m| (m.created_at, m.id));
+    let stale: Vec<Memory> = list(core, scope, None)?
+        .into_iter()
+        .filter(|m| m.stale && m.visibility != "pinned" && !related.iter().any(|r| r.id == m.id))
+        .collect();
+    let shown: HashSet<i64> = pinned
+        .iter()
+        .chain(&related)
+        .chain(&stale)
+        .map(|m| m.id)
+        .collect();
 
-    let mut prompt = String::from("# Current profile\n\n");
-    prompt.push_str(&if profile.is_empty() {
-        "(empty)\n".into()
-    } else {
-        render_items(&profile)
-    });
-    prompt.push_str("\n# Recent log\n\n");
-    prompt.push_str(&if log.is_empty() {
-        "(empty)\n".into()
-    } else {
-        render_items(&log)
-    });
-    prompt.push_str("\n# Latest turn\n\n");
+    let mut prompt = String::new();
+    for (title, items) in [
+        ("# Pinned memories", &pinned),
+        ("# Related indexed memories", &related),
+        ("# Memories needing review", &stale),
+    ] {
+        if title.contains("review") && items.is_empty() {
+            continue;
+        }
+        prompt.push_str(title);
+        prompt.push_str("\n\n");
+        prompt.push_str(&if items.is_empty() {
+            "(empty)\n".into()
+        } else {
+            render_items(items)
+        });
+        prompt.push('\n');
+    }
+    prompt.push_str("# Latest turn\n\n");
     prompt.push_str(&transcript(turn, 20_000));
 
     let ctx = Context {
@@ -429,20 +1096,67 @@ pub async fn update_pass(
     let ops = parse_ops(&thread::visible_text(&reply))?;
 
     let mut report = UpdateReport::default();
+    let vis_of = |id: i64| get(core, id).ok().map(|m| m.visibility);
     for op in ops {
-        let (name, layer, result) = match op {
-            Op::Add { layer, text } if layer != "archive" => {
-                let r = add(core, scope, &layer, &text, None).map(|_| ());
-                ("add", Some(layer), r)
+        let (name, visibility, result) = match op {
+            Op::Add {
+                visibility,
+                title,
+                text,
+                expires_in,
+            } => {
+                let r = expires_in
+                    .as_deref()
+                    .map(parse_duration)
+                    .transpose()
+                    .and_then(|ttl| {
+                        add(
+                            core,
+                            scope,
+                            &NewMemory {
+                                text,
+                                visibility: visibility.clone(),
+                                title,
+                                source: "update".into(),
+                                expires_at: ttl.map(|t| now_ms() + t),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .map(drop);
+                ("add", visibility.or(Some("indexed".into())), r)
             }
-            Op::Replace { id, text } if shown.contains(&id) => {
-                let layer = get(core, id).ok().map(|m| m.layer);
-                ("replace", layer, update(core, id, &text))
-            }
-            Op::Remove { id } if shown.contains(&id) => {
-                let layer = get(core, id).ok().map(|m| m.layer);
-                ("remove", layer, delete(core, id))
-            }
+            Op::Replace { id, text, title } if shown.contains(&id) => (
+                "replace",
+                vis_of(id),
+                update(
+                    core,
+                    id,
+                    &Patch {
+                        text: Some(text),
+                        title,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            Op::Set {
+                id,
+                visibility,
+                title,
+            } if shown.contains(&id) => (
+                "replace",
+                visibility.clone().or_else(|| vis_of(id)),
+                update(
+                    core,
+                    id,
+                    &Patch {
+                        visibility,
+                        title,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            Op::Remove { id } if shown.contains(&id) => ("remove", vis_of(id), delete(core, id)),
             _ => (
                 "rejected",
                 None,
@@ -457,7 +1171,7 @@ pub async fn update_pass(
                     _ => report.removed += 1,
                 }
                 if let Err(e) =
-                    stats::record_memory_op(core, Some(bot_id), name, layer.as_deref(), 1)
+                    stats::record_memory_op(core, Some(bot_id), name, visibility.as_deref(), 1)
                 {
                     tracing::warn!("record_memory_op failed: {e:#}");
                 }
@@ -545,19 +1259,27 @@ mod tests {
         .id
     }
 
+    fn put(core: &Core, scope: Scope, visibility: &str, text: &str) -> i64 {
+        add(core, scope, &NewMemory::new(visibility, text, "user")).unwrap()
+    }
+
+    fn ids(items: &[Memory]) -> Vec<i64> {
+        items.iter().map(|m| m.id).collect()
+    }
+
     #[test]
-    fn fts_search_scopes_and_caps() {
+    fn fts_search_scopes_and_touch() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let (a, b) = (bot(&core), bot(&core));
-        add(&core, Scope::Bot(a), "profile", "Likes green tea", None).unwrap();
-        let kyoto = add(&core, Scope::Bot(a), "log", "Visited Kyoto in spring", None).unwrap();
-        add(&core, Scope::Bot(a), "archive", "東京に住んでいる", None).unwrap();
-        add(&core, Scope::Bot(b), "log", "Kyoto trip planned", None).unwrap();
+        put(&core, Scope::Bot(a), "pinned", "Likes green tea");
+        let kyoto = put(&core, Scope::Bot(a), "indexed", "Visited Kyoto in spring");
+        put(&core, Scope::Bot(a), "search", "東京に住んでいる");
+        put(&core, Scope::Bot(b), "indexed", "Kyoto trip planned");
 
         let hits = search(&core, Scope::Bot(a), "kyoto trip", None, 10).unwrap();
-        assert_eq!(hits.iter().map(|m| m.id).collect::<Vec<_>>(), vec![kyoto]);
+        assert_eq!(ids(&hits), vec![kyoto]);
         assert!(
-            search(&core, Scope::Bot(a), "kyoto", Some("profile"), 10)
+            search(&core, Scope::Bot(a), "kyoto", Some("pinned"), 10)
                 .unwrap()
                 .is_empty()
         );
@@ -568,8 +1290,36 @@ mod tests {
                 .len(),
             1
         );
+        // Titles and invalidate notes are indexed too.
+        let titled = add(
+            &core,
+            Scope::Bot(a),
+            &NewMemory {
+                title: Some("Zebra project kickoff".into()),
+                invalidate_note: Some("until the giraffe ships".into()),
+                ..NewMemory::new("indexed", "met the team", "self")
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&search(&core, Scope::Bot(a), "zebra", None, 10).unwrap()),
+            [titled]
+        );
+        assert_eq!(
+            ids(&search(&core, Scope::Bot(a), "giraffe", None, 10).unwrap()),
+            [titled]
+        );
+
+        // touch bumps hit_count and last_used_at.
+        assert_eq!(get(&core, kyoto).unwrap().hit_count, 0);
+        touch(&core, &[kyoto]).unwrap();
+        touch(&core, &[kyoto]).unwrap();
+        let m = get(&core, kyoto).unwrap();
+        assert_eq!(m.hit_count, 2);
+        assert!(m.last_used_at.is_some());
+
         // FTS follows updates and deletes.
-        update(&core, kyoto, "Visited Osaka").unwrap();
+        update(&core, kyoto, &Patch::text("Visited Osaka")).unwrap();
         assert!(
             search(&core, Scope::Bot(a), "kyoto", None, 10)
                 .unwrap()
@@ -581,61 +1331,209 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert!(add(&core, Scope::Bot(b), &NewMemory::new("bogus", "x", "user")).is_err());
+    }
 
-        // Expired notes are invisible and purged.
-        add(&core, Scope::Bot(a), "note", "stale", Some(now_ms() - 1)).unwrap();
-        let fresh = add(&core, Scope::Bot(a), "note", "fresh", None).unwrap();
+    #[test]
+    fn expiry_demotes_instead_of_deleting() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let a = bot(&core);
+        let old = add(
+            &core,
+            Scope::Bot(a),
+            &NewMemory {
+                expires_at: Some(now_ms() - 1),
+                ..NewMemory::new("pinned", "working on the zebra report", "self")
+            },
+        )
+        .unwrap();
+        let fresh = add(
+            &core,
+            Scope::Bot(a),
+            &NewMemory {
+                expires_at: Some(now_ms() + parse_duration("7d").unwrap()),
+                ..NewMemory::new("pinned", "fresh", "self")
+            },
+        )
+        .unwrap();
+        assert_eq!(demote_expired(&core).unwrap(), 1);
+        assert_eq!(get(&core, old).unwrap().visibility, "search");
+        assert_eq!(get(&core, fresh).unwrap().visibility, "pinned");
+        // Still searchable, and not rendered.
         assert_eq!(
-            list(&core, Scope::Bot(a), Some("note"))
-                .unwrap()
-                .iter()
-                .map(|m| m.id)
-                .collect::<Vec<_>>(),
-            vec![fresh]
+            ids(&search(&core, Scope::Bot(a), "zebra", None, 10).unwrap()),
+            [old]
         );
-        assert!(get(&core, fresh).unwrap().expires_at.unwrap() > now_ms() + NOTE_TTL_MS - 60_000);
-        assert_eq!(purge_expired(&core).unwrap(), 1);
+        let text = render_bot(&core, a, "", &Budget::default()).unwrap();
+        assert!(!text.contains("zebra") && text.contains("fresh"), "{text}");
+        // Re-promoting clears the past expiry so it is not demoted again.
+        update(&core, old, &Patch::visibility("pinned")).unwrap();
+        assert_eq!(get(&core, old).unwrap().expires_at, None);
+        assert_eq!(demote_expired(&core).unwrap(), 0);
+        assert_eq!(parse_duration("12h").unwrap(), 12 * 3_600_000);
+        assert!(parse_duration("soon").is_err());
+    }
 
-        // Profile cap.
-        for i in 0..PROFILE_MAX_FACTS {
-            add(&core, Scope::Bot(b), "profile", &format!("fact {i}"), None).unwrap();
+    #[test]
+    fn triggers_expire_and_review() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let a = bot(&core);
+        let base = put(&core, Scope::Bot(a), "pinned", "API is v2");
+        let spec = |target: String, event: &str, action: &str| TriggerSpec {
+            target,
+            event: event.into(),
+            action: action.into(),
+        };
+        let dependent = add(
+            &core,
+            Scope::Bot(a),
+            &NewMemory {
+                triggers: vec![spec(format!("memory:{base}"), "changed", "review")],
+                ..NewMemory::new("pinned", "client uses API v2 paths", "self")
+            },
+        )
+        .unwrap();
+        let gone = add(
+            &core,
+            Scope::Bot(a),
+            &NewMemory {
+                triggers: vec![spec(format!("memory:{base}"), "removed", "expire")],
+                ..NewMemory::new("indexed", "API v2 migration notes", "self")
+            },
+        )
+        .unwrap();
+        // Bad specs are rejected with a hint.
+        for bad in [
+            spec("memory:99999".into(), "changed", "review"),
+            spec(format!("memory:{base}"), "done", "review"),
+            spec(format!("memory:{base}"), "changed", "delete"),
+            spec("thing".into(), "changed", "review"),
+        ] {
+            assert!(
+                add(
+                    &core,
+                    Scope::Bot(a),
+                    &NewMemory {
+                        triggers: vec![bad],
+                        ..NewMemory::new("pinned", "x", "self")
+                    }
+                )
+                .is_err()
+            );
         }
-        let err = add(&core, Scope::Bot(b), "profile", "one too many", None).unwrap_err();
-        assert!(err.to_string().contains("profile is full"));
+        // Non-text edits do not fire.
+        update(&core, base, &Patch::visibility("pinned")).unwrap();
+        assert!(!get(&core, dependent).unwrap().stale);
+        update(&core, base, &Patch::text("API is v3")).unwrap();
+        let m = get(&core, dependent).unwrap();
+        assert!(m.stale && m.visibility == "pinned");
+        assert!(triggers(&core, dependent).unwrap().is_empty(), "fired once");
+        let text = render_bot(&core, a, "", &Budget::default()).unwrap();
         assert!(
-            add(
-                &core,
-                Scope::Bot(a),
-                "profile",
-                &"x".repeat(PROFILE_MAX_CHARS),
-                None
-            )
-            .is_err()
+            text.contains("client uses API v2 paths [needs review]"),
+            "{text}"
         );
-        assert!(add(&core, Scope::Bot(b), "bogus", "x", None).is_err());
+        // Editing a stale memory clears the flag.
+        update(&core, dependent, &Patch::text("client uses API v3 paths")).unwrap();
+        assert!(!get(&core, dependent).unwrap().stale);
+
+        assert_eq!(triggers(&core, gone).unwrap().len(), 1);
+        delete(&core, base).unwrap();
+        assert_eq!(get(&core, gone).unwrap().visibility, "search");
+    }
+
+    #[test]
+    fn budget_overflow_renders_index_lines() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let a = bot(&core);
+        // Each line is about 30 tokens; a 100-token pinned budget fits three.
+        let items: Vec<i64> = (0..5)
+            .map(|i| {
+                put(
+                    &core,
+                    Scope::Bot(a),
+                    "pinned",
+                    &format!("pinned fact number {i} {}", "x".repeat(90)),
+                )
+            })
+            .collect();
+        // Under the default budget nothing is pending; writes past 100% of a small one still succeed
+        // and mark consolidation pending.
+        assert!(!consolidation_pending(&core, a).unwrap());
+        let b = Budget {
+            pinned: 100,
+            ..Budget::default()
+        };
+        core.db
+            .set_setting("memory_budget_pinned", &b.pinned)
+            .unwrap();
+        assert_eq!(budget(&core), b);
+        put(&core, Scope::Bot(a), "indexed", "an indexed event");
+        assert!(consolidation_pending(&core, a).unwrap());
+
+        // Usage makes items 3 and 4 the most valuable, then the most recently updated (0). Items 2 and 1
+        // are the lowest priority and overflow into the index.
+        update(
+            &core,
+            items[0],
+            &Patch::text(&format!("pinned fact number 0 {}", "y".repeat(90))),
+        )
+        .unwrap();
+        touch(&core, &[items[3], items[4]]).unwrap();
+        let text = render_bot(&core, a, "", &b).unwrap();
+        let (pinned_part, index_part) = text.split_once("# Memory index").unwrap();
+        for i in [0, 3, 4] {
+            assert!(
+                pinned_part.contains(&format!("(#{}) pinned fact number {i}", items[i])),
+                "{text}"
+            );
+        }
+        for i in [1, 2] {
+            assert!(
+                index_part.contains(&format!("- #{} pinned fact number {i}", items[i])),
+                "{text}"
+            );
+            assert!(!pinned_part.contains(&format!("(#{})", items[i])), "{text}");
+        }
+        // Indexed items appear as relevant bodies within the ranked budget.
+        assert!(text.contains("an indexed event"), "{text}");
+
+        // A tiny index budget summarizes the rest.
+        let tiny = Budget {
+            pinned: 0,
+            index: 20,
+            ranked: 0,
+            ..b
+        };
+        let text = render_bot(&core, a, "", &tiny).unwrap();
+        assert!(text.contains("more not shown"), "{text}");
+        assert!(tokens(&text) < 60, "{text}");
     }
 
     #[tokio::test]
     async fn update_pass_only_touches_shown_ids() {
-        // Fresh DB ids are deterministic: profile #1, logs #2..=#36; only the newest 30 logs (#7..) are shown.
-        let (profile, unseen, shown_log) = (1, 2, 36);
+        // Fresh DB ids are deterministic: pinned #1, indexed #2..=#36; only the newest 30 indexed (#7..) are shown.
+        let (pinned, unseen, shown) = (1, 2, 36);
         let ops = [
             format!(r#"{{"op":"remove","id":{unseen}}}"#),
             format!(r#"{{"op":"replace","id":{},"text":"changed"}}"#, unseen + 1),
             r#"{"op":"replace","id":99999,"text":"x"}"#.into(),
-            format!(r#"{{"op":"remove","id":{profile}}}"#),
-            format!(r#"{{"op":"replace","id":{shown_log},"text":"event updated"}}"#),
-            r#"{"op":"add","layer":"profile","text":"Prefers Rust"}"#.into(),
+            format!(r#"{{"op":"remove","id":{pinned}}}"#),
+            format!(r#"{{"op":"replace","id":{shown},"text":"event updated"}}"#),
+            format!(
+                r#"{{"op":"set","id":{},"visibility":"search","title":"t"}}"#,
+                shown - 1
+            ),
+            r#"{"op":"add","visibility":"pinned","text":"Prefers Rust"}"#.into(),
+            r#"{"op":"add","title":"Trip","text":"Going to Kyoto","expires_in":"3d"}"#.into(),
+            r#"{"op":"add","visibility":"bogus","text":"x"}"#.into(),
         ];
         let reply = format!(r#"Sure: {{"ops":[{}]}}"#, ops.join(","));
         let (core, llm, _dir) = testutil::core(vec![ScriptedLlm::text(&reply)], 200_000);
         let b = bot(&core);
-        assert_eq!(
-            add(&core, Scope::Bot(b), "profile", "Name is Naoto", None).unwrap(),
-            profile
-        );
-        for i in 0..LOG_LIMIT + 5 {
-            add(&core, Scope::Bot(b), "log", &format!("event {i}"), None).unwrap();
+        assert_eq!(put(&core, Scope::Bot(b), "pinned", "Name is Naoto"), pinned);
+        for i in 0..RELEVANT_LIMIT + 5 {
+            put(&core, Scope::Bot(b), "indexed", &format!("event {i}"));
         }
 
         let turn = vec![Message::User {
@@ -648,23 +1546,36 @@ mod tests {
         assert_eq!(
             report,
             UpdateReport {
-                added: 1,
-                replaced: 1,
+                added: 2,
+                replaced: 2,
                 removed: 1,
-                rejected: 3
+                rejected: 4
             }
         );
         assert!(get(&core, unseen).is_ok(), "unseen id must survive");
         assert_eq!(get(&core, unseen + 1).unwrap().text, "event 1");
-        assert!(get(&core, profile).is_err());
-        assert_eq!(get(&core, shown_log).unwrap().text, "event updated");
+        assert!(get(&core, pinned).is_err());
+        assert_eq!(get(&core, shown).unwrap().text, "event updated");
+        let set = get(&core, shown - 1).unwrap();
         assert_eq!(
-            list(&core, Scope::Bot(b), Some("profile")).unwrap()[0].text,
-            "Prefers Rust"
+            (set.visibility.as_str(), set.title.as_str()),
+            ("search", "t")
         );
+        let p = list(&core, Scope::Bot(b), Some("pinned")).unwrap();
+        assert_eq!(
+            (p[0].text.as_str(), p[0].source.as_str()),
+            ("Prefers Rust", "update")
+        );
+        let trip = search(&core, Scope::Bot(b), "kyoto", None, 1).unwrap();
+        assert_eq!(
+            (trip[0].visibility.as_str(), trip[0].title.as_str()),
+            ("indexed", "Trip")
+        );
+        assert!(trip[0].expires_at.is_some());
         let prompt = thread::visible_text(&llm.seen.lock().unwrap()[0].messages[0]);
         assert!(
-            prompt.contains(&format!("(#{profile},")) && !prompt.contains(&format!("(#{unseen},")),
+            prompt.contains(&format!("(#{pinned}, pinned,"))
+                && !prompt.contains(&format!("(#{unseen},")),
             "{prompt}"
         );
     }

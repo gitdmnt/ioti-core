@@ -274,6 +274,7 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
         c.execute("DELETE FROM issues WHERE id = ?1", [id])?;
         Ok(())
     })?;
+    crate::memory::fire_logged(core, "issue", id, &["closed"]);
     core.emit(CoreEvent::IssueChanged {
         issue_id: id,
         project_id: issue.project_id,
@@ -408,6 +409,13 @@ pub fn transition(core: &Core, id: i64, expect: Option<&str>, to: &str) -> anyho
 }
 
 fn after_change(core: &Core, id: i64, project_id: i64, from: Option<&str>, to: &str) {
+    // `done` is only reached by merging (approve), so it is also `merged`.
+    let events: &[&str] = match to {
+        "done" => &["done", "merged", "closed"],
+        "failed" | "cancelled" => &["closed"],
+        _ => &[],
+    };
+    crate::memory::fire_logged(core, "issue", id, events);
     if let Err(e) = stats::record_issue_transition(core, id, project_id, from, to) {
         tracing::warn!("record_issue_transition: {e:#}");
     }

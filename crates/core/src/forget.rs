@@ -214,13 +214,23 @@ pub fn preview(core: &Core, job_id: i64) -> anyhow::Result<Vec<PreviewItem>> {
                     memory_text(c, *id)?,
                     None,
                 )),
-                PlanItem::RewriteMemory { id, text, reason } => out.push(it(
+                PlanItem::RewriteMemory {
+                    id,
+                    text,
+                    title,
+                    invalidate_note,
+                    reason,
+                } => out.push(it(
                     "rewrite_memory",
                     "memory",
                     *id,
                     reason,
                     memory_text(c, *id)?,
-                    Some(text),
+                    Some(&memory_preview(
+                        text,
+                        title.as_deref().unwrap_or(""),
+                        invalidate_note.as_deref().unwrap_or(""),
+                    )),
                 )),
                 PlanItem::RewriteIssueField {
                     id,
@@ -359,6 +369,9 @@ pub async fn apply(core: Arc<Core>, job_id: i64) -> anyhow::Result<()> {
         job_id,
         state: "verifying".into(),
     });
+    for (id, event) in &applied.memory_events {
+        crate::memory::fire_logged(&core, "memory", *id, &[event]);
+    }
     for thread_id in &applied.threads {
         core.emit(CoreEvent::ThreadChanged {
             thread_id: *thread_id,
@@ -476,9 +489,15 @@ enum PlanItem {
         id: i64,
         reason: String,
     },
+    /// Also replaces `title` ('' = derived from the new text) and `invalidate_note` ('' when omitted),
+    /// so neither can keep the forgotten content.
     RewriteMemory {
         id: i64,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invalidate_note: Option<String>,
         reason: String,
     },
     DeleteEvent {
@@ -815,14 +834,29 @@ fn task_column(field: &str) -> anyhow::Result<&'static str> {
     })
 }
 
+/// Text plus the title and invalidate note when set (all three can carry the forgotten content).
 fn memory_text(c: &Connection, id: i64) -> anyhow::Result<String> {
-    Ok(
-        c.query_row("SELECT text FROM memories WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
-        .optional()?
-        .unwrap_or_default(),
-    )
+    let row: Option<(String, String, String)> = c
+        .query_row(
+            "SELECT text, title, invalidate_note FROM memories WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row
+        .map(|(text, title, note)| memory_preview(&text, &title, &note))
+        .unwrap_or_default())
+}
+
+fn memory_preview(text: &str, title: &str, note: &str) -> String {
+    let mut s = text.to_string();
+    if !title.is_empty() {
+        s.push_str(&format!("\n[title] {title}"));
+    }
+    if !note.is_empty() {
+        s.push_str(&format!("\n[invalidate_note] {note}"));
+    }
+    s
 }
 
 // ---------- apply ----------
@@ -831,6 +865,8 @@ struct Applied {
     audit_id: i64,
     threads: BTreeSet<i64>,
     files: BTreeSet<String>,
+    /// (memory id, changed|removed) for `memory` triggers, fired after the commit.
+    memory_events: Vec<(i64, &'static str)>,
 }
 
 fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Result<Applied> {
@@ -840,6 +876,7 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
     let now = now_ms();
     let mut threads = BTreeSet::new();
     let (mut deleted_memories, mut rewritten_other) = (0i64, 0i64);
+    let mut memory_events = Vec::new();
 
     for item in &plan.items {
         match item {
@@ -863,14 +900,28 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
                 for t in st.query_map(params![mem_bot, mem_project], |r| r.get::<_, i64>(0))? {
                     threads.insert(t?);
                 }
-                if let PlanItem::RewriteMemory { text, .. } = item {
+                if let PlanItem::RewriteMemory {
+                    text,
+                    title,
+                    invalidate_note,
+                    ..
+                } = item
+                {
                     rewritten_other += tx.execute(
-                        "UPDATE memories SET text = ?2, updated_at = ?3 WHERE id = ?1",
-                        params![id, text, now],
+                        "UPDATE memories SET text = ?2, title = ?3, invalidate_note = ?4, updated_at = ?5 WHERE id = ?1",
+                        params![
+                            id,
+                            text,
+                            title.as_deref().unwrap_or("").trim(),
+                            invalidate_note.as_deref().unwrap_or("").trim(),
+                            now
+                        ],
                     )? as i64;
+                    memory_events.push((*id, "changed"));
                 } else {
                     deleted_memories +=
                         tx.execute("DELETE FROM memories WHERE id = ?1", [id])? as i64;
+                    memory_events.push((*id, "removed"));
                 }
             }
             PlanItem::RewriteIssueField {
@@ -958,6 +1009,7 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
         audit_id,
         threads,
         files: r.files.into_keys().collect(),
+        memory_events,
     })
 }
 
@@ -1199,11 +1251,12 @@ impl Sx {
         self.core.db.with(|c| match name {
             "search_memories" => {
                 let mut st = c.prepare(&format!(
-                    "SELECT m.id, m.layer, m.text FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid \
+                    "SELECT m.id, m.visibility, m.text, m.title, m.invalidate_note FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid \
                      WHERE memories_fts MATCH ?2 AND {MEMORY_SCOPE} ORDER BY rank LIMIT ?3"
                 ))?;
                 let rows = st.query_map(params![b, arg_str(&args, "query")?, arg_limit(&args)], |r| {
-                    Ok(format!("memory {} [{}]: {}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    let text = memory_preview(&r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?);
+                    Ok(format!("memory {} [{}]: {text}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })?;
                 lines(rows)
             }
@@ -1447,7 +1500,7 @@ fn tool_def(name: &str) -> ToolDef {
     let path = json!({ "type": "string", "description": "Path relative to tool-outputs/, as shown by search_events" });
     let (description, properties, required): (&str, Value, &[&str]) = match name {
         "search_memories" => (
-            "Full-text search (SQLite FTS5 query) over memories in scope.",
+            "Full-text search (SQLite FTS5 query) over memories in scope (text, title and invalidate note).",
             json!({ "query": query, "limit": limit }),
             &["query"],
         ),
@@ -1482,8 +1535,8 @@ fn tool_def(name: &str) -> ToolDef {
             &["id", "reason"],
         ),
         "rewrite_memory" => (
-            "Propose replacing a memory's text.",
-            json!({ "id": id("Memory"), "text": { "type": "string" }, "reason": reason }),
+            "Propose replacing a memory's text. Its title and invalidate note are replaced too: give new ones, or omit them to derive the title from the new text and clear the note.",
+            json!({ "id": id("Memory"), "text": { "type": "string" }, "title": { "type": "string" }, "invalidate_note": { "type": "string" }, "reason": reason }),
             &["id", "text", "reason"],
         ),
         "delete_event" => (
@@ -1637,11 +1690,11 @@ mod tests {
                 let t = c.last_insert_rowid();
                 c.execute("INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes) VALUES (?1, 0, '[]', '{}')", [t])?;
                 c.execute(
-                    "INSERT INTO memories(bot_id, layer, text, created_at, updated_at) VALUES (1, 'profile', 'favourite animal is a zebra', 0, 0)",
+                    "INSERT INTO memories(bot_id, visibility, text, created_at, updated_at) VALUES (1, 'pinned', 'favourite animal is a zebra', 0, 0)",
                     [],
                 )?;
                 let m = c.last_insert_rowid();
-                c.execute("INSERT INTO memories(bot_id, layer, text, created_at, updated_at) VALUES (1, 'profile', 'likes tea', 0, 0)", [])?;
+                c.execute("INSERT INTO memories(bot_id, visibility, text, created_at, updated_at) VALUES (1, 'pinned', 'likes tea', 0, 0)", [])?;
                 Ok((t, m))
             })
             .unwrap();
@@ -2130,5 +2183,63 @@ mod tests {
             0
         );
         assert_eq!(get(&core, job).unwrap().state, "done");
+    }
+
+    #[test]
+    fn forget_covers_memory_title_and_invalidate_note() {
+        let core = core(vec![]);
+        seed(&core);
+        let id = core
+            .db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO memories(bot_id, visibility, title, text, invalidate_note, created_at, updated_at) \
+                     VALUES (1, 'indexed', 'zebra stripes', 'animal notes', 'until the zebra moves', 0, 0)",
+                    [],
+                )?;
+                let id = c.last_insert_rowid();
+                let plan = format!(
+                    r#"{{"items":[{{"op":"rewrite_memory","id":{id},"text":"animal notes","reason":"r"}}]}}"#
+                );
+                c.execute(
+                    "INSERT INTO forget_jobs(bot_id, target, state, plan, created_at) VALUES (1, 'zebra', 'ready', ?1, 0)",
+                    [plan],
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+        let job = count(&core, "SELECT MAX(id) FROM forget_jobs");
+        let items = preview(&core, job).unwrap();
+        assert!(
+            items[0].before.contains("[title] zebra stripes")
+                && items[0]
+                    .before
+                    .contains("[invalidate_note] until the zebra moves")
+                && !items[0].after.as_deref().unwrap().contains("zebra"),
+            "{items:?}"
+        );
+        let hits = |q: &str| {
+            count(
+                &core,
+                &format!(
+                    "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH '{q}' AND rowid = {id}"
+                ),
+            )
+        };
+        assert_eq!(hits("zebra"), 1, "title and note are indexed");
+        core.db.with(|c| apply_tx(c, job, Some(1))).unwrap();
+        let (title, note): (String, String) = core
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT title, invalidate_note FROM memories WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!((title.as_str(), note.as_str()), ("", ""));
+        assert_eq!(hits("zebra"), 0);
+        assert_eq!(hits("animal"), 1);
     }
 }

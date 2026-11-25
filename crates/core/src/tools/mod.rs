@@ -53,10 +53,14 @@ pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// memory_search, memory_write over the bot's memories and the projects it leads.
+/// memory_search, memory_get, memory_write over the bot's memories and the projects it leads.
 pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(memory::Search {
+            core: core.clone(),
+            bot_id,
+        }),
+        Arc::new(memory::Get {
             core: core.clone(),
             bot_id,
         }),
@@ -81,10 +85,14 @@ pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
         .collect()
 }
 
-/// memory_search over the owner bot's memories and task_progress for its task (sub-agents).
+/// memory_search, memory_get over the owner bot's memories and task_progress for its task (sub-agents).
 pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(memory::Search {
+            core: core.clone(),
+            bot_id,
+        }),
+        Arc::new(memory::Get {
             core: core.clone(),
             bot_id,
         }),

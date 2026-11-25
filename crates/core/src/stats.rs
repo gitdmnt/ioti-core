@@ -227,7 +227,8 @@ pub fn record_tool(core: &Core, r: &ToolRecord) -> anyhow::Result<()> {
     })
 }
 
-/// memory_ops row: op add|replace|remove|search_hit|search_miss|compaction
+/// memory_ops row: op add|replace|remove|search_hit|search_miss|compaction. `layer` holds the
+/// memory visibility since M10 (older rows have profile|log|note|archive).
 pub fn record_memory_op(
     core: &Core,
     bot_id: Option<i64>,
@@ -1129,7 +1130,7 @@ pub struct MemoryOpRow {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MemoryStats {
     pub ops: Vec<MemoryOpRow>,
-    /// Current memory count per layer.
+    /// Current memory count per visibility (field name kept from the layer era).
     pub layers: Vec<(String, i64)>,
     /// search_hit / (search_hit + search_miss)
     pub search_hit_rate: f64,
@@ -1168,7 +1169,7 @@ pub fn memory(core: &Core, f: &Filter) -> anyhow::Result<MemoryStats> {
     let layers = query(
         core,
         &format!(
-            "SELECT layer, COUNT(*) FROM memories WHERE {bot_cond} GROUP BY layer ORDER BY layer"
+            "SELECT visibility, COUNT(*) FROM memories WHERE {bot_cond} GROUP BY visibility ORDER BY visibility"
         ),
         bot.clone(),
         |r| Ok((r.get(0)?, r.get(1)?)),
