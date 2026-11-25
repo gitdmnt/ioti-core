@@ -1,6 +1,21 @@
 //! Core -> UI event bus. src-tauri forwards every variant to the webview as `core-event`.
+//!
+//! Every subscriber gets every event in emit order on a queue of its own, and no event is dropped except
+//! stream deltas (`TextDelta`, `ThinkingDelta`, `ToolCallDelta`): once `DELTA_BACKLOG` of them wait unread,
+//! further deltas for that subscriber are dropped and it reads `RecvError::Lagged` where they were, so it can
+//! re-read what they would have shown. Notifications, forms, reports, tasks, the badge, and the start and end
+//! of each request are never lost however slow a subscriber is; they are rare, so the queue stays small.
+//! (A `tokio::sync::broadcast` channel drops the oldest events of any kind once a subscriber falls behind.)
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+pub use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::mpsc;
+
+/// Unread stream deltas a subscriber may have before further deltas are dropped for it.
+pub const DELTA_BACKLOG: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -85,4 +100,231 @@ pub struct Notification {
     /// Deep link, e.g. `harness://task/12`.
     pub link: Option<String>,
     pub bot_id: Option<i64>,
+}
+
+impl CoreEvent {
+    /// A stream delta: frequent, and only the live view of a request needs it (the message is stored at its end).
+    fn is_delta(&self) -> bool {
+        matches!(
+            self,
+            CoreEvent::Stream {
+                event: router::Event::TextDelta { .. }
+                    | router::Event::ThinkingDelta { .. }
+                    | router::Event::ToolCallDelta { .. },
+                ..
+            }
+        )
+    }
+}
+
+// Nearly every item is an event; boxing it would allocate once per streamed delta.
+#[allow(clippy::large_enum_variant)]
+enum Item {
+    Event(CoreEvent),
+    /// Deltas were dropped here (the count is in `Backlog::dropped`).
+    Lagged,
+}
+
+/// One subscriber's delta bookkeeping, shared by the bus and its `Receiver`.
+#[derive(Default)]
+struct Backlog {
+    /// Deltas queued and not read yet.
+    deltas: AtomicUsize,
+    /// Deltas dropped since the subscriber last read `Lagged`.
+    dropped: AtomicU64,
+    /// A `Lagged` marker is queued and not read yet.
+    marked: AtomicBool,
+}
+
+struct Sub {
+    tx: mpsc::UnboundedSender<Item>,
+    backlog: Arc<Backlog>,
+}
+
+/// See the module doc.
+#[derive(Default)]
+pub struct Bus {
+    subs: Mutex<Vec<Sub>>,
+}
+
+impl Bus {
+    pub fn subscribe(&self) -> Receiver {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let backlog = Arc::new(Backlog::default());
+        self.subs.lock().unwrap().push(Sub {
+            tx,
+            backlog: backlog.clone(),
+        });
+        Receiver { rx, backlog }
+    }
+
+    pub fn send(&self, event: CoreEvent) {
+        let delta = event.is_delta();
+        let mut subs = self.subs.lock().unwrap();
+        // Subscribers whose `Receiver` was dropped go away here.
+        subs.retain(|s| {
+            let b = &s.backlog;
+            let item = if !delta {
+                Item::Event(event.clone())
+            } else if b.deltas.load(Ordering::Acquire) < DELTA_BACKLOG {
+                b.deltas.fetch_add(1, Ordering::AcqRel);
+                Item::Event(event.clone())
+            } else {
+                b.dropped.fetch_add(1, Ordering::AcqRel);
+                if b.marked.swap(true, Ordering::AcqRel) {
+                    return !s.tx.is_closed();
+                }
+                Item::Lagged
+            };
+            s.tx.send(item).is_ok()
+        });
+    }
+}
+
+/// A subscriber's end of the bus; same results as a `broadcast::Receiver`.
+pub struct Receiver {
+    rx: mpsc::UnboundedReceiver<Item>,
+    backlog: Arc<Backlog>,
+}
+
+impl Receiver {
+    pub async fn recv(&mut self) -> Result<CoreEvent, RecvError> {
+        match self.rx.recv().await {
+            Some(item) => Ok(self.read(item)?),
+            None => Err(RecvError::Closed),
+        }
+    }
+
+    /// `recv` for a thread outside the async runtime.
+    pub fn blocking_recv(&mut self) -> Result<CoreEvent, RecvError> {
+        match self.rx.blocking_recv() {
+            Some(item) => Ok(self.read(item)?),
+            None => Err(RecvError::Closed),
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<CoreEvent, TryRecvError> {
+        match self.rx.try_recv() {
+            Ok(item) => self.read(item).map_err(|e| match e {
+                RecvError::Lagged(n) => TryRecvError::Lagged(n),
+                RecvError::Closed => TryRecvError::Closed,
+            }),
+            Err(mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
+        }
+    }
+
+    fn read(&self, item: Item) -> Result<CoreEvent, RecvError> {
+        let b = &self.backlog;
+        match item {
+            Item::Event(ev) => {
+                if ev.is_delta() {
+                    b.deltas.fetch_sub(1, Ordering::AcqRel);
+                }
+                Ok(ev)
+            }
+            Item::Lagged => {
+                b.marked.store(false, Ordering::Release);
+                Err(RecvError::Lagged(b.dropped.swap(0, Ordering::AcqRel)))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delta(i: usize) -> CoreEvent {
+        CoreEvent::Stream {
+            thread_id: 1,
+            event: router::Event::TextDelta {
+                index: 0,
+                delta: i.to_string(),
+            },
+        }
+    }
+
+    fn task(task_id: i64) -> CoreEvent {
+        CoreEvent::TaskChanged {
+            task_id,
+            bot_id: 1,
+            status: "running".into(),
+        }
+    }
+
+    /// What `rx` has, as `d<delta>`, `t<task_id>` and `lagged <n>`.
+    fn drain(rx: &mut Receiver) -> Vec<String> {
+        let mut out = vec![];
+        loop {
+            out.push(match rx.try_recv() {
+                Ok(CoreEvent::Stream {
+                    event: router::Event::TextDelta { delta, .. },
+                    ..
+                }) => format!("d{delta}"),
+                Ok(CoreEvent::TaskChanged { task_id, .. }) => format!("t{task_id}"),
+                Ok(e) => panic!("unexpected {e:?}"),
+                Err(TryRecvError::Lagged(n)) => format!("lagged {n}"),
+                Err(TryRecvError::Empty) => return out,
+                Err(TryRecvError::Closed) => panic!("closed"),
+            });
+        }
+    }
+
+    #[test]
+    fn a_slow_subscriber_loses_only_deltas_past_the_backlog() {
+        let bus = Bus::default();
+        let mut slow = bus.subscribe();
+        for i in 0..DELTA_BACKLOG {
+            bus.send(delta(i));
+        }
+        bus.send(task(1));
+        bus.send(delta(DELTA_BACKLOG));
+        bus.send(task(2));
+        bus.send(delta(DELTA_BACKLOG + 1));
+        bus.send(task(3));
+
+        let got = drain(&mut slow);
+        assert_eq!(got.len(), DELTA_BACKLOG + 4);
+        assert_eq!(got[0], "d0");
+        assert_eq!(got[DELTA_BACKLOG..], ["t1", "lagged 2", "t2", "t3"]);
+
+        // Caught up: deltas flow again, and a later lag is reported again.
+        bus.send(delta(0));
+        assert_eq!(drain(&mut slow), ["d0"]);
+        for i in 0..=DELTA_BACKLOG {
+            bus.send(delta(i));
+        }
+        assert_eq!(drain(&mut slow).last().unwrap(), "lagged 1");
+    }
+
+    #[test]
+    fn each_subscriber_has_its_own_backlog_and_dropped_ones_go_away() {
+        let bus = Bus::default();
+        let mut slow = bus.subscribe();
+        let mut fast = bus.subscribe();
+        for i in 0..DELTA_BACKLOG + 5 {
+            bus.send(delta(i));
+            assert_eq!(drain(&mut fast), [format!("d{i}")]);
+        }
+        assert_eq!(drain(&mut slow).last().unwrap(), "lagged 5");
+
+        drop(slow);
+        bus.send(task(1));
+        assert_eq!(bus.subs.lock().unwrap().len(), 1);
+        assert_eq!(drain(&mut fast), ["t1"]);
+    }
+
+    #[tokio::test]
+    async fn recv_ends_when_the_bus_is_gone() {
+        let bus = Bus::default();
+        let mut rx = bus.subscribe();
+        bus.send(task(1));
+        drop(bus);
+        assert!(matches!(
+            rx.recv().await,
+            Ok(CoreEvent::TaskChanged { task_id: 1, .. })
+        ));
+        assert!(matches!(rx.recv().await, Err(RecvError::Closed)));
+    }
 }

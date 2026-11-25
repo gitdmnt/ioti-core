@@ -41,7 +41,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use router::{AuthStore, Catalog, Llm};
-use tokio::sync::broadcast;
 
 pub use db::Db;
 pub use events::{CoreEvent, Notification, NotificationKind};
@@ -52,7 +51,8 @@ pub struct Core {
     pub catalog: Arc<Catalog>,
     /// Credentials for web search/fetch services and hosted-search models.
     pub auth: Arc<AuthStore>,
-    pub events: broadcast::Sender<CoreEvent>,
+    /// Core -> UI events (`events.rs`): none is dropped except stream deltas of a subscriber far behind.
+    pub events: events::Bus,
     /// The database, bot workspaces, large tool outputs, etc. live under here.
     pub data_dir: PathBuf,
 }
@@ -96,19 +96,18 @@ impl Core {
         catalog: Arc<Catalog>,
         auth: Arc<AuthStore>,
     ) -> Arc<Self> {
-        let (events, _) = broadcast::channel(1024);
         Arc::new(Self {
             db,
             llm,
             catalog,
             auth,
-            events,
+            events: events::Bus::default(),
             data_dir,
         })
     }
 
     pub fn emit(&self, event: CoreEvent) {
-        let _ = self.events.send(event);
+        self.events.send(event);
     }
 }
 

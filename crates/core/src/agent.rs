@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     /// The stream events of `rx` so far, as `kind index text`.
-    fn streamed(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>) -> Vec<String> {
+    fn streamed(rx: &mut crate::events::Receiver) -> Vec<String> {
         let mut out = vec![];
         while let Ok(e) = rx.try_recv() {
             let CoreEvent::Stream { event, .. } = e else {

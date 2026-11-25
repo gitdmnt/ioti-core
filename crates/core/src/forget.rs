@@ -1838,11 +1838,7 @@ mod tests {
         }
     }
 
-    async fn wait_state(
-        rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
-        job: i64,
-        want: &[&str],
-    ) -> String {
+    async fn wait_state(rx: &mut crate::events::Receiver, job: i64, want: &[&str]) -> String {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Ok(CoreEvent::ForgetChanged { job_id, state }) = rx.recv().await

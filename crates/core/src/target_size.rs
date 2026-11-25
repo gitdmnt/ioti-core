@@ -189,7 +189,7 @@ mod tests {
             target: repo.path().join("target"),
         };
         let mut rx = core.events.subscribe();
-        let count = |rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>| {
+        let count = |rx: &mut crate::events::Receiver| {
             let mut n = 0;
             while let Ok(e) = rx.try_recv() {
                 if matches!(e, CoreEvent::Notification(n) if n.kind == NotificationKind::DiskLow) {

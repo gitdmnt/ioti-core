@@ -1175,7 +1175,7 @@ mod tests {
         assert_eq!(rest, ["done", "idle"]);
     }
 
-    fn statuses(events: &mut broadcast::Receiver<CoreEvent>) -> Vec<String> {
+    fn statuses(events: &mut crate::events::Receiver) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(ev) = events.try_recv() {
             if let CoreEvent::BotStatus { status, .. } = ev {
