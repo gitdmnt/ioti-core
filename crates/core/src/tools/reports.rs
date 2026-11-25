@@ -1,6 +1,6 @@
 //! The report queue's tools. Sub-agent tasks: `task_report` (the structured report of a turn, asked for by
 //! the report step in `tasks.rs`) and `ask` (decisions needed while the work goes on). The bot: `queue`
-//! (list, take, release, resolve, dismiss, history, show) and `ask_user` (show or withdraw a form for the user's decisions, or record their Discord reply as its answer, `forms.rs`).
+//! (list, take, release, resolve, dismiss, history, show) and `ask_user` (show, list or withdraw forms for the user's decisions, or record their Discord reply as an answer, `forms.rs`).
 
 use std::sync::Arc;
 
@@ -318,7 +318,7 @@ fn ask_user_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["show", "withdraw", "answer"], "description": "show (default): show a new form, or add the questions to the entry's open form. withdraw: close the open form `id` without an answer; its queue entry stays as it is. answer: record the user's reply in Discord as the answer to form `id` (only after the user wrote from Discord)." },
+            "action": { "type": "string", "enum": ["show", "withdraw", "list", "answer"], "description": "show (default): show a new form, or add the questions to the entry's open form. withdraw: close the open form `id` without an answer; its queue entry stays as it is. list: your unanswered forms with their questions and lettered options, and how to record a reply. answer: record the user's reply in Discord as the answer to form `id` (only after the user wrote from Discord)." },
             "id": { "type": "integer", "description": "withdraw, answer: the form." },
             "title": { "type": "string", "description": "A short heading: what is being decided." },
             "entry_id": { "type": "integer", "description": "The report queue entry the questions come from, when there is one." },
@@ -417,6 +417,13 @@ impl AskUser {
                 out.push_str(
                     " It does not block: end your turn now; the answers arrive later as <system-input>.",
                 );
+                if shown.merged.is_none() && crate::discord::in_discord(&self.core, self.bot_id) {
+                    out.push_str(
+                        " The user is in Discord: the form is posted there with numbered questions and lettered \
+                         options, and they may reply in words. When they do, see ask_user {\"action\": \"list\"} \
+                         for how to record the reply.",
+                    );
+                }
                 if !answered.is_empty() {
                     let ids: Vec<String> = answered.iter().map(|i| format!("#{i}")).collect();
                     out.push_str(&format!(
@@ -442,6 +449,10 @@ impl AskUser {
                     ),
                     None => format!("Withdrew form #{}: the user no longer sees it.", f.id),
                 })
+            }
+            "list" => {
+                let open = forms::list(&self.core, Some(self.bot_id)).map_err(fail)?;
+                Ok(forms::render_unanswered(&open))
             }
             "answer" => {
                 let id =
@@ -470,7 +481,7 @@ impl AskUser {
                 ))
             }
             other => Err(ToolOutput::error(format!(
-                "Unknown action `{other}`: use show, withdraw or answer."
+                "Unknown action `{other}`: use show, withdraw, list or answer."
             ))),
         }
     }
@@ -494,9 +505,10 @@ impl Tool for AskUser {
                           `action: \"withdraw\"` with the form `id` closes a form you no longer need (a duplicate, \
                           a question that became moot) without touching its queue entry; use `queue` release only \
                           when the entry itself should wait for later. \
-                          `action: \"answer\"` with the form `id` and `answers` records the user's reply in \
-                          Discord (where there is no form) as the form's answer; use it only for what the user \
-                          wrote there, as the note next to their Discord message explains."
+                          `action: \"list\"` shows your unanswered forms (wherever they were shown) with lettered \
+                          options, as Discord shows them. `action: \"answer\"` with the form `id` and `answers` \
+                          records the user's reply in Discord (where there is no form) as the form's answer; use \
+                          it only for what the user wrote there, as `list` explains."
                 .into(),
             parameters: ask_user_schema(),
         }

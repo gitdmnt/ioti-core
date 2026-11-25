@@ -12,9 +12,12 @@
 //! answer to a form that is no longer open is refused and nothing reaches the bot. Open forms survive a
 //! restart and count on the Dock badge.
 //!
-//! Discord has no form: the notice there lists the questions (numbered) and options (lettered), and the user
-//! replies in words. Their next Discord message reaches the bot with the open forms beside it
-//! (`discord_note`); when it answers one, the bot records it with `ask_user` answer (`answer_from_discord`),
+//! An open form is just the bot's unanswered questions, not bound to where it was shown. In the app the
+//! user answers in the form. Discord has no form: a form opened while the conversation is there is posted
+//! with numbered questions and lettered options (`discord::render_form_notice`), and the user replies in
+//! words. When the conversation moves to Discord while forms are unanswered, a short note beside the
+//! message names them (`discord_hint`); the bot fetches them with `ask_user` list (`render_unanswered`)
+//! when it needs them, and records a reply that answers one with `ask_user` answer (`answer_from_discord`),
 //! which is the app's answer with `answered_via = discord`. The bot may do so only while the newest user
 //! message came from Discord after the form was shown; a partial answer records nothing (the bot asks
 //! about the rest), and the first answer wins as in the app.
@@ -26,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Msg};
 use crate::{
-    Core, CoreEvent, Notification, NotificationKind, bots, notify, now_ms, reports, tasks,
+    Core, CoreEvent, Notification, NotificationKind, bots, notify, now_ms, reports, tasks, thread,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -552,15 +555,7 @@ pub fn answer_from_discord(
         return Err(closed_error(&f));
     }
     let thread_id = bots::get(core, bot_id)?.thread_id;
-    let last: Option<(String, i64)> = core.db.with(|c| {
-        Ok(c.query_row(
-            "SELECT origin, created_at FROM events WHERE thread_id = ?1 AND origin IN ('human', 'discord') ORDER BY id DESC LIMIT 1",
-            [thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
-    })?;
-    match last {
+    match thread::last_user_input(core, thread_id)? {
         Some((origin, at)) if origin == "discord" && at >= f.created_at => {}
         Some((origin, _)) if origin == "discord" => anyhow::bail!(
             "the user's last Discord message is older than form #{id}, so it cannot be its answer; \
@@ -574,19 +569,15 @@ pub fn answer_from_discord(
     answer_via(core, id, answers, Some("discord"))
 }
 
-/// The open forms of the bot as the bot reads them next to the user's Discord message, where the user
-/// cannot use the form: every form with its questions and options (lettered as the Discord notice shows
-/// them) and how to record a reply. `None` when the bot has no open form.
-pub fn discord_note(core: &Core, bot_id: i64) -> Option<String> {
-    let open = list(core, Some(bot_id)).ok()?;
+/// `ask_user` list: the bot's unanswered forms as the bot reads them, wherever they were shown: every form
+/// with its questions and options (lettered as the Discord notice shows them), then how to record a reply
+/// the user gave in Discord, where there is no form.
+pub fn render_unanswered(open: &[Form]) -> String {
     if open.is_empty() {
-        return None;
+        return "You have no unanswered form.".into();
     }
-    let mut out = format!(
-        "The user wrote from Discord, where they cannot use the answer form. You have {} open form(s):\n",
-        open.len()
-    );
-    for f in &open {
+    let mut out = format!("You have {} unanswered form(s):\n", open.len());
+    for f in open {
         out.push_str(&format!("Form #{}", f.id));
         if !f.title.is_empty() {
             out.push_str(&format!(" \"{}\"", f.title));
@@ -611,18 +602,44 @@ pub fn discord_note(core: &Core, bot_id: i64) -> Option<String> {
         }
     }
     out.push_str(
-        "If the message answers one of these forms, record it with ask_user {\"action\": \"answer\", \"id\": <form>, \
-         \"answers\": [{\"id\": \"<question id>\", \"selected\": [\"<option text, exactly as listed>\"], \"other\": \"<the \
-         user's own words for this question>\"}]}, then confirm briefly in the chat and end your turn; the answers \
-         arrive as <system-input> and you act on them then. Record only what the user said: numbers and letters \
-         refer to the questions and options above, \"recommended\" means the recommended option, and words that \
-         match no option (or add a condition) go into `other` verbatim. Every question needs an answer in one \
-         call: when the user answered only some, record nothing yet, say which are still open and ask about \
-         them; record the whole form once they replied. When several forms are open and the message does not \
-         make clear which one it answers, ask which form (by its number) instead of guessing. When the message \
-         is not about a form, ignore this note and reply as usual: the forms stay open.",
+        "In the app the user answers in the form. In Discord there is no form: to show one there, write it out \
+         with these numbers and letters. When the user's Discord message answers a form, record it with \
+         ask_user {\"action\": \"answer\", \"id\": <form>, \"answers\": [{\"id\": \"<question id>\", \"selected\": \
+         [\"<option text, exactly as listed>\"], \"other\": \"<the user's own words for this question>\"}]}, then \
+         confirm briefly in the chat and end your turn; the answers arrive as <system-input> and you act on them \
+         then. Record only what the user said: numbers and letters refer to the questions and options above, \
+         \"recommended\" means the recommended option, and words that match no option (or add a condition) go \
+         into `other` verbatim. Every question needs an answer in one call: when the user answered only some, \
+         record nothing yet, say which are still open and ask about them; record the whole form once they \
+         replied. When several forms are open and the message does not make clear which one it answers, ask \
+         which form (by its number) instead of guessing. A message that is not about a form leaves the forms \
+         open.",
     );
-    Some(out)
+    out
+}
+
+/// The short note beside the user's Discord message when the conversation moves there (the user wrote in
+/// the app before, or never) while the bot has unanswered forms: which forms, and that `ask_user` list
+/// shows them. `None` without unanswered forms.
+pub fn discord_hint(core: &Core, bot_id: i64) -> Option<String> {
+    let open = list(core, Some(bot_id)).ok()?;
+    if open.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = open
+        .iter()
+        .map(|f| match f.title.as_str() {
+            "" => format!("#{}", f.id),
+            t => format!("#{} \"{t}\"", f.id),
+        })
+        .collect();
+    Some(format!(
+        "The user now writes from Discord, where there is no answer form. You have {} unanswered form(s): {}. \
+         When the message is about them or answers one, get them with ask_user {{\"action\": \"list\"}} (it \
+         shows them as Discord would and how to record a reply); otherwise reply as usual.",
+        open.len(),
+        names.join(", ")
+    ))
 }
 
 /// The label of the `i`th option, as the Discord notice shows it: A, B, C, ...
@@ -1024,7 +1041,7 @@ mod tests {
             tools::task_tools(&core, other.id),
         );
         assert!(
-            discord_note(&core, bot.id).is_none(),
+            discord_hint(&core, bot.id).is_none(),
             "no open form, no note"
         );
         let say = |text: &str, origin: &str| {
@@ -1080,13 +1097,38 @@ mod tests {
             "discord",
         )
         .unwrap();
-        eventually(|| thread_text(&core, bot.id).contains("You have 2 open form(s)")).await;
-        let note = discord_note(&core, bot.id).unwrap();
+        // The conversation moved to Discord: a short note names the unanswered forms, wherever they were shown.
+        eventually(|| {
+            thread_text(&core, bot.id).contains(
+                "You have 2 unanswered form(s): #1 \\\"Pick\\\", #2. When the message is about them",
+            )
+        })
+        .await;
+        // `list` fetches them, lettered as Discord shows them.
+        let (note, err) = call(&main, "ask_user", json!({"action": "list"})).await;
         assert!(
-            note.contains("Form #1 \"Pick\":\n1. [x] x? (one option)\n   A) a\n   B) b (recommended)\n   C) c\n2. [y] y? (one or more options)\n")
+            !err && note.starts_with("You have 2 unanswered form(s):\nForm #1 \"Pick\":\n1. [x] x? (one option)\n   A) a\n   B) b (recommended)\n   C) c\n2. [y] y? (one or more options)\n")
                 && note.contains("Form #2:\n1. [z] z? (free text)\n")
                 && note.contains("ask which form"),
             "{note}"
+        );
+        // Further Discord messages add no note: the conversation is already there.
+        bots::send_user_input(
+            &core,
+            bot.id,
+            vec![router::Content::Text {
+                text: "ちょっと待って".into(),
+            }],
+            "discord",
+        )
+        .unwrap();
+        eventually(|| thread_text(&core, bot.id).contains("ちょっと待って")).await;
+        eventually(|| bots::get(&core, bot.id).unwrap().status != "thinking").await;
+        assert_eq!(
+            thread_text(&core, bot.id)
+                .matches("now writes from Discord")
+                .count(),
+            1
         );
         let notice = crate::discord::render_form_notice(&get(&core, 1).unwrap(), i18n::Lang::Ja);
         assert!(
@@ -1156,7 +1198,9 @@ mod tests {
             "{out}"
         );
         assert_eq!(get(&core, 2).unwrap().answers[0].other, "in the app");
-        assert!(discord_note(&core, bot.id).is_none());
+        assert!(discord_hint(&core, bot.id).is_none());
+        let (out, _) = call(&main, "ask_user", json!({"action": "list"})).await;
+        assert_eq!(out, "You have no unanswered form.");
         let (out, err) = call(&main, "ask_user", json!({"action": "answer"})).await;
         assert!(err && out.contains("needs `id`"), "{out}");
     }

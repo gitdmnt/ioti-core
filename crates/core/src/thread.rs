@@ -65,6 +65,19 @@ fn append(core: &Core, thread_id: i64, msg: &Message, origin: Option<&str>) -> a
     Ok(id)
 }
 
+/// Where the user last wrote in the thread and when: the newest user input typed by the user, in the app
+/// (`human`) or in Discord (`discord`). System inputs, routines and reports do not count.
+pub fn last_user_input(core: &Core, thread_id: i64) -> anyhow::Result<Option<(String, i64)>> {
+    core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT origin, created_at FROM events WHERE thread_id = ?1 AND origin IN ('human', 'discord') ORDER BY id DESC LIMIT 1",
+            [thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+    })
+}
+
 /// The latest summary (if any) and the messages after it: what the next request replays.
 /// Assistant messages without content (failed requests) are skipped: providers reject them.
 pub fn load_live(core: &Core, thread_id: i64) -> anyhow::Result<(Option<String>, Vec<Message>)> {

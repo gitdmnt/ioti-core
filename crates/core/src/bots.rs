@@ -676,6 +676,8 @@ async fn run_turn(
 
     let mut replies = Vec::new();
     let mut system = Vec::new();
+    // Where the user wrote before this batch: a Discord message after that moves the conversation there.
+    let before = thread::last_user_input(core, bot.thread_id)?.map(|(o, _)| o);
     let mut from_discord = false;
     for input in batch {
         match input {
@@ -694,9 +696,12 @@ async fn run_turn(
             Input::Resume | Input::Consolidate(_) => {}
         }
     }
-    // Discord has no answer form: the bot sees its open forms next to the message and may record the
-    // reply as an answer (`ask_user` answer).
-    if from_discord && let Some(note) = forms::discord_note(core, bot_id) {
+    // Discord has no answer form: when the conversation moves there, the bot is told which forms are
+    // unanswered; it fetches them with `ask_user` list when it needs them.
+    if from_discord
+        && before.as_deref() != Some("discord")
+        && let Some(note) = forms::discord_hint(core, bot_id)
+    {
         system.push(format!("<system-input>\n{note}\n</system-input>"));
     }
     if !system.is_empty() {
