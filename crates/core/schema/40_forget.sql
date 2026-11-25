@@ -1,4 +1,6 @@
 -- OWNER: Forget. plan holds content only until applied or discarded, then is wiped (set to '{}').
+-- After verify, a failed job's plan holds only residual refs ({"residuals":[{kind,id,path}]}), never text.
+-- target is wiped to '' once the job is done or discarded.
 -- state: searching|ready|applying|verifying|done|failed|discarded
 CREATE TABLE IF NOT EXISTS forget_jobs (
   id INTEGER PRIMARY KEY,
@@ -11,6 +13,7 @@ CREATE TABLE IF NOT EXISTS forget_jobs (
 -- Audit keeps counts only.
 CREATE TABLE IF NOT EXISTS forget_audit (
   id INTEGER PRIMARY KEY,
+  job_id INTEGER REFERENCES forget_jobs(id) ON DELETE SET NULL,
   ts INTEGER NOT NULL,
   bot_id INTEGER,
   deleted_memories INTEGER NOT NULL,
