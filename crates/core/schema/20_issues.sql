@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS projects (
   concurrency INTEGER NOT NULL DEFAULT 1,
   github_repo TEXT,                   -- owner/name for issue sync
   github_label TEXT,
+  budget_hold INTEGER NOT NULL DEFAULT 0, -- 1 once BudgetExceeded was sent; cleared when back under budget
   created_at INTEGER NOT NULL
 );
 
@@ -32,6 +33,8 @@ CREATE TABLE IF NOT EXISTS issues (
   pr_url TEXT,
   github_number INTEGER,
   cost_usd REAL NOT NULL DEFAULT 0,
+  model TEXT,                          -- provider/id used by the current attempt
+  resume_thread INTEGER,               -- parked worker thread (needs_input/review) the next run continues
   created_at INTEGER NOT NULL,
   started_at INTEGER,
   finished_at INTEGER
