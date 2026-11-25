@@ -1,6 +1,7 @@
 //! OWNER: CoreBots. Memory consolidation (M10 P2): one LLM pass per bot that keeps pinned memory small.
 //!
-//! The pass sees the bot's pinned and indexed memories (and those of its led projects), the stale ones,
+//! The pass sees USER.md (and may rewrite it to drop what memories already say, take in user facts found
+//! in memories, or tidy it under its size cap), the bot's pinned and indexed memories (and those of its led projects), the stale ones,
 //! recently expired ones and search memories related to them, and may merge, rewrite, retitle, demote,
 //! promote or expire them. It never hard-deletes: merged-away memories are demoted to `search` with a
 //! `merged into #id` title. Every run leaves one `search` memory (`source = consolidation`) describing
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, Attribution};
 use crate::memory::{self, Memory, NewMemory, Patch, Scope};
-use crate::{Core, now_ms, stats, thread};
+use crate::{Core, now_ms, persona, stats, thread};
 
 /// Idle time after which a pending bot consolidates.
 pub const IDLE_MS: i64 = 60 * 60 * 1000;
@@ -43,6 +44,8 @@ pub struct Report {
     pub demoted: usize,
     pub promoted: usize,
     pub rejected: usize,
+    /// USER.md was rewritten (deduplicated against memory, or tidied under its size cap).
+    pub user_md: bool,
     /// The `source = consolidation` memory describing the run.
     pub log_id: i64,
 }
@@ -160,13 +163,19 @@ Reply with ONLY a JSON object:\n\
 {\"op\": \"set_title\", \"id\": 6, \"title\": \"...\"}, \
 {\"op\": \"demote\", \"id\": 7, \"visibility\": \"indexed\"}, \
 {\"op\": \"promote\", \"id\": 9, \"visibility\": \"indexed\"}, \
-{\"op\": \"expire\", \"id\": 4}]}\n\
+{\"op\": \"expire\", \"id\": 4}, \
+{\"op\": \"user_rewrite\", \"text\": \"...\"}]}\n\
 merge: combine duplicates or closely related memories of the same section into the first id; the others stay searchable. \
 rewrite: shorten or correct a memory, keeping every fact that still matters. \
 set_title: give an indexed memory a short, specific title. \
 demote: pinned to indexed (or search), indexed to search, for detail that is rarely needed. \
 promote: only for something clearly needed in most conversations. \
 expire: no longer true or relevant (it becomes search). \
+user_rewrite: replace the whole of USER.md (shown first). USER.md is the user's profile shared by all of the user's \
+assistants: who they are, their preferences, how they communicate and work. Memories are events and working knowledge. \
+When a memory restates something in USER.md, expire it (or rewrite it without that part); when a memory holds a durable \
+fact about the user that USER.md lacks, add it to USER.md with user_rewrite and expire or rewrite the memory. Keep \
+USER.md under its size limit, in its language and Markdown structure, and leave it alone when it is already tidy. \
 Items marked [needs review] may be outdated: rewrite, demote or expire them. \
 An `invalid when` line is the condition under which a memory stops being true: when the other memories or the dates \
 show it has been met, expire the memory (or rewrite it if only part became false). \
@@ -251,6 +260,9 @@ enum Op {
     Expire {
         id: i64,
     },
+    UserRewrite {
+        text: String,
+    },
 }
 
 fn rank(visibility: &str) -> usize {
@@ -283,7 +295,17 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     let now = now_ms();
     let mut shown: HashMap<i64, Memory> = HashMap::new();
     let mut clipped = HashSet::new();
-    let mut prompt = String::new();
+    let user_md = persona::read_user(core);
+    let mut prompt = format!(
+        "# USER.md ({} of {} characters)\n\n{}\n\n",
+        persona::chars(&user_md),
+        persona::user_max(core),
+        if user_md.trim().is_empty() {
+            "(empty)"
+        } else {
+            user_md.trim()
+        }
+    );
     let mut titles = Vec::new();
 
     for (scope, label) in scopes(core, bot_id)? {
@@ -342,7 +364,12 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     };
     let mut report = Report::default();
     let mut log = Vec::new();
+    let mut user_ops = Vec::new();
     for op in ops {
+        if let Op::UserRewrite { text } = op {
+            user_ops.push(persona::UserOp::Rewrite(text));
+            continue;
+        }
         match apply(core, &shown, &clipped, op, &mut report) {
             Ok(line) => log.push(line),
             Err(e) => {
@@ -351,8 +378,28 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
             }
         }
     }
-    let applied =
-        report.merged + report.rewritten + report.retitled + report.demoted + report.promoted;
+    // USER.md: the pass's rewrite (capped, tidied when over), else a tidy when a manual edit left it over.
+    let change = persona::apply_user_ops(core, bot_id, &model, effort, &user_ops).await?;
+    report.rejected += change.rejected;
+    report.user_md = change.changed;
+    if change.changed {
+        log.push("rewrote USER.md".into());
+    } else {
+        match persona::tidy_if_over(core, bot_id, &model, effort).await {
+            Ok(true) => {
+                report.user_md = true;
+                log.push("tidied USER.md under its size limit".into());
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("USER.md tidy failed: {e:#}"),
+        }
+    }
+    let applied = report.merged
+        + report.rewritten
+        + report.retitled
+        + report.demoted
+        + report.promoted
+        + usize::from(report.user_md);
     if let Err(e) = stats::record_memory_op(core, Some(bot_id), "consolidate", None, applied as i64)
     {
         tracing::warn!("record_memory_op failed: {e:#}");
@@ -528,6 +575,7 @@ fn apply(
             report.promoted += 1;
             Ok(format!("promoted #{id} to {to}"))
         }
+        Op::UserRewrite { .. } => anyhow::bail!("USER.md ops are applied by `run`"),
     }
 }
 
@@ -675,6 +723,72 @@ mod tests {
         run(&core, b.id).await.unwrap();
         let prompt = thread::visible_text(&llm.seen.lock().unwrap()[1].messages[0]);
         assert!(!prompt.contains(&format!("#{} ", r.log_id)), "{prompt}");
+    }
+
+    /// USER.md is shown first; a memory restating it is expired and a user fact moves into USER.md.
+    #[tokio::test]
+    async fn run_dedupes_memory_against_user_md() {
+        let reply = serde_json::json!({"ops": [
+            {"op": "expire", "id": 1},
+            {"op": "expire", "id": 2},
+            {"op": "user_rewrite", "text": "- Writes in Japanese\n- Dislikes left borders"},
+        ]});
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text(&reply.to_string()),
+                ScriptedLlm::text(NOOP),
+                ScriptedLlm::text("- Writes in Japanese"),
+            ],
+            200_000,
+        );
+        let b = bot(&core);
+        persona::write_user(&core, "- Writes in Japanese\n")
+            .await
+            .unwrap();
+        assert_eq!(add(&core, b.id, "pinned", "The user writes in Japanese"), 1);
+        assert_eq!(
+            add(&core, b.id, "pinned", "The user dislikes left borders"),
+            2
+        );
+        add(&core, b.id, "pinned", "Repo lives in ~/programs/x");
+
+        let r = run(&core, b.id).await.unwrap();
+        assert!(r.user_md);
+        let prompt = thread::visible_text(&llm.seen.lock().unwrap()[0].messages[0]);
+        assert!(
+            prompt.starts_with("# USER.md (21 of 3000 characters)\n\n- Writes in Japanese"),
+            "{prompt}"
+        );
+        assert_eq!(
+            persona::read_user(&core),
+            "- Writes in Japanese\n- Dislikes left borders\n"
+        );
+        let vis = |id| memory::get(&core, id).unwrap().visibility;
+        assert_eq!(
+            (vis(1), vis(2), vis(3)),
+            ("search".into(), "search".into(), "pinned".into())
+        );
+        assert!(
+            memory::get(&core, r.log_id)
+                .unwrap()
+                .text
+                .contains("rewrote USER.md")
+        );
+
+        // A manual edit over the cap is tidied by the next pass even without a user_rewrite op.
+        core.db.set_setting(persona::USER_MAX_KEY, &30).unwrap();
+        persona::write_user(&core, &"- long line\n".repeat(5))
+            .await
+            .unwrap();
+        let r = run(&core, b.id).await.unwrap();
+        assert!(r.user_md);
+        assert_eq!(persona::read_user(&core), "- Writes in Japanese\n");
+        assert!(
+            memory::get(&core, r.log_id)
+                .unwrap()
+                .text
+                .contains("tidied USER.md")
+        );
     }
 
     #[tokio::test]

@@ -247,7 +247,7 @@ fn write_schema() -> Value {
             "id": { "type": "integer", "description": "update/remove: the memory id (#id)." },
             "text": { "type": "string", "description": "add (required) / update: one self-contained fact." },
             "visibility": { "type": "string", "enum": memory::VISIBILITIES, "description":
-                "pinned = full text always in your prompt (durable facts about the user; small budget, keep few and short); \
+                "pinned = full text always in your prompt (durable working knowledge needed in most conversations; small budget, keep few and short; facts about the user belong in USER.md instead); \
                  indexed = only the title is in your prompt, read the body with memory_get (default); \
                  search = found only with memory_search." },
             "title": { "type": "string", "description": "One short line shown in the memory index. Default: the first line of text." },

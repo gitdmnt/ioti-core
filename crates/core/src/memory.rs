@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, Attribution};
-use crate::{Core, now_ms, stats, thread};
+use crate::{Core, now_ms, persona, stats, thread};
 
 pub const VISIBILITIES: [&str; 3] = ["pinned", "indexed", "search"];
 /// Indexed memories ranked for the prompt body and shown to the update pass.
@@ -1124,8 +1124,10 @@ pub struct UpdateReport {
     /// replace and set ops.
     pub replaced: usize,
     pub removed: usize,
-    /// Ops dropped: unseen ids, bad visibilities.
+    /// Ops dropped: unseen ids, bad visibilities, USER.md edits that stayed over its cap.
     pub rejected: usize,
+    /// USER.md was rewritten or appended to.
+    pub user_md: bool,
 }
 
 #[derive(Deserialize)]
@@ -1162,15 +1164,27 @@ enum Op {
     Remove {
         id: i64,
     },
+    UserAdd {
+        text: String,
+    },
+    UserRewrite {
+        text: String,
+    },
 }
 
-const UPDATE_PROMPT: &str = "You maintain the long-term memory of a persistent assistant. \
-Read the current memory items and the latest turn, then reply with ONLY a JSON object:\n\
+const UPDATE_PROMPT: &str = "You maintain the long-term memory of a persistent assistant and USER.md, the profile of \
+the user that all of the user's assistants share. \
+Read USER.md, the current memory items and the latest turn, then reply with ONLY a JSON object:\n\
 {\"ops\": [{\"op\": \"add\", \"visibility\": \"pinned|indexed|search\", \"title\": \"...\", \"text\": \"...\"}, \
 {\"op\": \"replace\", \"id\": 12, \"text\": \"...\"}, {\"op\": \"set\", \"id\": 9, \"visibility\": \"indexed\", \"title\": \"...\"}, \
-{\"op\": \"remove\", \"id\": 7}]}\n\
+{\"op\": \"remove\", \"id\": 7}, {\"op\": \"user_add\", \"text\": \"- ...\"}, {\"op\": \"user_rewrite\", \"text\": \"...\"}]}\n\
+Two stores with separate roles: USER.md is who the user is (name, preferences, how they communicate and work); \
+memories are events and working knowledge (projects, decisions, procedures, facts about the work). \
+A new durable fact about the user goes ONLY into USER.md, never into a memory: user_add appends short Markdown bullet \
+lines in USER.md's language; user_rewrite replaces the whole file (to correct or drop a statement, or to tidy it when \
+it nears its size limit). Do not repeat what USER.md already says.\n\
 Memories are permanent. Visibility decides what the assistant sees without searching: \
-pinned = full text always in the prompt (durable facts about the user and their preferences; the space is small, keep these few and short); \
+pinned = full text always in the prompt (durable working knowledge needed in most conversations; the space is small, keep these few and short); \
 indexed = only a one-line title is in the prompt, the body is fetched on demand (events, decisions, project details); \
 search = found only by searching (rarely needed detail). \
 Give indexed memories a short, specific title. Add `\"expires_in\": \"7d\"` only for context that stops mattering soon.\n\
@@ -1178,8 +1192,9 @@ Items marked [needs review] may be outdated: replace, demote (set visibility) or
 Rules: only replace/set/remove ids listed below; prefer replace over add when a fact changed; \
 skip small talk and anything already stored; reply {\"ops\": []} when nothing is worth remembering.";
 
-/// Post-turn update pass: one LLM call shown the pinned memories, the indexed ones relevant to the turn and
-/// the stale ones (with ids) plus the turn. Replace, set and remove ops may only target the ids that were shown.
+/// Post-turn update pass: one LLM call shown USER.md, the pinned memories, the indexed ones relevant to the
+/// turn and the stale ones (with ids) plus the turn. Replace, set and remove ops may only target the ids
+/// that were shown; user_add/user_rewrite ops edit USER.md (`persona::apply_user_ops`, size capped).
 pub async fn update_pass(
     core: &Core,
     bot_id: i64,
@@ -1207,7 +1222,17 @@ pub async fn update_pass(
         .map(|m| m.id)
         .collect();
 
-    let mut prompt = String::new();
+    let user_md = persona::read_user(core);
+    let mut prompt = format!(
+        "# USER.md ({} of {} characters)\n\n{}\n\n",
+        persona::chars(&user_md),
+        persona::user_max(core),
+        if user_md.trim().is_empty() {
+            "(empty)"
+        } else {
+            user_md.trim()
+        }
+    );
     for (title, items) in [
         ("# Pinned memories", &pinned),
         ("# Related indexed memories", &related),
@@ -1259,8 +1284,17 @@ pub async fn update_pass(
 
     let mut report = UpdateReport::default();
     let vis_of = |id: i64| get(core, id).ok().map(|m| m.visibility);
+    let mut user_ops = Vec::new();
     for op in ops {
         let (name, visibility, result) = match op {
+            Op::UserAdd { text } => {
+                user_ops.push(persona::UserOp::Add(text));
+                continue;
+            }
+            Op::UserRewrite { text } => {
+                user_ops.push(persona::UserOp::Rewrite(text));
+                continue;
+            }
             Op::Add {
                 visibility,
                 title,
@@ -1343,6 +1377,21 @@ pub async fn update_pass(
                 report.rejected += 1;
             }
         }
+    }
+    let n = user_ops.len();
+    let change = persona::apply_user_ops(core, bot_id, model, effort, &user_ops).await?;
+    report.rejected += change.rejected;
+    report.user_md = change.changed;
+    if change.changed
+        && let Err(e) = stats::record_memory_op(
+            core,
+            Some(bot_id),
+            "user_md",
+            None,
+            (n - change.rejected) as i64,
+        )
+    {
+        tracing::warn!("record_memory_op failed: {e:#}");
     }
     Ok(report)
 }
@@ -1726,7 +1775,8 @@ mod tests {
                 added: 2,
                 replaced: 2,
                 removed: 1,
-                rejected: 4
+                rejected: 4,
+                user_md: false,
             }
         );
         assert!(get(&core, unseen).is_ok(), "unseen id must survive");
@@ -1799,5 +1849,55 @@ mod tests {
         assert_eq!((ts[0].memory_id, ts[0].target_id), (other, p1));
         delete_trigger(&core, ts[0].id).unwrap();
         assert!(triggers_in(&core, Scope::Bot(a)).unwrap().is_empty());
+    }
+
+    /// User facts go to USER.md (not memories); the pass sees USER.md with its size, and over the cap the
+    /// result is tidied by a second call.
+    #[tokio::test]
+    async fn update_pass_writes_user_facts_to_user_md() {
+        let first = r#"{"ops":[{"op":"user_add","text":"- Prefers short Japanese replies"},
+            {"op":"add","visibility":"indexed","title":"Release","text":"v2 shipped"}]}"#;
+        let second = format!(
+            r#"{{"ops":[{{"op":"user_add","text":"- {}"}}]}}"#,
+            "z".repeat(80)
+        );
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text(first),
+                ScriptedLlm::text(&second),
+                ScriptedLlm::text("- Prefers short Japanese replies\n- Likes z"),
+            ],
+            200_000,
+        );
+        let b = bot(&core);
+        persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
+        let turn = vec![Message::User {
+            content: vec![router::Content::Text {
+                text: "短く答えて".into(),
+            }],
+            timestamp: 0,
+        }];
+        let m = testutil::model(200_000);
+        let report = update_pass(&core, b, &m, None, &turn).await.unwrap();
+        assert_eq!((report.added, report.user_md), (1, true));
+        assert_eq!(
+            persona::read_user(&core),
+            "- Name: Naoto\n- Prefers short Japanese replies\n"
+        );
+        let prompt = thread::visible_text(llm.seen.lock().unwrap()[0].messages.last().unwrap());
+        assert!(
+            prompt.contains("# USER.md (14 of 3000 characters)\n\n- Name: Naoto"),
+            "{prompt}"
+        );
+        assert_eq!(list(&core, Scope::Bot(b), Some("pinned")).unwrap(), vec![]);
+
+        core.db.set_setting(persona::USER_MAX_KEY, &60).unwrap();
+        let report = update_pass(&core, b, &m, None, &turn).await.unwrap();
+        assert!(report.user_md);
+        assert_eq!(
+            persona::read_user(&core),
+            "- Prefers short Japanese replies\n- Likes z\n"
+        );
+        assert_eq!(llm.seen.lock().unwrap().len(), 3, "update, update, tidy");
     }
 }
