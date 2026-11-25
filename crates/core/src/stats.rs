@@ -443,7 +443,9 @@ const TOTALS_SQL: &str = "COUNT(*), COALESCE(SUM(r.stop_reason = 'error'), 0),
     AVG(r.ttft_ms), AVG(r.duration_ms),
     COALESCE(SUM(CASE WHEN r.stop_reason != 'error' AND r.duration_ms > COALESCE(r.ttft_ms, 0) THEN r.output_tokens END), 0),
     COALESCE(SUM(CASE WHEN r.stop_reason != 'error' AND r.duration_ms > COALESCE(r.ttft_ms, 0) THEN r.duration_ms - COALESCE(r.ttft_ms, 0) END), 0),
-    COALESCE(SUM(r.provider = 'github-copilot'), 0)";
+    COALESCE(SUM(r.provider = 'github-copilot'), 0),
+    COALESCE(SUM(r.cost_input), 0), COALESCE(SUM(r.cost_output), 0),
+    COALESCE(SUM(r.cost_cache_read), 0), COALESCE(SUM(r.cost_cache_write), 0)";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Totals {
@@ -467,6 +469,11 @@ pub struct Totals {
     pub output_tokens_per_s: f64,
     /// GitHub Copilot premium requests at multiplier 1 (one per model request).
     pub premium_equivalent: i64,
+    /// Parts of `cost`: uncached input, output, cache reads, cache writes.
+    pub cost_input: f64,
+    pub cost_output: f64,
+    pub cost_cache_read: f64,
+    pub cost_cache_write: f64,
 }
 
 impl Totals {
@@ -494,6 +501,10 @@ impl Totals {
             avg_duration_ms: row.get(at + 9)?,
             output_tokens_per_s: ratio(gen_out as f64 * 1000.0, gen_ms as f64),
             premium_equivalent: g(12)?,
+            cost_input: row.get(at + 13)?,
+            cost_output: row.get(at + 14)?,
+            cost_cache_read: row.get(at + 15)?,
+            cost_cache_write: row.get(at + 16)?,
         })
     }
 }
@@ -515,24 +526,32 @@ pub struct SeriesPoint {
 /// Requests bucketed by `bucket_ms` (e.g. 3_600_000 for hourly), aligned to the local UTC offset.
 pub fn time_series(core: &Core, f: &Filter, bucket_ms: i64) -> anyhow::Result<Vec<SeriesPoint>> {
     anyhow::ensure!(bucket_ms > 0, "bucket_ms must be positive");
-    let offset = chrono::Local::now().offset().local_minus_utc() as i64 * 1000;
-    let (w, mut p) = f.clause("r.ts", "r.");
+    let (w, p) = f.clause("r.ts", "r.");
     let sql = format!(
-        "SELECT ((r.ts + ?) / ?) * ? - ? AS b, {TOTALS_SQL} FROM requests r WHERE {w} GROUP BY b ORDER BY b"
+        "SELECT {BUCKET_SQL} AS b, {TOTALS_SQL} FROM requests r WHERE {w} GROUP BY b ORDER BY b"
     );
+    query(core, &sql, bucket_params(bucket_ms, p), |row| {
+        Ok(SeriesPoint {
+            ts: row.get(0)?,
+            totals: Totals::from_row(row, 1)?,
+        })
+    })
+}
+
+/// Bucket start of `r.ts`; parameters from `bucket_params`.
+const BUCKET_SQL: &str = "((r.ts + ?) / ?) * ? - ?";
+
+/// `BUCKET_SQL` parameters (local UTC offset, bucket) followed by `rest`.
+fn bucket_params(bucket_ms: i64, mut rest: Vec<Value>) -> Vec<Value> {
+    let offset = chrono::Local::now().offset().local_minus_utc() as i64 * 1000;
     let mut params: Vec<Value> = vec![
         offset.into(),
         bucket_ms.into(),
         bucket_ms.into(),
         offset.into(),
     ];
-    params.append(&mut p);
-    query(core, &sql, params, |row| {
-        Ok(SeriesPoint {
-            ts: row.get(0)?,
-            totals: Totals::from_row(row, 1)?,
-        })
-    })
+    params.append(&mut rest);
+    params
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -545,9 +564,9 @@ pub struct BreakdownRow {
     pub totals: Totals,
 }
 
-/// `by`: model | provider | project | bot | thread_kind. Sorted by cost, descending.
-pub fn breakdown(core: &Core, f: &Filter, by: &str) -> anyhow::Result<Vec<BreakdownRow>> {
-    let (key, label) = match by {
+/// Group key and display label of a breakdown dimension over requests alias `r`.
+fn dimension(by: &str) -> anyhow::Result<(&'static str, &'static str)> {
+    Ok(match by {
         "model" => ("r.provider || '/' || r.model", "NULL"),
         "provider" => ("r.provider", "NULL"),
         "project" => (
@@ -560,7 +579,12 @@ pub fn breakdown(core: &Core, f: &Filter, by: &str) -> anyhow::Result<Vec<Breakd
         ),
         "thread_kind" => ("r.thread_kind", "NULL"),
         other => anyhow::bail!("unknown breakdown dimension {other}"),
-    };
+    })
+}
+
+/// `by`: model | provider | project | bot | thread_kind. Sorted by cost, descending.
+pub fn breakdown(core: &Core, f: &Filter, by: &str) -> anyhow::Result<Vec<BreakdownRow>> {
+    let (key, label) = dimension(by)?;
     let (w, p) = f.clause("r.ts", "r.");
     let sql = format!(
         "SELECT COALESCE({key}, '') AS k, MAX({label}), {TOTALS_SQL} FROM requests r WHERE {w} GROUP BY k ORDER BY SUM(r.cost_total) DESC"
@@ -569,6 +593,39 @@ pub fn breakdown(core: &Core, f: &Filter, by: &str) -> anyhow::Result<Vec<Breakd
         Ok(BreakdownRow {
             key: row.get(0)?,
             label: row.get(1)?,
+            totals: Totals::from_row(row, 2)?,
+        })
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BreakdownPoint {
+    /// Bucket start, unix ms (aligned to local time).
+    pub ts: i64,
+    /// Same key as `BreakdownRow::key`.
+    pub key: String,
+    #[serde(flatten)]
+    pub totals: Totals,
+}
+
+/// `breakdown` per `time_series` bucket: how each group's share moves over time.
+pub fn breakdown_series(
+    core: &Core,
+    f: &Filter,
+    by: &str,
+    bucket_ms: i64,
+) -> anyhow::Result<Vec<BreakdownPoint>> {
+    anyhow::ensure!(bucket_ms > 0, "bucket_ms must be positive");
+    let (key, _) = dimension(by)?;
+    let (w, p) = f.clause("r.ts", "r.");
+    let sql = format!(
+        "SELECT {BUCKET_SQL} AS b, COALESCE({key}, '') AS k, {TOTALS_SQL} FROM requests r WHERE {w}
+         GROUP BY b, k ORDER BY b, k"
+    );
+    query(core, &sql, bucket_params(bucket_ms, p), |row| {
+        Ok(BreakdownPoint {
+            ts: row.get(0)?,
+            key: row.get(1)?,
             totals: Totals::from_row(row, 2)?,
         })
     })
@@ -2060,6 +2117,12 @@ mod tests {
                 .sum::<i64>(),
             3
         );
+        let by_model_t = breakdown_series(&core, &Filter::default(), "model", 86_400_000).unwrap();
+        assert!(by_model_t.iter().all(|p| p.key == "anthropic/claude"));
+        assert_eq!(by_model_t.iter().map(|p| p.totals.requests).sum::<i64>(), 3);
+        assert!(breakdown_series(&core, &Filter::default(), "nope", 86_400_000).is_err());
+        let parts = o.cost_input + o.cost_output + o.cost_cache_read + o.cost_cache_write;
+        assert!((parts - o.cost).abs() < 1e-9);
 
         let health = provider_health(&core, &Filter::default()).unwrap();
         assert_eq!(
