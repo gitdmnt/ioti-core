@@ -66,7 +66,13 @@ pub fn target(model: &Model, compat: &Compat, auth: &ResolvedAuth) -> Result<End
             }
         }
         "anthropic-messages" => {
-            auth_header("x-api-key");
+            // Kimi Code's Anthropic endpoint takes the key as a bearer token, as omp sends it to every
+            // non-Anthropic host. ponytail: other Anthropic-compatible hosts keep `x-api-key`.
+            auth_header(if model.provider == "kimi-code" {
+                "authorization"
+            } else {
+                "x-api-key"
+            });
             if base.contains(":streamRawPredict") || base.ends_with("/messages") {
                 base
             } else if base.ends_with("/v1") {

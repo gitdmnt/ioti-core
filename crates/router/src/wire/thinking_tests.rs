@@ -202,6 +202,45 @@ fn vertex_claude_sends_no_effort() {
 }
 
 #[test]
+fn kimi_code_speaks_anthropic() {
+    use crate::auth::ResolvedAuth;
+    let c = catalog();
+    // omp sends Kimi Code through its Anthropic-compatible endpoint; K3 takes adaptive thinking with the
+    // level as `output_config.effort`, and no sampling while thinking.
+    let (m, compat) = row(&c, "kimi-code/k3");
+    assert_eq!(m.api, "anthropic-messages");
+    for (e, wire) in [(Low, "low"), (High, "high"), (Max, "max")] {
+        let b = body(&c, "kimi-code/k3", Some(e));
+        assert_eq!(b["model"], "k3");
+        assert_eq!(b["thinking"], json!({"type": "adaptive"}), "{e:?}");
+        assert_eq!(b["output_config"], json!({"effort": wire}), "{e:?}");
+        assert!(b.get("temperature").is_none());
+    }
+    // Unserved levels clamp down; off runs at the lowest level (K3 always reasons).
+    assert_eq!(
+        body(&c, "kimi-code/k3.1-pro", Some(Xhigh))["output_config"],
+        json!({"effort": "high"})
+    );
+    let b = body(&c, "kimi-code/k3", Some(Off));
+    assert_eq!(b["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(b["output_config"], json!({"effort": "low"}));
+    // K2.7 Code Highspeed has no effort dial: off is `disabled`, sampling stays.
+    let b = body(&c, "kimi-code/kimi-for-coding-highspeed", Some(Off));
+    assert_eq!(b["thinking"], json!({"type": "disabled"}));
+    assert_eq!(b["temperature"], 0.5);
+    // https://api.kimi.com/coding/v1/messages with the key as a bearer token.
+    let auth = ResolvedAuth {
+        api_key: Some("sk-kimi".into()),
+        ..Default::default()
+    };
+    let ep = super::endpoint::target(&m, &compat, &auth).unwrap();
+    assert_eq!(ep.url, "https://api.kimi.com/coding/v1/messages");
+    assert_eq!(ep.headers["authorization"], "Bearer sk-kimi");
+    assert!(!ep.headers.contains_key("x-api-key"));
+    assert!(!ep.vertex_anthropic);
+}
+
+#[test]
 fn anthropic_budget_leaves_room_for_an_answer() {
     let c = catalog();
     let (mut m, compat) = row(&c, "anthropic/claude-haiku-4-5");
@@ -539,11 +578,8 @@ fn completions_off() {
         .expect("a Venice row");
     let b = completions::body(&venice, &c.compat(&venice), &ctx(), &opts(Some(Off)));
     only(&b, "venice_parameters", json!({"disable_thinking": true}));
-    // Kimi Code K3 always reasons: its lowest level, in the kimi dialect.
-    assert_eq!(
-        off("kimi-code/k3")["thinking"],
-        json!({"type": "enabled", "effort": "low"})
-    );
+    // Moonshot Kimi K3 always reasons: its lowest level. (Kimi Code's K3 goes through Anthropic Messages.)
+    only(&off("moonshot/kimi-k3"), "reasoning_effort", json!("low"));
     // Off routes to the `off` upstream id.
     let b = off("nanogpt/xiaomi/mimo-v2-flash");
     assert_eq!(b["model"], "xiaomi/mimo-v2-flash");
