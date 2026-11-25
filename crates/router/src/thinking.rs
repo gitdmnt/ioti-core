@@ -232,11 +232,19 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// None when no effort was requested, or the model cannot take one.
+    /// None when the model cannot take an effort, or none was requested and the model can do without
+    /// one. A model that always reasons runs an effort-less request at its default level, as it does
+    /// `off` (omp `normalizeMandatoryReasoningOptions`).
     pub fn new(model: &Model, compat: &Compat, opts: &StreamOptions) -> Option<Plan> {
-        let requested = opts.reasoning?;
         let thinking = thinking(model, compat)?;
-        let effort = clamp_in(&thinking, compat, requested)?;
+        let effort = match opts.reasoning {
+            Some(requested) => clamp_in(&thinking, compat, requested)?,
+            // omp's Synthetic path (`streamSynthetic`) skips the clamp, so these rows send nothing.
+            None if !thinking.can_turn_off() && model.provider != "synthetic" => {
+                default_supported(&thinking, compat)?
+            }
+            None => return None,
+        };
         Some(Plan { effort, thinking })
     }
 

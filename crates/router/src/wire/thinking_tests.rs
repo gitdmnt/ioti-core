@@ -388,7 +388,13 @@ fn google_level_and_budget() {
     assert_eq!(level(Xhigh), "HIGH");
     assert_eq!(level(Minimal), "LOW");
     assert_eq!(level(Medium), "LOW");
+    // It always reasons: no effort runs at its lowest level, as in omp.
     let b = body(&c, "google/gemini-3-pro-preview", None);
+    assert_eq!(
+        b["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true, "thinkingLevel": "LOW"})
+    );
+    let b = body(&c, "google/gemini-2.5-flash", None);
     assert!(b["generationConfig"].get("thinkingConfig").is_none());
 }
 
@@ -713,4 +719,46 @@ fn unset_effort_still_sends_nothing() {
     assert!(b["generationConfig"].get("thinkingConfig").is_none());
     let b = body(&c, "openrouter/aion-labs/aion-2.0", None);
     assert!(b.get("reasoning").is_none());
+}
+
+#[test]
+fn unset_effort_runs_mandatory_reasoning_at_its_lowest_level() {
+    use crate::thinking::Plan;
+    let c = catalog();
+    // Models that cannot stop thinking run an effort-less request like `off`: at their default level
+    // (omp `normalizeMandatoryReasoningOptions`). Kimi Code K3 as omp sends it:
+    for r in [
+        "kimi-code/k3",
+        "kimi-code/k3.1-pro",
+        "kimi-code/kimi-for-coding",
+    ] {
+        let b = body(&c, r, None);
+        assert_eq!(b["thinking"], json!({"type": "adaptive"}), "{r}");
+        assert_eq!(b["output_config"], json!({"effort": "low"}), "{r}");
+        assert!(b.get("temperature").is_none(), "{r}");
+        assert_eq!(b, body(&c, r, Some(Off)), "{r}");
+    }
+    // The same on the other wires.
+    let b = body(&c, "moonshot/kimi-k3", None);
+    assert_eq!(b["reasoning_effort"], "low");
+    assert!(b.get("thinking").is_none());
+    assert_eq!(
+        body(&c, "google/gemini-2.5-pro", None)["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true, "thinkingBudget": 128})
+    );
+    assert_eq!(
+        body(&c, "commandcode/google/gemini-3.5-flash", None)["reasoning"],
+        json!({"effort": "low", "summary": "auto"})
+    );
+    assert_eq!(body(&c, "ollama-cloud/glm-5.3", None)["think"], "low");
+    let (m, compat) = row(&c, "amazon-bedrock/global.moonshotai.kimi-k3");
+    assert_eq!(Plan::new(&m, &compat, &opts(None)).unwrap().effort, Low);
+    // MiniMax takes the bare adaptive tag, without sampling.
+    let b = body(&c, "minimax/MiniMax-M2.5", None);
+    assert_eq!(b["thinking"], json!({"type": "adaptive"}));
+    assert!(b.get("temperature").is_none());
+    // omp's Synthetic path skips the clamp: nothing, as before.
+    let b = body(&c, "synthetic/hf:moonshotai/Kimi-K3", None);
+    assert!(b.get("reasoning_effort").is_none());
+    assert_eq!(b["temperature"], 0.5);
 }
