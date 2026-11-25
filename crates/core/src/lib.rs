@@ -2,6 +2,7 @@
 
 pub mod db;
 pub mod events;
+pub mod relocate;
 
 // CoreBots
 pub mod agent;

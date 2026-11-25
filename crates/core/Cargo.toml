@@ -17,7 +17,7 @@ tokio.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 router.workspace = true
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 reqwest = { version = "0.13", features = ["cookies", "form", "gzip", "http2", "json", "query", "rustls", "stream"], default-features = false }
 ignore = "0.4.35"
 regex = "1.13.2"

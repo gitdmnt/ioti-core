@@ -794,7 +794,7 @@ fn rewrite_body(kind: &str, body: &str, text: &str) -> anyhow::Result<String> {
 }
 
 /// The text events_fts holds for an event body.
-fn index_text(kind: &str, body: &str) -> anyhow::Result<String> {
+pub(crate) fn index_text(kind: &str, body: &str) -> anyhow::Result<String> {
     Ok(match kind {
         "message" => thread::plain_text(&serde_json::from_str(body)?),
         "summary" => serde_json::from_str::<Value>(body)?["text"]
