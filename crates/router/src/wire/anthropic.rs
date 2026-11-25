@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use super::transform::transform_messages;
 use super::{Acc, Decoder, Frame, IMAGE_OMITTED, StreamError, accepts_images, default_max_tokens};
 use crate::catalog::Compat;
+use crate::thinking::{self, Plan, ThinkingMode, wire_model_id};
 use crate::{CacheTtl, Content, Context, Effort, Message, Model, StopReason, StreamOptions};
 
 const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
@@ -102,17 +103,20 @@ pub(super) fn body(
         block["cache_control"] = cache_control(ttl);
     }
 
-    let mut body = Map::new();
-    if !vertex {
-        body.insert(
-            "model".into(),
-            json!(compat.request_model_id.as_deref().unwrap_or(&model.id)),
-        );
-    }
-    let max_tokens = opts
+    let plan = Plan::new(model, compat, opts);
+    let base_max = opts
         .max_tokens
         .map(u64::from)
         .unwrap_or_else(|| default_max_tokens(model));
+    let thinking = plan
+        .as_ref()
+        .and_then(|p| thinking_fields(model, p, base_max));
+    let mut body = Map::new();
+    if !vertex {
+        let plan = plan.as_ref().filter(|_| thinking.is_some());
+        body.insert("model".into(), json!(wire_model_id(model, compat, plan)));
+    }
+    let max_tokens = thinking.as_ref().map_or(base_max, |t| t.max_tokens);
     body.insert("max_tokens".into(), json!(max_tokens));
     let system: Vec<Value> = ctx
         .system
@@ -139,29 +143,15 @@ pub(super) fn body(
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
     }
-    match (model.reasoning, opts.reasoning) {
-        (true, Some(effort)) if compat.anthropic_thinking.as_deref() == Some("adaptive") => {
-            body.insert("thinking".into(), json!({"type": "adaptive"}));
-            body.insert(
-                "output_config".into(),
-                json!({"effort": effort_name(effort)}),
-            );
-        }
-        (true, Some(effort)) => {
-            // The thinking budget must stay below max_tokens.
-            let wanted: u64 = match effort {
-                Effort::Low => 4_096,
-                Effort::Medium => 10_240,
-                Effort::High => 24_576,
-            };
-            let budget = wanted.min(max_tokens.saturating_sub(1_024)).max(1_024);
-            body.insert(
-                "thinking".into(),
-                json!({"type": "enabled", "budget_tokens": budget}),
-            );
+    match thinking {
+        Some(t) => {
+            body.insert("thinking".into(), t.thinking);
+            if let Some(effort) = t.effort {
+                body.insert("output_config".into(), json!({"effort": effort}));
+            }
         }
         // Sampling parameters are rejected while thinking.
-        _ => {
+        None => {
             if let (Some(t), false) = (opts.temperature, compat.no_sampling) {
                 body.insert("temperature".into(), json!(t));
             }
@@ -174,12 +164,62 @@ pub(super) fn body(
     Value::Object(body)
 }
 
-pub(super) fn effort_name(e: Effort) -> &'static str {
-    match e {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
+/// The thinking part of a request: `thinking`, optional `output_config.effort`, and `max_tokens` with the
+/// thinking headroom on top.
+struct ThinkingFields {
+    thinking: Value,
+    effort: Option<String>,
+    max_tokens: u64,
+}
+
+/// omp `mapOptionsForApi` (anthropic-messages) plus `ensureMaxTokensForThinking`. Adaptive thinking sends
+/// the level as `output_config.effort`; budget thinking sends `budget_tokens` (and the level too in
+/// `anthropic-budget-effort` mode). None when the model's output cap leaves no room for a budget.
+fn thinking_fields(model: &Model, plan: &Plan, base_max: u64) -> Option<ThinkingFields> {
+    let mut budget = thinking::anthropic_budget(plan.effort);
+    let max_tokens = thinking::with_headroom(base_max, model, budget);
+    let display = plan.thinking.supports_display;
+    if plan.thinking.mode == ThinkingMode::AnthropicAdaptive {
+        let mut thinking = json!({"type": "adaptive"});
+        // Opus 4.7+ omits adaptive thinking text unless asked; older adaptive models reject the field.
+        if display == Some(true) {
+            thinking["display"] = json!("summarized");
+        }
+        return Some(ThinkingFields {
+            thinking,
+            effort: plan.anthropic_effort(),
+            max_tokens,
+        });
     }
+    let cap = match model.max_tokens {
+        0 => u64::MAX,
+        n => n,
+    };
+    if cap < budget + thinking::ANTHROPIC_OUTPUT_BUFFER {
+        budget = cap.saturating_sub(thinking::ANTHROPIC_OUTPUT_BUFFER);
+    }
+    // `max_tokens` rises to leave the output buffer after the budget, within the model cap.
+    let max_tokens = max_tokens
+        .max(budget + thinking::ANTHROPIC_OUTPUT_BUFFER)
+        .min(cap);
+    let budget = budget.min(max_tokens.saturating_sub(thinking::ANTHROPIC_OUTPUT_BUFFER));
+    if budget < thinking::anthropic_budget(Effort::Minimal) {
+        return None;
+    }
+    let mut thinking = json!({"type": "enabled", "budget_tokens": budget});
+    if display != Some(false) {
+        thinking["display"] = json!("summarized");
+    }
+    let effort = if plan.thinking.mode == ThinkingMode::AnthropicBudgetEffort {
+        plan.anthropic_effort()
+    } else {
+        None
+    };
+    Some(ThinkingFields {
+        thinking,
+        effort,
+        max_tokens,
+    })
 }
 
 fn assistant_block(c: &Content) -> Option<Value> {

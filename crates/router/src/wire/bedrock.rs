@@ -17,7 +17,8 @@ use super::transform::transform_messages;
 use super::{Acc, Attempt, Run, StreamError, accepts_images, with_cancel};
 use crate::auth::ResolvedAuth;
 use crate::catalog::Compat;
-use crate::{Content, Context, Effort, Message, StopReason, StreamOptions};
+use crate::thinking::{self, Plan, ThinkingMode};
+use crate::{Content, Context, Message, Model, StopReason, StreamOptions};
 
 fn request(run: &Run, compat: &Compat, ctx: &Context) -> ChatRequest {
     let model = &run.model;
@@ -131,22 +132,22 @@ fn options(run: &Run, compat: &Compat, opts: &StreamOptions, auth: &ResolvedAuth
         .with_capture_usage(true)
         .with_capture_tool_calls(true)
         .with_capture_reasoning_content(model.reasoning);
+    let base_max = opts
+        .max_tokens
+        .map(u64::from)
+        .unwrap_or_else(|| super::default_max_tokens(model));
+    let (max, effort) = match Plan::new(model, compat, opts) {
+        Some(plan) => reasoning(model, compat, &plan, base_max),
+        None => (base_max, None),
+    };
     if !compat.omit_max_tokens {
-        let max = opts
-            .max_tokens
-            .map(u64::from)
-            .unwrap_or_else(|| super::default_max_tokens(model));
         o = o.with_max_tokens(max as u32);
     }
     if let (Some(t), false) = (opts.temperature, compat.no_sampling) {
         o = o.with_temperature(t as f64);
     }
-    if let (true, Some(effort)) = (model.reasoning, opts.reasoning) {
-        o = o.with_reasoning_effort(match effort {
-            Effort::Low => ReasoningEffort::Low,
-            Effort::Medium => ReasoningEffort::Medium,
-            Effort::High => ReasoningEffort::High,
-        });
+    if let Some(effort) = effort {
+        o = o.with_reasoning_effort(effort);
     }
     let headers: Vec<(String, String)> = model
         .headers
@@ -158,6 +159,58 @@ fn options(run: &Run, compat: &Compat, opts: &StreamOptions, auth: &ResolvedAuth
         o = o.with_extra_headers(Headers::from(headers));
     }
     o
+}
+
+/// omp `mapOptionsForApi` (bedrock-converse-stream), expressed through genai, which writes the Converse
+/// fields itself. Budget models get the Bedrock budget for the level (`max_tokens` raised to leave an
+/// answer); adaptive and effort models get the named level, adaptive ones with the budget as headroom.
+/// ponytail: genai cannot send a budget and an effort together, so `anthropic-budget-effort` models
+/// (Opus 4.5) get the named level only, and a level genai has no variant for is dropped.
+pub(super) fn reasoning(
+    model: &Model,
+    compat: &Compat,
+    plan: &Plan,
+    base_max: u64,
+) -> (u64, Option<ReasoningEffort>) {
+    let budget = thinking::bedrock_budget(plan.effort);
+    match plan.thinking.mode {
+        ThinkingMode::Budget => {
+            let cap = match model.max_tokens {
+                0 => u64::MAX,
+                n => n,
+            };
+            let mut max = base_max;
+            let mut budget = budget;
+            if max <= budget {
+                max = max.max(cap.min(budget + thinking::MIN_OUTPUT_TOKENS));
+            }
+            if max <= budget {
+                budget = max.saturating_sub(thinking::MIN_OUTPUT_TOKENS);
+            }
+            (max, Some(ReasoningEffort::Budget(budget as u32)))
+        }
+        ThinkingMode::AnthropicAdaptive => (
+            thinking::with_headroom(base_max, model, budget),
+            plan.anthropic_effort().as_deref().and_then(named),
+        ),
+        ThinkingMode::AnthropicBudgetEffort => {
+            (base_max, plan.anthropic_effort().as_deref().and_then(named))
+        }
+        ThinkingMode::Effort | ThinkingMode::GoogleLevel => (base_max, named(&plan.wire(compat))),
+    }
+}
+
+fn named(level: &str) -> Option<ReasoningEffort> {
+    Some(match level {
+        "none" => ReasoningEffort::Zero,
+        "minimal" => ReasoningEffort::Minimal,
+        "low" => ReasoningEffort::Low,
+        "medium" => ReasoningEffort::Medium,
+        "high" => ReasoningEffort::High,
+        "xhigh" => ReasoningEffort::XHigh,
+        "max" => ReasoningEffort::Max,
+        _ => return None,
+    })
 }
 
 fn target(run: &Run, compat: &Compat, auth: &ResolvedAuth) -> ServiceTarget {

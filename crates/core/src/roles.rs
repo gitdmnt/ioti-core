@@ -139,15 +139,11 @@ pub fn model_for(
 }
 
 /// Options for a background call (own prompt, no shared cache) that answers in up to `answer` tokens.
-/// With an effort the thinking allowance is added on top, so an Anthropic thinking budget (at least 1,024
-/// and below `max_tokens`) never eats the answer.
+/// With an effort the thinking allowance (the Anthropic budget for the level) is added on top, so reasoning
+/// never eats the answer. The router adds headroom itself for Anthropic and Gemini; OpenAI-style hosts
+/// count reasoning against the cap and get none, so the allowance stays here.
 pub fn background_opts(answer: u32, effort: Option<Effort>) -> router::StreamOptions {
-    let thinking = match effort {
-        None => 0,
-        Some(Effort::Low) => 4_096,
-        Some(Effort::Medium) => 10_240,
-        Some(Effort::High) => 24_576,
-    };
+    let thinking = effort.map_or(0, |e| router::thinking::anthropic_budget(e) as u32);
     router::StreamOptions {
         max_tokens: Some(answer + thinking),
         reasoning: effort,
@@ -217,20 +213,11 @@ pub fn describe(roles: &Roles, bot_model: &str) -> String {
 }
 
 pub fn effort_name(e: Effort) -> &'static str {
-    match e {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-    }
+    e.as_str()
 }
 
 pub fn parse_effort(s: &str) -> Option<Effort> {
-    match s {
-        "low" => Some(Effort::Low),
-        "medium" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        _ => None,
-    }
+    Effort::parse(s)
 }
 
 #[cfg(test)]
@@ -242,6 +229,26 @@ mod tests {
             model: model.map(Into::into),
             effort,
         }
+    }
+
+    #[test]
+    fn stored_efforts_read_back() {
+        // Tables saved when only low, medium and high existed, and the levels added later.
+        let roles = decode(Some(
+            r#"{"default":{"effort":"high"},"smol":{"model":"a/b","effort":"low"},"slow":{"effort":"medium"},"x":{"effort":"xhigh"}}"#,
+        ));
+        let effort = |n: &str| roles[n].effort;
+        assert_eq!(effort("default"), Some(Effort::High));
+        assert_eq!(effort("smol"), Some(Effort::Low));
+        assert_eq!(effort("slow"), Some(Effort::Medium));
+        assert_eq!(effort("x"), Some(Effort::Xhigh));
+        let json = serde_json::to_string(&roles).unwrap();
+        assert!(json.contains(r#""effort":"xhigh""#), "{json}");
+        // `tasks.effort` text.
+        for s in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(parse_effort(s).map(effort_name), Some(s));
+        }
+        assert_eq!(parse_effort("auto"), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::auth::testutil::{model, serve};
-use crate::{SystemBlock, ToolDef};
+use crate::{Effort, SystemBlock, ToolDef};
 
 const SSE: &str = concat!(
     "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Let me \",\"thought\":true}]}}]}}\r\n\r\n",
@@ -67,7 +67,7 @@ async fn sse_fixture_to_events_and_message() {
         session_id: Some("s1".into()),
         ..Default::default()
     };
-    let events = collect(stream(&m, &ctx(), &opts, auth())).await;
+    let events = collect(stream(&m, &Compat::default(), &ctx(), &opts, auth())).await;
 
     assert!(matches!(events[0], Event::Start));
     let thinking: String = events
@@ -175,7 +175,14 @@ async fn retries_429_using_retry_delay() {
     }))
     .await;
     let m = model("google-gemini-cli", "gemini-2.5-pro", &base);
-    let events = collect(stream(&m, &ctx(), &StreamOptions::default(), auth())).await;
+    let events = collect(stream(
+        &m,
+        &Compat::default(),
+        &ctx(),
+        &StreamOptions::default(),
+        auth(),
+    ))
+    .await;
     let (message, metrics) = done(&events);
     assert!(
         matches!(events.last(), Some(Event::Done { .. })),
@@ -196,7 +203,14 @@ async fn api_and_stream_errors_become_error_events() {
     }))
     .await;
     let m = model("google-gemini-cli", "gemini-2.5-pro", &base);
-    let events = collect(stream(&m, &ctx(), &StreamOptions::default(), auth())).await;
+    let events = collect(stream(
+        &m,
+        &Compat::default(),
+        &ctx(),
+        &StreamOptions::default(),
+        auth(),
+    ))
+    .await;
     let Event::Error {
         message: Message::Assistant {
             error, stop_reason, ..
@@ -221,7 +235,14 @@ async fn api_and_stream_errors_become_error_events() {
     }))
     .await;
     let m = model("google-gemini-cli", "gemini-2.5-pro", &base);
-    let events = collect(stream(&m, &ctx(), &StreamOptions::default(), auth())).await;
+    let events = collect(stream(
+        &m,
+        &Compat::default(),
+        &ctx(),
+        &StreamOptions::default(),
+        auth(),
+    ))
+    .await;
     let (Message::Assistant { error, .. }, _) = done(&events) else {
         panic!()
     };
@@ -234,7 +255,14 @@ async fn api_and_stream_errors_become_error_events() {
     }))
     .await;
     let m = model("google-gemini-cli", "gemini-2.5-pro", &base);
-    let events = collect(stream(&m, &ctx(), &StreamOptions::default(), auth())).await;
+    let events = collect(stream(
+        &m,
+        &Compat::default(),
+        &ctx(),
+        &StreamOptions::default(),
+        auth(),
+    ))
+    .await;
     let (Message::Assistant { error, content, .. }, _) = done(&events) else {
         panic!()
     };
@@ -254,7 +282,14 @@ async fn missing_project_and_cancel() {
         bearer: Some("t".into()),
         ..Default::default()
     };
-    let events = collect(stream(&m, &ctx(), &StreamOptions::default(), no_project)).await;
+    let events = collect(stream(
+        &m,
+        &Compat::default(),
+        &ctx(),
+        &StreamOptions::default(),
+        no_project,
+    ))
+    .await;
     let (Message::Assistant { error, .. }, _) = done(&events) else {
         panic!()
     };
@@ -266,7 +301,7 @@ async fn missing_project_and_cancel() {
         cancel: Some(token),
         ..Default::default()
     };
-    let events = collect(stream(&m, &ctx(), &opts, auth())).await;
+    let events = collect(stream(&m, &Compat::default(), &ctx(), &opts, auth())).await;
     let (Message::Assistant { stop_reason, .. }, _) = done(&events) else {
         panic!()
     };
@@ -385,7 +420,7 @@ fn antigravity_envelope_and_schema() {
         reasoning: Some(Effort::High),
         ..Default::default()
     };
-    let body = build_request(&m, &c, &opts, "proj");
+    let body = build_request(&m, &Compat::default(), &c, &opts, "proj");
     assert_eq!(body["userAgent"], "antigravity");
     assert_eq!(body["project"], "proj");
     assert!(body["requestId"].as_str().unwrap().starts_with("agent/"));
@@ -406,7 +441,7 @@ fn antigravity_envelope_and_schema() {
     assert!(req["sessionId"].as_str().unwrap().starts_with('-'));
     assert_eq!(
         req["sessionId"],
-        build_request(&m, &c, &opts, "proj")["request"]["sessionId"],
+        build_request(&m, &Compat::default(), &c, &opts, "proj")["request"]["sessionId"],
         "stable per conversation"
     );
     let params = &req["tools"][0]["functionDeclarations"][0]["parameters"];
@@ -421,10 +456,12 @@ fn antigravity_envelope_and_schema() {
             },
         })
     );
-    // Gemini 3 on antigravity uses thinkingLevel.
-    let g = model("google-antigravity", "gemini-3.1-pro", "");
+    // Gemini 3 on antigravity uses thinkingLevel (the fallback ladder; bundled rows carry their own).
+    let mut g = model("google-antigravity", "gemini-3.1-pro", "");
+    g.api = "google-gemini-cli".into();
     let body = build_request(
         &g,
+        &Compat::default(),
         &ctx(),
         &StreamOptions {
             reasoning: Some(Effort::Low),

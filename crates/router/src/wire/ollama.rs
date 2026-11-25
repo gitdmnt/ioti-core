@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use super::transform::transform_messages;
 use super::{Acc, Decoder, Frame, IMAGE_OMITTED, StreamError, accepts_images};
 use crate::catalog::Compat;
+use crate::thinking::{Plan, wire_model_id};
 use crate::{Content, Context, Message, Model, StopReason, StreamOptions};
 
 pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamOptions) -> Value {
@@ -70,10 +71,11 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         }
     }
 
+    let plan = Plan::new(model, compat, opts);
     let mut body = Map::new();
     body.insert(
         "model".into(),
-        json!(compat.request_model_id.as_deref().unwrap_or(&model.id)),
+        json!(wire_model_id(model, compat, plan.as_ref())),
     );
     body.insert("messages".into(), Value::Array(messages));
     let tools: Vec<Value> = super::sorted_tools(ctx)
@@ -85,7 +87,12 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     }
     body.insert("stream".into(), json!(true));
     if model.reasoning {
-        body.insert("think".into(), json!(opts.reasoning.is_some()));
+        let think = match &plan {
+            Some(plan) => think_level(model, plan),
+            // No effort: thinking off. An effort on a model without a dial: just on.
+            None => json!(opts.reasoning.is_some()),
+        };
+        body.insert("think".into(), think);
     }
     let mut options = Map::new();
     if !compat.omit_max_tokens
@@ -167,5 +174,25 @@ impl Decoder for Stream {
             message: "Ollama stream ended before done".into(),
             retryable: true,
         })
+    }
+}
+
+/// omp `mapReasoning` (ollama.ts): Ollama's `think` takes low, medium, high or max. Ollama Cloud rows
+/// map the level through the catalog first.
+fn think_level(model: &Model, plan: &Plan) -> Value {
+    let mapped = match model.provider.as_str() {
+        "ollama-cloud" => plan
+            .thinking
+            .effort_map
+            .get(&plan.effort)
+            .map_or(plan.effort.as_str(), String::as_str),
+        _ => plan.effort.as_str(),
+    };
+    match mapped {
+        "minimal" | "low" => json!("low"),
+        "medium" => json!("medium"),
+        "high" | "xhigh" => json!("high"),
+        "max" => json!("max"),
+        _ => json!(true),
     }
 }

@@ -6,6 +6,7 @@ pub mod gemini_cli;
 pub mod llm;
 pub mod quota;
 pub mod scripted;
+pub mod thinking;
 pub mod types;
 mod wire;
 

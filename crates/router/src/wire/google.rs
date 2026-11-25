@@ -6,12 +6,8 @@ use serde_json::{Map, Value, json};
 use super::transform::transform_messages;
 use super::{Acc, Decoder, Frame, StreamError};
 use crate::catalog::Compat;
-use crate::{Context, Effort, Model, StopReason, StreamOptions};
-
-fn gemini_major(model: &Model) -> Option<u32> {
-    let rest = model.id.strip_prefix("gemini-")?;
-    rest.split(['.', '-']).next()?.parse().ok()
-}
+use crate::thinking::{self, Plan, ThinkingMode};
+use crate::{Context, Model, StopReason, StreamOptions};
 
 pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamOptions) -> Value {
     let shaped = Context {
@@ -42,38 +38,54 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     }
 
     let mut config = Map::new();
+    let base_max = opts
+        .max_tokens
+        .map(u64::from)
+        .unwrap_or_else(|| super::default_max_tokens(model));
+    let (max, thinking) = match Plan::new(model, compat, opts) {
+        Some(plan) => thinking_config(model, &plan, base_max),
+        None => (base_max, None),
+    };
     if !compat.omit_max_tokens {
-        let max = opts
-            .max_tokens
-            .map(u64::from)
-            .unwrap_or_else(|| super::default_max_tokens(model));
         config.insert("maxOutputTokens".into(), json!(max));
     }
     if let (Some(t), false) = (opts.temperature, compat.no_sampling) {
         config.insert("temperature".into(), json!(t));
     }
-    if let (true, Some(effort)) = (model.reasoning, opts.reasoning) {
-        let mut thinking = json!({"includeThoughts": true});
-        if gemini_major(model).is_some_and(|v| v >= 3) {
-            thinking["thinkingLevel"] = json!(match effort {
-                Effort::Low => "LOW",
-                Effort::Medium => "MEDIUM",
-                Effort::High => "HIGH",
-            });
-        } else {
-            thinking["thinkingBudget"] = json!(match effort {
-                Effort::Low => 2_048,
-                Effort::Medium => 8_192,
-                Effort::High if model.id.contains("pro") => 32_768,
-                Effort::High => 24_576,
-            });
-        }
+    if let Some(thinking) = thinking {
         config.insert("thinkingConfig".into(), thinking);
     }
     if !config.is_empty() {
         body.insert("generationConfig".into(), Value::Object(config));
     }
     Value::Object(body)
+}
+
+/// omp `mapOptionsForApi` (google-generative-ai, google-vertex): `maxOutputTokens` (Gemini counts thinking
+/// against it, so the thinking headroom goes on top) and `thinkingConfig`. Level models send
+/// `thinkingLevel`; budget models the catalog's budget for the level, else -1 (dynamic).
+fn thinking_config(model: &Model, plan: &Plan, base_max: u64) -> (u64, Option<Value>) {
+    let headroom = |budget: Option<i64>| match budget {
+        Some(b) if b > 0 => b as u64,
+        _ => thinking::google_budget(plan.effort),
+    };
+    if plan.thinking.mode == ThinkingMode::GoogleLevel {
+        let max = thinking::with_headroom(base_max, model, headroom(plan.catalog_budget()));
+        let config = json!({"includeThoughts": true, "thinkingLevel": plan.google_level()});
+        return (max, Some(config));
+    }
+    let requested = plan.catalog_budget().unwrap_or(-1);
+    let max = thinking::with_headroom(base_max, model, headroom(Some(requested)));
+    let mut budget = requested;
+    // Not enough room for thinking and an answer: shrink the budget, or think not at all.
+    if requested > 0 && max <= requested as u64 {
+        budget = max as i64 - thinking::MIN_OUTPUT_TOKENS as i64;
+        if budget <= 0 {
+            return (base_max, None);
+        }
+    }
+    let config = json!({"includeThoughts": true, "thinkingBudget": budget});
+    (max, Some(config))
 }
 
 #[derive(Default)]

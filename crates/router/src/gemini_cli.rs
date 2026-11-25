@@ -12,8 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::ResolvedAuth;
 use crate::auth::oauth::{now_ms, truncate, uuid_v4};
+use crate::catalog::Compat;
+use crate::thinking::{self, Plan, ThinkingMode};
 use crate::{
-    Content, Context, Cost, Effort, Event, EventStream, Message, Model, RequestMetrics, StopReason,
+    Content, Context, Cost, Event, EventStream, Message, Model, RequestMetrics, StopReason,
     StreamOptions, Usage,
 };
 
@@ -77,11 +79,12 @@ const UNSUPPORTED_SCHEMA_KEYS: &[&str] = &[
 
 pub fn stream(
     model: &Model,
+    compat: &Compat,
     ctx: &Context,
     opts: &StreamOptions,
     auth: ResolvedAuth,
 ) -> EventStream {
-    let req = Request::new(model, ctx, opts, auth);
+    let req = Request::new(model, compat, ctx, opts, auth);
     let (tx, mut rx) = unbounded_channel();
     let mut fut = Some(Box::pin(req.run(tx)));
     // Polled inline with the returned stream, so no runtime is needed at call time.
@@ -126,7 +129,13 @@ struct Request {
 }
 
 impl Request {
-    fn new(model: &Model, ctx: &Context, opts: &StreamOptions, auth: ResolvedAuth) -> Self {
+    fn new(
+        model: &Model,
+        compat: &Compat,
+        ctx: &Context,
+        opts: &StreamOptions,
+        auth: ResolvedAuth,
+    ) -> Self {
         let antigravity = is_antigravity(model);
         let mut headers = Vec::new();
         let mut auth_error = None;
@@ -177,7 +186,7 @@ impl Request {
         };
         Self {
             model: model.clone(),
-            body: build_request(model, ctx, opts, &project).to_string(),
+            body: build_request(model, compat, ctx, opts, &project).to_string(),
             headers,
             endpoints,
             cancel: opts.cancel.clone(),
@@ -716,6 +725,7 @@ fn map_usage(m: &Value) -> Usage {
 /// Builds the `{project, model, request}` envelope.
 pub(crate) fn build_request(
     model: &Model,
+    compat: &Compat,
     ctx: &Context,
     opts: &StreamOptions,
     project: &str,
@@ -737,42 +747,36 @@ pub(crate) fn build_request(
                 .min(CLAUDE_MAX_OUTPUT),
         );
     }
+    let plan = Plan::new(model, compat, opts);
+    let thinking = plan.as_ref().and_then(|plan| {
+        let (max, thinking) = thinking_config(model, plan, max_tokens)?;
+        max_tokens = Some(match (antigravity && claude, max) {
+            (true, m) => m.min(CLAUDE_MAX_OUTPUT),
+            (false, m) => m,
+        });
+        Some(thinking)
+    });
     if let Some(m) = max_tokens {
         gen_config.insert("maxOutputTokens".into(), json!(m));
     }
-    if model.reasoning
-        && let Some(effort) = opts.reasoning
-    {
-        let mut thinking = Map::new();
-        thinking.insert("includeThoughts".into(), json!(true));
-        if gemini_major(model).is_some_and(|v| v >= 3) {
-            let level = match effort {
-                Effort::Low => "LOW",
-                Effort::Medium => "MEDIUM",
-                Effort::High => "HIGH",
-            };
-            thinking.insert("thinkingLevel".into(), json!(level));
-        } else {
-            let high = if model.id.contains("pro") {
-                32_768
-            } else {
-                24_576
-            };
-            let mut budget = match effort {
-                Effort::Low => 2_048,
-                Effort::Medium => 8_192,
-                Effort::High => high,
-            };
-            // Claude requires max output above the thinking budget.
-            if let Some(m) = max_tokens
-                && claude
-            {
-                budget = budget.min(m.saturating_sub(1024).max(1024));
-            }
-            thinking.insert("thinkingBudget".into(), json!(budget));
+    if let Some(mut thinking) = thinking {
+        // Claude requires max output above the thinking budget.
+        if let (Some(m), true, Some(budget)) = (
+            max_tokens,
+            claude,
+            thinking.get("thinkingBudget").and_then(Value::as_u64),
+        ) {
+            thinking["thinkingBudget"] = json!(budget.min(m.saturating_sub(1024).max(1024)));
         }
-        gen_config.insert("thinkingConfig".into(), Value::Object(thinking));
+        gen_config.insert("thinkingConfig".into(), thinking);
     }
+    // Levels routed to their own upstream id (`gemini-3-pro-high`, `claude-sonnet-4-5-thinking`, ...).
+    let wire_model = match &plan {
+        Some(p) if gen_config.contains_key("thinkingConfig") => {
+            p.routed_model().unwrap_or(&model.id)
+        }
+        _ => &model.id,
+    };
 
     let system: Vec<Value> = ctx
         .system
@@ -823,7 +827,7 @@ pub(crate) fn build_request(
         if let Some(id) = &opts.session_id {
             request.insert("sessionId".into(), json!(id));
         }
-        return json!({ "project": project, "model": model.id, "request": request });
+        return json!({ "project": project, "model": wire_model, "request": request });
     }
 
     // Antigravity envelope mirroring the `antigravity/hub` client (no per-conversation state kept here).
@@ -853,8 +857,35 @@ pub(crate) fn build_request(
         "project": project,
         "requestId": format!("agent/{agent_id}/{}/{trajectory_id}/{step}", now_ms()),
         "request": request,
-        "model": model.id,
+        "model": wire_model,
         "userAgent": "antigravity",
+    })
+}
+
+/// omp `mapOptionsForApi` (google-gemini-cli): `maxOutputTokens` with the thinking headroom on top (the
+/// caller's cap, else the model's) and `thinkingConfig`. Level models send `thinkingLevel`; budget models
+/// the catalog's budget for the level, else the Gemini default, shrunk to leave an answer. None when no
+/// budget fits.
+fn thinking_config(model: &Model, plan: &Plan, max_tokens: Option<u64>) -> Option<(u64, Value)> {
+    let base = max_tokens.unwrap_or(model.max_tokens);
+    let budget = match plan.catalog_budget() {
+        Some(b) if b > 0 => b as u64,
+        _ => thinking::google_budget(plan.effort),
+    };
+    let max = thinking::with_headroom(base, model, budget);
+    if plan.thinking.mode == ThinkingMode::GoogleLevel {
+        let config = json!({"includeThoughts": true, "thinkingLevel": plan.google_level()});
+        return Some((max, config));
+    }
+    let budget = match max <= budget {
+        true => max.saturating_sub(thinking::MIN_OUTPUT_TOKENS),
+        false => budget,
+    };
+    (budget > 0).then(|| {
+        (
+            max,
+            json!({"includeThoughts": true, "thinkingBudget": budget}),
+        )
     })
 }
 

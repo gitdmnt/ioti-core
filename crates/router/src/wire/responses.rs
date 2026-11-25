@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use super::transform::transform_messages;
 use super::{Acc, Decoder, Frame, IMAGE_OMITTED, StreamError, accepts_images};
 use crate::catalog::Compat;
+use crate::thinking::{Plan, wire_model_id};
 use crate::{Content, Context, Message, Model, StopReason, StreamOptions};
 
 /// A Responses reasoning item stored verbatim (JSON) in a thinking block's signature.
@@ -103,10 +104,11 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         }
     }
 
+    let plan = Plan::new(model, compat, opts);
     let mut body = Map::new();
     body.insert(
         "model".into(),
-        json!(compat.request_model_id.as_deref().unwrap_or(&model.id)),
+        json!(wire_model_id(model, compat, plan.as_ref())),
     );
     let instructions = ctx
         .system
@@ -143,8 +145,9 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     }
     if model.reasoning {
         let mut reasoning = json!({"summary": "auto"});
-        if let Some(effort) = opts.reasoning {
-            reasoning["effort"] = json!(super::anthropic::effort_name(effort));
+        // Models without an effort dial (xAI Grok 4) take no `effort`.
+        if let Some(plan) = &plan {
+            reasoning["effort"] = json!(plan.wire(compat));
         }
         body.insert("reasoning".into(), reasoning);
         body.insert("include".into(), json!(["reasoning.encrypted_content"]));

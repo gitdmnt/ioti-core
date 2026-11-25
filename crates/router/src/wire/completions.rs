@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use super::transform::transform_messages;
 use super::{Acc, Decoder, Frame, IMAGE_OMITTED, StreamError, accepts_images};
 use crate::catalog::Compat;
+use crate::thinking::{Plan, wire_model_id};
 use crate::{Content, Context, Message, Model, StopReason, StreamOptions};
 
 /// Bridge inserted where a host forbids a user message right after tool results.
@@ -145,10 +146,11 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         }
     }
 
+    let plan = Plan::new(model, compat, opts);
     let mut body = Map::new();
     body.insert(
         "model".into(),
-        json!(compat.request_model_id.as_deref().unwrap_or(&model.id)),
+        json!(wire_model_id(model, compat, plan.as_ref())),
     );
     body.insert("messages".into(), Value::Array(messages));
     let tools: Vec<Value> = super::sorted_tools(ctx)
@@ -181,14 +183,36 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     if let (Some(t), false) = (opts.temperature, compat.no_sampling) {
         body.insert("temperature".into(), json!(t));
     }
-    if let (true, Some(effort)) = (model.reasoning, opts.reasoning) {
-        let effort = super::anthropic::effort_name(effort);
+    // omp `applyChatCompletionsReasoningParams` for an enabled effort, per host dialect.
+    // ponytail: Qwen templates that also take `reasoning_effort` (omp `qwenTemplateReasoningEffort`) and
+    // Z.AI `thinking.keep` are not carried by the catalog dump, so those hosts get the plain switch.
+    if let Some(plan) = &plan {
+        let effort = plan.wire(compat);
         match compat.thinking_format.as_deref() {
-            Some("qwen") | Some("qwen-chat-template") => {
+            Some("qwen") => {
                 body.insert("enable_thinking".into(), json!(true));
             }
-            Some("zai") | Some("kimi") => {
+            // NVIDIA NIM and vLLM read the switch from the chat template only (NIM rejects unknown fields).
+            Some("qwen-chat-template") => {
+                body.insert(
+                    "chat_template_kwargs".into(),
+                    json!({"enable_thinking": true}),
+                );
+            }
+            Some("kimi") => {
+                body.insert(
+                    "thinking".into(),
+                    json!({"type": "enabled", "effort": effort}),
+                );
+            }
+            Some("zai") => {
                 body.insert("thinking".into(), json!({"type": "enabled"}));
+                if !compat.no_reasoning_effort {
+                    body.insert("reasoning_effort".into(), json!(effort));
+                }
+            }
+            Some("openrouter") => {
+                body.insert("reasoning".into(), json!({"effort": effort}));
             }
             _ if model.api == "openrouter" => {
                 body.insert("reasoning".into(), json!({"effort": effort}));

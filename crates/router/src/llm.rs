@@ -99,7 +99,7 @@ where
                 Some(Ok(a)) => a,
             };
             if run.model.api == "google-gemini-cli" {
-                let mut inner = crate::gemini_cli::stream(&run.model, &ctx, &opts, auth);
+                let mut inner = crate::gemini_cli::stream(&run.model, &compat, &ctx, &opts, auth);
                 while let Some(ev) = inner.next().await {
                     if !matches!(ev, Event::Start) {
                         run.send(ev);
