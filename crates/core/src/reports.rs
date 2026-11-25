@@ -18,6 +18,7 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{self, Msg};
 use crate::{Core, CoreEvent, Notification, NotificationKind, bots, notify, now_ms, tasks};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -363,17 +364,18 @@ fn notify_new(core: &Arc<Core>, e: &Entry) {
     let name = bots::get(core, e.bot_id)
         .map(|b| b.name)
         .unwrap_or_default();
-    let n = e.body.decisions.len();
+    let lang = i18n::lang(core);
+    let topic = match &e.task_title {
+        Some(t) => t.clone(),
+        None => Msg::ReportQueue.text(lang),
+    };
     let note = Notification {
         kind: NotificationKind::NeedsInput,
-        title: format!(
-            "{name}: {}",
-            e.task_title.as_deref().unwrap_or("report queue")
-        ),
-        body: format!(
-            "{n} decision{} waiting in the report queue.",
-            if n == 1 { "" } else { "s" }
-        ),
+        title: format!("{name}: {topic}"),
+        body: Msg::ReportDecisions {
+            n: e.body.decisions.len(),
+        }
+        .text(lang),
         link: Some(format!("harness://bot/{}", e.bot_id)),
         issue_id: None,
         bot_id: Some(e.bot_id),
