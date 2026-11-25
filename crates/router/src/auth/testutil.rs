@@ -24,7 +24,9 @@ pub async fn serve(handler: Handler) -> (String, Arc<Mutex<Vec<Recorded>>>) {
     let log2 = log.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
             let handler = handler.clone();
             let log = log2.clone();
             tokio::spawn(async move {
@@ -45,7 +47,8 @@ pub async fn serve(handler: Handler) -> (String, Arc<Mutex<Vec<Recorded>>>) {
                     .lines()
                     .find_map(|l| {
                         let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
                     })
                     .unwrap_or(0);
                 while buf.len() < head_end + len {
@@ -93,7 +96,12 @@ pub fn model(provider: &str, id: &str, base_url: &str) -> Model {
         base_url: base_url.into(),
         reasoning: true,
         input: vec!["text".into(), "image".into()],
-        cost: ModelCost { input: 1.0, output: 2.0, cache_read: 0.5, cache_write: 0.0 },
+        cost: ModelCost {
+            input: 1.0,
+            output: 2.0,
+            cache_read: 0.5,
+            cache_write: 0.0,
+        },
         context_window: 1_000_000,
         max_tokens: 65_536,
         headers: Default::default(),

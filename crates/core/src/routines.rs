@@ -41,8 +41,13 @@ fn enabled_default() -> bool {
 /// Parses a cron expression; 5-field expressions get a leading `0` seconds field.
 pub fn schedule(expr: &str) -> anyhow::Result<cron::Schedule> {
     let expr = expr.trim();
-    let full = if expr.split_whitespace().count() == 5 { format!("0 {expr}") } else { expr.to_string() };
-    cron::Schedule::from_str(&full).map_err(|e| anyhow::anyhow!("invalid cron expression `{expr}`: {e}"))
+    let full = if expr.split_whitespace().count() == 5 {
+        format!("0 {expr}")
+    } else {
+        expr.to_string()
+    };
+    cron::Schedule::from_str(&full)
+        .map_err(|e| anyhow::anyhow!("invalid cron expression `{expr}`: {e}"))
 }
 
 fn row(r: &Row) -> rusqlite::Result<Routine> {
@@ -78,25 +83,33 @@ pub fn create(core: &Core, input: &RoutineInput) -> anyhow::Result<Routine> {
 
 pub fn get(core: &Core, id: i64) -> anyhow::Result<Routine> {
     core.db
-        .with(|c| Ok(c.query_row(&format!("{SELECT} WHERE id = ?1"), [id], row).optional()?))?
+        .with(|c| {
+            Ok(c.query_row(&format!("{SELECT} WHERE id = ?1"), [id], row)
+                .optional()?)
+        })?
         .ok_or_else(|| anyhow::anyhow!("routine {id} does not exist"))
 }
 
 pub fn list(core: &Core, bot_id: Option<i64>) -> anyhow::Result<Vec<Routine>> {
     core.db.with(|c| {
-        let mut stmt = c.prepare(&format!("{SELECT} WHERE ?1 IS NULL OR bot_id = ?1 ORDER BY id"))?;
-        Ok(stmt.query_map([bot_id], row)?.collect::<rusqlite::Result<_>>()?)
+        let mut stmt = c.prepare(&format!(
+            "{SELECT} WHERE ?1 IS NULL OR bot_id = ?1 ORDER BY id"
+        ))?;
+        Ok(stmt
+            .query_map([bot_id], row)?
+            .collect::<rusqlite::Result<_>>()?)
     })
 }
 
 pub fn update(core: &Core, id: i64, input: &RoutineInput) -> anyhow::Result<Routine> {
     validate(input)?;
-    let n = core.db.with(|c| {
-        Ok(c.execute(
+    let n =
+        core.db.with(|c| {
+            Ok(c.execute(
             "UPDATE routines SET bot_id = ?1, cron = ?2, prompt = ?3, enabled = ?4 WHERE id = ?5",
             params![input.bot_id, input.cron.trim(), input.prompt, input.enabled, id],
         )?)
-    })?;
+        })?;
     anyhow::ensure!(n == 1, "routine {id} does not exist");
     get(core, id)
 }
@@ -109,11 +122,20 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
 }
 
 /// Routines with an occurrence in (since, now].
-pub fn due(core: &Core, since: DateTime<Local>, now: DateTime<Local>) -> anyhow::Result<Vec<Routine>> {
+pub fn due(
+    core: &Core,
+    since: DateTime<Local>,
+    now: DateTime<Local>,
+) -> anyhow::Result<Vec<Routine>> {
     Ok(list(core, None)?
         .into_iter()
         .filter(|r| r.enabled)
-        .filter(|r| schedule(&r.cron).ok().and_then(|s| s.after(&since).next()).is_some_and(|next| next <= now))
+        .filter(|r| {
+            schedule(&r.cron)
+                .ok()
+                .and_then(|s| s.after(&since).next())
+                .is_some_and(|next| next <= now)
+        })
         .collect())
 }
 
@@ -141,7 +163,10 @@ pub fn start(core: Arc<Core>) {
 /// Queues the prompt to the bot, waits for the turn and notifies with a short summary.
 pub async fn fire(core: Arc<Core>, r: Routine) {
     let _ = core.db.with(|c| {
-        c.execute("UPDATE routines SET last_run_at = ?1 WHERE id = ?2", params![now_ms(), r.id])?;
+        c.execute(
+            "UPDATE routines SET last_run_at = ?1 WHERE id = ?2",
+            params![now_ms(), r.id],
+        )?;
         Ok(())
     });
     let (tx, rx) = oneshot::channel();
@@ -155,7 +180,9 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
             Err(_) => "Still running after 30 minutes.".into(),
         },
     };
-    let name = bots::get(&core, r.bot_id).map(|b| b.name).unwrap_or_else(|_| format!("Bot {}", r.bot_id));
+    let name = bots::get(&core, r.bot_id)
+        .map(|b| b.name)
+        .unwrap_or_else(|_| format!("Bot {}", r.bot_id));
     let n = Notification {
         kind: NotificationKind::RoutineResult,
         title: format!("{name}: routine #{}", r.id),
@@ -171,9 +198,18 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
 
 /// First 3 non-empty lines, at most 300 chars.
 fn summarize(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect();
     let s = lines.join("\n");
-    if s.chars().count() > 300 { format!("{}…", s.chars().take(300).collect::<String>()) } else { s }
+    if s.chars().count() > 300 {
+        format!("{}…", s.chars().take(300).collect::<String>())
+    } else {
+        s
+    }
 }
 
 #[cfg(test)]
@@ -188,15 +224,47 @@ mod tests {
     #[test]
     fn crud_and_due() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bots::create(&core, &BotInput { name: "A".into(), model: "test/m".into(), ..Default::default() }).unwrap();
-        let input = RoutineInput { bot_id: bot.id, cron: "*/5 * * * *".into(), prompt: "check".into(), enabled: true };
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "A".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let input = RoutineInput {
+            bot_id: bot.id,
+            cron: "*/5 * * * *".into(),
+            prompt: "check".into(),
+            enabled: true,
+        };
         let r = create(&core, &input).unwrap();
-        assert!(create(&core, &RoutineInput { cron: "every day".into(), ..input.clone() }).is_err());
+        assert!(
+            create(
+                &core,
+                &RoutineInput {
+                    cron: "every day".into(),
+                    ..input.clone()
+                }
+            )
+            .is_err()
+        );
 
-        let at = |h: u32, m: u32| chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 11, 25, h, m, 0).unwrap();
+        let at = |h: u32, m: u32| {
+            chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 11, 25, h, m, 0).unwrap()
+        };
         assert_eq!(due(&core, at(9, 0), at(9, 5)).unwrap().len(), 1);
         assert!(due(&core, at(9, 1), at(9, 4)).unwrap().is_empty());
-        update(&core, r.id, &RoutineInput { enabled: false, ..input }).unwrap();
+        update(
+            &core,
+            r.id,
+            &RoutineInput {
+                enabled: false,
+                ..input
+            },
+        )
+        .unwrap();
         assert!(due(&core, at(9, 0), at(9, 5)).unwrap().is_empty());
         assert_eq!(list(&core, Some(bot.id)).unwrap().len(), 1);
         delete(&core, r.id).unwrap();
@@ -205,10 +273,30 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn fire_notifies_with_summary() {
-        let turns = vec![ScriptedLlm::text("All green.\n\nDetails follow."), ScriptedLlm::text(r#"{"ops":[]}"#)];
+        let turns = vec![
+            ScriptedLlm::text("All green.\n\nDetails follow."),
+            ScriptedLlm::text(r#"{"ops":[]}"#),
+        ];
         let (core, _llm, _dir) = testutil::core(turns, 200_000);
-        let bot = bots::create(&core, &BotInput { name: "A".into(), model: "test/m".into(), ..Default::default() }).unwrap();
-        let r = create(&core, &RoutineInput { bot_id: bot.id, cron: "0 9 * * *".into(), prompt: "status?".into(), enabled: true }).unwrap();
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "A".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = create(
+            &core,
+            &RoutineInput {
+                bot_id: bot.id,
+                cron: "0 9 * * *".into(),
+                prompt: "status?".into(),
+                enabled: true,
+            },
+        )
+        .unwrap();
         let mut events = core.events.subscribe();
         fire(core.clone(), r.clone()).await;
         let n = loop {

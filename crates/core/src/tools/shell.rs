@@ -51,7 +51,10 @@ impl Tool for Bash {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let timeout = a.timeout.unwrap_or(DEFAULT_TIMEOUT_S).clamp(1, MAX_TIMEOUT_S);
+            let timeout = a
+                .timeout
+                .unwrap_or(DEFAULT_TIMEOUT_S)
+                .clamp(1, MAX_TIMEOUT_S);
             let mut cmd = tokio::process::Command::new("bash");
             cmd.arg("-c")
                 .arg(&a.command)
@@ -64,7 +67,11 @@ impl Tool for Bash {
             cmd.process_group(0);
             let child = match cmd.spawn() {
                 Ok(c) => c,
-                Err(e) => return ToolOutput::error(format!("Cannot start bash: {e}. Check that bash is installed and the working directory exists.")),
+                Err(e) => {
+                    return ToolOutput::error(format!(
+                        "Cannot start bash: {e}. Check that bash is installed and the working directory exists."
+                    ));
+                }
             };
             let pid = child.id();
             let out = tokio::select! {
@@ -83,7 +90,11 @@ impl Tool for Bash {
             };
             let out = match out {
                 Ok(o) => o,
-                Err(e) => return ToolOutput::error(format!("Failed while waiting for the command: {e}. Try running it again.")),
+                Err(e) => {
+                    return ToolOutput::error(format!(
+                        "Failed while waiting for the command: {e}. Try running it again."
+                    ));
+                }
             };
             let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -103,7 +114,10 @@ impl Tool for Bash {
             if text.is_empty() {
                 text = "(no output)".into();
             }
-            ToolOutput { content: vec![router::Content::Text { text }], is_error: !ok }
+            ToolOutput {
+                content: vec![router::Content::Text { text }],
+                is_error: !ok,
+            }
         })
     }
 }
@@ -113,7 +127,10 @@ fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
         // EPERM/ESRCH just means the group is already gone.
-        let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).stderr(Stdio::null()).status();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status();
     }
     #[cfg(not(unix))]
     let _ = pid;

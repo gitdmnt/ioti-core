@@ -28,14 +28,24 @@ pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
 
 /// read, grep, glob (reviewers, inspection-only agents).
 pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
-    vec![Arc::new(fs::Read), Arc::new(search::Grep), Arc::new(search::Glob)]
+    vec![
+        Arc::new(fs::Read),
+        Arc::new(search::Grep),
+        Arc::new(search::Glob),
+    ]
 }
 
 /// memory_search, memory_write over the bot's memories and the projects it leads.
 pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(memory::Search { core: core.clone(), bot_id }),
-        Arc::new(memory::Write { core: core.clone(), bot_id }),
+        Arc::new(memory::Search {
+            core: core.clone(),
+            bot_id,
+        }),
+        Arc::new(memory::Write {
+            core: core.clone(),
+            bot_id,
+        }),
     ]
 }
 
@@ -67,7 +77,11 @@ fn resolve_readable(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
 fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, ToolOutput> {
     let root = cx.cwd.canonicalize().unwrap_or_else(|_| cx.cwd.clone());
     let p = Path::new(path);
-    let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.join(p)
+    };
     let mut lexical = PathBuf::new();
     for comp in joined.components() {
         match comp {
@@ -110,7 +124,10 @@ fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, Too
 /// `path` relative to `cx.cwd` for display.
 fn display(cx: &ToolCx, path: &Path) -> String {
     let root = cx.cwd.canonicalize().unwrap_or_else(|_| cx.cwd.clone());
-    path.strip_prefix(&root).unwrap_or(path).display().to_string()
+    path.strip_prefix(&root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
 #[cfg(test)]

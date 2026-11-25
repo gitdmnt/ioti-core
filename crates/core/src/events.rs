@@ -6,16 +6,33 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreEvent {
     /// Live model output for a thread.
-    Stream { thread_id: i64, event: router::Event },
+    Stream {
+        thread_id: i64,
+        event: router::Event,
+    },
     /// A row was appended to (or rewritten in) `events` for this thread.
-    ThreadChanged { thread_id: i64 },
-    BotStatus { bot_id: i64, status: String },
-    IssueChanged { issue_id: i64, project_id: i64, state: String },
+    ThreadChanged {
+        thread_id: i64,
+    },
+    BotStatus {
+        bot_id: i64,
+        status: String,
+    },
+    IssueChanged {
+        issue_id: i64,
+        project_id: i64,
+        state: String,
+    },
     /// Show as an OS notification (src-tauri suppresses it while the window is focused).
     Notification(Notification),
     /// Dock badge: items waiting on the user (needs_input + review).
-    Badge { count: u32 },
-    ForgetChanged { job_id: i64, state: String },
+    Badge {
+        count: u32,
+    },
+    ForgetChanged {
+        job_id: i64,
+        state: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

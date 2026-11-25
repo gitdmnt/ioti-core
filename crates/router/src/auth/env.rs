@@ -6,7 +6,10 @@ const ENV_KEYS: &[(&str, &[&str])] = &[
     ("aiand", &["AIAND_API_KEY"]),
     ("aimlapi", &["AIMLAPI_API_KEY"]),
     ("alibaba-coding-plan", &["ALIBABA_CODING_PLAN_API_KEY"]),
-    ("alibaba-token-plan", &["ALIBABA_TOKEN_PLAN_API_KEY", "BAILIAN_TOKEN_PLAN_API_KEY"]),
+    (
+        "alibaba-token-plan",
+        &["ALIBABA_TOKEN_PLAN_API_KEY", "BAILIAN_TOKEN_PLAN_API_KEY"],
+    ),
     ("amazon-bedrock", &["AWS_BEARER_TOKEN_BEDROCK"]),
     ("anthropic", &["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]),
     ("azure", &["AZURE_OPENAI_API_KEY"]),
@@ -18,8 +21,14 @@ const ENV_KEYS: &[(&str, &[&str])] = &[
     ("chutes", &["CHUTES_API_KEY"]),
     ("cline-pass", &["CLINE_API_KEY"]),
     ("cloudflare-ai-gateway", &["CLOUDFLARE_AI_GATEWAY_API_KEY"]),
-    ("cloudflare-workers-ai", &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_AUTH_TOKEN"]),
-    ("commandcode", &["COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEY"]),
+    (
+        "cloudflare-workers-ai",
+        &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_AUTH_TOKEN"],
+    ),
+    (
+        "commandcode",
+        &["COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEY"],
+    ),
     ("coralbricks", &["CORAL_API_KEY", "CORALBRICKS_API_KEY"]),
     ("coreweave", &["COREWEAVE_API_KEY", "WANDB_API_KEY"]),
     ("cursor", &["CURSOR_ACCESS_TOKEN"]),
@@ -102,12 +111,22 @@ const ENV_KEYS: &[(&str, &[&str])] = &[
 
 /// Environment variable names that back `provider`, in lookup order.
 pub fn vars(provider: &str) -> &'static [&'static str] {
-    ENV_KEYS.iter().find(|(p, _)| *p == provider).map_or(&[], |(_, vars)| vars)
+    ENV_KEYS
+        .iter()
+        .find(|(p, _)| *p == provider)
+        .map_or(&[], |(_, vars)| vars)
 }
 
 /// First non-empty variable for `provider`: `(name, value)`.
-pub fn lookup(provider: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
-    vars(provider).iter().find_map(|name| get(name).filter(|v| !v.trim().is_empty()).map(|v| (*name, v.trim().to_string())))
+pub fn lookup(
+    provider: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<(&'static str, String)> {
+    vars(provider).iter().find_map(|name| {
+        get(name)
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| (*name, v.trim().to_string()))
+    })
 }
 
 /// Every provider with an env fallback.

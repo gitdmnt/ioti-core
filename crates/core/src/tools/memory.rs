@@ -18,12 +18,19 @@ pub const WRITE: &str = "memory_write";
 /// The bot's own scope plus every project it leads.
 fn scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
     let mut s = vec![Scope::Bot(bot_id)];
-    s.extend(memory::led_projects(core, bot_id)?.into_iter().map(|(id, _)| Scope::Project(id)));
+    s.extend(
+        memory::led_projects(core, bot_id)?
+            .into_iter()
+            .map(|(id, _)| Scope::Project(id)),
+    );
     Ok(s)
 }
 
 fn line(m: &Memory) -> String {
-    let scope = m.project_id.map(|p| format!(", project {p}")).unwrap_or_default();
+    let scope = m
+        .project_id
+        .map(|p| format!(", project {p}"))
+        .unwrap_or_default();
     format!("- (#{}, {}{scope}) {}", m.id, m.layer, m.text)
 }
 
@@ -72,15 +79,25 @@ impl Tool for Search {
             let mut found = Vec::new();
             let result = scopes(&self.core, self.bot_id).and_then(|scopes| {
                 for s in scopes {
-                    found.extend(memory::search(&self.core, s, &a.query, a.layer.as_deref(), limit)?);
+                    found.extend(memory::search(
+                        &self.core,
+                        s,
+                        &a.query,
+                        a.layer.as_deref(),
+                        limit,
+                    )?);
                 }
                 Ok(())
             });
             if let Err(e) = result {
-                return ToolOutput::error(format!("Memory search failed: {e:#}. Retry with simpler words."));
+                return ToolOutput::error(format!(
+                    "Memory search failed: {e:#}. Retry with simpler words."
+                ));
             }
             if found.is_empty() {
-                return ToolOutput::text("No memories match. Try other words or drop the `layer` filter.");
+                return ToolOutput::text(
+                    "No memories match. Try other words or drop the `layer` filter.",
+                );
             }
             found.truncate(limit);
             ToolOutput::text(found.iter().map(line).collect::<Vec<_>>().join("\n"))
@@ -96,9 +113,18 @@ pub struct Write {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum WriteArgs {
-    Add { layer: String, text: String, project_id: Option<i64> },
-    Replace { id: i64, text: String },
-    Remove { id: i64 },
+    Add {
+        layer: String,
+        text: String,
+        project_id: Option<i64>,
+    },
+    Replace {
+        id: i64,
+        text: String,
+    },
+    Remove {
+        id: i64,
+    },
 }
 
 fn write_schema() -> Value {
@@ -135,39 +161,69 @@ impl Tool for Write {
             let core = &self.core;
             let scopes = match scopes(core, self.bot_id) {
                 Ok(s) => s,
-                Err(e) => return ToolOutput::error(format!("Memory unavailable: {e:#}. Try again later.")),
+                Err(e) => {
+                    return ToolOutput::error(format!(
+                        "Memory unavailable: {e:#}. Try again later."
+                    ));
+                }
             };
             // Only memories in the bot's scopes may be changed.
             let owned = |id: i64| -> Result<Memory, ToolOutput> {
-                let m = memory::get(core, id).map_err(|_| ToolOutput::error(format!("Memory #{id} does not exist. Find ids with `memory_search`.")))?;
-                let scope = m.bot_id.map(Scope::Bot).or(m.project_id.map(Scope::Project));
+                let m = memory::get(core, id).map_err(|_| {
+                    ToolOutput::error(format!(
+                        "Memory #{id} does not exist. Find ids with `memory_search`."
+                    ))
+                })?;
+                let scope = m
+                    .bot_id
+                    .map(Scope::Bot)
+                    .or(m.project_id.map(Scope::Project));
                 if scope.is_some_and(|s| scopes.contains(&s)) {
                     Ok(m)
                 } else {
-                    Err(ToolOutput::error(format!("Memory #{id} is not yours. Find your memory ids with `memory_search`.")))
+                    Err(ToolOutput::error(format!(
+                        "Memory #{id} is not yours. Find your memory ids with `memory_search`."
+                    )))
                 }
             };
             let (op, layer, result) = match a {
-                WriteArgs::Add { layer, text, project_id } => {
+                WriteArgs::Add {
+                    layer,
+                    text,
+                    project_id,
+                } => {
                     let scope = project_id.map_or(Scope::Bot(self.bot_id), Scope::Project);
                     if !scopes.contains(&scope) {
-                        return ToolOutput::error("You can only write to projects you lead. Omit `project_id` to store it in your own memory.");
+                        return ToolOutput::error(
+                            "You can only write to projects you lead. Omit `project_id` to store it in your own memory.",
+                        );
                     }
-                    let r = memory::add(core, scope, &layer, &text, None).map(|id| format!("Stored as #{id}."));
+                    let r = memory::add(core, scope, &layer, &text, None)
+                        .map(|id| format!("Stored as #{id}."));
                     ("add", layer, r)
                 }
                 WriteArgs::Replace { id, text } => match owned(id) {
-                    Ok(m) => ("replace", m.layer, memory::update(core, id, &text).map(|()| format!("Replaced #{id}."))),
+                    Ok(m) => (
+                        "replace",
+                        m.layer,
+                        memory::update(core, id, &text).map(|()| format!("Replaced #{id}.")),
+                    ),
                     Err(e) => return e,
                 },
                 WriteArgs::Remove { id } => match owned(id) {
-                    Ok(m) => ("remove", m.layer, memory::delete(core, id).map(|()| format!("Removed #{id}."))),
+                    Ok(m) => (
+                        "remove",
+                        m.layer,
+                        memory::delete(core, id).map(|()| format!("Removed #{id}.")),
+                    ),
                     Err(e) => return e,
                 },
             };
             match result {
                 Ok(msg) => {
-                    if let Err(e) = crate::stats::record_memory_op(core, Some(self.bot_id), op, Some(&layer), 1) {
+                    if let Err(e) =
+                        crate::stats::record_memory_op(core, Some(self.bot_id), op, Some(&layer), 1)
+                    {
                         tracing::warn!("record_memory_op failed: {e:#}");
                     }
                     ToolOutput::text(msg)

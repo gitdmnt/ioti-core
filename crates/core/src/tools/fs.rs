@@ -60,13 +60,21 @@ impl Tool for Read {
                         .filter_map(|e| e.ok())
                         .map(|e| {
                             let name = e.file_name().to_string_lossy().into_owned();
-                            if e.path().is_dir() { format!("{name}/") } else { name }
+                            if e.path().is_dir() {
+                                format!("{name}/")
+                            } else {
+                                name
+                            }
                         })
                         .collect(),
                     Err(e) => return ToolOutput::error(format!("Cannot list `{}`: {e}.", a.path)),
                 };
                 entries.sort();
-                return ToolOutput::text(if entries.is_empty() { "(empty directory)".into() } else { entries.join("\n") });
+                return ToolOutput::text(if entries.is_empty() {
+                    "(empty directory)".into()
+                } else {
+                    entries.join("\n")
+                });
             }
             let bytes = match tokio::fs::read(&path).await {
                 Ok(b) => b,
@@ -74,31 +82,47 @@ impl Tool for Read {
                     return ToolOutput::error(format!(
                         "Cannot read `{}`: {e}. Check the path with `glob` (e.g. pattern \"**/{}\").",
                         a.path,
-                        path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+                        path.file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default()
                     ));
                 }
             };
             if bytes[..bytes.len().min(8192)].contains(&0) {
-                return ToolOutput::error(format!("`{}` is a binary file; inspect it with `bash` (e.g. `file`, `xxd | head`).", a.path));
+                return ToolOutput::error(format!(
+                    "`{}` is a binary file; inspect it with `bash` (e.g. `file`, `xxd | head`).",
+                    a.path
+                ));
             }
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().collect();
             let start = a.offset.unwrap_or(1).max(1);
             if start > lines.len().max(1) {
-                return ToolOutput::error(format!("offset {start} is past the end of `{}` ({} lines). Use a smaller offset.", a.path, lines.len()));
+                return ToolOutput::error(format!(
+                    "offset {start} is past the end of `{}` ({} lines). Use a smaller offset.",
+                    a.path,
+                    lines.len()
+                ));
             }
             let end = (start - 1 + a.limit.unwrap_or(DEFAULT_LIMIT)).min(lines.len());
             let mut out = String::new();
             for (i, line) in lines[start - 1..end].iter().enumerate() {
                 let line = if line.chars().count() > MAX_LINE {
-                    format!("{}… [line cut]", line.chars().take(MAX_LINE).collect::<String>())
+                    format!(
+                        "{}… [line cut]",
+                        line.chars().take(MAX_LINE).collect::<String>()
+                    )
                 } else {
                     line.to_string()
                 };
                 out.push_str(&format!("{}\t{line}\n", start + i));
             }
             if end < lines.len() {
-                out.push_str(&format!("[Showing lines {start}-{end} of {}. Call read with offset={} to continue.]", lines.len(), end + 1));
+                out.push_str(&format!(
+                    "[Showing lines {start}-{end} of {}. Call read with offset={} to continue.]",
+                    lines.len(),
+                    end + 1
+                ));
             }
             ToolOutput::text(out)
         })
@@ -144,15 +168,25 @@ impl Tool for Write {
                 Err(e) => return e,
             };
             if path.is_dir() {
-                return ToolOutput::error(format!("`{}` is a directory; pass a file path inside it.", a.path));
+                return ToolOutput::error(format!(
+                    "`{}` is a directory; pass a file path inside it.",
+                    a.path
+                ));
             }
             if let Some(parent) = path.parent()
                 && let Err(e) = tokio::fs::create_dir_all(parent).await
             {
-                return ToolOutput::error(format!("Cannot create the parent directory of `{}`: {e}.", a.path));
+                return ToolOutput::error(format!(
+                    "Cannot create the parent directory of `{}`: {e}.",
+                    a.path
+                ));
             }
             match tokio::fs::write(&path, &a.content).await {
-                Ok(()) => ToolOutput::text(format!("Wrote {} bytes to {}.", a.content.len(), display(cx, &path))),
+                Ok(()) => ToolOutput::text(format!(
+                    "Wrote {} bytes to {}.",
+                    a.content.len(),
+                    display(cx, &path)
+                )),
                 Err(e) => ToolOutput::error(format!("Cannot write `{}`: {e}.", a.path)),
             }
         })
@@ -203,14 +237,23 @@ impl Tool for Edit {
                 Err(e) => return e,
             };
             if a.old_string.is_empty() {
-                return ToolOutput::error("`old_string` is empty. To create or overwrite a file use `write`; otherwise pass the exact text to replace.");
+                return ToolOutput::error(
+                    "`old_string` is empty. To create or overwrite a file use `write`; otherwise pass the exact text to replace.",
+                );
             }
             if a.old_string == a.new_string {
-                return ToolOutput::error("`old_string` and `new_string` are identical; nothing to change. Pass the new text in `new_string`.");
+                return ToolOutput::error(
+                    "`old_string` and `new_string` are identical; nothing to change. Pass the new text in `new_string`.",
+                );
             }
             let text = match tokio::fs::read_to_string(&path).await {
                 Ok(t) => t,
-                Err(e) => return ToolOutput::error(format!("Cannot read `{}`: {e}. Check the path, or use `write` to create the file.", a.path)),
+                Err(e) => {
+                    return ToolOutput::error(format!(
+                        "Cannot read `{}`: {e}. Check the path, or use `write` to create the file.",
+                        a.path
+                    ));
+                }
             };
             match text.matches(&a.old_string).count() {
                 0 => ToolOutput::error(format!(

@@ -22,12 +22,20 @@ use crate::{Core, CoreEvent, now_ms, thread};
 /// ?1 = bot id (NULL = all): the bot's threads plus worker/review threads of projects it leads.
 const THREAD_SCOPE: &str = "t.kind != 'forget' AND (?1 IS NULL OR t.bot_id = ?1 OR t.issue_id IN \
      (SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.bot_id = ?1))";
-const MEMORY_SCOPE: &str = "(?1 IS NULL OR m.bot_id = ?1 OR m.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
-const ISSUE_SCOPE: &str = "(?1 IS NULL OR i.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
+const MEMORY_SCOPE: &str =
+    "(?1 IS NULL OR m.bot_id = ?1 OR m.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
+const ISSUE_SCOPE: &str =
+    "(?1 IS NULL OR i.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
 
 const TOOL_OUTPUTS: &str = "tool-outputs/";
 
-const READ_TOOLS: &[&str] = &["read_event", "read_tool_output", "search_events", "search_issues", "search_memories"];
+const READ_TOOLS: &[&str] = &[
+    "read_event",
+    "read_tool_output",
+    "search_events",
+    "search_issues",
+    "search_memories",
+];
 const PROPOSE_TOOLS: &[&str] = &[
     "delete_event",
     "delete_issue_comment",
@@ -117,9 +125,15 @@ pub fn start(core: Arc<Core>, bot_id: Option<i64>, target: String) -> anyhow::Re
         )?;
         Ok(c.last_insert_rowid())
     })?;
-    core.emit(CoreEvent::ForgetChanged { job_id, state: "searching".into() });
+    core.emit(CoreEvent::ForgetChanged {
+        job_id,
+        state: "searching".into(),
+    });
     let cancel = CancellationToken::new();
-    RUNNING.lock().unwrap().insert(run_key(&core, job_id), cancel.clone());
+    RUNNING
+        .lock()
+        .unwrap()
+        .insert(run_key(&core, job_id), cancel.clone());
     tokio::spawn(async move {
         let r = run_pass(&core, job_id, bot_id, &model, &target, false, cancel).await;
         RUNNING.lock().unwrap().remove(&run_key(&core, job_id));
@@ -133,9 +147,10 @@ pub fn start(core: Arc<Core>, bot_id: Option<i64>, target: String) -> anyhow::Re
             "UPDATE forget_jobs SET state = 'failed', plan = '{}' WHERE id = ?1 AND state = 'searching'"
         };
         match core.db.with(|c| Ok(c.execute(sql, [job_id])?)) {
-            Ok(n) if n > 0 => {
-                core.emit(CoreEvent::ForgetChanged { job_id, state: if ok { "ready" } else { "failed" }.into() })
-            }
+            Ok(n) if n > 0 => core.emit(CoreEvent::ForgetChanged {
+                job_id,
+                state: if ok { "ready" } else { "failed" }.into(),
+            }),
             Ok(_) => {}
             Err(_) => tracing::warn!(job_id, "forget: failed to finish search pass"),
         }
@@ -154,7 +169,14 @@ pub fn list(core: &Core) -> anyhow::Result<Vec<Job>> {
 
 pub fn get(core: &Core, job_id: i64) -> anyhow::Result<Job> {
     core.db
-        .with(|c| Ok(c.query_row(&format!("{JOB_SELECT} WHERE j.id = ?1"), [job_id], job_from_row).optional()?))?
+        .with(|c| {
+            Ok(c.query_row(
+                &format!("{JOB_SELECT} WHERE j.id = ?1"),
+                [job_id],
+                job_from_row,
+            )
+            .optional()?)
+        })?
         .ok_or_else(|| anyhow!("forget job {job_id} not found"))
 }
 
@@ -165,7 +187,12 @@ pub fn preview(core: &Core, job_id: i64) -> anyhow::Result<Vec<PreviewItem>> {
         let r = resolve(c, &plan)?;
         let mut out = Vec::new();
         for item in &plan.items {
-            let it = |op: &str, kind: &str, id: i64, reason: &str, before: String, after: Option<&String>| PreviewItem {
+            let it = |op: &str,
+                      kind: &str,
+                      id: i64,
+                      reason: &str,
+                      before: String,
+                      after: Option<&String>| PreviewItem {
                 op: op.into(),
                 kind: kind.into(),
                 id: Some(id),
@@ -176,31 +203,68 @@ pub fn preview(core: &Core, job_id: i64) -> anyhow::Result<Vec<PreviewItem>> {
                 after: after.cloned(),
             };
             match item {
-                PlanItem::DeleteMemory { id, reason } => {
-                    out.push(it("delete_memory", "memory", *id, reason, memory_text(c, *id)?, None))
-                }
-                PlanItem::RewriteMemory { id, text, reason } => {
-                    out.push(it("rewrite_memory", "memory", *id, reason, memory_text(c, *id)?, Some(text)))
-                }
-                PlanItem::RewriteIssueField { id, field, text, reason } => {
+                PlanItem::DeleteMemory { id, reason } => out.push(it(
+                    "delete_memory",
+                    "memory",
+                    *id,
+                    reason,
+                    memory_text(c, *id)?,
+                    None,
+                )),
+                PlanItem::RewriteMemory { id, text, reason } => out.push(it(
+                    "rewrite_memory",
+                    "memory",
+                    *id,
+                    reason,
+                    memory_text(c, *id)?,
+                    Some(text),
+                )),
+                PlanItem::RewriteIssueField {
+                    id,
+                    field,
+                    text,
+                    reason,
+                } => {
                     let col = issue_column(field)?;
                     let before = c
-                        .query_row(&format!("SELECT {col} FROM issues WHERE id = ?1"), [id], |r| r.get(0))
+                        .query_row(
+                            &format!("SELECT {col} FROM issues WHERE id = ?1"),
+                            [id],
+                            |r| r.get(0),
+                        )
                         .optional()?
                         .unwrap_or_default();
                     out.push(PreviewItem {
                         field: Some(col.into()),
-                        ..it("rewrite_issue_field", "issue", *id, reason, before, Some(text))
+                        ..it(
+                            "rewrite_issue_field",
+                            "issue",
+                            *id,
+                            reason,
+                            before,
+                            Some(text),
+                        )
                     });
                 }
                 PlanItem::DeleteIssueComment { id, reason } => {
                     let before = c
-                        .query_row("SELECT body FROM issue_comments WHERE id = ?1", [id], |r| r.get(0))
+                        .query_row("SELECT body FROM issue_comments WHERE id = ?1", [id], |r| {
+                            r.get(0)
+                        })
                         .optional()?
                         .unwrap_or_default();
-                    out.push(it("delete_issue_comment", "issue_comment", *id, reason, before, None));
+                    out.push(it(
+                        "delete_issue_comment",
+                        "issue_comment",
+                        *id,
+                        reason,
+                        before,
+                        None,
+                    ));
                 }
-                PlanItem::DeleteEvent { .. } | PlanItem::RewriteEvent { .. } | PlanItem::DeleteToolOutputFile { .. } => {}
+                PlanItem::DeleteEvent { .. }
+                | PlanItem::RewriteEvent { .. }
+                | PlanItem::DeleteToolOutputFile { .. } => {}
             }
         }
         for (id, d) in &r.deleted {
@@ -261,9 +325,14 @@ pub async fn apply(core: Arc<Core>, job_id: i64) -> anyhow::Result<()> {
             return Err(e);
         }
     };
-    core.emit(CoreEvent::ForgetChanged { job_id, state: "verifying".into() });
+    core.emit(CoreEvent::ForgetChanged {
+        job_id,
+        state: "verifying".into(),
+    });
     for thread_id in &applied.threads {
-        core.emit(CoreEvent::ThreadChanged { thread_id: *thread_id });
+        core.emit(CoreEvent::ThreadChanged {
+            thread_id: *thread_id,
+        });
     }
     let dir = core.data_dir.join(TOOL_OUTPUTS);
     for path in &applied.files {
@@ -275,7 +344,16 @@ pub async fn apply(core: Arc<Core>, job_id: i64) -> anyhow::Result<()> {
     }
     scrub(&core)?;
 
-    let r = run_pass(&core, job_id, job.bot_id, &model, &job.target, true, CancellationToken::new()).await;
+    let r = run_pass(
+        &core,
+        job_id,
+        job.bot_id,
+        &model,
+        &job.target,
+        true,
+        CancellationToken::new(),
+    )
+    .await;
     let ok = matches!(r, Ok(s) if !matches!(s, StopReason::Error | StopReason::Aborted));
     if !ok {
         tracing::warn!(job_id, "forget verify pass failed");
@@ -291,7 +369,10 @@ pub async fn apply(core: Arc<Core>, job_id: i64) -> anyhow::Result<()> {
         Ok(state)
     })?;
     scrub(&core)?;
-    core.emit(CoreEvent::ForgetChanged { job_id, state: state.into() });
+    core.emit(CoreEvent::ForgetChanged {
+        job_id,
+        state: state.into(),
+    });
     Ok(())
 }
 
@@ -311,7 +392,10 @@ pub fn discard(core: &Core, job_id: i64) -> anyhow::Result<()> {
         bail!("forget job {job_id} cannot be discarded");
     }
     checkpoint(core)?;
-    core.emit(CoreEvent::ForgetChanged { job_id, state: "discarded".into() });
+    core.emit(CoreEvent::ForgetChanged {
+        job_id,
+        state: "discarded".into(),
+    });
     Ok(())
 }
 
@@ -345,7 +429,10 @@ pub fn recover(core: &Core) -> anyhow::Result<()> {
     })?;
     checkpoint(core)?;
     for (job_id, state) in changed {
-        core.emit(CoreEvent::ForgetChanged { job_id, state: state.into() });
+        core.emit(CoreEvent::ForgetChanged {
+            job_id,
+            state: state.into(),
+        });
     }
     Ok(())
 }
@@ -355,20 +442,47 @@ pub fn recover(core: &Core) -> anyhow::Result<()> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum PlanItem {
-    DeleteMemory { id: i64, reason: String },
-    RewriteMemory { id: i64, text: String, reason: String },
-    DeleteEvent { id: i64, reason: String },
-    RewriteEvent { id: i64, text: String, reason: String },
-    RewriteIssueField { id: i64, field: String, text: String, reason: String },
-    DeleteIssueComment { id: i64, reason: String },
-    DeleteToolOutputFile { path: String, reason: String },
+    DeleteMemory {
+        id: i64,
+        reason: String,
+    },
+    RewriteMemory {
+        id: i64,
+        text: String,
+        reason: String,
+    },
+    DeleteEvent {
+        id: i64,
+        reason: String,
+    },
+    RewriteEvent {
+        id: i64,
+        text: String,
+        reason: String,
+    },
+    RewriteIssueField {
+        id: i64,
+        field: String,
+        text: String,
+        reason: String,
+    },
+    DeleteIssueComment {
+        id: i64,
+        reason: String,
+    },
+    DeleteToolOutputFile {
+        path: String,
+        reason: String,
+    },
 }
 
 impl PlanItem {
     /// A later proposal for the same object replaces the earlier one.
     fn key(&self) -> String {
         match self {
-            Self::DeleteMemory { id, .. } | Self::RewriteMemory { id, .. } => format!("memory:{id}"),
+            Self::DeleteMemory { id, .. } | Self::RewriteMemory { id, .. } => {
+                format!("memory:{id}")
+            }
             Self::DeleteEvent { id, .. } | Self::RewriteEvent { id, .. } => format!("event:{id}"),
             Self::RewriteIssueField { id, field, .. } => format!("issue:{id}:{field}"),
             Self::DeleteIssueComment { id, .. } => format!("comment:{id}"),
@@ -387,21 +501,37 @@ struct Plan {
 
 fn load_plan(c: &Connection, job_id: i64) -> anyhow::Result<Plan> {
     let s: String = c
-        .query_row("SELECT plan FROM forget_jobs WHERE id = ?1", [job_id], |r| r.get(0))
+        .query_row(
+            "SELECT plan FROM forget_jobs WHERE id = ?1",
+            [job_id],
+            |r| r.get(0),
+        )
         .optional()?
         .ok_or_else(|| anyhow!("forget job {job_id} not found"))?;
     Ok(serde_json::from_str(&s)?)
 }
 
 /// Read-modify-write of the plan, only while the job is in `state`.
-fn update_plan(c: &Connection, job_id: i64, state: &str, f: impl FnOnce(&mut Plan)) -> anyhow::Result<()> {
+fn update_plan(
+    c: &Connection,
+    job_id: i64,
+    state: &str,
+    f: impl FnOnce(&mut Plan),
+) -> anyhow::Result<()> {
     let s: String = c
-        .query_row("SELECT plan FROM forget_jobs WHERE id = ?1 AND state = ?2", params![job_id, state], |r| r.get(0))
+        .query_row(
+            "SELECT plan FROM forget_jobs WHERE id = ?1 AND state = ?2",
+            params![job_id, state],
+            |r| r.get(0),
+        )
         .optional()?
         .ok_or_else(|| anyhow!("the forget job is no longer {state}"))?;
     let mut plan: Plan = serde_json::from_str(&s)?;
     f(&mut plan);
-    c.execute("UPDATE forget_jobs SET plan = ?2 WHERE id = ?1", params![job_id, serde_json::to_string(&plan)?])?;
+    c.execute(
+        "UPDATE forget_jobs SET plan = ?2 WHERE id = ?1",
+        params![job_id, serde_json::to_string(&plan)?],
+    )?;
     Ok(())
 }
 
@@ -449,7 +579,9 @@ fn resolve(c: &Connection, plan: &Plan) -> anyhow::Result<Resolved> {
         if r.deleted.contains_key(&id) {
             continue;
         }
-        let Some(row) = load_event(c, id)? else { continue };
+        let Some(row) = load_event(c, id)? else {
+            continue;
+        };
         for pair in paired_events(c, id, &row)? {
             if !r.deleted.contains_key(&pair) {
                 queue.push((pair, "paired tool call/result".into()));
@@ -459,31 +591,58 @@ fn resolve(c: &Connection, plan: &Plan) -> anyhow::Result<Resolved> {
     }
     for d in r.deleted.values() {
         for path in tool_output_refs(&d.row.body) {
-            r.files.entry(path).or_insert_with(|| "referenced by a deleted event".into());
+            r.files
+                .entry(path)
+                .or_insert_with(|| "referenced by a deleted event".into());
         }
     }
     for item in &plan.items {
-        let PlanItem::RewriteEvent { id, text, reason } = item else { continue };
+        let PlanItem::RewriteEvent { id, text, reason } = item else {
+            continue;
+        };
         if r.deleted.contains_key(id) {
             continue;
         }
-        let Some(row) = load_event(c, *id)? else { continue };
+        let Some(row) = load_event(c, *id)? else {
+            continue;
+        };
         let new_body = rewrite_body(&row.kind, &row.body, text)?;
         let new_text = index_text(&row.kind, &new_body)?;
         // A file whose reference the rewrite removed would be orphaned with the old content.
         let kept = tool_output_refs(&new_body);
-        for path in tool_output_refs(&row.body).into_iter().filter(|p| !kept.contains(p)) {
-            r.files.entry(path).or_insert_with(|| "reference removed by a rewrite".into());
+        for path in tool_output_refs(&row.body)
+            .into_iter()
+            .filter(|p| !kept.contains(p))
+        {
+            r.files
+                .entry(path)
+                .or_insert_with(|| "reference removed by a rewrite".into());
         }
-        r.rewritten.insert(*id, RewrittenEvent { row, new_body, text: new_text, reason: reason.clone() });
+        r.rewritten.insert(
+            *id,
+            RewrittenEvent {
+                row,
+                new_body,
+                text: new_text,
+                reason: reason.clone(),
+            },
+        );
     }
     Ok(r)
 }
 
 fn load_event(c: &Connection, id: i64) -> anyhow::Result<Option<EventRow>> {
-    Ok(c.query_row("SELECT thread_id, kind, body FROM events WHERE id = ?1", [id], |r| {
-        Ok(EventRow { thread_id: r.get(0)?, kind: r.get(1)?, body: r.get(2)? })
-    })
+    Ok(c.query_row(
+        "SELECT thread_id, kind, body FROM events WHERE id = ?1",
+        [id],
+        |r| {
+            Ok(EventRow {
+                thread_id: r.get(0)?,
+                kind: r.get(1)?,
+                body: r.get(2)?,
+            })
+        },
+    )
     .optional()?)
 }
 
@@ -501,7 +660,9 @@ fn paired_events(c: &Connection, id: i64, row: &EventRow) -> anyhow::Result<Vec<
             )?;
             for part in &content {
                 if let Content::ToolCall { id: call_id, .. } = part {
-                    for e in st.query_map(params![row.thread_id, call_id], |r| r.get::<_, i64>(0))? {
+                    for e in
+                        st.query_map(params![row.thread_id, call_id], |r| r.get::<_, i64>(0))?
+                    {
                         out.push(e?);
                     }
                 }
@@ -518,7 +679,9 @@ fn paired_events(c: &Connection, id: i64, row: &EventRow) -> anyhow::Result<Vec<
             for e in rows {
                 let (eid, body) = e?;
                 if let Message::Assistant { content, .. } = serde_json::from_str::<Message>(&body)?
-                    && content.iter().any(|p| matches!(p, Content::ToolCall { id, .. } if *id == tool_call_id))
+                    && content
+                        .iter()
+                        .any(|p| matches!(p, Content::ToolCall { id, .. } if *id == tool_call_id))
                 {
                     out.push(eid);
                 }
@@ -538,9 +701,9 @@ fn rewrite_body(kind: &str, body: &str, text: &str) -> anyhow::Result<String> {
         "message" => {
             let mut msg: Message = serde_json::from_str(body)?;
             let content = match &mut msg {
-                Message::User { content, .. } | Message::Assistant { content, .. } | Message::ToolResult { content, .. } => {
-                    content
-                }
+                Message::User { content, .. }
+                | Message::Assistant { content, .. }
+                | Message::ToolResult { content, .. } => content,
             };
             let mut placed = false;
             content.retain_mut(|part| match part {
@@ -565,7 +728,10 @@ fn rewrite_body(kind: &str, body: &str, text: &str) -> anyhow::Result<String> {
 fn index_text(kind: &str, body: &str) -> anyhow::Result<String> {
     Ok(match kind {
         "message" => thread::plain_text(&serde_json::from_str(body)?),
-        "summary" => serde_json::from_str::<Value>(body)?["text"].as_str().unwrap_or_default().to_string(),
+        "summary" => serde_json::from_str::<Value>(body)?["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         _ => String::new(),
     })
 }
@@ -575,7 +741,9 @@ fn tool_output_refs(text: &str) -> BTreeSet<String> {
     text.match_indices(TOOL_OUTPUTS)
         .filter_map(|(i, _)| {
             let rest = &text[i + TOOL_OUTPUTS.len()..];
-            let end = rest.find(|ch: char| ch.is_whitespace() || "\"'`<>()[]{},;\\".contains(ch)).unwrap_or(rest.len());
+            let end = rest
+                .find(|ch: char| ch.is_whitespace() || "\"'`<>()[]{},;\\".contains(ch))
+                .unwrap_or(rest.len());
             let path = rest[..end].trim_end_matches(['.', ':']);
             safe_rel(path).ok().map(str::to_string)
         })
@@ -583,7 +751,11 @@ fn tool_output_refs(text: &str) -> BTreeSet<String> {
 }
 
 fn safe_rel(path: &str) -> anyhow::Result<&str> {
-    if path.is_empty() || !Path::new(path).components().all(|c| matches!(c, Component::Normal(_))) {
+    if path.is_empty()
+        || !Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
         bail!("invalid tool output path");
     }
     Ok(path)
@@ -599,7 +771,13 @@ fn issue_column(field: &str) -> anyhow::Result<&'static str> {
 }
 
 fn memory_text(c: &Connection, id: i64) -> anyhow::Result<String> {
-    Ok(c.query_row("SELECT text FROM memories WHERE id = ?1", [id], |r| r.get(0)).optional()?.unwrap_or_default())
+    Ok(
+        c.query_row("SELECT text FROM memories WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or_default(),
+    )
 }
 
 // ---------- apply ----------
@@ -622,11 +800,15 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
         match item {
             PlanItem::DeleteMemory { id, .. } | PlanItem::RewriteMemory { id, .. } => {
                 let owner: Option<(Option<i64>, Option<i64>)> = tx
-                    .query_row("SELECT bot_id, project_id FROM memories WHERE id = ?1", [id], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
+                    .query_row(
+                        "SELECT bot_id, project_id FROM memories WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
                     .optional()?;
-                let Some((mem_bot, mem_project)) = owner else { continue };
+                let Some((mem_bot, mem_project)) = owner else {
+                    continue;
+                };
                 // Profile memories live in the frozen prefix of every thread that renders them.
                 let mut st = tx.prepare(
                     "SELECT id FROM threads WHERE kind != 'forget' AND (bot_id = ?1 OR (?2 IS NOT NULL AND \
@@ -642,23 +824,37 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
                         params![id, text, now],
                     )? as i64;
                 } else {
-                    deleted_memories += tx.execute("DELETE FROM memories WHERE id = ?1", [id])? as i64;
+                    deleted_memories +=
+                        tx.execute("DELETE FROM memories WHERE id = ?1", [id])? as i64;
                 }
             }
-            PlanItem::RewriteIssueField { id, field, text, .. } => {
+            PlanItem::RewriteIssueField {
+                id, field, text, ..
+            } => {
                 let col = issue_column(field)?;
-                rewritten_other += tx.execute(&format!("UPDATE issues SET {col} = ?2 WHERE id = ?1"), params![id, text])? as i64;
+                rewritten_other += tx.execute(
+                    &format!("UPDATE issues SET {col} = ?2 WHERE id = ?1"),
+                    params![id, text],
+                )? as i64;
                 issue_threads(&tx, *id, &mut threads)?;
             }
             PlanItem::DeleteIssueComment { id, .. } => {
-                let issue: Option<i64> =
-                    tx.query_row("SELECT issue_id FROM issue_comments WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+                let issue: Option<i64> = tx
+                    .query_row(
+                        "SELECT issue_id FROM issue_comments WHERE id = ?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 if let Some(issue) = issue {
                     issue_threads(&tx, issue, &mut threads)?;
-                    rewritten_other += tx.execute("DELETE FROM issue_comments WHERE id = ?1", [id])? as i64;
+                    rewritten_other +=
+                        tx.execute("DELETE FROM issue_comments WHERE id = ?1", [id])? as i64;
                 }
             }
-            PlanItem::DeleteEvent { .. } | PlanItem::RewriteEvent { .. } | PlanItem::DeleteToolOutputFile { .. } => {}
+            PlanItem::DeleteEvent { .. }
+            | PlanItem::RewriteEvent { .. }
+            | PlanItem::DeleteToolOutputFile { .. } => {}
         }
     }
 
@@ -669,9 +865,15 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
     }
     for (id, w) in &r.rewritten {
         threads.insert(w.row.thread_id);
-        tx.execute("UPDATE events SET body = ?2 WHERE id = ?1", params![id, w.new_body])?;
+        tx.execute(
+            "UPDATE events SET body = ?2 WHERE id = ?1",
+            params![id, w.new_body],
+        )?;
         tx.execute("DELETE FROM events_fts WHERE rowid = ?1", [id])?;
-        tx.execute("INSERT INTO events_fts(rowid, text) VALUES (?1, ?2)", params![id, w.text])?;
+        tx.execute(
+            "INSERT INTO events_fts(rowid, text) VALUES (?1, ?2)",
+            params![id, w.text],
+        )?;
     }
     // New epoch: the frozen prefix is rebuilt from the cleaned data on the next request.
     for t in &threads {
@@ -680,7 +882,10 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
     }
     rewritten_other += r.files.len() as i64;
 
-    tx.execute("UPDATE forget_jobs SET plan = '{}', state = 'verifying' WHERE id = ?1", [job_id])?;
+    tx.execute(
+        "UPDATE forget_jobs SET plan = '{}', state = 'verifying' WHERE id = ?1",
+        [job_id],
+    )?;
     tx.execute(
         "INSERT INTO forget_audit(job_id, ts, bot_id, deleted_memories, deleted_events, rewritten_events, rewritten_other, residual_hits) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
@@ -688,7 +893,11 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
     )?;
     let audit_id = tx.last_insert_rowid();
     tx.commit()?;
-    Ok(Applied { audit_id, threads, files: r.files.into_keys().collect() })
+    Ok(Applied {
+        audit_id,
+        threads,
+        files: r.files.into_keys().collect(),
+    })
 }
 
 fn issue_threads(c: &Connection, issue_id: i64, out: &mut BTreeSet<i64>) -> anyhow::Result<()> {
@@ -706,7 +915,8 @@ fn scrub(core: &Core) -> anyhow::Result<()> {
 }
 
 fn checkpoint(core: &Core) -> anyhow::Result<()> {
-    core.db.with(|c| Ok(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?))
+    core.db
+        .with(|c| Ok(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?))
 }
 
 // ---------- jobs ----------
@@ -717,7 +927,9 @@ const JOB_SELECT: &str = "SELECT j.id, j.bot_id, j.target, j.state, j.created_at
 
 fn job_from_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     let plan: String = r.get(5)?;
-    let residuals = serde_json::from_str::<Plan>(&plan).map(|p| p.residuals).unwrap_or_default();
+    let residuals = serde_json::from_str::<Plan>(&plan)
+        .map(|p| p.residuals)
+        .unwrap_or_default();
     let audit = match r.get::<_, Option<i64>>(6)? {
         Some(ts) => Some(Audit {
             ts,
@@ -742,10 +954,16 @@ fn job_from_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 
 fn transition(core: &Core, job_id: i64, from: &str, to: &str) -> anyhow::Result<bool> {
     let n = core.db.with(|c| {
-        Ok(c.execute("UPDATE forget_jobs SET state = ?3 WHERE id = ?1 AND state = ?2", params![job_id, from, to])?)
+        Ok(c.execute(
+            "UPDATE forget_jobs SET state = ?3 WHERE id = ?1 AND state = ?2",
+            params![job_id, from, to],
+        )?)
     })?;
     if n > 0 {
-        core.emit(CoreEvent::ForgetChanged { job_id, state: to.into() });
+        core.emit(CoreEvent::ForgetChanged {
+            job_id,
+            state: to.into(),
+        });
     }
     Ok(n > 0)
 }
@@ -754,15 +972,25 @@ fn resolve_model(core: &Core, bot_id: Option<i64>) -> anyhow::Result<Model> {
     let model_ref = match core.db.setting::<String>("forget_model")? {
         Some(m) => m,
         None => {
-            let bot = bot_id.ok_or_else(|| anyhow!("set forget_model to forget across all bots"))?;
-            core.db.with(|c| Ok(c.query_row("SELECT model FROM bots WHERE id = ?1", [bot], |r| r.get::<_, String>(0))?))?
+            let bot =
+                bot_id.ok_or_else(|| anyhow!("set forget_model to forget across all bots"))?;
+            core.db.with(|c| {
+                Ok(
+                    c.query_row("SELECT model FROM bots WHERE id = ?1", [bot], |r| {
+                        r.get::<_, String>(0)
+                    })?,
+                )
+            })?
         }
     };
-    core.catalog.get(&model_ref).ok_or_else(|| anyhow!("unknown model {model_ref}"))
+    core.catalog
+        .get(&model_ref)
+        .ok_or_else(|| anyhow!("unknown model {model_ref}"))
 }
 
 /// Search passes in flight, keyed by (core, job) so parallel cores (tests) never collide.
-static RUNNING: LazyLock<Mutex<HashMap<(usize, i64), CancellationToken>>> = LazyLock::new(Default::default);
+static RUNNING: LazyLock<Mutex<HashMap<(usize, i64), CancellationToken>>> =
+    LazyLock::new(Default::default);
 
 fn run_key(core: &Core, job_id: i64) -> (usize, i64) {
     (core as *const Core as usize, job_id)
@@ -780,19 +1008,38 @@ async fn run_pass(
     verify: bool,
     cancel: CancellationToken,
 ) -> anyhow::Result<StopReason> {
-    let sx = Arc::new(Sx { core: core.clone(), job_id, bot_id });
+    let sx = Arc::new(Sx {
+        core: core.clone(),
+        job_id,
+        bot_id,
+    });
     let mut names: Vec<&'static str> = READ_TOOLS.to_vec();
     names.extend_from_slice(if verify { VERIFY_TOOLS } else { PROPOSE_TOOLS });
     names.sort_unstable();
-    let tools: Vec<Arc<dyn Tool>> =
-        names.iter().map(|name| Arc::new(ForgetTool { name, sx: sx.clone() }) as Arc<dyn Tool>).collect();
+    let tools: Vec<Arc<dyn Tool>> = names
+        .iter()
+        .map(|name| {
+            Arc::new(ForgetTool {
+                name,
+                sx: sx.clone(),
+            }) as Arc<dyn Tool>
+        })
+        .collect();
 
     let thread_id = thread::create(core, "forget", None, None)?;
     let result = async {
-        let user = Message::User { content: vec![Content::Text { text: format!("Target to forget: {target}") }], timestamp: now_ms() };
+        let user = Message::User {
+            content: vec![Content::Text {
+                text: format!("Target to forget: {target}"),
+            }],
+            timestamp: now_ms(),
+        };
         thread::append_message(core, thread_id, &user)?;
         let mut ctx = Context {
-            system: vec![SystemBlock { text: if verify { VERIFY_PROMPT } else { SEARCH_PROMPT }.into(), cache: None }],
+            system: vec![SystemBlock {
+                text: if verify { VERIFY_PROMPT } else { SEARCH_PROMPT }.into(),
+                cache: None,
+            }],
             messages: vec![user],
             tools: tools.iter().map(|t| t.def()).collect(),
         };
@@ -800,10 +1047,22 @@ async fn run_pass(
             llm: core.llm.clone(),
             model: model.clone(),
             tools,
-            opts: StreamOptions { cancel: Some(cancel.clone()), ..Default::default() },
+            opts: StreamOptions {
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            },
             max_steps: if verify { 40 } else { 80 },
-            tool_cx: ToolCx { thread_id, cwd: core.data_dir.clone(), cancel, spill_dir: None },
-            attribution: Attribution { thread_kind: "forget".into(), bot_id, ..Default::default() },
+            tool_cx: ToolCx {
+                thread_id,
+                cwd: core.data_dir.clone(),
+                cancel,
+                spill_dir: None,
+            },
+            attribution: Attribution {
+                thread_kind: "forget".into(),
+                bot_id,
+                ..Default::default()
+            },
         };
         agent::run(core, thread_id, &mut ctx, &p).await
     }
@@ -814,7 +1073,10 @@ async fn run_pass(
 
 /// Events (and their events_fts rows, via trigger) cascade with the thread.
 fn delete_thread(core: &Core, thread_id: i64) -> anyhow::Result<()> {
-    core.db.with(|c| Ok(c.execute("DELETE FROM threads WHERE id = ?1", [thread_id]).map(drop)?))?;
+    core.db.with(|c| {
+        Ok(c.execute("DELETE FROM threads WHERE id = ?1", [thread_id])
+            .map(drop)?)
+    })?;
     match std::fs::remove_dir_all(core.data_dir.join(TOOL_OUTPUTS).join(thread_id.to_string())) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
@@ -844,13 +1106,18 @@ impl Tool for ForgetTool {
                 Ok(t) => (t, false),
                 Err(e) => (e.to_string(), true),
             };
-            ToolOutput { content: vec![Content::Text { text }], is_error }
+            ToolOutput {
+                content: vec![Content::Text { text }],
+                is_error,
+            }
         })
     }
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> anyhow::Result<&'a str> {
-    args[key].as_str().ok_or_else(|| anyhow!("missing string argument `{key}`"))
+    args[key]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing string argument `{key}`"))
 }
 
 fn arg_limit(args: &Value) -> i64 {
@@ -1032,7 +1299,11 @@ impl Sx {
 
 fn lines(rows: impl Iterator<Item = rusqlite::Result<String>>) -> anyhow::Result<String> {
     let out = rows.collect::<Result<Vec<_>, _>>()?;
-    Ok(if out.is_empty() { "no matches".into() } else { out.join("\n") })
+    Ok(if out.is_empty() {
+        "no matches".into()
+    } else {
+        out.join("\n")
+    })
 }
 
 fn role(kind: &str, body: &str) -> String {
@@ -1047,15 +1318,26 @@ fn role(kind: &str, body: &str) -> String {
 
 fn render_event(row: &EventRow) -> anyhow::Result<String> {
     if row.kind != "message" {
-        return Ok(format!("{} (thread {}): {}", row.kind, row.thread_id, index_text(&row.kind, &row.body)?));
+        return Ok(format!(
+            "{} (thread {}): {}",
+            row.kind,
+            row.thread_id,
+            index_text(&row.kind, &row.body)?
+        ));
     }
     let msg: Message = serde_json::from_str(&row.body)?;
     let (head, content) = match &msg {
         Message::User { content, .. } => ("user".to_string(), content),
         Message::Assistant { content, .. } => ("assistant".to_string(), content),
-        Message::ToolResult { tool_call_id, tool_name, content, .. } => {
-            (format!("tool_result for {tool_call_id} ({tool_name})"), content)
-        }
+        Message::ToolResult {
+            tool_call_id,
+            tool_name,
+            content,
+            ..
+        } => (
+            format!("tool_result for {tool_call_id} ({tool_name})"),
+            content,
+        ),
     };
     let mut out = format!("{head} (thread {})", row.thread_id);
     for (i, part) in content.iter().enumerate() {
@@ -1063,14 +1345,19 @@ fn render_event(row: &EventRow) -> anyhow::Result<String> {
             Content::Text { text } => format!("\n[{i}] text: {text}"),
             Content::Thinking { thinking, .. } => format!("\n[{i}] thinking: {thinking}"),
             Content::Image { mime_type, .. } => format!("\n[{i}] image ({mime_type})"),
-            Content::ToolCall { id, name, arguments } => format!("\n[{i}] tool_call {id} {name} {arguments}"),
+            Content::ToolCall {
+                id,
+                name,
+                arguments,
+            } => format!("\n[{i}] tool_call {id} {name} {arguments}"),
         };
     }
     Ok(out)
 }
 
 fn tool_def(name: &str) -> ToolDef {
-    let reason = json!({ "type": "string", "description": "Why; must not repeat the forgotten content" });
+    let reason =
+        json!({ "type": "string", "description": "Why; must not repeat the forgotten content" });
     let id = |what: &str| json!({ "type": "integer", "description": format!("{what} id") });
     let query = json!({ "type": "string" });
     let limit = json!({ "type": "integer", "description": "Max results (default 20)" });
@@ -1086,7 +1373,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "query": query, "limit": limit }),
             &["query"],
         ),
-        "read_event" => ("Show every part of one event.", json!({ "id": id("Event") }), &["id"]),
+        "read_event" => (
+            "Show every part of one event.",
+            json!({ "id": id("Event") }),
+            &["id"],
+        ),
         "search_issues" => (
             "Case-insensitive substring search over issue titles, bodies, acceptance criteria and comments.",
             json!({ "query": query }),
@@ -1097,7 +1388,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "path": path, "offset": { "type": "integer", "description": "Char offset" } }),
             &["path"],
         ),
-        "delete_memory" => ("Propose deleting a memory.", json!({ "id": id("Memory"), "reason": reason }), &["id", "reason"]),
+        "delete_memory" => (
+            "Propose deleting a memory.",
+            json!({ "id": id("Memory"), "reason": reason }),
+            &["id", "reason"],
+        ),
         "rewrite_memory" => (
             "Propose replacing a memory's text.",
             json!({ "id": id("Memory"), "text": { "type": "string" }, "reason": reason }),
@@ -1174,14 +1469,23 @@ mod tests {
 
     fn temp_dir() -> std::path::PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);
-        let d = std::env::temp_dir().join(format!("herness-forget-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let d = std::env::temp_dir().join(format!(
+            "herness-forget-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
     fn core(turns: Vec<Vec<Content>>) -> Arc<Core> {
-        Core::open_in_memory(temp_dir(), Arc::new(ScriptedLlm::new(turns)), Arc::new(Catalog::from_models(vec![model()]))).unwrap()
+        Core::open_in_memory(
+            temp_dir(),
+            Arc::new(ScriptedLlm::new(turns)),
+            Arc::new(Catalog::from_models(vec![model()])),
+        )
+        .unwrap()
     }
 
     fn assistant(content: Vec<Content>) -> Message {
@@ -1216,7 +1520,9 @@ mod tests {
     }
 
     fn count(core: &Core, sql: &str) -> i64 {
-        core.db.with(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap()
+        core.db
+            .with(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+            .unwrap()
     }
 
     struct Seed {
@@ -1246,15 +1552,29 @@ mod tests {
                 Ok((t, m))
             })
             .unwrap();
-        let spill = core.data_dir.join(TOOL_OUTPUTS).join(format!("{thread}/c1.txt"));
+        let spill = core
+            .data_dir
+            .join(TOOL_OUTPUTS)
+            .join(format!("{thread}/c1.txt"));
         std::fs::create_dir_all(spill.parent().unwrap()).unwrap();
         std::fs::write(&spill, "zebra facts in full").unwrap();
 
-        let user_zebra = insert_event(core, thread, &Message::User { content: vec![text("my zebra is called Stripes")], timestamp: 0 });
+        let user_zebra = insert_event(
+            core,
+            thread,
+            &Message::User {
+                content: vec![text("my zebra is called Stripes")],
+                timestamp: 0,
+            },
+        );
         let call = insert_event(
             core,
             thread,
-            &assistant(vec![Content::ToolCall { id: "c1".into(), name: "read".into(), arguments: json!({ "path": "animals" }) }]),
+            &assistant(vec![Content::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "animals" }),
+            }]),
         );
         let result = insert_event(
             core,
@@ -1262,7 +1582,10 @@ mod tests {
             &Message::ToolResult {
                 tool_call_id: "c1".into(),
                 tool_name: "read".into(),
-                content: vec![text(&format!("zebra facts; full output at {}", spill.display()))],
+                content: vec![text(&format!(
+                    "zebra facts; full output at {}",
+                    spill.display()
+                ))],
                 is_error: false,
                 timestamp: 0,
             },
@@ -1271,15 +1594,38 @@ mod tests {
             core,
             thread,
             &assistant(vec![
-                Content::Thinking { thinking: "the zebra again".into(), signature: Some("sig".into()), redacted: false },
+                Content::Thinking {
+                    thinking: "the zebra again".into(),
+                    signature: Some("sig".into()),
+                    redacted: false,
+                },
                 text("What a lovely zebra. Also, tea time!"),
             ]),
         );
-        let unrelated = insert_event(core, thread, &Message::User { content: vec![text("hello there")], timestamp: 0 });
-        Seed { thread, mem_zebra, user_zebra, call, result, reply, unrelated }
+        let unrelated = insert_event(
+            core,
+            thread,
+            &Message::User {
+                content: vec![text("hello there")],
+                timestamp: 0,
+            },
+        );
+        Seed {
+            thread,
+            mem_zebra,
+            user_zebra,
+            call,
+            result,
+            reply,
+            unrelated,
+        }
     }
 
-    async fn wait_state(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>, job: i64, want: &[&str]) -> String {
+    async fn wait_state(
+        rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+        job: i64,
+        want: &[&str],
+    ) -> String {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Ok(CoreEvent::ForgetChanged { job_id, state }) = rx.recv().await
@@ -1299,11 +1645,31 @@ mod tests {
         // Ids are deterministic: the seed runs on a fresh in-memory DB (events 1..=5).
         let turns = vec![
             ScriptedLlm::tool_call("t1", "search_memories", json!({ "query": "zebra" })),
-            ScriptedLlm::tool_call("t2", "delete_memory", json!({ "id": 1, "reason": "about the target" })),
-            ScriptedLlm::tool_call("t3", "delete_event", json!({ "id": 1, "reason": "about the target" })),
-            ScriptedLlm::tool_call("t4", "delete_event", json!({ "id": 3, "reason": "tool output about the target" })),
-            ScriptedLlm::tool_call("t5", "rewrite_event", json!({ "id": 4, "text": "Tea time!", "reason": "mixed" })),
-            ScriptedLlm::tool_call("t6", "delete_memory", json!({ "id": 999, "reason": "out of scope" })),
+            ScriptedLlm::tool_call(
+                "t2",
+                "delete_memory",
+                json!({ "id": 1, "reason": "about the target" }),
+            ),
+            ScriptedLlm::tool_call(
+                "t3",
+                "delete_event",
+                json!({ "id": 1, "reason": "about the target" }),
+            ),
+            ScriptedLlm::tool_call(
+                "t4",
+                "delete_event",
+                json!({ "id": 3, "reason": "tool output about the target" }),
+            ),
+            ScriptedLlm::tool_call(
+                "t5",
+                "rewrite_event",
+                json!({ "id": 4, "text": "Tea time!", "reason": "mixed" }),
+            ),
+            ScriptedLlm::tool_call(
+                "t6",
+                "delete_memory",
+                json!({ "id": 999, "reason": "out of scope" }),
+            ),
             ScriptedLlm::text("proposed 4 changes"),
             // verify pass
             ScriptedLlm::tool_call("v1", "search_events", json!({ "query": "zebra" })),
@@ -1316,14 +1682,26 @@ mod tests {
         let mut rx = core.events.subscribe();
 
         let job = start(core.clone(), Some(1), "my zebra".into()).unwrap();
-        assert_eq!(wait_state(&mut rx, job, &["ready", "failed"]).await, "ready");
-        assert_eq!(count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"), 0);
+        assert_eq!(
+            wait_state(&mut rx, job, &["ready", "failed"]).await,
+            "ready"
+        );
+        assert_eq!(
+            count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"),
+            0
+        );
 
         let items = preview(&core, job).unwrap();
-        let ops: Vec<_> = items.iter().map(|i| (i.op.as_str(), i.id, i.path.as_deref())).collect();
+        let ops: Vec<_> = items
+            .iter()
+            .map(|i| (i.op.as_str(), i.id, i.path.as_deref()))
+            .collect();
         let spill = format!("{}/c1.txt", s.thread);
         assert!(ops.contains(&("delete_memory", Some(1), None)));
-        assert!(ops.contains(&("delete_event", Some(s.call), None)), "paired call is previewed: {ops:?}");
+        assert!(
+            ops.contains(&("delete_event", Some(s.call), None)),
+            "paired call is previewed: {ops:?}"
+        );
         assert!(ops.contains(&("delete_tool_output_file", None, Some(spill.as_str()))));
         let rewrite = items.iter().find(|i| i.op == "rewrite_event").unwrap();
         assert!(rewrite.before.contains("zebra"));
@@ -1333,33 +1711,100 @@ mod tests {
         apply(core.clone(), job).await.unwrap();
 
         assert_eq!(count(&core, "SELECT count(*) FROM memories"), 1);
-        assert_eq!(count(&core, "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'zebra'"), 0);
-        assert_eq!(count(&core, "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'zebra'"), 0);
-        assert_eq!(count(&core, "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'tea'"), 1);
-        assert_eq!(count(&core, "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'hello'"), 1);
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'zebra'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'zebra'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'tea'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'hello'"
+            ),
+            1
+        );
         let left: Vec<i64> = core
             .db
-            .with(|c| Ok(c.prepare("SELECT id FROM events ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?))
+            .with(|c| {
+                Ok(c.prepare("SELECT id FROM events ORDER BY id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?)
+            })
             .unwrap();
-        assert_eq!(left, vec![s.reply, s.unrelated], "tool call deleted with its result");
-        let body: String = core.db.with(|c| Ok(c.query_row("SELECT body FROM events WHERE id = ?1", [s.reply], |r| r.get(0))?)).unwrap();
-        let Message::Assistant { content, .. } = serde_json::from_str(&body).unwrap() else { panic!() };
+        assert_eq!(
+            left,
+            vec![s.reply, s.unrelated],
+            "tool call deleted with its result"
+        );
+        let body: String = core
+            .db
+            .with(|c| {
+                Ok(
+                    c.query_row("SELECT body FROM events WHERE id = ?1", [s.reply], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        let Message::Assistant { content, .. } = serde_json::from_str(&body).unwrap() else {
+            panic!()
+        };
         assert_eq!(content, vec![text("Tea time!")]);
 
-        assert_eq!(count(&core, &format!("SELECT epoch FROM threads WHERE id = {}", s.thread)), 1);
+        assert_eq!(
+            count(
+                &core,
+                &format!("SELECT epoch FROM threads WHERE id = {}", s.thread)
+            ),
+            1
+        );
         assert_eq!(count(&core, "SELECT count(*) FROM prefix_snapshots"), 0);
         assert!(!core.data_dir.join(TOOL_OUTPUTS).join(&spill).exists());
-        assert_eq!(count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"), 0);
+        assert_eq!(
+            count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"),
+            0
+        );
 
         let j = get(&core, job).unwrap();
         assert_eq!(j.state, "done");
         assert_eq!(j.target, "");
         assert!(j.residuals.is_empty());
-        let plan: String = core.db.with(|c| Ok(c.query_row("SELECT plan FROM forget_jobs WHERE id = ?1", [job], |r| r.get(0))?)).unwrap();
+        let plan: String = core
+            .db
+            .with(|c| {
+                Ok(
+                    c.query_row("SELECT plan FROM forget_jobs WHERE id = ?1", [job], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
         assert_eq!(plan, "{}");
         let a = j.audit.unwrap();
         assert_eq!(
-            (a.deleted_memories, a.deleted_events, a.rewritten_events, a.rewritten_other, a.residual_hits),
+            (
+                a.deleted_memories,
+                a.deleted_events,
+                a.rewritten_events,
+                a.rewritten_other,
+                a.residual_hits
+            ),
             (1, 3, 1, 1, 0)
         );
     }
@@ -1367,7 +1812,11 @@ mod tests {
     #[tokio::test]
     async fn forget_verify_reports_residuals() {
         let turns = vec![
-            ScriptedLlm::tool_call("t1", "delete_memory", json!({ "id": 1, "reason": "about the target" })),
+            ScriptedLlm::tool_call(
+                "t1",
+                "delete_memory",
+                json!({ "id": 1, "reason": "about the target" }),
+            ),
             ScriptedLlm::text("done"),
             ScriptedLlm::tool_call("v1", "report_residual", json!({ "kind": "event", "id": 1 })),
             ScriptedLlm::text("DONE"),
@@ -1380,7 +1829,14 @@ mod tests {
         apply(core.clone(), job).await.unwrap();
         let j = get(&core, job).unwrap();
         assert_eq!(j.state, "failed");
-        assert_eq!(j.residuals, vec![Residual { kind: "event".into(), id: Some(1), path: None }]);
+        assert_eq!(
+            j.residuals,
+            vec![Residual {
+                kind: "event".into(),
+                id: Some(1),
+                path: None
+            }]
+        );
         assert_eq!(j.audit.unwrap().residual_hits, 1);
     }
 
@@ -1402,24 +1858,64 @@ mod tests {
             })
             .unwrap();
         let forget_thread = count(&core, "SELECT id FROM threads WHERE kind = 'forget'");
-        insert_event(&core, forget_thread, &Message::User { content: vec![text("found zebra")], timestamp: 0 });
+        insert_event(
+            &core,
+            forget_thread,
+            &Message::User {
+                content: vec![text("found zebra")],
+                timestamp: 0,
+            },
+        );
 
         recover(&core).unwrap();
 
-        let jobs: Vec<(String, String, String)> = list(&core).unwrap().into_iter().rev().map(|j| (j.state, j.target, preview(&core, j.id).unwrap().len().to_string())).collect();
-        let want = [("failed", "0"), ("ready", "1"), ("failed", "0"), ("failed", "0"), ("ready", "1")];
+        let jobs: Vec<(String, String, String)> = list(&core)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|j| {
+                (
+                    j.state,
+                    j.target,
+                    preview(&core, j.id).unwrap().len().to_string(),
+                )
+            })
+            .collect();
+        let want = [
+            ("failed", "0"),
+            ("ready", "1"),
+            ("failed", "0"),
+            ("failed", "0"),
+            ("ready", "1"),
+        ];
         assert_eq!(jobs.len(), want.len());
         for ((state, target, items), (ws, wi)) in jobs.iter().zip(want) {
-            assert_eq!((state.as_str(), target.as_str(), items.as_str()), (ws, "zebra", wi));
+            assert_eq!(
+                (state.as_str(), target.as_str(), items.as_str()),
+                (ws, "zebra", wi)
+            );
         }
-        assert_eq!(count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"), 0);
-        assert_eq!(count(&core, "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'found'"), 0);
+        assert_eq!(
+            count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"),
+            0
+        );
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'found'"
+            ),
+            0
+        );
     }
 
     #[tokio::test]
     async fn forget_discard_wipes_plan() {
         let turns = vec![
-            ScriptedLlm::tool_call("t1", "delete_memory", json!({ "id": 1, "reason": "about the target" })),
+            ScriptedLlm::tool_call(
+                "t1",
+                "delete_memory",
+                json!({ "id": 1, "reason": "about the target" }),
+            ),
             ScriptedLlm::text("done"),
         ];
         let core = core(turns);

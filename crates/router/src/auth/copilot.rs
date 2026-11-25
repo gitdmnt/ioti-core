@@ -29,12 +29,20 @@ pub(super) fn normalize_domain(input: &str) -> Result<Option<String>> {
     if s.is_empty() {
         return Ok(None);
     }
-    let with_scheme = if s.contains("://") { s.to_string() } else { format!("https://{s}") };
+    let with_scheme = if s.contains("://") {
+        s.to_string()
+    } else {
+        format!("https://{s}")
+    };
     let host = url::Url::parse(&with_scheme)
         .ok()
         .and_then(|u| u.host_str().map(str::to_lowercase))
         .ok_or_else(|| anyhow!("invalid GitHub Enterprise URL/domain: {s}"))?;
-    Ok((!matches!(host.as_str(), "github.com" | "www.github.com" | "api.github.com")).then_some(host))
+    Ok((!matches!(
+        host.as_str(),
+        "github.com" | "www.github.com" | "api.github.com"
+    ))
+    .then_some(host))
 }
 
 pub(super) fn base_url(enterprise: Option<&str>, api_endpoint: Option<&str>) -> String {
@@ -49,7 +57,11 @@ pub(super) fn base_url(enterprise: Option<&str>, api_endpoint: Option<&str>) -> 
 }
 
 fn api_headers(enterprise: bool) -> BTreeMap<String, String> {
-    let integration = if enterprise { CLI_INTEGRATION_ID } else { CHAT_INTEGRATION_ID };
+    let integration = if enterprise {
+        CLI_INTEGRATION_ID
+    } else {
+        CHAT_INTEGRATION_ID
+    };
     [
         ("User-Agent", cli_user_agent()),
         ("Editor-Version", cli_user_agent()),
@@ -63,7 +75,11 @@ fn api_headers(enterprise: bool) -> BTreeMap<String, String> {
     .collect()
 }
 
-pub(super) fn resolved(token: &str, enterprise: Option<&str>, api_endpoint: Option<&str>) -> ResolvedAuth {
+pub(super) fn resolved(
+    token: &str,
+    enterprise: Option<&str>,
+    api_endpoint: Option<&str>,
+) -> ResolvedAuth {
     ResolvedAuth {
         bearer: Some(token.to_string()),
         headers: api_headers(enterprise.is_some()),
@@ -74,20 +90,33 @@ pub(super) fn resolved(token: &str, enterprise: Option<&str>, api_endpoint: Opti
 
 /// GitHub OAuth tokens do not expire; refreshing only pushes the expiry out.
 pub(super) fn refresh(cred: &OAuthCred) -> OAuthCred {
-    OAuthCred { expires: oauth::now_ms() + FAR_FUTURE_MS, ..cred.clone() }
+    OAuthCred {
+        expires: oauth::now_ms() + FAR_FUTURE_MS,
+        ..cred.clone()
+    }
 }
 
 pub(super) async fn login(net: &Net, ui: &dyn LoginUi) -> Result<OAuthCred> {
-    let input = ui.prompt("GitHub Enterprise URL/domain (leave blank for github.com)").await?;
+    let input = ui
+        .prompt("GitHub Enterprise URL/domain (leave blank for github.com)")
+        .await?;
     let enterprise = normalize_domain(&input)?;
     let domain = enterprise.clone().unwrap_or_else(|| "github.com".into());
-    let client_id = if enterprise.is_some() { ENTERPRISE_CLIENT_ID } else { PUBLIC_CLIENT_ID };
+    let client_id = if enterprise.is_some() {
+        ENTERPRISE_CLIENT_ID
+    } else {
+        PUBLIC_CLIENT_ID
+    };
     let headers = [
         ("Accept", "application/json".to_string()),
         ("User-Agent", "copilot-developer-action/0.0.1".to_string()),
     ];
     let device = net
-        .post_form(&format!("https://{domain}/login/device/code"), &headers, &[("client_id", client_id), ("scope", "read:user")])
+        .post_form(
+            &format!("https://{domain}/login/device/code"),
+            &headers,
+            &[("client_id", client_id), ("scope", "read:user")],
+        )
         .await?;
     let (Some(device_code), Some(user_code), Some(verification_uri)) = (
         oauth::str_at(&device, "/device_code"),
@@ -107,10 +136,15 @@ pub(super) async fn login(net: &Net, ui: &dyn LoginUi) -> Result<OAuthCred> {
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ],
         device.get("interval").and_then(Value::as_u64).unwrap_or(5) + 1,
-        device.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
+        device
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(900),
     )
     .await?;
-    let token = oauth::str_at(&token, "/access_token").unwrap_or_default().to_string();
+    let token = oauth::str_at(&token, "/access_token")
+        .unwrap_or_default()
+        .to_string();
     let api_endpoint = discover_endpoint(net, &token, enterprise.as_deref()).await;
     enable_models(net, &token, enterprise.as_deref(), api_endpoint.as_deref()).await;
     Ok(OAuthCred {
@@ -125,23 +159,38 @@ pub(super) async fn login(net: &Net, ui: &dyn LoginUi) -> Result<OAuthCred> {
 
 /// Plan-specific API host (`api.individual.githubcopilot.com`, …); best effort.
 async fn discover_endpoint(net: &Net, token: &str, enterprise: Option<&str>) -> Option<String> {
-    let api = enterprise.map_or_else(|| "https://api.github.com".to_string(), |d| format!("https://api.{d}"));
+    let api = enterprise.map_or_else(
+        || "https://api.github.com".to_string(),
+        |d| format!("https://api.{d}"),
+    );
     let headers = [
         ("Accept", "application/json".to_string()),
         ("Authorization", format!("token {token}")),
         ("User-Agent", cli_user_agent()),
     ];
-    let user = net.get_json(&format!("{api}/copilot_internal/user"), &headers).await.ok()?;
-    oauth::str_at(&user, "/endpoints/api").filter(|u| u.starts_with("https://")).map(|u| u.trim_end_matches('/').to_string())
+    let user = net
+        .get_json(&format!("{api}/copilot_internal/user"), &headers)
+        .await
+        .ok()?;
+    oauth::str_at(&user, "/endpoints/api")
+        .filter(|u| u.starts_with("https://"))
+        .map(|u| u.trim_end_matches('/').to_string())
 }
 
 /// Accepts the model policy for every model that needs it (Claude, Grok, …); best effort.
-async fn enable_models(net: &Net, token: &str, enterprise: Option<&str>, api_endpoint: Option<&str>) {
+async fn enable_models(
+    net: &Net,
+    token: &str,
+    enterprise: Option<&str>,
+    api_endpoint: Option<&str>,
+) {
     let base = base_url(enterprise, api_endpoint);
     let mut headers: Vec<(&str, String)> = vec![("Authorization", format!("Bearer {token}"))];
     let api = api_headers(enterprise.is_some());
     headers.extend(api.iter().map(|(k, v)| (k.as_str(), v.clone())));
-    let Ok(models) = net.get_json(&format!("{base}/models"), &headers).await else { return };
+    let Ok(models) = net.get_json(&format!("{base}/models"), &headers).await else {
+        return;
+    };
     let ids: Vec<String> = models
         .get("data")
         .and_then(Value::as_array)
@@ -156,7 +205,10 @@ async fn enable_models(net: &Net, token: &str, enterprise: Option<&str>, api_end
     headers.push(("X-Interaction-Type", "chat-policy".into()));
     let body = json!({ "state": "enabled" });
     for id in ids {
-        if let Err(e) = net.post_json(&format!("{base}/models/{id}/policy"), &headers, &body).await {
+        if let Err(e) = net
+            .post_json(&format!("{base}/models/{id}/policy"), &headers, &body)
+            .await
+        {
             tracing::debug!("copilot: enabling {id} failed: {e:#}");
         }
     }

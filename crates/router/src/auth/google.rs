@@ -52,7 +52,12 @@ pub(super) fn client(provider: &str) -> Client {
     }
 }
 
-pub(super) fn authorize_url(c: &Client, pkce: Option<&Pkce>, state: &str, redirect_uri: &str) -> String {
+pub(super) fn authorize_url(
+    c: &Client,
+    pkce: Option<&Pkce>,
+    state: &str,
+    redirect_uri: &str,
+) -> String {
     let mut params = vec![
         ("client_id", c.id),
         ("response_type", "code"),
@@ -86,7 +91,10 @@ fn os_arch() -> (&'static str, &'static str) {
 pub fn gemini_cli_headers(model_id: &str) -> BTreeMap<String, String> {
     let (os, arch) = os_arch();
     BTreeMap::from([
-        ("User-Agent".into(), format!("GeminiCLI/{GEMINI_CLI_VERSION}/{model_id} ({os}; {arch}; terminal)")),
+        (
+            "User-Agent".into(),
+            format!("GeminiCLI/{GEMINI_CLI_VERSION}/{model_id} ({os}; {arch}; terminal)"),
+        ),
         (
             "Client-Metadata".into(),
             "ideType=IDE_UNSPECIFIED,platform=PLATFORM_UNSPECIFIED,pluginType=GEMINI".into(),
@@ -104,15 +112,31 @@ pub fn antigravity_headers() -> BTreeMap<String, String> {
     BTreeMap::from([
         (
             "User-Agent".into(),
-            format!("antigravity/hub/{ANTIGRAVITY_VERSION} (aidev_client; os_type={os}; arch={arch}; cl=1005016104)"),
+            format!(
+                "antigravity/hub/{ANTIGRAVITY_VERSION} (aidev_client; os_type={os}; arch={arch}; cl=1005016104)"
+            ),
         ),
         ("Accept-Encoding".into(), "gzip".into()),
     ])
 }
 
-pub(super) fn resolved(provider: &str, token: &str, project_id: Option<String>, model: &Model) -> ResolvedAuth {
-    let headers = if provider == "google-antigravity" { antigravity_headers() } else { gemini_cli_headers(&model.id) };
-    ResolvedAuth { bearer: Some(token.to_string()), headers, project_id, ..Default::default() }
+pub(super) fn resolved(
+    provider: &str,
+    token: &str,
+    project_id: Option<String>,
+    model: &Model,
+) -> ResolvedAuth {
+    let headers = if provider == "google-antigravity" {
+        antigravity_headers()
+    } else {
+        gemini_cli_headers(&model.id)
+    };
+    ResolvedAuth {
+        bearer: Some(token.to_string()),
+        headers,
+        project_id,
+        ..Default::default()
+    }
 }
 
 pub(super) async fn login(
@@ -145,7 +169,11 @@ pub(super) async fn login(
         bail!("Google returned no refresh token; try again");
     }
     let bearer = [("Authorization", format!("Bearer {}", cred.access))];
-    cred.email = net.get_json(USERINFO_URL, &bearer).await.ok().and_then(|u| oauth::str_at(&u, "/email").map(str::to_owned));
+    cred.email = net
+        .get_json(USERINFO_URL, &bearer)
+        .await
+        .ok()
+        .and_then(|u| oauth::str_at(&u, "/email").map(str::to_owned));
     cred.project_id = Some(if provider == "google-antigravity" {
         discover_antigravity_project(net, &cred.access).await?
     } else {
@@ -171,10 +199,13 @@ pub(super) async fn refresh(net: &Net, provider: &str, cred: &OAuthCred) -> Resu
 }
 
 fn to_cred(resp: &Value, stored: Option<&OAuthCred>) -> Result<OAuthCred> {
-    let access = oauth::str_at(resp, "/access_token").ok_or_else(|| anyhow!("token response has no access_token"))?;
+    let access = oauth::str_at(resp, "/access_token")
+        .ok_or_else(|| anyhow!("token response has no access_token"))?;
     // Google omits the refresh token on refresh responses.
-    let refresh =
-        oauth::str_at(resp, "/refresh_token").map(str::to_owned).or_else(|| stored.map(|s| s.refresh.clone())).unwrap_or_default();
+    let refresh = oauth::str_at(resp, "/refresh_token")
+        .map(str::to_owned)
+        .or_else(|| stored.map(|s| s.refresh.clone()))
+        .unwrap_or_default();
     Ok(OAuthCred {
         access: access.to_string(),
         refresh,
@@ -201,7 +232,11 @@ fn project_of(v: &Value) -> Option<String> {
     }
 }
 
-async fn discover_gemini_cli_project(net: &Net, token: &str, env_project: Option<String>) -> Result<String> {
+async fn discover_gemini_cli_project(
+    net: &Net,
+    token: &str,
+    env_project: Option<String>,
+) -> Result<String> {
     let mut headers: Vec<(&str, String)> = vec![("Authorization", format!("Bearer {token}"))];
     let cli = gemini_cli_headers("gemini-3.1-pro-preview");
     headers.extend(cli.iter().map(|(k, v)| (k.as_str(), v.clone())));
@@ -213,14 +248,22 @@ async fn discover_gemini_cli_project(net: &Net, token: &str, env_project: Option
     });
     let load_url = format!("{GEMINI_CLI_ENDPOINT}/v1internal:loadCodeAssist");
     let (status, data) = net
-        .post_json_status(&load_url, &headers, &json!({ "cloudaicompanionProject": env_project, "metadata": metadata }))
+        .post_json_status(
+            &load_url,
+            &headers,
+            &json!({ "cloudaicompanionProject": env_project, "metadata": metadata }),
+        )
         .await?;
     let data = if (200..300).contains(&status) {
         data
     } else if data
         .pointer("/error/details")
         .and_then(Value::as_array)
-        .is_some_and(|d| d.iter().any(|x| x.get("reason").and_then(Value::as_str) == Some("SECURITY_POLICY_VIOLATED")))
+        .is_some_and(|d| {
+            d.iter().any(|x| {
+                x.get("reason").and_then(Value::as_str) == Some("SECURITY_POLICY_VIOLATED")
+            })
+        })
     {
         // VPC-SC users cannot call loadCodeAssist but already have a standard tier.
         json!({ "currentTier": { "id": "standard-tier" } })
@@ -229,12 +272,17 @@ async fn discover_gemini_cli_project(net: &Net, token: &str, env_project: Option
     };
 
     if has_field(&data, "currentTier") {
-        return project_of(&data).or(env_project).ok_or_else(|| anyhow!(PROJECT_ENV_HINT));
+        return project_of(&data)
+            .or(env_project)
+            .ok_or_else(|| anyhow!(PROJECT_ENV_HINT));
     }
     let tier = data
         .get("allowedTiers")
         .and_then(Value::as_array)
-        .and_then(|t| t.iter().find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true)))
+        .and_then(|t| {
+            t.iter()
+                .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true))
+        })
         .and_then(tier_id)
         .unwrap_or("legacy-tier")
         .to_string();
@@ -251,16 +299,29 @@ async fn discover_gemini_cli_project(net: &Net, token: &str, env_project: Option
         body["cloudaicompanionProject"] = json!(p);
         body["metadata"]["duetProject"] = json!(p);
     }
-    let mut op = net.post_json(&format!("{GEMINI_CLI_ENDPOINT}/v1internal:onboardUser"), &headers, &body).await?;
+    let mut op = net
+        .post_json(
+            &format!("{GEMINI_CLI_ENDPOINT}/v1internal:onboardUser"),
+            &headers,
+            &body,
+        )
+        .await?;
     let mut attempts = 0;
     while op.get("done").and_then(Value::as_bool) != Some(true) {
-        let Some(name) = oauth::str_at(&op, "/name").map(str::to_owned) else { break };
+        let Some(name) = oauth::str_at(&op, "/name").map(str::to_owned) else {
+            break;
+        };
         attempts += 1;
         if attempts > 24 {
             bail!("Cloud Code Assist project provisioning did not complete");
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
-        op = net.get_json(&format!("{GEMINI_CLI_ENDPOINT}/v1internal/{name}"), &headers).await?;
+        op = net
+            .get_json(
+                &format!("{GEMINI_CLI_ENDPOINT}/v1internal/{name}"),
+                &headers,
+            )
+            .await?;
     }
     oauth::str_at(&op, "/response/cloudaicompanionProject/id")
         .map(str::to_owned)
@@ -275,11 +336,19 @@ async fn discover_antigravity_project(net: &Net, token: &str) -> Result<String> 
     let metadata = json!({ "ideType": "ANTIGRAVITY" });
     let load = async |headers: &[(&str, String)]| -> Result<Value> {
         let url = format!("{ANTIGRAVITY_ENDPOINT}/v1internal:loadCodeAssist");
-        let mut data = net.post_json(&url, headers, &json!({ "metadata": metadata })).await?;
+        let mut data = net
+            .post_json(&url, headers, &json!({ "metadata": metadata }))
+            .await?;
         if !has_field(&data, "paidTier")
             && let Some(p) = project_of(&data)
         {
-            data = net.post_json(&url, headers, &json!({ "cloudaicompanionProject": p, "metadata": metadata })).await?;
+            data = net
+                .post_json(
+                    &url,
+                    headers,
+                    &json!({ "cloudaicompanionProject": p, "metadata": metadata }),
+                )
+                .await?;
         }
         Ok(data)
     };
@@ -293,10 +362,16 @@ async fn discover_antigravity_project(net: &Net, token: &str) -> Result<String> 
         && let Some(t) = initial
             .get("ineligibleTiers")
             .and_then(Value::as_array)
-            .and_then(|t| t.iter().find(|t| t.get("tierId").and_then(Value::as_str) == Some("free-tier")))
+            .and_then(|t| {
+                t.iter()
+                    .find(|t| t.get("tierId").and_then(Value::as_str) == Some("free-tier"))
+            })
         && let Some(reason) = oauth::str_at(t, "/reasonMessage")
     {
-        bail!("{reason} {}", oauth::str_at(t, "/validationUrl").unwrap_or(""));
+        bail!(
+            "{reason} {}",
+            oauth::str_at(t, "/validationUrl").unwrap_or("")
+        );
     }
     if !has_field(&initial, "currentTier") {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -312,12 +387,19 @@ async fn discover_antigravity_project(net: &Net, token: &str) -> Result<String> 
                 bail!("onboardUser timed out");
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let name = oauth::str_at(&op, "/name").ok_or_else(|| anyhow!("onboardUser returned an operation without a name"))?;
-            op = net.get_json(&format!("{ANTIGRAVITY_ENDPOINT}/v1internal/{name}"), &headers).await?;
+            let name = oauth::str_at(&op, "/name")
+                .ok_or_else(|| anyhow!("onboardUser returned an operation without a name"))?;
+            op = net
+                .get_json(
+                    &format!("{ANTIGRAVITY_ENDPOINT}/v1internal/{name}"),
+                    &headers,
+                )
+                .await?;
         }
         if let Some(err) = op.get("error").filter(|e| !e.is_null()) {
             bail!("onboardUser failed: {err}");
         }
     }
-    project_of(&load(&headers).await?).ok_or_else(|| anyhow!("loadCodeAssist did not return a cloudaicompanionProject"))
+    project_of(&load(&headers).await?)
+        .ok_or_else(|| anyhow!("loadCodeAssist did not return a cloudaicompanionProject"))
 }

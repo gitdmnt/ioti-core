@@ -46,20 +46,34 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn open(data_dir: PathBuf, llm: Arc<dyn Llm>, catalog: Arc<Catalog>) -> anyhow::Result<Arc<Self>> {
+    pub fn open(
+        data_dir: PathBuf,
+        llm: Arc<dyn Llm>,
+        catalog: Arc<Catalog>,
+    ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
         let db = Db::open(&data_dir.join("herness.db"))?;
         Ok(Self::with_db(db, data_dir, llm, catalog))
     }
 
     /// In-memory DB, for tests.
-    pub fn open_in_memory(data_dir: PathBuf, llm: Arc<dyn Llm>, catalog: Arc<Catalog>) -> anyhow::Result<Arc<Self>> {
+    pub fn open_in_memory(
+        data_dir: PathBuf,
+        llm: Arc<dyn Llm>,
+        catalog: Arc<Catalog>,
+    ) -> anyhow::Result<Arc<Self>> {
         Ok(Self::with_db(Db::open_in_memory()?, data_dir, llm, catalog))
     }
 
     fn with_db(db: Db, data_dir: PathBuf, llm: Arc<dyn Llm>, catalog: Arc<Catalog>) -> Arc<Self> {
         let (events, _) = broadcast::channel(1024);
-        Arc::new(Self { db, llm, catalog, events, data_dir })
+        Arc::new(Self {
+            db,
+            llm,
+            catalog,
+            events,
+            data_dir,
+        })
     }
 
     pub fn emit(&self, event: CoreEvent) {
@@ -68,5 +82,8 @@ impl Core {
 }
 
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }

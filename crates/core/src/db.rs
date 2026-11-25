@@ -37,7 +37,10 @@ impl Db {
     }
 
     /// Runs `f` with the connection locked. Do not hold across `.await`.
-    pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    pub fn with<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let mut conn = self.0.lock().unwrap();
         f(&mut conn)
     }
@@ -46,8 +49,11 @@ impl Db {
     pub fn setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
         use rusqlite::OptionalExtension;
         self.with(|c| {
-            let v: Option<String> =
-                c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+            let v: Option<String> = c
+                .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
             Ok(v.map(|v| serde_json::from_str(&v)).transpose()?)
         })
     }

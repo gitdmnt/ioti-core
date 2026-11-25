@@ -7,7 +7,10 @@ use std::time::Instant;
 
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use router::{Content, Context, Event, Llm, Message, Model, RequestMetrics, StopReason, StreamOptions, ToolDef, Usage};
+use router::{
+    Content, Context, Event, Llm, Message, Model, RequestMetrics, StopReason, StreamOptions,
+    ToolDef, Usage,
+};
 use rusqlite::params;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -32,7 +35,9 @@ pub struct ToolCx {
 
 /// Where oversized tool results of a thread are written.
 pub fn spill_dir(core: &Core, thread_id: i64) -> PathBuf {
-    core.data_dir.join("tool-outputs").join(thread_id.to_string())
+    core.data_dir
+        .join("tool-outputs")
+        .join(thread_id.to_string())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,11 +48,17 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { content: vec![Content::Text { text: text.into() }], is_error: false }
+        Self {
+            content: vec![Content::Text { text: text.into() }],
+            is_error: false,
+        }
     }
 
     pub fn error(text: impl Into<String>) -> Self {
-        Self { content: vec![Content::Text { text: text.into() }], is_error: true }
+        Self {
+            content: vec![Content::Text { text: text.into() }],
+            is_error: true,
+        }
     }
 }
 
@@ -91,7 +102,12 @@ pub struct LoopParams {
 /// Resumable: if `ctx.messages` ends with tool calls that have no results (crash mid-step), those run first.
 /// While running, `journal` holds a row for the thread; it is removed when `run` returns.
 /// Returns `ToolUse` when `max_steps` ran out, `Aborted` on cancel (also when a tool cancels `tool_cx.cancel`).
-pub async fn run(core: &Core, thread_id: i64, ctx: &mut Context, p: &LoopParams) -> anyhow::Result<StopReason> {
+pub async fn run(
+    core: &Core,
+    thread_id: i64,
+    ctx: &mut Context,
+    p: &LoopParams,
+) -> anyhow::Result<StopReason> {
     let result = run_steps(core, thread_id, ctx, p).await;
     core.db.with(|c| {
         c.execute("DELETE FROM journal WHERE thread_id = ?1", [thread_id])?;
@@ -113,7 +129,12 @@ pub fn journaled(core: &Core) -> anyhow::Result<Vec<(i64, Value)>> {
     })
 }
 
-async fn run_steps(core: &Core, thread_id: i64, ctx: &mut Context, p: &LoopParams) -> anyhow::Result<StopReason> {
+async fn run_steps(
+    core: &Core,
+    thread_id: i64,
+    ctx: &mut Context,
+    p: &LoopParams,
+) -> anyhow::Result<StopReason> {
     let cancel = &p.tool_cx.cancel;
     let mut opts = p.opts.clone();
     opts.cancel.get_or_insert_with(|| cancel.clone());
@@ -135,7 +156,14 @@ async fn run_steps(core: &Core, thread_id: i64, ctx: &mut Context, p: &LoopParam
         ctx.messages.push(msg.clone());
         let request_id = record_request(core, thread_id, ctx, p, &msg, &metrics);
 
-        let Message::Assistant { content, stop_reason, .. } = &msg else { unreachable!() };
+        let Message::Assistant {
+            content,
+            stop_reason,
+            ..
+        } = &msg
+        else {
+            unreachable!()
+        };
         if matches!(stop_reason, StopReason::Error | StopReason::Aborted) {
             return Ok(*stop_reason);
         }
@@ -177,24 +205,49 @@ async fn stream_step(
             }
         };
         let Some(ev) = ev else {
-            let metrics = RequestMetrics { duration_ms: started.elapsed().as_millis() as u64, ..Default::default() };
-            let msg = failed(&p.model, StopReason::Error, "stream ended without a terminal event", partial);
-            core.emit(CoreEvent::Stream { thread_id, event: Event::Error { message: msg.clone(), metrics: metrics.clone() } });
+            let metrics = RequestMetrics {
+                duration_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+            let msg = failed(
+                &p.model,
+                StopReason::Error,
+                "stream ended without a terminal event",
+                partial,
+            );
+            core.emit(CoreEvent::Stream {
+                thread_id,
+                event: Event::Error {
+                    message: msg.clone(),
+                    metrics: metrics.clone(),
+                },
+            });
             break (msg, metrics);
         };
         if let Event::TextDelta { delta, .. } = &ev {
             partial.push_str(delta);
         }
         let terminal = match &ev {
-            Event::Done { message, metrics } | Event::Error { message, metrics } => Some((message.clone(), metrics.clone())),
+            Event::Done { message, metrics } | Event::Error { message, metrics } => {
+                Some((message.clone(), metrics.clone()))
+            }
             _ => None,
         };
-        core.emit(CoreEvent::Stream { thread_id, event: ev });
+        core.emit(CoreEvent::Stream {
+            thread_id,
+            event: ev,
+        });
         if let Some(t) = terminal {
             break t;
         }
     };
-    if let Message::Assistant { content, stop_reason, timestamp, .. } = &mut msg {
+    if let Message::Assistant {
+        content,
+        stop_reason,
+        timestamp,
+        ..
+    } = &mut msg
+    {
         if *timestamp == 0 {
             *timestamp = now_ms();
         }
@@ -206,7 +259,11 @@ async fn stream_step(
 }
 
 fn failed(model: &Model, stop_reason: StopReason, error: &str, partial: String) -> Message {
-    let content = if partial.is_empty() { vec![] } else { vec![Content::Text { text: partial }] };
+    let content = if partial.is_empty() {
+        vec![]
+    } else {
+        vec![Content::Text { text: partial }]
+    };
     Message::Assistant {
         content,
         provider: model.provider.clone(),
@@ -223,7 +280,11 @@ fn tool_calls(content: &[Content]) -> Vec<(String, String, Value)> {
     content
         .iter()
         .filter_map(|c| match c {
-            Content::ToolCall { id, name, arguments } => Some((id.clone(), name.clone(), arguments.clone())),
+            Content::ToolCall {
+                id,
+                name,
+                arguments,
+            } => Some((id.clone(), name.clone(), arguments.clone())),
             _ => None,
         })
         .collect()
@@ -231,10 +292,15 @@ fn tool_calls(content: &[Content]) -> Vec<(String, String, Value)> {
 
 /// Tool calls of the last assistant message that have no ToolResult after it.
 fn unanswered_calls(messages: &[Message]) -> Vec<(String, String, Value)> {
-    let Some(pos) = messages.iter().rposition(|m| matches!(m, Message::Assistant { .. })) else {
+    let Some(pos) = messages
+        .iter()
+        .rposition(|m| matches!(m, Message::Assistant { .. }))
+    else {
         return vec![];
     };
-    let Message::Assistant { content, .. } = &messages[pos] else { unreachable!() };
+    let Message::Assistant { content, .. } = &messages[pos] else {
+        unreachable!()
+    };
     let answered: Vec<&str> = messages[pos + 1..]
         .iter()
         .filter_map(|m| match m {
@@ -242,7 +308,10 @@ fn unanswered_calls(messages: &[Message]) -> Vec<(String, String, Value)> {
             _ => None,
         })
         .collect();
-    tool_calls(content).into_iter().filter(|(id, _, _)| !answered.contains(&id.as_str())).collect()
+    tool_calls(content)
+        .into_iter()
+        .filter(|(id, _, _)| !answered.contains(&id.as_str()))
+        .collect()
 }
 
 async fn execute_calls(
@@ -254,7 +323,10 @@ async fn execute_calls(
     request_id: Option<i64>,
 ) -> anyhow::Result<()> {
     let cancel = &p.tool_cx.cancel;
-    let tool_cx = ToolCx { spill_dir: Some(spill_dir(core, thread_id)), ..p.tool_cx.clone() };
+    let tool_cx = ToolCx {
+        spill_dir: Some(spill_dir(core, thread_id)),
+        ..p.tool_cx.clone()
+    };
     for (id, name, args) in calls {
         let started = Instant::now();
         let tool = p.tools.iter().find(|t| t.def().name == name);
@@ -268,7 +340,10 @@ async fn execute_calls(
             }
         } else {
             let names: Vec<String> = tool_defs(&p.tools).into_iter().map(|d| d.name).collect();
-            ToolOutput::error(format!("Unknown tool `{name}`. Valid tools: {}. Call one of these instead.", names.join(", ")))
+            ToolOutput::error(format!(
+                "Unknown tool `{name}`. Valid tools: {}. Call one of these instead.",
+                names.join(", ")
+            ))
         };
         let duration_ms = started.elapsed().as_millis() as u64;
         let (content, result_chars, truncated) = spill(core, thread_id, &id, out.content)?;
@@ -286,7 +361,13 @@ async fn execute_calls(
         if let Err(e) = stats::record_tool(core, &rec) {
             tracing::warn!("record_tool failed: {e:#}");
         }
-        let msg = Message::ToolResult { tool_call_id: id, tool_name: name, content, is_error: out.is_error, timestamp: now_ms() };
+        let msg = Message::ToolResult {
+            tool_call_id: id,
+            tool_name: name,
+            content,
+            is_error: out.is_error,
+            timestamp: now_ms(),
+        };
         thread::append_message(core, thread_id, &msg)?;
         ctx.messages.push(msg);
     }
@@ -294,7 +375,12 @@ async fn execute_calls(
 }
 
 /// Writes oversized text results to disk and keeps the head inline. Returns (content, total chars, truncated).
-fn spill(core: &Core, thread_id: i64, call_id: &str, content: Vec<Content>) -> anyhow::Result<(Vec<Content>, usize, bool)> {
+fn spill(
+    core: &Core,
+    thread_id: i64,
+    call_id: &str,
+    content: Vec<Content>,
+) -> anyhow::Result<(Vec<Content>, usize, bool)> {
     let text: String = content
         .iter()
         .filter_map(|c| match c {
@@ -309,7 +395,16 @@ fn spill(core: &Core, thread_id: i64, call_id: &str, content: Vec<Content>) -> a
     }
     let dir = spill_dir(core, thread_id);
     std::fs::create_dir_all(&dir)?;
-    let safe_id: String = call_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let safe_id: String = call_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     let path = dir.join(format!("{safe_id}.txt"));
     std::fs::write(&path, &text)?;
     let mut cut = SPILL_HEAD;
@@ -325,7 +420,11 @@ fn spill(core: &Core, thread_id: i64, call_id: &str, content: Vec<Content>) -> a
             path.display()
         ),
     }];
-    kept.extend(content.into_iter().filter(|c| !matches!(c, Content::Text { .. })));
+    kept.extend(
+        content
+            .into_iter()
+            .filter(|c| !matches!(c, Content::Text { .. })),
+    );
     Ok((kept, total, true))
 }
 
@@ -352,27 +451,46 @@ fn write_journal(core: &Core, thread_id: i64, step: usize, p: &LoopParams) -> an
 /// Estimated tokens (chars / 4) per context section.
 pub fn sections(core: &Core, thread_id: Option<i64>, ctx: &Context) -> BTreeMap<String, u64> {
     let snapshot = thread_id.and_then(|id| prefix::load(core, id, None).ok().flatten());
-    let mut s: BTreeMap<String, u64> =
-        ["system", "tools", "memory", "history", "tool_results"].iter().map(|k| (k.to_string(), 0)).collect();
+    let mut s: BTreeMap<String, u64> = ["system", "tools", "memory", "history", "tool_results"]
+        .iter()
+        .map(|k| (k.to_string(), 0))
+        .collect();
     for block in &ctx.system {
         let h = prefix::hash(&block.text);
         let section = snapshot
             .as_ref()
-            .and_then(|p| p.hashes.iter().find(|(_, v)| **v == h).map(|(k, _)| k.as_str()))
+            .and_then(|p| {
+                p.hashes
+                    .iter()
+                    .find(|(_, v)| **v == h)
+                    .map(|(k, _)| k.as_str())
+            })
             .unwrap_or("system");
         *s.entry(section.to_string()).or_default() += block.text.len() as u64 / 4;
     }
-    *s.get_mut("tools").unwrap() = serde_json::to_string(&ctx.tools).map_or(0, |t| t.len() as u64 / 4);
+    *s.get_mut("tools").unwrap() =
+        serde_json::to_string(&ctx.tools).map_or(0, |t| t.len() as u64 / 4);
     for m in &ctx.messages {
-        let key = if matches!(m, Message::ToolResult { .. }) { "tool_results" } else { "history" };
+        let key = if matches!(m, Message::ToolResult { .. }) {
+            "tool_results"
+        } else {
+            "history"
+        };
         *s.get_mut(key).unwrap() += thread::plain_text(m).len() as u64 / 4;
     }
     s
 }
 
 /// Prefix section hashes for stats: the thread's snapshot plus the tool definitions.
-pub fn prefix_hashes(core: &Core, thread_id: Option<i64>, ctx: &Context) -> BTreeMap<String, String> {
-    let mut h = thread_id.and_then(|id| prefix::load(core, id, None).ok().flatten()).map(|p| p.hashes).unwrap_or_default();
+pub fn prefix_hashes(
+    core: &Core,
+    thread_id: Option<i64>,
+    ctx: &Context,
+) -> BTreeMap<String, String> {
+    let mut h = thread_id
+        .and_then(|id| prefix::load(core, id, None).ok().flatten())
+        .map(|p| p.hashes)
+        .unwrap_or_default();
     if h.is_empty() && !ctx.system.is_empty() {
         let joined: Vec<&str> = ctx.system.iter().map(|b| b.text.as_str()).collect();
         h.insert("system".into(), prefix::hash(&joined.join("\n")));
@@ -390,7 +508,15 @@ pub fn record_request(
     msg: &Message,
     metrics: &RequestMetrics,
 ) -> Option<i64> {
-    record_request_for(core, Some(thread_id), ctx, &p.model, &p.attribution, msg, metrics)
+    record_request_for(
+        core,
+        Some(thread_id),
+        ctx,
+        &p.model,
+        &p.attribution,
+        msg,
+        metrics,
+    )
 }
 
 /// `record_request` for one-off calls outside the loop (memory pass, compaction, prewarm).
@@ -414,7 +540,9 @@ pub fn record_request_for(
         sections: &sections,
         prefix_hashes: &prefix_hashes,
     };
-    stats::record_request(core, &rec).inspect_err(|e| tracing::warn!("record_request failed: {e:#}")).ok()
+    stats::record_request(core, &rec)
+        .inspect_err(|e| tracing::warn!("record_request failed: {e:#}"))
+        .ok()
 }
 
 /// One request outside the loop: streams to completion (no events forwarded) and records stats.
@@ -437,12 +565,27 @@ pub async fn complete(
         }
     }
     let (msg, metrics) = result.unwrap_or_else(|| {
-        (failed(model, StopReason::Error, "stream ended without a terminal event", String::new()), RequestMetrics::default())
+        (
+            failed(
+                model,
+                StopReason::Error,
+                "stream ended without a terminal event",
+                String::new(),
+            ),
+            RequestMetrics::default(),
+        )
     });
     record_request_for(core, thread_id, ctx, model, attribution, &msg, &metrics);
     match &msg {
-        Message::Assistant { stop_reason: StopReason::Error | StopReason::Aborted, error, .. } => {
-            anyhow::bail!("{}", error.clone().unwrap_or_else(|| "request failed".into()))
+        Message::Assistant {
+            stop_reason: StopReason::Error | StopReason::Aborted,
+            error,
+            ..
+        } => {
+            anyhow::bail!(
+                "{}",
+                error.clone().unwrap_or_else(|| "request failed".into())
+            )
         }
         _ => Ok(msg),
     }
@@ -472,7 +615,10 @@ pub(crate) mod testutil {
         }
     }
 
-    pub fn core(turns: Vec<Vec<Content>>, context_window: u64) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
+    pub fn core(
+        turns: Vec<Vec<Content>>,
+        context_window: u64,
+    ) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let llm = Arc::new(ScriptedLlm::new(turns));
         let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
@@ -506,13 +652,24 @@ mod tests {
             tools: tools::coding_tools(),
             opts: StreamOptions::default(),
             max_steps: 10,
-            tool_cx: ToolCx { thread_id, cwd, cancel: CancellationToken::new(), spill_dir: None },
-            attribution: Attribution { thread_kind: "worker".into(), ..Default::default() },
+            tool_cx: ToolCx {
+                thread_id,
+                cwd,
+                cancel: CancellationToken::new(),
+                spill_dir: None,
+            },
+            attribution: Attribution {
+                thread_kind: "worker".into(),
+                ..Default::default()
+            },
         }
     }
 
     fn user(text: &str) -> Message {
-        Message::User { content: vec![Content::Text { text: text.into() }], timestamp: now_ms() }
+        Message::User {
+            content: vec![Content::Text { text: text.into() }],
+            timestamp: now_ms(),
+        }
     }
 
     async fn run_one(core: &Core, cwd: PathBuf, prompt: &str) -> (i64, StopReason, Context) {
@@ -520,7 +677,11 @@ mod tests {
         let msg = user(prompt);
         thread::append_message(core, thread_id, &msg).unwrap();
         let p = params(core, thread_id, cwd);
-        let mut ctx = Context { system: vec![], messages: vec![msg], tools: tool_defs(&p.tools) };
+        let mut ctx = Context {
+            system: vec![],
+            messages: vec![msg],
+            tools: tool_defs(&p.tools),
+        };
         let stop = run(core, thread_id, &mut ctx, &p).await.unwrap();
         (thread_id, stop, ctx)
     }
@@ -528,7 +689,10 @@ mod tests {
     #[tokio::test]
     async fn executes_tool_call_then_stops_and_persists() {
         let (core, llm, dir) = testutil::core(
-            vec![ScriptedLlm::tool_call("c1", "read", json!({"path": "a.txt"})), ScriptedLlm::text("done")],
+            vec![
+                ScriptedLlm::tool_call("c1", "read", json!({"path": "a.txt"})),
+                ScriptedLlm::text("done"),
+            ],
             200_000,
         );
         std::fs::write(dir.path().join("a.txt"), "hello file").unwrap();
@@ -539,8 +703,21 @@ mod tests {
         assert!(summary.is_none());
         assert_eq!(live, ctx.messages);
         assert_eq!(live.len(), 4);
-        assert!(matches!(&live[1], Message::Assistant { stop_reason: StopReason::ToolUse, .. }));
-        let Message::ToolResult { tool_call_id, is_error, .. } = &live[2] else { panic!("{:?}", live[2]) };
+        assert!(matches!(
+            &live[1],
+            Message::Assistant {
+                stop_reason: StopReason::ToolUse,
+                ..
+            }
+        ));
+        let Message::ToolResult {
+            tool_call_id,
+            is_error,
+            ..
+        } = &live[2]
+        else {
+            panic!("{:?}", live[2])
+        };
         assert_eq!((tool_call_id.as_str(), *is_error), ("c1", false));
         assert!(thread::visible_text(&live[2]).contains("hello file"));
         assert_eq!(thread::visible_text(&live[3]), "done");
@@ -550,21 +727,38 @@ mod tests {
         assert!(journaled(&core).unwrap().is_empty());
         let hits: i64 = core
             .db
-            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'hello'", [], |r| r.get(0))?))
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'hello'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
             .unwrap();
         assert_eq!(hits, 1);
     }
 
     #[tokio::test]
     async fn unknown_tool_lists_valid_names() {
-        let (core, _llm, dir) =
-            testutil::core(vec![ScriptedLlm::tool_call("c1", "nope", json!({})), ScriptedLlm::text("ok")], 200_000);
+        let (core, _llm, dir) = testutil::core(
+            vec![
+                ScriptedLlm::tool_call("c1", "nope", json!({})),
+                ScriptedLlm::text("ok"),
+            ],
+            200_000,
+        );
         let (_, stop, ctx) = run_one(&core, dir.path().to_path_buf(), "x").await;
         assert_eq!(stop, StopReason::Stop);
-        let Message::ToolResult { is_error, .. } = &ctx.messages[2] else { panic!() };
+        let Message::ToolResult { is_error, .. } = &ctx.messages[2] else {
+            panic!()
+        };
         assert!(is_error);
         let text = thread::visible_text(&ctx.messages[2]);
-        assert!(text.contains("Unknown tool `nope`") && text.contains("bash, edit, glob, grep, read, write"), "{text}");
+        assert!(
+            text.contains("Unknown tool `nope`")
+                && text.contains("bash, edit, glob, grep, read, write"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -579,8 +773,16 @@ mod tests {
         let path = spilled.display().to_string();
         let llm = Arc::new(ScriptedLlm::new([
             ScriptedLlm::tool_call("c1", "read", json!({"path": "big.txt"})),
-            ScriptedLlm::tool_call("c2", "read", json!({"path": path, "offset": 1500, "limit": 1})),
-            ScriptedLlm::tool_call("c3", "grep", json!({"pattern": "\tline 1999$", "path": path})),
+            ScriptedLlm::tool_call(
+                "c2",
+                "read",
+                json!({"path": path, "offset": 1500, "limit": 1}),
+            ),
+            ScriptedLlm::tool_call(
+                "c3",
+                "grep",
+                json!({"pattern": "\tline 1999$", "path": path}),
+            ),
             ScriptedLlm::text("ok"),
         ]));
         let catalog = Arc::new(router::Catalog::from_models(vec![testutil::model(200_000)]));
@@ -589,12 +791,24 @@ mod tests {
         assert_eq!((thread_id, stop), (1, StopReason::Stop));
 
         let text = thread::visible_text(&ctx.messages[2]);
-        assert!(text.contains("[Output truncated") && text.contains(&format!("tool-outputs/{thread_id}/c1.txt")), "{text}");
+        assert!(
+            text.contains("[Output truncated")
+                && text.contains(&format!("tool-outputs/{thread_id}/c1.txt")),
+            "{text}"
+        );
         assert!(text.len() < 5 * 1024);
         assert!(std::fs::read_to_string(&spilled).unwrap().len() > 12 * 1024);
         // The spilled file holds the first read's numbered output (2000 lines + footer).
-        assert!(thread::visible_text(&ctx.messages[4]).starts_with("1500\t1500\tline 1500\n"), "{:?}", ctx.messages[4]);
-        assert!(thread::visible_text(&ctx.messages[6]).ends_with(":1999: 1999\tline 1999"), "{:?}", ctx.messages[6]);
+        assert!(
+            thread::visible_text(&ctx.messages[4]).starts_with("1500\t1500\tline 1500\n"),
+            "{:?}",
+            ctx.messages[4]
+        );
+        assert!(
+            thread::visible_text(&ctx.messages[6]).ends_with(":1999: 1999\tline 1999"),
+            "{:?}",
+            ctx.messages[6]
+        );
     }
 
     #[tokio::test]
@@ -613,9 +827,18 @@ mod tests {
             error: None,
             timestamp: 1,
         };
-        let mut ctx = Context { system: vec![], messages: vec![user("go"), call], tools: tool_defs(&p.tools) };
-        assert_eq!(run(&core, thread_id, &mut ctx, &p).await.unwrap(), StopReason::Stop);
-        assert!(matches!(&ctx.messages[2], Message::ToolResult { tool_call_id, .. } if tool_call_id == "c9"));
+        let mut ctx = Context {
+            system: vec![],
+            messages: vec![user("go"), call],
+            tools: tool_defs(&p.tools),
+        };
+        assert_eq!(
+            run(&core, thread_id, &mut ctx, &p).await.unwrap(),
+            StopReason::Stop
+        );
+        assert!(
+            matches!(&ctx.messages[2], Message::ToolResult { tool_call_id, .. } if tool_call_id == "c9")
+        );
         assert_eq!(thread::visible_text(&ctx.messages[3]), "resumed");
     }
 }

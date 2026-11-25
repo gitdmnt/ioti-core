@@ -47,13 +47,28 @@ pub fn frozen(
     if let Some(p) = load(core, thread_id, Some(epoch))? {
         return Ok(p);
     }
-    let sections: Vec<(String, String)> = render()?.into_iter().filter(|(_, t)| !t.trim().is_empty()).collect();
-    let mut blocks: Vec<SystemBlock> = sections.iter().map(|(_, t)| SystemBlock { text: t.clone(), cache: None }).collect();
+    let sections: Vec<(String, String)> = render()?
+        .into_iter()
+        .filter(|(_, t)| !t.trim().is_empty())
+        .collect();
+    let mut blocks: Vec<SystemBlock> = sections
+        .iter()
+        .map(|(_, t)| SystemBlock {
+            text: t.clone(),
+            cache: None,
+        })
+        .collect();
     if let Some(last) = blocks.last_mut() {
         last.cache = Some(CacheTtl::Long);
     }
-    let hashes: BTreeMap<String, String> = sections.iter().map(|(name, t)| (name.clone(), hash(t))).collect();
-    let (b, h) = (serde_json::to_string(&blocks)?, serde_json::to_string(&hashes)?);
+    let hashes: BTreeMap<String, String> = sections
+        .iter()
+        .map(|(name, t)| (name.clone(), hash(t)))
+        .collect();
+    let (b, h) = (
+        serde_json::to_string(&blocks)?,
+        serde_json::to_string(&hashes)?,
+    );
     core.db.with(|c| {
         c.execute(
             "INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes) VALUES (?1, ?2, ?3, ?4)
@@ -68,15 +83,18 @@ pub fn frozen(
 /// The stored snapshot (any epoch when `epoch` is None).
 pub fn load(core: &Core, thread_id: i64, epoch: Option<i64>) -> anyhow::Result<Option<Prefix>> {
     let row: Option<(i64, String, String)> = core.db.with(|c| {
-        Ok(c.query_row("SELECT epoch, blocks, hashes FROM prefix_snapshots WHERE thread_id = ?1", [thread_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        Ok(c.query_row(
+            "SELECT epoch, blocks, hashes FROM prefix_snapshots WHERE thread_id = ?1",
+            [thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()?)
     })?;
     match row {
-        Some((e, blocks, hashes)) if epoch.is_none_or(|want| want == e) => {
-            Ok(Some(Prefix { blocks: serde_json::from_str(&blocks)?, hashes: serde_json::from_str(&hashes)? }))
-        }
+        Some((e, blocks, hashes)) if epoch.is_none_or(|want| want == e) => Ok(Some(Prefix {
+            blocks: serde_json::from_str(&blocks)?,
+            hashes: serde_json::from_str(&hashes)?,
+        })),
         _ => Ok(None),
     }
 }
@@ -95,7 +113,12 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
         Ok(vec![
             ("system".into(), role_prompt(bot)),
             ("memory".into(), render_bot_memory(core, bot.id, &query)?),
-            ("history".into(), summary.map(|s| format!("# Summary of the conversation so far\n\n{s}")).unwrap_or_default()),
+            (
+                "history".into(),
+                summary
+                    .map(|s| format!("# Summary of the conversation so far\n\n{s}"))
+                    .unwrap_or_default(),
+            ),
         ])
     })
 }
@@ -134,7 +157,9 @@ fn render_bot_memory(core: &Core, bot_id: i64, query: &str) -> anyhow::Result<St
     for (pid, name) in memory::led_projects(core, bot_id)? {
         let text = memory::render_for_prompt(core, Scope::Project(pid))?;
         if !text.is_empty() {
-            out.push_str(&format!("\n# Project memory: {name} (project_id {pid})\n\n{text}"));
+            out.push_str(&format!(
+                "\n# Project memory: {name} (project_id {pid})\n\n{text}"
+            ));
         }
     }
     Ok(out.trim_end().to_string())

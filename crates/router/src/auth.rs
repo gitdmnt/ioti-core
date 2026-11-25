@@ -6,14 +6,16 @@ mod copilot;
 mod env;
 mod google;
 pub(crate) mod oauth;
+pub(crate) mod secrets;
 mod xai;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::future::BoxFuture;
+use secrets::Secrets;
 use serde::{Deserialize, Serialize};
 
 use crate::{Content, Context, Message, Model, StreamOptions};
@@ -37,10 +39,26 @@ pub struct OAuthProviderInfo {
 
 /// Subscription logins supported by `AuthStore::login`. `id` equals the catalog provider id.
 pub const OAUTH_PROVIDERS: &[OAuthProviderInfo] = &[
-    OAuthProviderInfo { id: "anthropic", name: "Claude Pro/Max", warning: None },
-    OAuthProviderInfo { id: "openai-codex", name: "ChatGPT Plus/Pro (Codex)", warning: None },
-    OAuthProviderInfo { id: "github-copilot", name: "GitHub Copilot", warning: None },
-    OAuthProviderInfo { id: "google-gemini-cli", name: "Gemini CLI (Cloud Code Assist)", warning: None },
+    OAuthProviderInfo {
+        id: "anthropic",
+        name: "Claude Pro/Max",
+        warning: None,
+    },
+    OAuthProviderInfo {
+        id: "openai-codex",
+        name: "ChatGPT Plus/Pro (Codex)",
+        warning: None,
+    },
+    OAuthProviderInfo {
+        id: "github-copilot",
+        name: "GitHub Copilot",
+        warning: None,
+    },
+    OAuthProviderInfo {
+        id: "google-gemini-cli",
+        name: "Gemini CLI (Cloud Code Assist)",
+        warning: None,
+    },
     OAuthProviderInfo {
         id: "google-antigravity",
         name: "Google Antigravity",
@@ -48,11 +66,18 @@ pub const OAUTH_PROVIDERS: &[OAuthProviderInfo] = &[
             "Google's Antigravity terms do not allow third-party sign-in and Google has suspended accounts that used it. Prefer a Gemini API key or Gemini CLI.",
         ),
     },
-    OAuthProviderInfo { id: "xai-oauth", name: "xAI Grok (SuperGrok / X Premium+)", warning: None },
+    OAuthProviderInfo {
+        id: "xai-oauth",
+        name: "xAI Grok (SuperGrok / X Premium+)",
+        warning: None,
+    },
 ];
 
 fn display_name(provider: &str) -> &str {
-    OAUTH_PROVIDERS.iter().find(|p| p.id == provider).map_or(provider, |p| p.name)
+    OAUTH_PROVIDERS
+        .iter()
+        .find(|p| p.id == provider)
+        .map_or(provider, |p| p.name)
 }
 
 /// Host UI for interactive logins (bridged to the webview by the app).
@@ -108,7 +133,10 @@ pub struct CredentialStatus {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct OAuthCred {
+    /// Empty in the credentials file when secrets live in the Keychain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub access: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub refresh: String,
     /// unix ms
     pub expires: i64,
@@ -126,6 +154,8 @@ pub(crate) struct OAuthCred {
     pub api_endpoint: Option<String>,
 }
 
+/// With a secret store, the file keeps provider ids and metadata only: API key values are empty
+/// and OAuth `access`/`refresh` are omitted. Non-empty secrets in the file are legacy and get migrated.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Stored {
     #[serde(default)]
@@ -134,10 +164,101 @@ struct Stored {
     oauth: BTreeMap<String, OAuthCred>,
 }
 
+/// Keychain payload of one OAuth login.
+#[derive(Serialize, Deserialize)]
+struct Tokens {
+    access: String,
+    refresh: String,
+}
+
+fn api_key_account(provider: &str) -> String {
+    format!("{provider}:api_key")
+}
+
+fn oauth_account(provider: &str) -> String {
+    format!("{provider}:oauth")
+}
+
+fn tokens_json(c: &OAuthCred) -> Result<String> {
+    Ok(serde_json::to_string(&Tokens {
+        access: c.access.clone(),
+        refresh: c.refresh.clone(),
+    })?)
+}
+
+impl Stored {
+    /// Fills secrets from `secrets`, moving any found in the file there. Entries whose secret is
+    /// missing are dropped. Returns whether the file needs rewriting.
+    fn load_secrets(&mut self, secrets: &dyn Secrets) -> Result<bool> {
+        let mut dirty = false;
+        for (p, key) in &mut self.api_keys {
+            if key.is_empty() {
+                *key = secrets.get(&api_key_account(p))?.unwrap_or_default();
+            } else {
+                secrets.set(&api_key_account(p), key)?;
+                dirty = true;
+            }
+        }
+        for (p, c) in &mut self.oauth {
+            if c.access.is_empty() && c.refresh.is_empty() {
+                if let Some(json) = secrets.get(&oauth_account(p))? {
+                    let t: Tokens = serde_json::from_str(&json)
+                        .with_context(|| format!("Keychain item {p}:oauth is corrupt"))?;
+                    (c.access, c.refresh) = (t.access, t.refresh);
+                }
+            } else {
+                secrets.set(&oauth_account(p), &tokens_json(c)?)?;
+                dirty = true;
+            }
+        }
+        let n = self.api_keys.len() + self.oauth.len();
+        self.api_keys.retain(|_, k| !k.is_empty());
+        self.oauth
+            .retain(|_, c| !(c.access.is_empty() && c.refresh.is_empty()));
+        Ok(dirty || n != self.api_keys.len() + self.oauth.len())
+    }
+
+    /// Writes secrets that differ from `before` to `secrets`.
+    fn sync_secrets(&self, before: &Stored, secrets: &dyn Secrets) -> Result<()> {
+        fn providers<V>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> BTreeSet<String> {
+            a.keys().chain(b.keys()).cloned().collect()
+        }
+        for p in &providers(&before.api_keys, &self.api_keys) {
+            match (before.api_keys.get(p), self.api_keys.get(p)) {
+                (old, Some(new)) if old != Some(new) => secrets.set(&api_key_account(p), new)?,
+                (Some(_), None) => secrets.delete(&api_key_account(p))?,
+                _ => {}
+            }
+        }
+        let same = |a: &OAuthCred, b: &OAuthCred| a.access == b.access && a.refresh == b.refresh;
+        for p in &providers(&before.oauth, &self.oauth) {
+            match (before.oauth.get(p), self.oauth.get(p)) {
+                (Some(old), Some(new)) if same(old, new) => {}
+                (_, Some(new)) => secrets.set(&oauth_account(p), &tokens_json(new)?)?,
+                (Some(_), None) => secrets.delete(&oauth_account(p))?,
+                (None, None) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn without_secrets(&self) -> Stored {
+        let mut s = self.clone();
+        s.api_keys.values_mut().for_each(String::clear);
+        for c in s.oauth.values_mut() {
+            c.access.clear();
+            c.refresh.clear();
+        }
+        s
+    }
+}
+
 type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 pub struct AuthStore {
     path: Option<PathBuf>,
+    /// Where secrets persist; `None` keeps them in the file (no OS secret store).
+    secrets: Option<Arc<dyn Secrets>>,
     stored: Mutex<Stored>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) net: Net,
@@ -145,25 +266,40 @@ pub struct AuthStore {
 }
 
 impl AuthStore {
-    /// Credentials file inside the app data dir (0600).
+    /// Credentials file inside the app data dir (0600); secrets go to the macOS Keychain.
     pub fn open(path: &Path) -> Result<Self> {
-        let stored = match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("credentials file {} is corrupt; fix or delete it", path.display()))?,
+        Self::open_with(path, secrets::system())
+    }
+
+    fn open_with(path: &Path, secrets: Option<Arc<dyn Secrets>>) -> Result<Self> {
+        let mut stored: Stored = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "credentials file {} is corrupt; fix or delete it",
+                    path.display()
+                )
+            })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self::new(Some(path.to_path_buf()), stored))
+        if let Some(sec) = &secrets
+            && stored.load_secrets(&**sec)?
+        {
+            write_private(path, &serde_json::to_vec_pretty(&stored.without_secrets())?)
+                .with_context(|| format!("saving credentials to {}", path.display()))?;
+        }
+        Ok(Self::new(Some(path.to_path_buf()), secrets, stored))
     }
 
     /// Unpersisted store for tests; reads the process environment like `open`.
     pub fn in_memory() -> Self {
-        Self::new(None, Stored::default())
+        Self::new(None, None, Stored::default())
     }
 
-    fn new(path: Option<PathBuf>, stored: Stored) -> Self {
+    fn new(path: Option<PathBuf>, secrets: Option<Arc<dyn Secrets>>, stored: Stored) -> Self {
         Self {
             path,
+            secrets,
             stored: Mutex::new(stored),
             refresh_locks: Mutex::default(),
             net: Net::new(),
@@ -173,7 +309,10 @@ impl AuthStore {
 
     #[cfg(test)]
     fn with_env(mut self, vars: &[(&str, &str)]) -> Self {
-        let vars: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         self.env = Arc::new(move |k| vars.get(k).cloned());
         self
     }
@@ -285,14 +424,24 @@ impl AuthStore {
 
     /// Fresh OAuth credential for `provider`, refreshing (single-flight) when it expires within 60 s.
     pub(crate) async fn oauth_fresh(&self, provider: &str) -> Result<Option<OAuthCred>> {
-        let Some(cred) = self.oauth_cred(provider) else { return Ok(None) };
+        let Some(cred) = self.oauth_cred(provider) else {
+            return Ok(None);
+        };
         if !expiring(&cred) {
             return Ok(Some(cred));
         }
-        let lock = self.refresh_locks.lock().unwrap().entry(provider.to_string()).or_default().clone();
+        let lock = self
+            .refresh_locks
+            .lock()
+            .unwrap()
+            .entry(provider.to_string())
+            .or_default()
+            .clone();
         let _guard = lock.lock().await;
         // Another caller may have refreshed (or logged out) while we waited.
-        let Some(cred) = self.oauth_cred(provider) else { return Ok(None) };
+        let Some(cred) = self.oauth_cred(provider) else {
+            return Ok(None);
+        };
         if !expiring(&cred) {
             return Ok(Some(cred));
         }
@@ -301,7 +450,9 @@ impl AuthStore {
             "anthropic" => anthropic::refresh(net, &cred).await,
             "openai-codex" => codex::refresh(net, &cred).await,
             "github-copilot" => Ok(copilot::refresh(&cred)),
-            "google-gemini-cli" | "google-antigravity" => google::refresh(net, provider, &cred).await,
+            "google-gemini-cli" | "google-antigravity" => {
+                google::refresh(net, provider, &cred).await
+            }
             "xai-oauth" => xai::refresh(net, &cred).await,
             _ => Err(anyhow!("unknown OAuth provider")),
         }
@@ -324,10 +475,21 @@ impl AuthStore {
 
     fn update(&self, f: impl FnOnce(&mut Stored)) -> Result<()> {
         let mut s = self.stored.lock().unwrap();
+        let before = (self.path.is_some() && self.secrets.is_some()).then(|| s.clone());
         f(&mut s);
-        let Some(path) = &self.path else { return Ok(()) };
-        let bytes = serde_json::to_vec_pretty(&*s)?;
-        write_private(path, &bytes).with_context(|| format!("saving credentials to {}", path.display()))
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let on_disk = match (&self.secrets, before) {
+            (Some(sec), Some(before)) => {
+                s.sync_secrets(&before, &**sec)?;
+                s.without_secrets()
+            }
+            _ => s.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&on_disk)?;
+        write_private(path, &bytes)
+            .with_context(|| format!("saving credentials to {}", path.display()))
     }
 
     #[cfg(test)]
@@ -369,18 +531,35 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn is_local(base_url: &str) -> bool {
-    url::Url::parse(base_url).ok().and_then(|u| u.host_str().map(str::to_owned)).is_some_and(|h| {
-        h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1" || h == "0.0.0.0" || h.ends_with(".local")
-    })
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|h| {
+            h == "localhost"
+                || h == "127.0.0.1"
+                || h == "[::1]"
+                || h == "::1"
+                || h == "0.0.0.0"
+                || h.ends_with(".local")
+        })
 }
 
 fn from_oauth(provider: &str, cred: &OAuthCred, model: &Model) -> ResolvedAuth {
     match provider {
         "anthropic" => anthropic::resolved(&cred.access),
         "openai-codex" => codex::resolved(&cred.access, cred.account_id.as_deref()),
-        "github-copilot" => copilot::resolved(&cred.access, cred.enterprise_url.as_deref(), cred.api_endpoint.as_deref()),
-        "google-gemini-cli" | "google-antigravity" => google::resolved(provider, &cred.access, cred.project_id.clone(), model),
-        _ => ResolvedAuth { bearer: Some(cred.access.clone()), ..Default::default() },
+        "github-copilot" => copilot::resolved(
+            &cred.access,
+            cred.enterprise_url.as_deref(),
+            cred.api_endpoint.as_deref(),
+        ),
+        "google-gemini-cli" | "google-antigravity" => {
+            google::resolved(provider, &cred.access, cred.project_id.clone(), model)
+        }
+        _ => ResolvedAuth {
+            bearer: Some(cred.access.clone()),
+            ..Default::default()
+        },
     }
 }
 
@@ -391,14 +570,24 @@ fn from_key(provider: &str, key: String, model: &Model) -> ResolvedAuth {
         "openai-codex" => codex::resolved(&key, None),
         "github-copilot" => copilot::resolved(&key, None, None),
         "google-gemini-cli" | "google-antigravity" => google::resolved(provider, &key, None, model),
-        "xai-oauth" => ResolvedAuth { bearer: Some(key), ..Default::default() },
-        _ => ResolvedAuth { api_key: Some(key), ..Default::default() },
+        "xai-oauth" => ResolvedAuth {
+            bearer: Some(key),
+            ..Default::default()
+        },
+        _ => ResolvedAuth {
+            api_key: Some(key),
+            ..Default::default()
+        },
     }
 }
 
 /// Headers that depend on the request itself (merge over `ResolvedAuth::headers`):
 /// Copilot initiator/vision flags and Codex session affinity.
-pub fn request_headers(model: &Model, ctx: &Context, opts: &StreamOptions) -> BTreeMap<String, String> {
+pub fn request_headers(
+    model: &Model,
+    ctx: &Context,
+    opts: &StreamOptions,
+) -> BTreeMap<String, String> {
     let mut h = BTreeMap::new();
     match model.provider.as_str() {
         "github-copilot" => {
@@ -407,7 +596,10 @@ pub fn request_headers(model: &Model, ctx: &Context, opts: &StreamOptions) -> BT
                 _ => "agent",
             };
             h.insert("X-Initiator".into(), initiator.into());
-            h.insert("X-Interaction-Type".into(), format!("conversation-{initiator}"));
+            h.insert(
+                "X-Interaction-Type".into(),
+                format!("conversation-{initiator}"),
+            );
             let has_image = ctx.messages.iter().any(|m| match m {
                 Message::User { content, .. } | Message::ToolResult { content, .. } => {
                     content.iter().any(|c| matches!(c, Content::Image { .. }))

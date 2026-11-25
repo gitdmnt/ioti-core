@@ -5,16 +5,30 @@ use crate::auth::oauth::now_ms;
 use crate::auth::testutil::{json_handler, serve};
 
 fn w(provider: &str, window: &str, used: f64, resets_at: Option<i64>) -> QuotaWindow {
-    QuotaWindow { provider: provider.into(), window: window.into(), used_fraction: used, resets_at }
+    QuotaWindow {
+        provider: provider.into(),
+        window: window.into(),
+        used_fraction: used,
+        resets_at,
+    }
 }
 
 #[test]
 fn iso_timestamps() {
     assert_eq!(parse_iso("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(parse_iso("2026-11-25"), Some(1_795_564_800_000));
-    assert_eq!(parse_iso("2026-11-25T10:30:00.250Z"), Some(1_795_564_800_000 + 37_800_250));
-    assert_eq!(parse_iso("2026-11-25T19:30:00+09:00"), parse_iso("2026-11-25T10:30:00Z"));
-    assert_eq!(parse_iso("2026-11-25T10:30:00.123456+00:00"), Some(1_795_564_800_000 + 37_800_123));
+    assert_eq!(
+        parse_iso("2026-11-25T10:30:00.250Z"),
+        Some(1_795_564_800_000 + 37_800_250)
+    );
+    assert_eq!(
+        parse_iso("2026-11-25T19:30:00+09:00"),
+        parse_iso("2026-11-25T10:30:00Z")
+    );
+    assert_eq!(
+        parse_iso("2026-11-25T10:30:00.123456+00:00"),
+        Some(1_795_564_800_000 + 37_800_123)
+    );
     assert_eq!(parse_iso("nope"), None);
 }
 
@@ -34,8 +48,18 @@ fn claude_usage() {
         parse_claude(&v),
         vec![
             w("anthropic", "5h", 0.42, parse_iso("2026-11-25T15:00:00Z")),
-            w("anthropic", "weekly", 0.10, parse_iso("2026-11-30T00:00:00Z")),
-            w("anthropic", "weekly-fable", 0.77, parse_iso("2026-11-30T00:00:00Z")),
+            w(
+                "anthropic",
+                "weekly",
+                0.10,
+                parse_iso("2026-11-30T00:00:00Z")
+            ),
+            w(
+                "anthropic",
+                "weekly-fable",
+                0.77,
+                parse_iso("2026-11-30T00:00:00Z")
+            ),
             w("anthropic", "monthly-extra", 0.25, None),
         ]
     );
@@ -76,7 +100,10 @@ fn copilot_usage() {
     let reset = parse_iso("2026-12-01");
     assert_eq!(
         parse_copilot(&v),
-        vec![w("github-copilot", "monthly-premium", 0.25, reset), w("github-copilot", "monthly-completions", 0.6, reset)]
+        vec![
+            w("github-copilot", "monthly-premium", 0.25, reset),
+            w("github-copilot", "monthly-completions", 0.6, reset)
+        ]
     );
 }
 
@@ -90,7 +117,15 @@ fn gemini_usage() {
     ] });
     let out = parse_gemini(&v);
     assert_eq!(out.len(), 2);
-    assert_eq!(out[0], w("google-gemini-cli", "gemini-2.5-pro", 0.5, parse_iso("2026-11-26T00:00:00Z")));
+    assert_eq!(
+        out[0],
+        w(
+            "google-gemini-cli",
+            "gemini-2.5-pro",
+            0.5,
+            parse_iso("2026-11-26T00:00:00Z")
+        )
+    );
     assert_eq!(out[1].window, "gemini-2.5-flash");
     assert!(out[1].used_fraction.abs() < 1e-9);
 }
@@ -126,23 +161,36 @@ fn xai_usage() {
     } });
     assert_eq!(
         parse_xai(Some(&unified), Some(&monthly), now),
-        vec![w("xai-oauth", "monthly", 0.25, parse_iso("2026-12-01T00:00:00Z"))]
+        vec![w(
+            "xai-oauth",
+            "monthly",
+            0.25,
+            parse_iso("2026-12-01T00:00:00Z")
+        )]
     );
 }
 
 #[tokio::test]
 async fn fetch_all_queries_logged_in_providers() {
     let (base, log) = serve(json_handler(|r| match r.path.as_str() {
-        "/api/oauth/usage" => (200, json!({ "five_hour": { "utilization": 50, "resets_at": "2026-11-25T15:00:00Z" } }).to_string()),
-        "/v1internal:retrieveUserQuota" => {
-            (200, json!({ "buckets": [{ "modelId": "gemini-2.5-pro", "remainingFraction": 0.9 }] }).to_string())
-        }
+        "/api/oauth/usage" => (
+            200,
+            json!({ "five_hour": { "utilization": 50, "resets_at": "2026-11-25T15:00:00Z" } })
+                .to_string(),
+        ),
+        "/v1internal:retrieveUserQuota" => (
+            200,
+            json!({ "buckets": [{ "modelId": "gemini-2.5-pro", "remainingFraction": 0.9 }] })
+                .to_string(),
+        ),
         _ => (404, "{}".into()),
     }))
     .await;
     let mut store = AuthStore::in_memory();
     store.net.redirect("https://api.anthropic.com", &base);
-    store.net.redirect("https://cloudcode-pa.googleapis.com", &base);
+    store
+        .net
+        .redirect("https://cloudcode-pa.googleapis.com", &base);
     let cred = |project: Option<&str>| crate::auth::OAuthCred {
         access: "a".into(),
         refresh: "r".into(),
@@ -161,8 +209,14 @@ async fn fetch_all_queries_logged_in_providers() {
     assert_eq!(out[1].provider, "google-gemini-cli");
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 2);
-    let gemini = log.iter().find(|r| r.path.starts_with("/v1internal")).unwrap();
+    let gemini = log
+        .iter()
+        .find(|r| r.path.starts_with("/v1internal"))
+        .unwrap();
     assert_eq!(gemini.method, "POST");
     assert!(gemini.body.contains("proj-9"));
-    assert!(log.iter().all(|r| r.headers.contains("authorization: bearer a")));
+    assert!(
+        log.iter()
+            .all(|r| r.headers.contains("authorization: bearer a"))
+    );
 }

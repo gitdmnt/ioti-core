@@ -19,7 +19,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::memory;
-use crate::{Core, CoreEvent, compaction, now_ms, prefix, thread, tools};
+use crate::{
+    Core, CoreEvent, Notification, NotificationKind, compaction, now_ms, prefix, thread, tools,
+};
 
 const MAX_STEPS: usize = 100;
 /// Skip a prewarm when the cache was touched this recently (Anthropic short TTL is 5 minutes).
@@ -79,7 +81,11 @@ fn row(r: &Row) -> rusqlite::Result<Bot> {
 
 fn validate(input: &BotInput) -> anyhow::Result<String> {
     anyhow::ensure!(!input.name.trim().is_empty(), "bot name is empty");
-    anyhow::ensure!(input.model.contains('/'), "model must be `provider/id`, got `{}`", input.model);
+    anyhow::ensure!(
+        input.model.contains('/'),
+        "model must be `provider/id`, got `{}`",
+        input.model
+    );
     let known = tools::names();
     if let Some(bad) = input.tools.iter().find(|t| !known.contains(t)) {
         anyhow::bail!("unknown tool `{bad}`; valid: {}", known.join(", "));
@@ -105,7 +111,10 @@ pub fn create(core: &Core, input: &BotInput) -> anyhow::Result<Bot> {
 
 pub fn get(core: &Core, id: i64) -> anyhow::Result<Bot> {
     core.db
-        .with(|c| Ok(c.query_row(&format!("{SELECT} WHERE b.id = ?1"), [id], row).optional()?))?
+        .with(|c| {
+            Ok(c.query_row(&format!("{SELECT} WHERE b.id = ?1"), [id], row)
+                .optional()?)
+        })?
         .ok_or_else(|| anyhow::anyhow!("bot {id} does not exist"))
 }
 
@@ -132,14 +141,22 @@ pub fn update(core: &Core, id: i64, input: &BotInput) -> anyhow::Result<Bot> {
 /// Deletes the bot with its thread, memories and routines, and its spilled tool outputs.
 pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
     let bot = get(core, id)?;
-    if let Some(h) = runtimes().lock().unwrap().get_mut(&core_key(core)).and_then(|r| r.bots.remove(&id)) {
+    if let Some(h) = runtimes()
+        .lock()
+        .unwrap()
+        .get_mut(&core_key(core))
+        .and_then(|r| r.bots.remove(&id))
+    {
         h.turn.lock().unwrap().cancel();
     }
     core.db.with(|c| {
         c.execute("DELETE FROM bots WHERE id = ?1", [id])?;
         Ok(())
     })?;
-    let spill = core.data_dir.join("tool-outputs").join(bot.thread_id.to_string());
+    let spill = core
+        .data_dir
+        .join("tool-outputs")
+        .join(bot.thread_id.to_string());
     if spill.exists() {
         std::fs::remove_dir_all(spill)?;
     }
@@ -148,20 +165,29 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
 
 fn set_status(core: &Core, bot_id: i64, status: &str) {
     let r = core.db.with(|c| {
-        c.execute("UPDATE bots SET status = ?1 WHERE id = ?2", params![status, bot_id])?;
+        c.execute(
+            "UPDATE bots SET status = ?1 WHERE id = ?2",
+            params![status, bot_id],
+        )?;
         Ok(())
     });
     if let Err(e) = r {
         tracing::warn!("bot {bot_id} status update failed: {e:#}");
     }
-    core.emit(CoreEvent::BotStatus { bot_id, status: status.into() });
+    core.emit(CoreEvent::BotStatus {
+        bot_id,
+        status: status.into(),
+    });
 }
 
 // ---- runtime -------------------------------------------------------------------------------------------
 
 enum Input {
     User(String),
-    System { text: String, reply: Option<oneshot::Sender<String>> },
+    System {
+        text: String,
+        reply: Option<oneshot::Sender<String>>,
+    },
     /// Continue a turn interrupted by an app restart.
     Resume,
 }
@@ -181,11 +207,19 @@ struct Handle {
 impl Handle {
     fn send(&self, input: Input) -> anyhow::Result<()> {
         self.pending.fetch_add(1, Ordering::SeqCst);
-        self.tx.send(input).map_err(|_| anyhow::anyhow!("bot runtime stopped"))
+        self.tx
+            .send(input)
+            .map_err(|_| anyhow::anyhow!("bot runtime stopped"))
     }
 
     /// Writes `status` when it differs from the current one and `when(current)` holds.
-    fn set_status_if(&self, core: &Core, bot_id: i64, status: &str, when: impl FnOnce(&str) -> bool) {
+    fn set_status_if(
+        &self,
+        core: &Core,
+        bot_id: i64,
+        status: &str,
+        when: impl FnOnce(&str) -> bool,
+    ) {
         let mut cur = self.status.lock().unwrap();
         if *cur != status && when(&cur) {
             *cur = status.to_string();
@@ -216,10 +250,16 @@ fn core_key(core: &Core) -> usize {
 
 fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
     let mut all = runtimes().lock().unwrap();
-    let rt = all.entry(core_key(core)).or_insert_with(|| Runtime { core: Arc::downgrade(core), bots: HashMap::new() });
+    let rt = all.entry(core_key(core)).or_insert_with(|| Runtime {
+        core: Arc::downgrade(core),
+        bots: HashMap::new(),
+    });
     if rt.core.upgrade().is_none() {
         // A dropped Core's address was reused.
-        *rt = Runtime { core: Arc::downgrade(core), bots: HashMap::new() };
+        *rt = Runtime {
+            core: Arc::downgrade(core),
+            bots: HashMap::new(),
+        };
     }
     rt.bots
         .entry(bot_id)
@@ -249,12 +289,18 @@ pub fn start(core: Arc<Core>) {
         Ok(b) => b,
         Err(e) => return tracing::error!("bots runtime: {e:#}"),
     };
-    let journaled: Vec<i64> = agent::journaled(&core).unwrap_or_default().into_iter().map(|(id, _)| id).collect();
+    let journaled: Vec<i64> = agent::journaled(&core)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     for bot in bots {
         if bot.status != "idle" {
             set_status(&core, bot.id, "idle");
         }
-        let unfinished = thread::load_live(&core, bot.thread_id).map(|(_, m)| needs_model(&m)).unwrap_or(false);
+        let unfinished = thread::load_live(&core, bot.thread_id)
+            .map(|(_, m)| needs_model(&m))
+            .unwrap_or(false);
         if journaled.contains(&bot.thread_id) || unfinished {
             let _ = handle(&core, bot.id).send(Input::Resume);
         }
@@ -278,7 +324,12 @@ pub fn enqueue_system_input(core: &Arc<Core>, bot_id: i64, text: String) -> anyh
 }
 
 /// Like `enqueue_system_input`; `reply` receives the turn's final assistant text.
-pub(crate) fn enqueue(core: &Arc<Core>, bot_id: i64, text: String, reply: Option<oneshot::Sender<String>>) -> anyhow::Result<()> {
+pub(crate) fn enqueue(
+    core: &Arc<Core>,
+    bot_id: i64,
+    text: String,
+    reply: Option<oneshot::Sender<String>>,
+) -> anyhow::Result<()> {
     get(core, bot_id)?;
     handle(core, bot_id).send(Input::System { text, reply })
 }
@@ -300,19 +351,48 @@ pub async fn prewarm(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<()> {
         *last = Some(Instant::now());
     }
     let bot = get(core, bot_id)?;
-    let model = core.catalog.get(&bot.model).ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
+    let model = core
+        .catalog
+        .get(&bot.model)
+        .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
     let (ctx, _) = build_context(core, &bot)?;
     let mut ctx = ctx;
     if !matches!(ctx.messages.last(), Some(Message::User { .. })) {
-        ctx.messages.push(Message::User { content: vec![Content::Text { text: "(cache warm-up, reply with one word)".into() }], timestamp: now_ms() });
+        ctx.messages.push(Message::User {
+            content: vec![Content::Text {
+                text: "(cache warm-up, reply with one word)".into(),
+            }],
+            timestamp: now_ms(),
+        });
     }
-    let opts = StreamOptions { max_tokens: Some(1), ..turn_opts(&bot) };
-    let attribution = Attribution { thread_kind: "bot".into(), bot_id: Some(bot_id), ..Default::default() };
-    agent::complete(core, core.llm.as_ref(), Some(bot.thread_id), &model, &ctx, &opts, &attribution).await?;
+    let opts = StreamOptions {
+        max_tokens: Some(1),
+        ..turn_opts(&bot)
+    };
+    let attribution = Attribution {
+        thread_kind: "bot".into(),
+        bot_id: Some(bot_id),
+        ..Default::default()
+    };
+    agent::complete(
+        core,
+        core.llm.as_ref(),
+        Some(bot.thread_id),
+        &model,
+        &ctx,
+        &opts,
+        &attribution,
+    )
+    .await?;
     Ok(())
 }
 
-async fn queue(core: Weak<Core>, bot_id: i64, h: Arc<Handle>, mut rx: mpsc::UnboundedReceiver<Input>) {
+async fn queue(
+    core: Weak<Core>,
+    bot_id: i64,
+    h: Arc<Handle>,
+    mut rx: mpsc::UnboundedReceiver<Input>,
+) {
     while let Some(first) = rx.recv().await {
         let Some(core) = core.upgrade() else { break };
         let mut batch = vec![first];
@@ -354,15 +434,29 @@ fn build_context(core: &Arc<Core>, bot: &Bot) -> anyhow::Result<(Context, Vec<Ar
     let prefix = prefix::for_bot(core, bot)?;
     let (_, messages) = thread::load_live(core, bot.thread_id)?;
     let tools = bot_tools(core, bot);
-    Ok((Context { system: prefix.blocks, messages, tools: agent::tool_defs(&tools) }, tools))
+    Ok((
+        Context {
+            system: prefix.blocks,
+            messages,
+            tools: agent::tool_defs(&tools),
+        },
+        tools,
+    ))
 }
 
 /// Whether the history ends where the model must speak next (user input, tool results, unanswered calls).
 fn needs_model(messages: &[Message]) -> bool {
     match messages.last() {
         Some(Message::User { .. } | Message::ToolResult { .. }) => true,
-        Some(Message::Assistant { content, stop_reason, .. }) => {
-            *stop_reason == StopReason::ToolUse && content.iter().any(|c| matches!(c, Content::ToolCall { .. }))
+        Some(Message::Assistant {
+            content,
+            stop_reason,
+            ..
+        }) => {
+            *stop_reason == StopReason::ToolUse
+                && content
+                    .iter()
+                    .any(|c| matches!(c, Content::ToolCall { .. }))
         }
         None => false,
     }
@@ -370,9 +464,20 @@ fn needs_model(messages: &[Message]) -> bool {
 
 /// Mirrors the turn's stream into the status: `thinking` per request, `working` while tools run.
 /// Updates stop once the turn is cancelled (an interrupt has already set `waiting`).
-fn watch_status(core: &Arc<Core>, h: &Arc<Handle>, bot: &Bot, cancel: &CancellationToken) -> tokio::task::JoinHandle<()> {
+fn watch_status(
+    core: &Arc<Core>,
+    h: &Arc<Handle>,
+    bot: &Bot,
+    cancel: &CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     let mut rx = core.events.subscribe();
-    let (core, h, cancel, bot_id, thread) = (core.clone(), h.clone(), cancel.clone(), bot.id, bot.thread_id);
+    let (core, h, cancel, bot_id, thread) = (
+        core.clone(),
+        h.clone(),
+        cancel.clone(),
+        bot.id,
+        bot.thread_id,
+    );
     tokio::spawn(async move {
         loop {
             let event = match rx.recv().await {
@@ -382,7 +487,14 @@ fn watch_status(core: &Arc<Core>, h: &Arc<Handle>, bot: &Bot, cancel: &Cancellat
             };
             let status = match event {
                 Event::Start => "thinking",
-                Event::Done { message: Message::Assistant { stop_reason: StopReason::ToolUse, .. }, .. } => "working",
+                Event::Done {
+                    message:
+                        Message::Assistant {
+                            stop_reason: StopReason::ToolUse,
+                            ..
+                        },
+                    ..
+                } => "working",
                 _ => continue,
             };
             h.set_status_if(&core, bot_id, status, |_| !cancel.is_cancelled());
@@ -390,7 +502,13 @@ fn watch_status(core: &Arc<Core>, h: &Arc<Handle>, bot: &Bot, cancel: &Cancellat
     })
 }
 
-async fn run_turn(core: &Arc<Core>, h: &Arc<Handle>, bot_id: i64, batch: Vec<Input>, cancel: CancellationToken) -> anyhow::Result<()> {
+async fn run_turn(
+    core: &Arc<Core>,
+    h: &Arc<Handle>,
+    bot_id: i64,
+    batch: Vec<Input>,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
     let bot = get(core, bot_id)?;
 
     let mut replies = Vec::new();
@@ -411,28 +529,45 @@ async fn run_turn(core: &Arc<Core>, h: &Arc<Handle>, bot_id: i64, batch: Vec<Inp
         thread::append_message(core, bot.thread_id, &user(system.join("\n\n")))?;
     }
     // Inputs are stored first so a misconfigured model never loses them.
-    let model = core.catalog.get(&bot.model).ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
+    let model = core
+        .catalog
+        .get(&bot.model)
+        .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
 
     let (mut ctx, tools) = build_context(core, &bot)?;
     if !needs_model(&ctx.messages) {
         return Ok(());
     }
     // The turn = the trailing user inputs plus everything the loop appends.
-    let turn_start = ctx.messages.iter().rposition(|m| !matches!(m, Message::User { .. })).map_or(0, |i| i + 1);
+    let turn_start = ctx
+        .messages
+        .iter()
+        .rposition(|m| !matches!(m, Message::User { .. }))
+        .map_or(0, |i| i + 1);
     h.set_status(core, bot_id, "thinking");
 
     let cwd = core.data_dir.join("bots").join(bot_id.to_string());
     std::fs::create_dir_all(&cwd)?;
-    let attribution = Attribution { thread_kind: "bot".into(), bot_id: Some(bot_id), ..Default::default() };
+    let attribution = Attribution {
+        thread_kind: "bot".into(),
+        bot_id: Some(bot_id),
+        ..Default::default()
+    };
     let params = LoopParams {
         llm: core.llm.clone(),
         model: model.clone(),
         tools,
         opts: turn_opts(&bot),
         max_steps: MAX_STEPS,
-        tool_cx: ToolCx { thread_id: bot.thread_id, cwd, cancel: cancel.clone(), spill_dir: None },
+        tool_cx: ToolCx {
+            thread_id: bot.thread_id,
+            cwd,
+            cancel: cancel.clone(),
+            spill_dir: None,
+        },
         attribution: attribution.clone(),
     };
+    let (started, started_ms) = (Instant::now(), now_ms());
     let watcher = watch_status(core, h, &bot, &cancel);
     let result = agent::run(core, bot.thread_id, &mut ctx, &params).await;
     watcher.abort();
@@ -440,7 +575,12 @@ async fn run_turn(core: &Arc<Core>, h: &Arc<Handle>, bot_id: i64, batch: Vec<Inp
     let stop = result?;
 
     let turn: Vec<Message> = ctx.messages[turn_start.min(ctx.messages.len())..].to_vec();
-    let answer = turn.iter().rev().find(|m| matches!(m, Message::Assistant { .. })).map(thread::visible_text).unwrap_or_default();
+    let answer = turn
+        .iter()
+        .rev()
+        .find(|m| matches!(m, Message::Assistant { .. }))
+        .map(thread::visible_text)
+        .unwrap_or_default();
     for r in replies {
         let _ = r.send(answer.clone());
     }
@@ -461,8 +601,14 @@ async fn run_turn(core: &Arc<Core>, h: &Arc<Handle>, bot_id: i64, batch: Vec<Inp
             h.set_status_if(&core, bot_id, "idle", |cur| cur == "done");
         });
     }
+    if stop != StopReason::Aborted {
+        notify_long_task(core, &bot, &answer, started.elapsed(), started_ms).await;
+    }
 
-    if matches!(stop, StopReason::Stop | StopReason::Length | StopReason::ToolUse) {
+    if matches!(
+        stop,
+        StopReason::Stop | StopReason::Length | StopReason::ToolUse
+    ) {
         let (core2, model2) = (core.clone(), model.clone());
         tokio::spawn(async move {
             if let Err(e) = memory::update_pass(&core2, bot_id, &model2, &turn).await {
@@ -470,7 +616,8 @@ async fn run_turn(core: &Arc<Core>, h: &Arc<Handle>, bot_id: i64, batch: Vec<Inp
             }
         });
     }
-    if let Err(e) = compaction::maybe_compact(core, bot.thread_id, &model, &ctx, &attribution).await {
+    if let Err(e) = compaction::maybe_compact(core, bot.thread_id, &model, &ctx, &attribution).await
+    {
         tracing::warn!("bot {bot_id} compaction failed: {e:#}");
     }
     if let Err(e) = memory::purge_expired(core) {
@@ -479,8 +626,53 @@ async fn run_turn(core: &Arc<Core>, h: &Arc<Handle>, bot_id: i64, batch: Vec<Inp
     Ok(())
 }
 
+/// Sends LongTaskDone when the turn ran at least `long_task_min` minutes (default 5).
+async fn notify_long_task(
+    core: &Core,
+    bot: &Bot,
+    answer: &str,
+    elapsed: Duration,
+    started_ms: i64,
+) {
+    let min = core
+        .db
+        .setting::<f64>("long_task_min")
+        .ok()
+        .flatten()
+        .unwrap_or(5.0);
+    if elapsed.as_secs_f64() < min * 60.0 {
+        return;
+    }
+    let cost: f64 = core
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE thread_id = ?1 AND ts >= ?2",
+                params![bot.thread_id, started_ms],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap_or(0.0);
+    let mut body = answer.lines().take(3).collect::<Vec<_>>().join("\n");
+    body.push_str(&format!("\n{}s · ${cost:.4}", elapsed.as_secs()));
+    let n = Notification {
+        kind: NotificationKind::LongTaskDone,
+        title: format!("{} finished", bot.name),
+        body,
+        link: Some(format!("herness://bot/{}", bot.id)),
+        issue_id: None,
+        bot_id: Some(bot.id),
+    };
+    if let Err(e) = crate::notify::send(core, n).await {
+        tracing::warn!("bot {} long task notification failed: {e:#}", bot.id);
+    }
+}
+
 fn user(text: String) -> Message {
-    Message::User { content: vec![Content::Text { text }], timestamp: now_ms() }
+    Message::User {
+        content: vec![Content::Text { text }],
+        timestamp: now_ms(),
+    }
 }
 
 #[cfg(test)]
@@ -494,7 +686,15 @@ mod tests {
     const NOOP: &str = r#"{"ops":[]}"#;
 
     fn new_bot(core: &Core) -> Bot {
-        create(core, &BotInput { name: "Ann".into(), model: "test/m".into(), ..Default::default() }).unwrap()
+        create(
+            core,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     fn live(core: &Core, bot: &Bot) -> Vec<Message> {
@@ -514,16 +714,53 @@ mod tests {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let bot = new_bot(&core);
         assert_eq!((bot.status.as_str(), bot.tools.len()), ("idle", 0));
-        let input = BotInput { name: "Bo".into(), model: "test/m".into(), tools: vec!["read".into()], ..Default::default() };
+        let input = BotInput {
+            name: "Bo".into(),
+            model: "test/m".into(),
+            tools: vec!["read".into()],
+            ..Default::default()
+        };
         let bot = update(&core, bot.id, &input).unwrap();
-        assert_eq!((bot.name.as_str(), bot.tools.clone()), ("Bo", vec!["read".to_string()]));
-        assert!(update(&core, bot.id, &BotInput { tools: vec!["nope".into()], ..input.clone() }).is_err());
-        assert!(create(&core, &BotInput { name: "x".into(), model: "nomodel".into(), ..Default::default() }).is_err());
+        assert_eq!(
+            (bot.name.as_str(), bot.tools.clone()),
+            ("Bo", vec!["read".to_string()])
+        );
+        assert!(
+            update(
+                &core,
+                bot.id,
+                &BotInput {
+                    tools: vec!["nope".into()],
+                    ..input.clone()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            create(
+                &core,
+                &BotInput {
+                    name: "x".into(),
+                    model: "nomodel".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
         thread::append_message(&core, bot.thread_id, &user("searchable words".into())).unwrap();
         assert_eq!(list(&core).unwrap().len(), 1);
         delete(&core, bot.id).unwrap();
         assert!(get(&core, bot.id).is_err());
-        let fts: i64 = core.db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'searchable'", [], |r| r.get(0))?)).unwrap();
+        let fts: i64 = core
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'searchable'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
         assert_eq!(fts, 0, "cascade delete must clean events_fts");
     }
 
@@ -545,14 +782,24 @@ mod tests {
 
         let msgs = live(&core, &bot);
         assert_eq!(thread::visible_text(&msgs[0]), "first");
-        let Message::ToolResult { tool_call_id, is_error, .. } = &msgs[2] else { panic!("{:?}", msgs[2]) };
+        let Message::ToolResult {
+            tool_call_id,
+            is_error,
+            ..
+        } = &msgs[2]
+        else {
+            panic!("{:?}", msgs[2])
+        };
         assert!(tool_call_id == "c1" && *is_error);
         assert_eq!(thread::visible_text(&msgs[3]), "second");
         assert_eq!(thread::visible_text(&msgs[4]), NOOP);
         // The interrupted turn did not get a memory pass; the second one did.
         eventually(|| llm.seen.lock().unwrap().len() == 3).await;
         eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
-        assert_eq!(statuses(&mut events), vec!["thinking", "working", "waiting", "thinking", "done", "idle"]);
+        assert_eq!(
+            statuses(&mut events),
+            vec!["thinking", "working", "waiting", "thinking", "done", "idle"]
+        );
     }
 
     fn statuses(events: &mut broadcast::Receiver<CoreEvent>) -> Vec<String> {
@@ -580,21 +827,35 @@ mod tests {
         cancel(&core, bot.id);
         eventually(|| live(&core, &bot).len() == 5).await;
         let batched = thread::visible_text(&live(&core, &bot)[3]);
-        assert!(batched.contains("<system-input>\nreport B\n</system-input>") && batched.contains("report C"), "{batched}");
+        assert!(
+            batched.contains("<system-input>\nreport B\n</system-input>")
+                && batched.contains("report C"),
+            "{batched}"
+        );
         eventually(|| llm.seen.lock().unwrap().len() == 3).await;
         eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
         // Queued inputs leave the bot `working` until the turn ends, then `waiting` until the batch starts.
-        assert_eq!(statuses(&mut events), vec!["thinking", "working", "waiting", "thinking", "done", "idle"]);
+        assert_eq!(
+            statuses(&mut events),
+            vec!["thinking", "working", "waiting", "thinking", "done", "idle"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn worker_reports_to_lead_bot_and_project_log() {
         use crate::issues::{self, IssueInput};
         use crate::memory::{self, Scope};
-        use crate::projects::{self, tests::{core_with, temp_repo, test_project}};
+        use crate::projects::{
+            self,
+            tests::{core_with, temp_repo, test_project},
+        };
 
         let llm = Arc::new(ScriptedLlm::new([
-            ScriptedLlm::tool_call("c1", "write", json!({"path": "hello.txt", "content": "hello\n"})),
+            ScriptedLlm::tool_call(
+                "c1",
+                "write",
+                json!({"path": "hello.txt", "content": "hello\n"}),
+            ),
             ScriptedLlm::tool_call("c2", "finish", json!({"summary": "Added hello.txt"})),
             ScriptedLlm::tool_call("r1", "approve", json!({"notes": "LGTM"})),
             ScriptedLlm::text("Noted: hello.txt is ready for review."), // lead bot turn
@@ -604,37 +865,68 @@ mod tests {
         let repo = temp_repo();
         let core = core_with(llm.clone(), tmp.path());
         let bot = new_bot(&core);
-        let project = projects::update(&core, &projects::Project { bot_id: Some(bot.id), ..test_project(&core, repo.path()) }).unwrap();
+        let project = projects::update(
+            &core,
+            &projects::Project {
+                bot_id: Some(bot.id),
+                ..test_project(&core, repo.path())
+            },
+        )
+        .unwrap();
         let issue = issues::create(
             &core,
-            &IssueInput { project_id: project.id, title: "Add hello".into(), body: "Create hello.txt".into(), ..Default::default() },
+            &IssueInput {
+                project_id: project.id,
+                title: "Add hello".into(),
+                body: "Create hello.txt".into(),
+                ..Default::default()
+            },
         )
         .unwrap();
         issues::queue(&core, issue.id).unwrap();
         assert!(issues::transition(&core, issue.id, Some("queued"), "running").unwrap());
 
-        crate::worker::run_issue(core.clone(), issue.id).await.unwrap();
+        crate::worker::run_issue(core.clone(), issue.id)
+            .await
+            .unwrap();
         assert_eq!(issues::get(&core, issue.id).unwrap().state, "review");
 
         let log = memory::list(&core, Scope::Project(project.id), Some("log")).unwrap();
         assert_eq!(log.len(), 1);
-        assert!(log[0].text.contains(&format!("Issue #{}", issue.id)) && log[0].text.contains("ready for review"), "{}", log[0].text);
+        assert!(
+            log[0].text.contains(&format!("Issue #{}", issue.id))
+                && log[0].text.contains("ready for review"),
+            "{}",
+            log[0].text
+        );
 
         eventually(|| live(&core, &bot).len() == 2).await;
         let msgs = live(&core, &bot);
         let report = thread::visible_text(&msgs[0]);
-        assert!(report.starts_with("<system-input>") && report.contains("Add hello") && report.contains("ready for review"), "{report}");
-        assert_eq!(thread::visible_text(&msgs[1]), "Noted: hello.txt is ready for review.");
+        assert!(
+            report.starts_with("<system-input>")
+                && report.contains("Add hello")
+                && report.contains("ready for review"),
+            "{report}"
+        );
+        assert_eq!(
+            thread::visible_text(&msgs[1]),
+            "Noted: hello.txt is ready for review."
+        );
         // The lead bot's prompt carries the project memory.
         eventually(|| llm.seen.lock().unwrap().len() == 5).await;
         let seen = llm.seen.lock().unwrap();
         let system: String = seen[3].system.iter().map(|b| b.text.as_str()).collect();
-        assert!(system.contains("Project memory: p") && system.contains("ready for review"), "{system}");
+        assert!(
+            system.contains("Project memory: p") && system.contains("ready for review"),
+            "{system}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn start_resumes_journaled_turn_and_prewarm_reuses_prefix() {
-        let (core, llm, _dir) = testutil::core((0..4).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let (core, llm, _dir) =
+            testutil::core((0..4).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
         let bot = new_bot(&core);
         // Simulate a crash right after the user message was stored.
         thread::append_message(&core, bot.thread_id, &user("pending".into())).unwrap();
@@ -647,6 +939,47 @@ mod tests {
         let (turn, warm) = (&seen[0], seen.last().unwrap());
         assert_eq!(turn.system, warm.system);
         assert_eq!(turn.tools, warm.tools);
-        assert_eq!(live(&core, &bot).len(), 2, "prewarm must not write to the thread");
+        assert_eq!(
+            live(&core, &bot).len(),
+            2,
+            "prewarm must not write to the thread"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn long_turn_sends_long_task_done() {
+        for (min, expect) in [(0.0, 1), (1000.0, 0)] {
+            let turns = vec![
+                ScriptedLlm::text("line1\nline2\nline3\nline4"),
+                ScriptedLlm::text(NOOP),
+            ];
+            let (core, _llm, _dir) = testutil::core(turns, 200_000);
+            core.db.set_setting("long_task_min", &min).unwrap();
+            let bot = new_bot(&core);
+            let mut events = core.events.subscribe();
+            send_user_message(&core, bot.id, "go".into()).unwrap();
+            eventually(|| live(&core, &bot).len() == 2).await;
+            eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+            let mut got = Vec::new();
+            while let Ok(ev) = events.try_recv() {
+                if let CoreEvent::Notification(n) = ev {
+                    got.push(n);
+                }
+            }
+            assert_eq!(got.len(), expect);
+            if let Some(n) = got.first() {
+                assert!(matches!(n.kind, NotificationKind::LongTaskDone));
+                assert_eq!(
+                    n.link.as_deref(),
+                    Some(format!("herness://bot/{}", bot.id).as_str())
+                );
+                assert_eq!((n.title.as_str(), n.bot_id), ("Ann finished", Some(bot.id)));
+                assert!(
+                    n.body.starts_with("line1\nline2\nline3\n") && !n.body.contains("line4"),
+                    "{}",
+                    n.body
+                );
+            }
+        }
     }
 }

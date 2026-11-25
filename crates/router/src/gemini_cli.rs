@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::ResolvedAuth;
 use crate::auth::oauth::{now_ms, truncate, uuid_v4};
 use crate::{
-    Content, Context, Cost, Effort, Event, EventStream, Message, Model, RequestMetrics, StopReason, StreamOptions,
-    Usage,
+    Content, Context, Cost, Effort, Event, EventStream, Message, Model, RequestMetrics, StopReason,
+    StreamOptions, Usage,
 };
 
 const GEMINI_CLI_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
@@ -29,16 +29,58 @@ const CLAUDE_MAX_OUTPUT: u64 = 64_000;
 
 /// JSON Schema keywords Cloud Code Assist's legacy `parameters` field rejects.
 const UNSUPPORTED_SCHEMA_KEYS: &[&str] = &[
-    "$schema", "$id", "$anchor", "$ref", "$defs", "$dynamicRef", "$dynamicAnchor", "$comment", "definitions",
-    "examples", "prefixItems", "unevaluatedProperties", "unevaluatedItems", "patternProperties",
-    "additionalProperties", "propertyNames", "minItems", "maxItems", "uniqueItems", "contains", "minContains",
-    "maxContains", "additionalItems", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum",
-    "exclusiveMaximum", "multipleOf", "pattern", "format", "contentEncoding", "contentMediaType", "contentSchema",
-    "dependencies", "dependentSchemas", "dependentRequired", "x-mcp-header", "deprecated", "readOnly", "writeOnly",
-    "nullable", "not",
+    "$schema",
+    "$id",
+    "$anchor",
+    "$ref",
+    "$defs",
+    "$dynamicRef",
+    "$dynamicAnchor",
+    "$comment",
+    "definitions",
+    "examples",
+    "prefixItems",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "patternProperties",
+    "additionalProperties",
+    "propertyNames",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "additionalItems",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "pattern",
+    "format",
+    "contentEncoding",
+    "contentMediaType",
+    "contentSchema",
+    "dependencies",
+    "dependentSchemas",
+    "dependentRequired",
+    "x-mcp-header",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "nullable",
+    "not",
 ];
 
-pub fn stream(model: &Model, ctx: &Context, opts: &StreamOptions, auth: ResolvedAuth) -> EventStream {
+pub fn stream(
+    model: &Model,
+    ctx: &Context,
+    opts: &StreamOptions,
+    auth: ResolvedAuth,
+) -> EventStream {
     let req = Request::new(model, ctx, opts, auth);
     let (tx, mut rx) = unbounded_channel();
     let mut fut = Some(Box::pin(req.run(tx)));
@@ -54,7 +96,10 @@ pub fn stream(model: &Model, ctx: &Context, opts: &StreamOptions, auth: Resolved
 }
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().unwrap_or_default()
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
 });
 
 fn is_antigravity(model: &Model) -> bool {
@@ -88,25 +133,43 @@ impl Request {
         match &auth.bearer {
             Some(token) => headers.push(("Authorization".to_string(), format!("Bearer {token}"))),
             None => {
-                auth_error = Some(format!("{} requires an OAuth login; log in in Settings", model.provider));
+                auth_error = Some(format!(
+                    "{} requires an OAuth login; log in in Settings",
+                    model.provider
+                ));
             }
         }
         let project = auth.project_id.clone().unwrap_or_default();
         if project.is_empty() && auth_error.is_none() {
-            auth_error = Some(format!("{} credentials have no Cloud Code Assist project; log in again", model.provider));
+            auth_error = Some(format!(
+                "{} credentials have no Cloud Code Assist project; log in again",
+                model.provider
+            ));
         }
         headers.push(("Content-Type".into(), "application/json".into()));
         if !antigravity {
             headers.push(("Accept".into(), "text/event-stream".into()));
         }
         if is_claude(model) && model.reasoning && !model.id.contains("-5") {
-            headers.push(("anthropic-beta".into(), "interleaved-thinking-2025-05-14".into()));
+            headers.push((
+                "anthropic-beta".into(),
+                "interleaved-thinking-2025-05-14".into(),
+            ));
         }
         headers.extend(auth.headers);
-        let base = auth.base_url.clone().filter(|b| !b.is_empty()).unwrap_or_else(|| model.base_url.clone());
+        let base = auth
+            .base_url
+            .clone()
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| model.base_url.clone());
         let base = base.trim_end_matches('/').to_string();
-        let endpoints = if antigravity && (base.is_empty() || base == ANTIGRAVITY_DAILY || base == ANTIGRAVITY_SANDBOX) {
-            vec![ANTIGRAVITY_DAILY.to_string(), ANTIGRAVITY_SANDBOX.to_string()]
+        let endpoints = if antigravity
+            && (base.is_empty() || base == ANTIGRAVITY_DAILY || base == ANTIGRAVITY_SANDBOX)
+        {
+            vec![
+                ANTIGRAVITY_DAILY.to_string(),
+                ANTIGRAVITY_SANDBOX.to_string(),
+            ]
         } else if base.is_empty() {
             vec![GEMINI_CLI_ENDPOINT.to_string()]
         } else {
@@ -138,7 +201,9 @@ impl Request {
             },
         };
         acc.metrics.duration_ms = started.elapsed().as_millis() as u64;
-        acc.metrics.ttft_ms = acc.first_token.map(|t| t.duration_since(started).as_millis() as u64);
+        acc.metrics.ttft_ms = acc
+            .first_token
+            .map(|t| t.duration_since(started).as_millis() as u64);
         let result = result.and_then(|()| acc.check_complete());
         acc.usage.cost = cost(&self.model, &acc.usage);
         let (stop, error) = match result {
@@ -157,14 +222,21 @@ impl Request {
             timestamp: now_ms(),
         };
         let metrics = std::mem::take(&mut acc.metrics);
-        acc.send(if error.is_some() { Event::Error { message, metrics } } else { Event::Done { message, metrics } });
+        acc.send(if error.is_some() {
+            Event::Error { message, metrics }
+        } else {
+            Event::Done { message, metrics }
+        });
     }
 
     async fn attempt(&self, acc: &mut Acc) -> Result<(), Failure> {
         for (i, endpoint) in self.endpoints.iter().enumerate() {
             let last = i + 1 == self.endpoints.len();
             let url = format!("{endpoint}/v1internal:streamGenerateContent?alt=sse");
-            let resp = match self.post(&url, if last { MAX_RETRIES } else { 0 }, &mut acc.metrics).await {
+            let resp = match self
+                .post(&url, if last { MAX_RETRIES } else { 0 }, &mut acc.metrics)
+                .await
+            {
                 Ok(r) => r,
                 Err(_) if !last => continue,
                 Err(e) => return Err(e),
@@ -187,7 +259,12 @@ impl Request {
     }
 
     /// POST with retries on transient statuses and network errors, honoring retry-after.
-    async fn post(&self, url: &str, retries: u32, metrics: &mut RequestMetrics) -> Result<reqwest::Response, Failure> {
+    async fn post(
+        &self,
+        url: &str,
+        retries: u32,
+        metrics: &mut RequestMetrics,
+    ) -> Result<reqwest::Response, Failure> {
         let mut attempt = 0;
         loop {
             let mut req = HTTP.post(url).body(self.body.clone());
@@ -199,11 +276,17 @@ impl Request {
                 Ok(resp) if is_transient(resp.status().as_u16()) && attempt < retries => {
                     let header_delay = retry_after_header(resp.headers());
                     let text = resp.text().await.unwrap_or_default();
-                    header_delay.or_else(|| retry_delay_from_body(&text)).unwrap_or(backoff)
+                    header_delay
+                        .or_else(|| retry_delay_from_body(&text))
+                        .unwrap_or(backoff)
                 }
                 Ok(resp) => return Ok(resp),
                 Err(_) if attempt < retries => backoff,
-                Err(e) => return Err(Failure::Error(format!("Cloud Code Assist request failed: {e}"))),
+                Err(e) => {
+                    return Err(Failure::Error(format!(
+                        "Cloud Code Assist request failed: {e}"
+                    )));
+                }
             };
             if delay > RETRY_BUDGET {
                 return Err(Failure::Error(format!(
@@ -229,26 +312,46 @@ fn is_transient(status: u16) -> bool {
 
 fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let v = headers.get("retry-after")?.to_str().ok()?;
-    v.trim().parse::<f64>().ok().filter(|s| *s >= 0.0).map(Duration::from_secs_f64)
+    v.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|s| *s >= 0.0)
+        .map(Duration::from_secs_f64)
 }
 
 /// Google `RetryInfo.retryDelay` ("34s", "0.5s") or "Please retry in 12.3s" / "…in 500ms".
 fn retry_delay_from_body(text: &str) -> Option<Duration> {
     let v: Value = serde_json::from_str(text).ok()?;
     let details = v.pointer("/error/details").and_then(Value::as_array);
-    if let Some(d) = details.into_iter().flatten().find_map(|d| d.get("retryDelay")?.as_str()) {
+    if let Some(d) = details
+        .into_iter()
+        .flatten()
+        .find_map(|d| d.get("retryDelay")?.as_str())
+    {
         return parse_duration(d);
     }
     let msg = v.pointer("/error/message")?.as_str()?;
     let idx = msg.find("retry in ")?;
-    parse_duration(msg[idx + 9..].split_whitespace().next()?.trim_end_matches(['.', ',']))
+    parse_duration(
+        msg[idx + 9..]
+            .split_whitespace()
+            .next()?
+            .trim_end_matches(['.', ',']),
+    )
 }
 
 fn parse_duration(s: &str) -> Option<Duration> {
     if let Some(ms) = s.strip_suffix("ms") {
-        return ms.parse::<f64>().ok().map(|m| Duration::from_secs_f64(m / 1000.0));
+        return ms
+            .parse::<f64>()
+            .ok()
+            .map(|m| Duration::from_secs_f64(m / 1000.0));
     }
-    s.strip_suffix('s')?.parse::<f64>().ok().filter(|v| *v >= 0.0).map(Duration::from_secs_f64)
+    s.strip_suffix('s')?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| *v >= 0.0)
+        .map(Duration::from_secs_f64)
 }
 
 fn error_message(text: &str) -> String {
@@ -264,7 +367,13 @@ fn cost(model: &Model, u: &Usage) -> Cost {
     let output = u.output as f64 * c.output / 1e6;
     let cache_read = u.cache_read as f64 * c.cache_read / 1e6;
     let cache_write = u.cache_write as f64 * c.cache_write / 1e6;
-    Cost { input, output, cache_read, cache_write, total: input + output + cache_read + cache_write }
+    Cost {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        total: input + output + cache_read + cache_write,
+    }
 }
 
 #[derive(PartialEq)]
@@ -317,7 +426,11 @@ impl Acc {
             let eof = chunk.is_none();
             match chunk {
                 Some(Ok(bytes)) => buf.extend_from_slice(&bytes),
-                Some(Err(e)) => return Err(Failure::Error(format!("Cloud Code Assist stream failed: {e}"))),
+                Some(Err(e)) => {
+                    return Err(Failure::Error(format!(
+                        "Cloud Code Assist stream failed: {e}"
+                    )));
+                }
                 None => buf.push(b'\n'),
             }
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
@@ -343,46 +456,73 @@ impl Acc {
     }
 
     fn on_data(&mut self, data: &str) -> Result<(), Failure> {
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            return Ok(());
+        };
         self.on_chunk(&chunk)
     }
 
     fn on_chunk(&mut self, chunk: &Value) -> Result<(), Failure> {
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
-            let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown error");
-            let status = err.get("status").and_then(Value::as_str).map(|s| format!(" ({s})")).unwrap_or_default();
-            return Err(Failure::Error(format!("Cloud Code Assist stream error: {msg}{status}")));
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            let status = err
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            return Err(Failure::Error(format!(
+                "Cloud Code Assist stream error: {msg}{status}"
+            )));
         }
-        let Some(resp) = chunk.get("response") else { return Ok(()) };
+        let Some(resp) = chunk.get("response") else {
+            return Ok(());
+        };
         let candidate = resp.pointer("/candidates/0");
         if candidate.is_none()
-            && let Some(reason) = resp.pointer("/promptFeedback/blockReason").and_then(Value::as_str)
+            && let Some(reason) = resp
+                .pointer("/promptFeedback/blockReason")
+                .and_then(Value::as_str)
         {
-            let detail = resp.pointer("/promptFeedback/blockReasonMessage").and_then(Value::as_str);
+            let detail = resp
+                .pointer("/promptFeedback/blockReasonMessage")
+                .and_then(Value::as_str);
             return Err(Failure::Error(format!(
                 "Request blocked by Google ({reason}){}",
                 detail.map(|d| format!(": {d}")).unwrap_or_default()
             )));
         }
-        if let Some(parts) = candidate.and_then(|c| c.pointer("/content/parts")).and_then(Value::as_array) {
+        if let Some(parts) = candidate
+            .and_then(|c| c.pointer("/content/parts"))
+            .and_then(Value::as_array)
+        {
             for part in parts {
                 self.on_part(part);
             }
         }
-        if let Some(reason) = candidate.and_then(|c| c.get("finishReason")).and_then(Value::as_str) {
+        if let Some(reason) = candidate
+            .and_then(|c| c.get("finishReason"))
+            .and_then(Value::as_str)
+        {
             self.saw_finish = true;
             let mapped = match reason {
                 "STOP" => StopReason::Stop,
                 "MAX_TOKENS" | "CONTINUATION" => StopReason::Length,
                 _ => StopReason::Error,
             };
-            let has_call = self.content.iter().any(|c| matches!(c, Content::ToolCall { .. }));
+            let has_call = self
+                .content
+                .iter()
+                .any(|c| matches!(c, Content::ToolCall { .. }));
             if mapped != StopReason::Error && has_call {
                 self.stop = StopReason::ToolUse;
             } else {
                 self.stop = mapped;
                 if mapped == StopReason::Error {
-                    self.finish_error = Some(format!("Generation failed with finish reason: {reason}"));
+                    self.finish_error =
+                        Some(format!("Generation failed with finish reason: {reason}"));
                 }
             }
         }
@@ -394,7 +534,10 @@ impl Acc {
 
     fn on_part(&mut self, part: &Value) {
         let text = part.get("text").and_then(Value::as_str).unwrap_or("");
-        let sig = part.get("thoughtSignature").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let sig = part
+            .get("thoughtSignature")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         if let Some(fc) = part.get("functionCall") {
             self.on_call(fc, sig);
         } else if part.get("thought").and_then(Value::as_bool) == Some(true) {
@@ -413,58 +556,112 @@ impl Acc {
     fn text(&mut self, delta: &str) {
         self.mark_token();
         if self.open != Open::Text {
-            self.content.push(Content::Text { text: String::new() });
+            self.content.push(Content::Text {
+                text: String::new(),
+            });
             self.open = Open::Text;
         }
         let index = self.content.len() - 1;
         if let Some(Content::Text { text }) = self.content.last_mut() {
             text.push_str(delta);
         }
-        self.send(Event::TextDelta { index, delta: delta.to_string() });
+        self.send(Event::TextDelta {
+            index,
+            delta: delta.to_string(),
+        });
     }
 
     fn thinking(&mut self, delta: &str, sig: Option<&str>) {
         self.mark_token();
         if self.open != Open::Thinking {
-            self.content.push(Content::Thinking { thinking: String::new(), signature: None, redacted: false });
+            self.content.push(Content::Thinking {
+                thinking: String::new(),
+                signature: None,
+                redacted: false,
+            });
             self.open = Open::Thinking;
         }
         let index = self.content.len() - 1;
-        if let Some(Content::Thinking { thinking, signature, .. }) = self.content.last_mut() {
+        if let Some(Content::Thinking {
+            thinking,
+            signature,
+            ..
+        }) = self.content.last_mut()
+        {
             thinking.push_str(delta);
             if let Some(s) = sig {
                 *signature = Some(s.to_string());
             }
         }
         if !delta.is_empty() {
-            self.send(Event::ThinkingDelta { index, delta: delta.to_string() });
+            self.send(Event::ThinkingDelta {
+                index,
+                delta: delta.to_string(),
+            });
         }
     }
 
     fn on_call(&mut self, fc: &Value, sig: Option<&str>) {
         self.mark_token();
         self.open = Open::None;
-        let name = fc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-        let arguments = fc.get("args").cloned().filter(|a| !a.is_null()).unwrap_or_else(|| json!({}));
+        let name = fc
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let arguments = fc
+            .get("args")
+            .cloned()
+            .filter(|a| !a.is_null())
+            .unwrap_or_else(|| json!({}));
         let provided = fc.get("id").and_then(Value::as_str).filter(|id| {
-            !id.is_empty() && !self.content.iter().any(|c| matches!(c, Content::ToolCall { id: other, .. } if other == id))
+            !id.is_empty()
+                && !self
+                    .content
+                    .iter()
+                    .any(|c| matches!(c, Content::ToolCall { id: other, .. } if other == id))
         });
         let id = match provided {
             Some(id) => id.to_string(),
             None => {
                 self.generated_ids += 1;
-                format!("{}_{}_{}", if name.is_empty() { "tool" } else { &name }, now_ms(), self.generated_ids)
+                format!(
+                    "{}_{}_{}",
+                    if name.is_empty() { "tool" } else { &name },
+                    now_ms(),
+                    self.generated_ids
+                )
             }
         };
         // A signed call is stored with a signature-only thinking block right before it (see `convert_messages`).
         if let Some(s) = sig {
-            self.content.push(Content::Thinking { thinking: String::new(), signature: Some(s.to_string()), redacted: false });
+            self.content.push(Content::Thinking {
+                thinking: String::new(),
+                signature: Some(s.to_string()),
+                redacted: false,
+            });
         }
-        self.content.push(Content::ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() });
+        self.content.push(Content::ToolCall {
+            id: id.clone(),
+            name: name.clone(),
+            arguments: arguments.clone(),
+        });
         let index = self.content.len() - 1;
-        self.send(Event::ToolCallStart { index, id: id.clone(), name: name.clone() });
-        self.send(Event::ToolCallDelta { index, delta: arguments.to_string() });
-        self.send(Event::ToolCallEnd { index, id, name, arguments });
+        self.send(Event::ToolCallStart {
+            index,
+            id: id.clone(),
+            name: name.clone(),
+        });
+        self.send(Event::ToolCallDelta {
+            index,
+            delta: arguments.to_string(),
+        });
+        self.send(Event::ToolCallEnd {
+            index,
+            id,
+            name,
+            arguments,
+        });
     }
 
     fn check_complete(&self) -> Result<(), Failure> {
@@ -477,7 +674,10 @@ impl Acc {
             Content::Thinking { .. } => false,
         });
         if !meaningful && self.stop == StopReason::Stop {
-            let thought_only = self.content.iter().any(|c| matches!(c, Content::Thinking { .. }));
+            let thought_only = self
+                .content
+                .iter()
+                .any(|c| matches!(c, Content::Thinking { .. }));
             return Err(Failure::Error(if thought_only {
                 "Cloud Code Assist returned a thought-only response without final output".into()
             } else {
@@ -504,11 +704,22 @@ fn map_usage(m: &Value) -> Usage {
         p => p,
     };
     let cache_read = n("cachedContentTokenCount").min(prompt);
-    Usage { input: prompt - cache_read, output: candidates + thoughts, cache_read, cache_write: 0, cost: Cost::default() }
+    Usage {
+        input: prompt - cache_read,
+        output: candidates + thoughts,
+        cache_read,
+        cache_write: 0,
+        cost: Cost::default(),
+    }
 }
 
 /// Builds the `{project, model, request}` envelope.
-pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, project: &str) -> Value {
+pub(crate) fn build_request(
+    model: &Model,
+    ctx: &Context,
+    opts: &StreamOptions,
+    project: &str,
+) -> Value {
     let antigravity = is_antigravity(model);
     let claude = is_claude(model);
     let mut request = Map::new();
@@ -520,7 +731,11 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
     }
     let mut max_tokens = opts.max_tokens.map(u64::from);
     if antigravity && claude {
-        max_tokens = Some(max_tokens.unwrap_or(model.max_tokens).min(CLAUDE_MAX_OUTPUT));
+        max_tokens = Some(
+            max_tokens
+                .unwrap_or(model.max_tokens)
+                .min(CLAUDE_MAX_OUTPUT),
+        );
     }
     if let Some(m) = max_tokens {
         gen_config.insert("maxOutputTokens".into(), json!(m));
@@ -538,7 +753,11 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
             };
             thinking.insert("thinkingLevel".into(), json!(level));
         } else {
-            let high = if model.id.contains("pro") { 32_768 } else { 24_576 };
+            let high = if model.id.contains("pro") {
+                32_768
+            } else {
+                24_576
+            };
             let mut budget = match effort {
                 Effort::Low => 2_048,
                 Effort::Medium => 8_192,
@@ -555,7 +774,12 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
         gen_config.insert("thinkingConfig".into(), Value::Object(thinking));
     }
 
-    let system: Vec<Value> = ctx.system.iter().filter(|b| !b.text.is_empty()).map(|b| json!({ "text": b.text })).collect();
+    let system: Vec<Value> = ctx
+        .system
+        .iter()
+        .filter(|b| !b.text.is_empty())
+        .map(|b| json!({ "text": b.text }))
+        .collect();
     if !system.is_empty() {
         let mut si = Map::new();
         if antigravity {
@@ -582,11 +806,17 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
     }
     // Antigravity's native client always sends VALIDATED (Claude routes even without tools).
     if antigravity && (!ctx.tools.is_empty() || claude) {
-        request.insert("toolConfig".into(), json!({ "functionCallingConfig": { "mode": "VALIDATED" } }));
+        request.insert(
+            "toolConfig".into(),
+            json!({ "functionCallingConfig": { "mode": "VALIDATED" } }),
+        );
     }
 
     if !antigravity {
-        request.insert("contents".into(), Value::Array(std::mem::take(&mut contents)));
+        request.insert(
+            "contents".into(),
+            Value::Array(std::mem::take(&mut contents)),
+        );
         if !gen_config.is_empty() {
             request.insert("generationConfig".into(), Value::Object(gen_config));
         }
@@ -609,7 +839,10 @@ pub(crate) fn build_request(model: &Model, ctx: &Context, opts: &StreamOptions, 
     labels.insert("trajectory_id".into(), json!(trajectory_id));
     labels.insert("used_claude".into(), json!(claude.to_string()));
     labels.insert("used_claude_conservative".into(), json!(claude.to_string()));
-    labels.insert("used_non_gemini_model".into(), json!(non_gemini.to_string()));
+    labels.insert(
+        "used_non_gemini_model".into(),
+        json!(non_gemini.to_string()),
+    );
     request.insert("contents".into(), Value::Array(contents));
     request.insert("labels".into(), Value::Object(labels));
     if !gen_config.is_empty() {
@@ -635,7 +868,9 @@ fn antigravity_session_id(ctx: &Context) -> String {
         _ => None,
     });
     let bytes: [u8; 8] = match first_text {
-        Some(t) => Sha256::digest(t.as_bytes())[..8].try_into().unwrap_or_default(),
+        Some(t) => Sha256::digest(t.as_bytes())[..8]
+            .try_into()
+            .unwrap_or_default(),
         None => {
             let mut b = [0u8; 8];
             rand::fill(&mut b[..]);
@@ -648,7 +883,9 @@ fn antigravity_session_id(ctx: &Context) -> String {
 fn valid_signature(sig: &str) -> bool {
     !sig.is_empty()
         && sig.len().is_multiple_of(4)
-        && sig.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+        && sig
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
 }
 
 fn image_part(mime_type: &str, data: &str) -> Value {
@@ -675,8 +912,12 @@ pub(crate) fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                 let mut omitted = false;
                 for c in content {
                     match c {
-                        Content::Text { text } if !text.trim().is_empty() => parts.push(json!({ "text": text })),
-                        Content::Image { mime_type, data } if supports_images => parts.push(image_part(mime_type, data)),
+                        Content::Text { text } if !text.trim().is_empty() => {
+                            parts.push(json!({ "text": text }))
+                        }
+                        Content::Image { mime_type, data } if supports_images => {
+                            parts.push(image_part(mime_type, data))
+                        }
                         Content::Image { .. } => omitted = true,
                         _ => {}
                     }
@@ -688,17 +929,29 @@ pub(crate) fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                     contents.push(json!({ "role": "user", "parts": parts }));
                 }
             }
-            Message::Assistant { content, provider, model: msg_model, .. } => {
+            Message::Assistant {
+                content,
+                provider,
+                model: msg_model,
+                ..
+            } => {
                 let same = *provider == model.provider && *msg_model == model.id;
                 let mut parts = Vec::new();
                 let mut first_call = true;
                 let mut call_sig: Option<&str> = None;
                 for (i, c) in content.iter().enumerate() {
                     match c {
-                        Content::Text { text } if !text.trim().is_empty() => parts.push(json!({ "text": text })),
-                        Content::Thinking { thinking, signature, .. } if same => {
+                        Content::Text { text } if !text.trim().is_empty() => {
+                            parts.push(json!({ "text": text }))
+                        }
+                        Content::Thinking {
+                            thinking,
+                            signature,
+                            ..
+                        } if same => {
                             let sig = signature.as_deref().filter(|s| valid_signature(s));
-                            let next_is_call = matches!(content.get(i + 1), Some(Content::ToolCall { .. }));
+                            let next_is_call =
+                                matches!(content.get(i + 1), Some(Content::ToolCall { .. }));
                             if thinking.is_empty() && next_is_call {
                                 call_sig = sig;
                                 continue;
@@ -712,7 +965,11 @@ pub(crate) fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                             }
                             parts.push(part);
                         }
-                        Content::ToolCall { id, name, arguments } => {
+                        Content::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => {
                             call_names.push((id.clone(), name.clone()));
                             let mut call = json!({ "name": name, "args": if arguments.is_null() { json!({}) } else { arguments.clone() } });
                             if claude {
@@ -737,7 +994,13 @@ pub(crate) fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                     contents.push(json!({ "role": "model", "parts": parts }));
                 }
             }
-            Message::ToolResult { tool_call_id, tool_name, content, is_error, .. } => {
+            Message::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+                ..
+            } => {
                 let text = content
                     .iter()
                     .filter_map(|c| match c {
@@ -749,22 +1012,31 @@ pub(crate) fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                 let images: Vec<Value> = content
                     .iter()
                     .filter_map(|c| match c {
-                        Content::Image { mime_type, data } if supports_images => Some(image_part(mime_type, data)),
+                        Content::Image { mime_type, data } if supports_images => {
+                            Some(image_part(mime_type, data))
+                        }
                         _ => None,
                     })
                     .collect();
-                let has_omitted = !supports_images && content.iter().any(|c| matches!(c, Content::Image { .. }));
+                let has_omitted =
+                    !supports_images && content.iter().any(|c| matches!(c, Content::Image { .. }));
                 let mut value = text;
                 if has_omitted {
-                    value = [value.as_str(), "(image omitted: model does not support images)"]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    value = [
+                        value.as_str(),
+                        "(image omitted: model does not support images)",
+                    ]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 } else if value.is_empty() && !images.is_empty() {
                     value = "(see attached image)".into();
                 }
-                let name = call_names.iter().find(|(id, _)| id == tool_call_id).map_or(tool_name.as_str(), |(_, n)| n);
+                let name = call_names
+                    .iter()
+                    .find(|(id, _)| id == tool_call_id)
+                    .map_or(tool_name.as_str(), |(_, n)| n);
                 let mut fr = json!({
                     "name": name,
                     "response": if *is_error { json!({ "error": value }) } else { json!({ "output": value }) },
@@ -779,7 +1051,9 @@ pub(crate) fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                 // All function responses of a turn must share one user turn.
                 let merged = contents.last_mut().is_some_and(|last| {
                     let is_responses = last["role"] == "user"
-                        && last["parts"].as_array().is_some_and(|p| p.iter().any(|x| x.get("functionResponse").is_some()));
+                        && last["parts"]
+                            .as_array()
+                            .is_some_and(|p| p.iter().any(|x| x.get("functionResponse").is_some()));
                     if is_responses && let Some(parts) = last["parts"].as_array_mut() {
                         parts.push(part.clone());
                     }
@@ -809,11 +1083,10 @@ pub(crate) fn sanitize_schema(schema: &Value) -> Value {
     let mut out = Map::new();
     // Combiners collapse to their first non-null branch (merged over the remaining keys).
     for key in ["anyOf", "oneOf"] {
-        if let Some(branch) = obj
-            .get(key)
-            .and_then(Value::as_array)
-            .and_then(|b| b.iter().find(|s| s.get("type").and_then(Value::as_str) != Some("null")))
-            && let Value::Object(b) = sanitize_schema(branch)
+        if let Some(branch) = obj.get(key).and_then(Value::as_array).and_then(|b| {
+            b.iter()
+                .find(|s| s.get("type").and_then(Value::as_str) != Some("null"))
+        }) && let Value::Object(b) = sanitize_schema(branch)
         {
             out.extend(b);
         }
@@ -844,12 +1117,18 @@ pub(crate) fn sanitize_schema(schema: &Value) -> Value {
         }
     }
     for (k, v) in obj {
-        if UNSUPPORTED_SCHEMA_KEYS.contains(&k.as_str()) || matches!(k.as_str(), "anyOf" | "oneOf" | "allOf") {
+        if UNSUPPORTED_SCHEMA_KEYS.contains(&k.as_str())
+            || matches!(k.as_str(), "anyOf" | "oneOf" | "allOf")
+        {
             continue;
         }
         let v = match k.as_str() {
             "type" => match v {
-                Value::Array(types) => types.iter().find(|t| t.as_str() != Some("null")).cloned().unwrap_or(json!("string")),
+                Value::Array(types) => types
+                    .iter()
+                    .find(|t| t.as_str() != Some("null"))
+                    .cloned()
+                    .unwrap_or(json!("string")),
                 other => other.clone(),
             },
             "const" => {
@@ -857,9 +1136,12 @@ pub(crate) fn sanitize_schema(schema: &Value) -> Value {
                 continue;
             }
             "properties" => match v {
-                Value::Object(props) => {
-                    Value::Object(props.iter().map(|(name, s)| (name.clone(), sanitize_schema(s))).collect())
-                }
+                Value::Object(props) => Value::Object(
+                    props
+                        .iter()
+                        .map(|(name, s)| (name.clone(), sanitize_schema(s)))
+                        .collect(),
+                ),
                 _ => continue,
             },
             "items" => sanitize_schema(v),
@@ -867,7 +1149,8 @@ pub(crate) fn sanitize_schema(schema: &Value) -> Value {
         };
         out.insert(k.clone(), v);
     }
-    if out.get("type").and_then(Value::as_str) == Some("object") && !out.contains_key("properties") {
+    if out.get("type").and_then(Value::as_str) == Some("object") && !out.contains_key("properties")
+    {
         out.insert("properties".into(), json!({}));
     }
     if out.is_empty() {

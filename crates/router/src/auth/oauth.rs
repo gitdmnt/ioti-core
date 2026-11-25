@@ -22,8 +22,14 @@ pub(crate) struct Net {
 
 impl Net {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
-        Self { client, overrides: Vec::new() }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+        Self {
+            client,
+            overrides: Vec::new(),
+        }
     }
 
     /// `url` with any redirected origin replaced.
@@ -50,7 +56,12 @@ impl Net {
     }
 
     /// POST returning the status and JSON body (`Null` when unparsable) without failing on HTTP errors.
-    pub async fn post_json_status(&self, url: &str, headers: &[(&str, String)], body: &Value) -> Result<(u16, Value)> {
+    pub async fn post_json_status(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &Value,
+    ) -> Result<(u16, Value)> {
         let mut req = self.client.post(self.url(url)).json(body);
         for (k, v) in headers {
             req = req.header(*k, v);
@@ -61,20 +72,38 @@ impl Net {
         Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
     }
 
-    pub async fn post_json(&self, url: &str, headers: &[(&str, String)], body: &Value) -> Result<Value> {
+    pub async fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &Value,
+    ) -> Result<Value> {
         let mut req = self.client.post(self.url(url)).json(body);
         for (k, v) in headers {
             req = req.header(*k, v);
         }
-        read_json(req.send().await.with_context(|| format!("POST {url}"))?, url).await
+        read_json(
+            req.send().await.with_context(|| format!("POST {url}"))?,
+            url,
+        )
+        .await
     }
 
-    pub async fn post_form(&self, url: &str, headers: &[(&str, String)], form: &[(&str, &str)]) -> Result<Value> {
+    pub async fn post_form(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        form: &[(&str, &str)],
+    ) -> Result<Value> {
         let mut req = self.client.post(self.url(url)).form(form);
         for (k, v) in headers {
             req = req.header(*k, v);
         }
-        read_json(req.send().await.with_context(|| format!("POST {url}"))?, url).await
+        read_json(
+            req.send().await.with_context(|| format!("POST {url}"))?,
+            url,
+        )
+        .await
     }
 }
 
@@ -82,7 +111,11 @@ async fn read_json(resp: reqwest::Response, url: &str) -> Result<Value> {
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        bail!("{url} returned {}: {}", status.as_u16(), truncate(&text, 400));
+        bail!(
+            "{url} returned {}: {}",
+            status.as_u16(),
+            truncate(&text, 400)
+        );
     }
     serde_json::from_str(&text).with_context(|| format!("{url} returned invalid JSON"))
 }
@@ -95,7 +128,9 @@ pub fn truncate(s: &str, max: usize) -> &str {
 }
 
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -114,7 +149,14 @@ pub fn uuid_v4() -> String {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = hex(&b);
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
 }
 
 pub fn b64decode(s: &str) -> String {
@@ -131,7 +173,10 @@ pub fn pkce() -> Pkce {
     rand::fill(&mut b[..]);
     let verifier = URL_SAFE_NO_PAD.encode(b);
     let challenge = pkce_challenge(&verifier);
-    Pkce { verifier, challenge }
+    Pkce {
+        verifier,
+        challenge,
+    }
 }
 
 /// S256 code challenge.
@@ -147,12 +192,17 @@ pub fn jwt_claims(token: &str) -> Option<Value> {
 }
 
 pub fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
-    v.pointer(pointer).and_then(Value::as_str).filter(|s| !s.is_empty())
+    v.pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 /// Absolute expiry from a token response: `expires_in` seconds, else the JWT `exp`, else one hour.
 pub fn expires_from(body: &Value, access: &str, skew_ms: i64) -> i64 {
-    if let Some(secs) = body.get("expires_in").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())) {
+    if let Some(secs) = body
+        .get("expires_in")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+    {
         return now_ms() + (secs * 1000.0) as i64 - skew_ms;
     }
     if let Some(exp) = jwt_claims(access).and_then(|c| c.get("exp")?.as_i64()) {
@@ -162,7 +212,9 @@ pub fn expires_from(body: &Value, access: &str, skew_ms: i64) -> i64 {
 }
 
 pub fn authorize_url(base: &str, params: &[(&str, &str)]) -> String {
-    let query: String = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
+    let query: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(params)
+        .finish();
     format!("{base}?{query}")
 }
 
@@ -176,14 +228,24 @@ pub struct Callback {
 impl Callback {
     /// Binds `host:port`; with `fallback` a busy port falls back to an ephemeral one.
     pub async fn bind(host: &str, port: u16, path: &str, fallback: bool) -> Result<Self> {
-        let bind_host = if host == "localhost" { "127.0.0.1" } else { host };
+        let bind_host = if host == "localhost" {
+            "127.0.0.1"
+        } else {
+            host
+        };
         let listener = match TcpListener::bind((bind_host, port)).await {
             Ok(l) => l,
             Err(_) if fallback => TcpListener::bind((bind_host, 0)).await?,
-            Err(e) => bail!("OAuth callback port {port} is busy ({e}); quit the app using it and retry"),
+            Err(e) => {
+                bail!("OAuth callback port {port} is busy ({e}); quit the app using it and retry")
+            }
         };
         let port = listener.local_addr()?.port();
-        Ok(Self { listener, path: path.to_string(), redirect_uri: format!("http://{host}:{port}{path}") })
+        Ok(Self {
+            listener,
+            path: path.to_string(),
+            redirect_uri: format!("http://{host}:{port}{path}"),
+        })
     }
 
     /// Waits for the redirect and returns the authorization code.
@@ -200,16 +262,29 @@ impl Callback {
                 buf.extend_from_slice(&chunk[..n]);
             }
             let head = String::from_utf8_lossy(&buf);
-            let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+            let target = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             if path != self.path {
-                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
                 continue;
             }
-            let params: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+            let params: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect();
             let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
             let result = if let Some(err) = get("error") {
-                Err(anyhow!("authorization failed: {}", get("error_description").unwrap_or(err)))
+                Err(anyhow!(
+                    "authorization failed: {}",
+                    get("error_description").unwrap_or(err)
+                ))
             } else if !state.is_empty() && get("state").as_deref() != Some(state) {
                 Err(anyhow!("OAuth state mismatch; start the login again"))
             } else if let Some(code) = get("code") {
@@ -218,8 +293,12 @@ impl Callback {
                 Err(anyhow!("OAuth redirect carried no authorization code"))
             };
             let body = match &result {
-                Ok(_) => "<html><body><h2>Login complete</h2><p>You can close this window.</p></body></html>",
-                Err(_) => "<html><body><h2>Login failed</h2><p>Return to the app for details.</p></body></html>",
+                Ok(_) => {
+                    "<html><body><h2>Login complete</h2><p>You can close this window.</p></body></html>"
+                }
+                Err(_) => {
+                    "<html><body><h2>Login failed</h2><p>Return to the app for details.</p></body></html>"
+                }
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -232,7 +311,12 @@ impl Callback {
 }
 
 /// Opens `url` and waits for either the loopback redirect or a pasted redirect URL / code.
-pub async fn browser_code(ui: &dyn LoginUi, url: &str, callback: Callback, state: &str) -> Result<String> {
+pub async fn browser_code(
+    ui: &dyn LoginUi,
+    url: &str,
+    callback: Callback,
+    state: &str,
+) -> Result<String> {
     ui.open_url(url);
     let prompt = "If the browser cannot reach this app, paste the final redirect URL or the authorization code";
     tokio::select! {
@@ -251,7 +335,11 @@ pub fn parse_pasted(input: &str, state: &str) -> Result<String> {
     if let Ok(u) = url::Url::parse(s)
         && u.scheme().starts_with("http")
     {
-        let get = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+        let get = |k: &str| {
+            u.query_pairs()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.into_owned())
+        };
         if let Some(err) = get("error") {
             bail!("authorization failed: {err}");
         }
@@ -294,8 +382,13 @@ pub async fn poll_device(
         let resp = req.send().await.with_context(|| format!("POST {url}"))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        let body: Value = serde_json::from_str(&text)
-            .map_err(|_| anyhow!("{url} returned {}: {}", status.as_u16(), truncate(&text, 400)))?;
+        let body: Value = serde_json::from_str(&text).map_err(|_| {
+            anyhow!(
+                "{url} returned {}: {}",
+                status.as_u16(),
+                truncate(&text, 400)
+            )
+        })?;
         if body.get("access_token").and_then(Value::as_str).is_some() {
             return Ok(body);
         }
@@ -311,7 +404,11 @@ pub async fn poll_device(
                 let desc = str_at(&body, "/error_description").unwrap_or("");
                 bail!("device login failed: {err} {desc}");
             }
-            None => bail!("{url} returned {}: {}", status.as_u16(), truncate(&text, 400)),
+            None => bail!(
+                "{url} returned {}: {}",
+                status.as_u16(),
+                truncate(&text, 400)
+            ),
         }
     }
 }

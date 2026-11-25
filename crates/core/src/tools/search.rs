@@ -27,9 +27,13 @@ fn walk(root: &Path) -> impl Iterator<Item = PathBuf> {
 }
 
 fn matcher(pattern: &str) -> Result<GlobMatcher, ToolOutput> {
-    GlobPattern::new(pattern).map(|g| g.compile_matcher()).map_err(|e| {
-        ToolOutput::error(format!("Invalid glob `{pattern}`: {e}. Use patterns like `**/*.rs` or `src/*.{{ts,tsx}}`."))
-    })
+    GlobPattern::new(pattern)
+        .map(|g| g.compile_matcher())
+        .map_err(|e| {
+            ToolOutput::error(format!(
+                "Invalid glob `{pattern}`: {e}. Use patterns like `**/*.rs` or `src/*.{{ts,tsx}}`."
+            ))
+        })
 }
 
 pub struct Grep;
@@ -78,9 +82,16 @@ impl Tool for Grep {
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            let re = match RegexBuilder::new(&a.pattern).case_insensitive(a.ignore_case).build() {
+            let re = match RegexBuilder::new(&a.pattern)
+                .case_insensitive(a.ignore_case)
+                .build()
+            {
                 Ok(r) => r,
-                Err(e) => return ToolOutput::error(format!("Invalid regex: {e}. Escape special characters (e.g. `\\(`) or simplify the pattern.")),
+                Err(e) => {
+                    return ToolOutput::error(format!(
+                        "Invalid regex: {e}. Escape special characters (e.g. `\\(`) or simplify the pattern."
+                    ));
+                }
             };
             let filter = match a.glob.as_deref().map(matcher).transpose() {
                 Ok(f) => f,
@@ -95,7 +106,9 @@ impl Tool for Grep {
                     if filter.as_ref().is_some_and(|f| !f.is_match(&rel)) {
                         continue;
                     }
-                    let Ok(bytes) = std::fs::read(&path) else { continue };
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
                     if bytes[..bytes.len().min(8192)].contains(&0) {
                         continue;
                     }
@@ -114,14 +127,22 @@ impl Tool for Grep {
             });
             let found = match job.await {
                 Ok(f) => f,
-                Err(e) => return ToolOutput::error(format!("grep failed: {e}. Try again with a narrower path.")),
+                Err(e) => {
+                    return ToolOutput::error(format!(
+                        "grep failed: {e}. Try again with a narrower path."
+                    ));
+                }
             };
             if found.is_empty() {
-                return ToolOutput::text(format!("No matches for /{pattern}/. Try a broader pattern, `ignore_case`, or a different path."));
+                return ToolOutput::text(format!(
+                    "No matches for /{pattern}/. Try a broader pattern, `ignore_case`, or a different path."
+                ));
             }
             let mut text = found.join("\n");
             if found.len() >= MAX_MATCHES {
-                text.push_str(&format!("\n[Stopped at {MAX_MATCHES} matches. Narrow the pattern, `path` or `glob`.]"));
+                text.push_str(&format!(
+                    "\n[Stopped at {MAX_MATCHES} matches. Narrow the pattern, `path` or `glob`.]"
+                ));
             }
             ToolOutput::text(text)
         })
@@ -175,22 +196,34 @@ impl Tool for Glob {
             };
             let cx2 = cx.clone();
             let job = tokio::task::spawn_blocking(move || {
-                let mut out: Vec<String> = walk(&root).map(|p| display(&cx2, &p)).filter(|rel| m.is_match(rel)).collect();
+                let mut out: Vec<String> = walk(&root)
+                    .map(|p| display(&cx2, &p))
+                    .filter(|rel| m.is_match(rel))
+                    .collect();
                 out.sort();
                 out
             });
             let mut found = match job.await {
                 Ok(f) => f,
-                Err(e) => return ToolOutput::error(format!("glob failed: {e}. Try again with a narrower path.")),
+                Err(e) => {
+                    return ToolOutput::error(format!(
+                        "glob failed: {e}. Try again with a narrower path."
+                    ));
+                }
             };
             if found.is_empty() {
-                return ToolOutput::text(format!("No files match `{}`. Try `**/` in front, or a broader pattern.", a.pattern));
+                return ToolOutput::text(format!(
+                    "No files match `{}`. Try `**/` in front, or a broader pattern.",
+                    a.pattern
+                ));
             }
             let total = found.len();
             found.truncate(MAX_FILES);
             let mut text = found.join("\n");
             if total > MAX_FILES {
-                text.push_str(&format!("\n[{total} files matched; showing {MAX_FILES}. Narrow the pattern or `path`.]"));
+                text.push_str(&format!(
+                    "\n[{total} files matched; showing {MAX_FILES}. Narrow the pattern or `path`.]"
+                ));
             }
             ToolOutput::text(text)
         })

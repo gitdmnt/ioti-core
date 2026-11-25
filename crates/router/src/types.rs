@@ -189,13 +189,37 @@ pub struct RequestMetrics {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Start,
-    TextDelta { index: usize, delta: String },
-    ThinkingDelta { index: usize, delta: String },
-    ToolCallStart { index: usize, id: String, name: String },
-    ToolCallDelta { index: usize, delta: String },
-    ToolCallEnd { index: usize, id: String, name: String, arguments: Value },
+    TextDelta {
+        index: usize,
+        delta: String,
+    },
+    ThinkingDelta {
+        index: usize,
+        delta: String,
+    },
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallDelta {
+        index: usize,
+        delta: String,
+    },
+    ToolCallEnd {
+        index: usize,
+        id: String,
+        name: String,
+        arguments: Value,
+    },
     /// `message` is always `Message::Assistant`.
-    Done { message: Message, metrics: RequestMetrics },
+    Done {
+        message: Message,
+        metrics: RequestMetrics,
+    },
     /// `message` is `Message::Assistant` with `stop_reason` Error or Aborted and `error` set.
-    Error { message: Message, metrics: RequestMetrics },
+    Error {
+        message: Message,
+        metrics: RequestMetrics,
+    },
 }

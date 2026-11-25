@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{Future, StreamExt, stream};
-use genai::chat::{ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, StopReason as GenaiStop, StreamEnd};
+use genai::chat::{
+    ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, StopReason as GenaiStop, StreamEnd,
+};
 use genai::{Client, ServiceTarget};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -18,10 +20,9 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::{ResolvedAuth, request_headers};
 use crate::catalog::Compat;
 use crate::{
-    AuthStore, Catalog, Content, Context, Cost, Event, EventStream, Llm, Model, RequestMetrics, StopReason,
-    StreamOptions, SystemBlock, Usage,
+    AuthStore, Catalog, Content, Context, Cost, Event, EventStream, Llm, Model, RequestMetrics,
+    StopReason, StreamOptions, SystemBlock, Usage,
 };
-
 
 const MAX_RETRIES: u32 = 3;
 /// Longest provider-requested wait we honor; longer ones fail fast.
@@ -35,7 +36,11 @@ pub struct Router {
 
 impl Router {
     pub fn new(catalog: Arc<Catalog>, auth: Arc<AuthStore>) -> anyhow::Result<Self> {
-        Ok(Self { catalog, auth, client: Client::builder().build()? })
+        Ok(Self {
+            catalog,
+            auth,
+            client: Client::builder().build()?,
+        })
     }
 }
 
@@ -45,7 +50,14 @@ impl Llm for Router {
         let auth_model = model.clone();
         let resolve = async move { auth.resolve(&auth_model).await };
         let compat = self.catalog.compat(model);
-        drive(produce(self.client.clone(), model.clone(), compat, ctx.clone(), opts.clone(), resolve))
+        drive(produce(
+            self.client.clone(),
+            model.clone(),
+            compat,
+            ctx.clone(),
+            opts.clone(),
+            resolve,
+        ))
     }
 }
 
@@ -80,12 +92,31 @@ where
     move |tx| {
         Box::pin(async move {
             let started = Instant::now();
-            let mut run = Run { tx, model, started, metrics: RequestMetrics::default() };
+            let mut run = Run {
+                tx,
+                model,
+                started,
+                metrics: RequestMetrics::default(),
+            };
             run.send(Event::Start);
             let cancel = opts.cancel.clone();
             let auth = match with_cancel(&cancel, resolve).await {
-                None => return run.fail(Vec::new(), Usage::default(), StopReason::Aborted, "aborted".into()),
-                Some(Err(e)) => return run.fail(Vec::new(), Usage::default(), StopReason::Error, format!("{e:#}")),
+                None => {
+                    return run.fail(
+                        Vec::new(),
+                        Usage::default(),
+                        StopReason::Aborted,
+                        "aborted".into(),
+                    );
+                }
+                Some(Err(e)) => {
+                    return run.fail(
+                        Vec::new(),
+                        Usage::default(),
+                        StopReason::Error,
+                        format!("{e:#}"),
+                    );
+                }
                 Some(Ok(a)) => a,
             };
             if run.model.api == "google-gemini-cli" {
@@ -116,7 +147,13 @@ async fn with_cancel<F: Future>(cancel: &Option<CancellationToken>, f: F) -> Opt
 /// Applies credential-specific shaping (Claude OAuth system prefix and tool-name prefix) to a copy of the context.
 fn shape_context(mut ctx: Context, auth: &ResolvedAuth) -> Context {
     if let Some(prefix) = &auth.system_prefix {
-        ctx.system.insert(0, SystemBlock { text: prefix.clone(), cache: None });
+        ctx.system.insert(
+            0,
+            SystemBlock {
+                text: prefix.clone(),
+                cache: None,
+            },
+        );
     }
     if let Some(prefix) = &auth.tool_prefix {
         for tool in &mut ctx.tools {
@@ -131,7 +168,9 @@ fn shape_context(mut ctx: Context, auth: &ResolvedAuth) -> Context {
                         }
                     }
                 }
-                crate::Message::ToolResult { tool_name, .. } => *tool_name = format!("{prefix}{tool_name}"),
+                crate::Message::ToolResult { tool_name, .. } => {
+                    *tool_name = format!("{prefix}{tool_name}")
+                }
                 crate::Message::User { .. } => {}
             }
         }
@@ -160,7 +199,10 @@ struct Acc {
 enum Attempt {
     Done,
     /// Failed before any content was streamed; may be retried.
-    Retry { error: String, retry_after: Option<Duration> },
+    Retry {
+        error: String,
+        retry_after: Option<Duration>,
+    },
 }
 
 impl Run {
@@ -169,7 +211,13 @@ impl Run {
         let _ = self.tx.send(ev);
     }
 
-    fn assistant(&self, content: Vec<Content>, usage: Usage, stop_reason: StopReason, error: Option<String>) -> crate::Message {
+    fn assistant(
+        &self,
+        content: Vec<Content>,
+        usage: Usage,
+        stop_reason: StopReason,
+        error: Option<String>,
+    ) -> crate::Message {
         crate::Message::Assistant {
             content,
             provider: self.model.provider.clone(),
@@ -182,14 +230,27 @@ impl Run {
         }
     }
 
-    fn fail(&mut self, content: Vec<Content>, usage: Usage, stop_reason: StopReason, error: String) {
+    fn fail(
+        &mut self,
+        content: Vec<Content>,
+        usage: Usage,
+        stop_reason: StopReason,
+        error: String,
+    ) {
         self.metrics.duration_ms = self.started.elapsed().as_millis() as u64;
         let message = self.assistant(content, usage, stop_reason, Some(error));
         let metrics = std::mem::take(&mut self.metrics);
         self.send(Event::Error { message, metrics });
     }
 
-    async fn genai(&mut self, client: &Client, compat: &Compat, ctx: Context, opts: &StreamOptions, mut auth: ResolvedAuth) {
+    async fn genai(
+        &mut self,
+        client: &Client,
+        compat: &Compat,
+        ctx: Context,
+        opts: &StreamOptions,
+        mut auth: ResolvedAuth,
+    ) {
         for (k, v) in request_headers(&self.model, &ctx, opts) {
             auth.headers.insert(k, v);
         }
@@ -200,20 +261,48 @@ impl Run {
         };
         let kind = target.service.model.adapter_kind;
         let req = convert::chat_request(&self.model, compat, kind, &ctx, opts);
-        let options = convert::chat_options(&self.model, compat, kind, &req, opts, target.extra_headers.clone());
+        let options = convert::chat_options(
+            &self.model,
+            compat,
+            kind,
+            &req,
+            opts,
+            target.extra_headers.clone(),
+        );
         let tool_prefix = auth.tool_prefix.as_deref().unwrap_or("");
 
         loop {
-            let attempt = self.attempt(client, &target.service, &req, &options, &opts.cancel, tool_prefix).await;
-            let Attempt::Retry { error, retry_after } = attempt else { return };
-            if self.metrics.retries >= MAX_RETRIES || retry_after.is_some_and(|d| d > MAX_RETRY_AFTER) {
+            let attempt = self
+                .attempt(
+                    client,
+                    &target.service,
+                    &req,
+                    &options,
+                    &opts.cancel,
+                    tool_prefix,
+                )
+                .await;
+            let Attempt::Retry { error, retry_after } = attempt else {
+                return;
+            };
+            if self.metrics.retries >= MAX_RETRIES
+                || retry_after.is_some_and(|d| d > MAX_RETRY_AFTER)
+            {
                 return self.fail(Vec::new(), Usage::default(), StopReason::Error, error);
             }
             let delay = retry_after.unwrap_or(Duration::from_secs(1 << self.metrics.retries));
             self.metrics.retries += 1;
             tracing::warn!(model = %self.model.id, retries = self.metrics.retries, ?delay, "retrying: {error}");
-            if with_cancel(&opts.cancel, tokio::time::sleep(delay)).await.is_none() {
-                return self.fail(Vec::new(), Usage::default(), StopReason::Aborted, "aborted".into());
+            if with_cancel(&opts.cancel, tokio::time::sleep(delay))
+                .await
+                .is_none()
+            {
+                return self.fail(
+                    Vec::new(),
+                    Usage::default(),
+                    StopReason::Aborted,
+                    "aborted".into(),
+                );
             }
         }
     }
@@ -232,7 +321,12 @@ impl Run {
         let call = client.exec_chat_stream(target.clone(), req.clone(), Some(options));
         let response = match with_cancel(cancel, call).await {
             None => {
-                self.fail(Vec::new(), Usage::default(), StopReason::Aborted, "aborted".into());
+                self.fail(
+                    Vec::new(),
+                    Usage::default(),
+                    StopReason::Aborted,
+                    "aborted".into(),
+                );
                 return Attempt::Done;
             }
             Some(Err(e)) => return self.on_error(&e, acc),
@@ -241,12 +335,22 @@ impl Run {
         let mut events = response.stream;
         loop {
             let Some(next) = with_cancel(cancel, events.next()).await else {
-                self.fail(acc.content, Usage::default(), StopReason::Aborted, "aborted".into());
+                self.fail(
+                    acc.content,
+                    Usage::default(),
+                    StopReason::Aborted,
+                    "aborted".into(),
+                );
                 return Attempt::Done;
             };
             let ev = match next {
                 None => {
-                    self.fail(acc.content, Usage::default(), StopReason::Error, "stream ended without a final event".into());
+                    self.fail(
+                        acc.content,
+                        Usage::default(),
+                        StopReason::Error,
+                        "stream ended without a final event".into(),
+                    );
                     return Attempt::Done;
                 }
                 Some(Err(e)) => return self.on_error(&e, acc),
@@ -258,7 +362,9 @@ impl Run {
                 ChatStreamEvent::Chunk(c) => self.text(&mut acc, c.content),
                 ChatStreamEvent::ReasoningChunk(c) => self.thinking(&mut acc, c.content),
                 ChatStreamEvent::ThoughtSignatureChunk(c) => signature(&mut acc, c.content),
-                ChatStreamEvent::ToolCallChunk(c) => self.tool_chunk(&mut acc, c.tool_call, tool_prefix),
+                ChatStreamEvent::ToolCallChunk(c) => {
+                    self.tool_chunk(&mut acc, c.tool_call, tool_prefix)
+                }
                 ChatStreamEvent::End(end) => {
                     self.finish(acc, end, tool_prefix);
                     return Attempt::Done;
@@ -280,7 +386,10 @@ impl Run {
         }
         let error = e.to_string();
         if acc.content.is_empty() && is_transient(e, status) {
-            return Attempt::Retry { error, retry_after: retry_after(&headers) };
+            return Attempt::Retry {
+                error,
+                retry_after: retry_after(&headers),
+            };
         }
         self.fail(acc.content, Usage::default(), StopReason::Error, error);
         Attempt::Done
@@ -292,9 +401,14 @@ impl Run {
         }
         match acc.content.last_mut() {
             Some(Content::Text { text }) => text.push_str(&delta),
-            _ => acc.content.push(Content::Text { text: delta.clone() }),
+            _ => acc.content.push(Content::Text {
+                text: delta.clone(),
+            }),
         }
-        self.send(Event::TextDelta { index: acc.content.len() - 1, delta });
+        self.send(Event::TextDelta {
+            index: acc.content.len() - 1,
+            delta,
+        });
     }
 
     fn thinking(&self, acc: &mut Acc, delta: String) {
@@ -302,10 +416,21 @@ impl Run {
             return;
         }
         match acc.content.last_mut() {
-            Some(Content::Thinking { thinking, signature: None, redacted: false }) => thinking.push_str(&delta),
-            _ => acc.content.push(Content::Thinking { thinking: delta.clone(), signature: None, redacted: false }),
+            Some(Content::Thinking {
+                thinking,
+                signature: None,
+                redacted: false,
+            }) => thinking.push_str(&delta),
+            _ => acc.content.push(Content::Thinking {
+                thinking: delta.clone(),
+                signature: None,
+                redacted: false,
+            }),
         }
-        self.send(Event::ThinkingDelta { index: acc.content.len() - 1, delta });
+        self.send(Event::ThinkingDelta {
+            index: acc.content.len() - 1,
+            delta,
+        });
     }
 
     fn tool_chunk(&self, acc: &mut Acc, call: genai::chat::ToolCall, prefix: &str) {
@@ -314,11 +439,19 @@ impl Run {
             None if call.call_id.is_empty() && acc.last_tool.is_some() => acc.last_tool.unwrap(),
             None => {
                 let name = strip_prefix(&call.fn_name, prefix);
-                acc.content.push(Content::ToolCall { id: call.call_id.clone(), name: name.clone(), arguments: Value::Null });
+                acc.content.push(Content::ToolCall {
+                    id: call.call_id.clone(),
+                    name: name.clone(),
+                    arguments: Value::Null,
+                });
                 let i = acc.content.len() - 1;
                 acc.tools.insert(call.call_id.clone(), i);
                 acc.last_tool = Some(i);
-                self.send(Event::ToolCallStart { index: i, id: call.call_id, name });
+                self.send(Event::ToolCallStart {
+                    index: i,
+                    id: call.call_id,
+                    name,
+                });
                 i
             }
         };
@@ -349,14 +482,26 @@ impl Run {
         let mut tool_indices: Vec<usize> = acc.tools.values().copied().collect();
         tool_indices.sort_unstable();
         for &i in &tool_indices {
-            let Content::ToolCall { id, name, arguments } = &mut acc.content[i] else { continue };
+            let Content::ToolCall {
+                id,
+                name,
+                arguments,
+            } = &mut acc.content[i]
+            else {
+                continue;
+            };
             let raw = acc.args.get(&i).map(String::as_str).unwrap_or("");
             *arguments = match captured_calls.get(id.as_str()) {
                 Some(Value::String(s)) => parse_args(s),
                 Some(Value::Null) | None => parse_args(raw),
                 Some(v) => v.clone(),
             };
-            let ev = Event::ToolCallEnd { index: i, id: id.clone(), name: strip_prefix(name, prefix), arguments: arguments.clone() };
+            let ev = Event::ToolCallEnd {
+                index: i,
+                id: id.clone(),
+                name: strip_prefix(name, prefix),
+                arguments: arguments.clone(),
+            };
             self.send(ev);
         }
 
@@ -366,20 +511,34 @@ impl Run {
             for part in captured.iter() {
                 match part {
                     ContentPart::ThoughtSignature(sig) if !has_signature(&acc.content, sig) => {
-                        acc.content.push(Content::Thinking { thinking: String::new(), signature: Some(sig.clone()), redacted: false });
+                        acc.content.push(Content::Thinking {
+                            thinking: String::new(),
+                            signature: Some(sig.clone()),
+                            redacted: false,
+                        });
                     }
                     ContentPart::Custom(custom) if custom.typ() == Some("redacted_thinking") => {
                         if let Some(data) = custom.data().get("data").and_then(Value::as_str)
                             && !has_signature(&acc.content, data)
                         {
-                            acc.content.push(Content::Thinking { thinking: String::new(), signature: Some(data.into()), redacted: true });
+                            acc.content.push(Content::Thinking {
+                                thinking: String::new(),
+                                signature: Some(data.into()),
+                                redacted: true,
+                            });
                         }
                     }
                     // OpenRouter needs its reasoning_details back verbatim; kept as JSON in the signature.
-                    ContentPart::Custom(custom) if custom.typ().is_some_and(|t| t.starts_with("reasoning.")) => {
+                    ContentPart::Custom(custom)
+                        if custom.typ().is_some_and(|t| t.starts_with("reasoning.")) =>
+                    {
                         let detail = custom.data().to_string();
                         if !has_signature(&acc.content, &detail) {
-                            acc.content.push(Content::Thinking { thinking: String::new(), signature: Some(detail), redacted: false });
+                            acc.content.push(Content::Thinking {
+                                thinking: String::new(),
+                                signature: Some(detail),
+                                redacted: false,
+                            });
                         }
                     }
                     _ => {}
@@ -407,13 +566,23 @@ fn signature(acc: &mut Acc, sig: String) {
         return;
     }
     match acc.content.last_mut() {
-        Some(Content::Thinking { signature: slot @ None, redacted: false, .. }) => *slot = Some(sig),
-        _ => acc.content.push(Content::Thinking { thinking: String::new(), signature: Some(sig), redacted: false }),
+        Some(Content::Thinking {
+            signature: slot @ None,
+            redacted: false,
+            ..
+        }) => *slot = Some(sig),
+        _ => acc.content.push(Content::Thinking {
+            thinking: String::new(),
+            signature: Some(sig),
+            redacted: false,
+        }),
     }
 }
 
 fn has_signature(content: &[Content], sig: &str) -> bool {
-    content.iter().any(|c| matches!(c, Content::Thinking { signature: Some(s), .. } if s == sig))
+    content
+        .iter()
+        .any(|c| matches!(c, Content::Thinking { signature: Some(s), .. } if s == sig))
 }
 
 fn strip_prefix(name: &str, prefix: &str) -> String {
@@ -431,7 +600,10 @@ fn usage(model: &Model, u: Option<&genai::chat::Usage>) -> Usage {
     let Some(u) = u else { return Usage::default() };
     let details = u.prompt_tokens_details.as_ref();
     let cache_read = details.and_then(|d| d.cached_tokens).unwrap_or(0).max(0) as u64;
-    let cache_write = details.and_then(|d| d.cache_creation_tokens).unwrap_or(0).max(0) as u64;
+    let cache_write = details
+        .and_then(|d| d.cache_creation_tokens)
+        .unwrap_or(0)
+        .max(0) as u64;
     let write_1h = details
         .and_then(|d| d.cache_creation_details.as_ref())
         .and_then(|d| d.ephemeral_1h_tokens)
@@ -458,7 +630,8 @@ pub fn cost(model: &Model, usage: &Usage, cache_write_1h: u64) -> Cost {
         input: per(rate.input, usage.input),
         output: per(rate.output, usage.output),
         cache_read: per(rate.cache_read, usage.cache_read),
-        cache_write: per(rate.cache_write, usage.cache_write - write_1h) + per(rate.input * 2.0, write_1h),
+        cache_write: per(rate.cache_write, usage.cache_write - write_1h)
+            + per(rate.input * 2.0, write_1h),
         total: 0.0,
     };
     c.total = c.input + c.output + c.cache_read + c.cache_write;
@@ -476,7 +649,12 @@ fn http_failure(e: &genai::Error) -> (Option<u16>, BTreeMap<String, String>) {
         .headers()
         .map(|h| {
             h.iter()
-                .filter_map(|(k, v)| Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_string())))
+                .filter_map(|(k, v)| {
+                    Some((
+                        k.as_str().to_ascii_lowercase(),
+                        v.to_str().ok()?.to_string(),
+                    ))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -487,12 +665,18 @@ fn is_transient(e: &genai::Error, status: Option<u16>) -> bool {
     match status {
         Some(s) => matches!(s, 408 | 409 | 425 | 429 | 500..=599),
         // No HTTP response at all: connection/transport failure.
-        None => matches!(e, genai::Error::WebStream { .. } | genai::Error::WebModelCall { .. }),
+        None => matches!(
+            e,
+            genai::Error::WebStream { .. } | genai::Error::WebModelCall { .. }
+        ),
     }
 }
 
 fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
-    if let Some(ms) = headers.get("retry-after-ms").and_then(|v| v.trim().parse::<f64>().ok()) {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+    {
         return Some(Duration::from_millis(ms.max(0.0) as u64));
     }
     let secs = headers.get("retry-after")?.trim().parse::<f64>().ok()?;
@@ -507,13 +691,17 @@ fn rate_limit_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
             out.insert(k.clone(), v.clone());
             continue;
         }
-        let Some(rest) = ["x-ratelimit-", "anthropic-ratelimit-", "ratelimit-"].iter().find_map(|p| k.strip_prefix(p))
+        let Some(rest) = ["x-ratelimit-", "anthropic-ratelimit-", "ratelimit-"]
+            .iter()
+            .find_map(|p| k.strip_prefix(p))
         else {
             continue;
         };
         // OpenAI style is `<field>-<resource>`; Anthropic is `<resource>-<field>`.
         let key = match rest.split_once('-') {
-            Some((field @ ("limit" | "remaining" | "reset"), resource)) => format!("{resource}-{field}"),
+            Some((field @ ("limit" | "remaining" | "reset"), resource)) => {
+                format!("{resource}-{field}")
+            }
             _ => rest.to_string(),
         };
         out.insert(key, v.clone());
@@ -522,5 +710,8 @@ fn rate_limit_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }

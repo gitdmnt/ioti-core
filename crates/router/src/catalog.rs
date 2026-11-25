@@ -88,7 +88,10 @@ impl Catalog {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse custom models {}", custom_path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e).with_context(|| format!("read custom models {}", custom_path.display())),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("read custom models {}", custom_path.display()));
+            }
         };
         let mut catalog = Self::build(bundled, compat, Some(custom_path.to_path_buf()));
         catalog.custom = RwLock::new(custom);
@@ -100,9 +103,23 @@ impl Catalog {
         Self::build(models, HashMap::new(), None)
     }
 
-    fn build(bundled: Vec<Model>, compat: HashMap<String, Compat>, custom_path: Option<PathBuf>) -> Self {
-        let index = bundled.iter().enumerate().map(|(i, m)| (model_ref(m), i)).collect();
-        Self { bundled, index, compat, custom: RwLock::default(), custom_path }
+    fn build(
+        bundled: Vec<Model>,
+        compat: HashMap<String, Compat>,
+        custom_path: Option<PathBuf>,
+    ) -> Self {
+        let index = bundled
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (model_ref(m), i))
+            .collect();
+        Self {
+            bundled,
+            index,
+            compat,
+            custom: RwLock::default(),
+            custom_path,
+        }
     }
 
     /// Bundled models (minus those overridden by a custom model), then custom models.
@@ -132,7 +149,11 @@ impl Catalog {
     }
 
     pub fn is_custom(&self, model_ref: &str) -> bool {
-        self.custom.read().unwrap().iter().any(|m| crate::model_ref(m) == model_ref)
+        self.custom
+            .read()
+            .unwrap()
+            .iter()
+            .any(|m| crate::model_ref(m) == model_ref)
     }
 
     /// Adds or replaces a custom model; a custom model overrides a bundled one with the same ref.
@@ -169,13 +190,16 @@ impl Catalog {
     }
 
     fn persist(&self, custom: &[Model]) -> anyhow::Result<()> {
-        let Some(path) = &self.custom_path else { return Ok(()) };
+        let Some(path) = &self.custom_path else {
+            return Ok(());
+        };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(custom)?)?;
-        std::fs::rename(&tmp, path).with_context(|| format!("write custom models {}", path.display()))
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("write custom models {}", path.display()))
     }
 }
 
@@ -206,10 +230,15 @@ mod tests {
         let catalog = Catalog::load(&dir.path().join("custom.json")).unwrap();
         let all = catalog.all();
         assert!(all.len() > 1000);
-        let m = catalog.get("anthropic/claude-haiku-4-5").expect("bundled anthropic model");
+        let m = catalog
+            .get("anthropic/claude-haiku-4-5")
+            .expect("bundled anthropic model");
         assert_eq!(m.api, "anthropic-messages");
         assert!(m.cost.input > 0.0);
-        assert!(all.iter().any(|m| catalog.compat(m).max_tokens_field.is_some()));
+        assert!(
+            all.iter()
+                .any(|m| catalog.compat(m).max_tokens_field.is_some())
+        );
     }
 
     #[test]
@@ -224,17 +253,37 @@ mod tests {
         catalog.save_custom(over).unwrap();
         catalog.save_custom(custom_model("local", "llama")).unwrap();
         assert_eq!(catalog.all().len(), total + 1);
-        assert_eq!(catalog.get("anthropic/claude-haiku-4-5").unwrap().name, "Mine");
+        assert_eq!(
+            catalog.get("anthropic/claude-haiku-4-5").unwrap().name,
+            "Mine"
+        );
         assert!(catalog.is_custom("local/llama"));
-        assert_eq!(catalog.compat(&catalog.get("anthropic/claude-haiku-4-5").unwrap()), Compat::default());
+        assert_eq!(
+            catalog.compat(&catalog.get("anthropic/claude-haiku-4-5").unwrap()),
+            Compat::default()
+        );
 
         let reloaded = Catalog::load(&path).unwrap();
         assert_eq!(reloaded.custom().len(), 2);
-        assert_eq!(reloaded.get("local/llama").unwrap().base_url, "http://localhost:8080/v1");
+        assert_eq!(
+            reloaded.get("local/llama").unwrap().base_url,
+            "http://localhost:8080/v1"
+        );
 
-        assert!(reloaded.remove_custom("anthropic/claude-haiku-4-5").unwrap());
-        assert!(!reloaded.remove_custom("anthropic/claude-haiku-4-5").unwrap());
-        assert_ne!(reloaded.get("anthropic/claude-haiku-4-5").unwrap().name, "Mine");
+        assert!(
+            reloaded
+                .remove_custom("anthropic/claude-haiku-4-5")
+                .unwrap()
+        );
+        assert!(
+            !reloaded
+                .remove_custom("anthropic/claude-haiku-4-5")
+                .unwrap()
+        );
+        assert_ne!(
+            reloaded.get("anthropic/claude-haiku-4-5").unwrap().name,
+            "Mine"
+        );
         assert_eq!(Catalog::load(&path).unwrap().custom().len(), 1);
     }
 

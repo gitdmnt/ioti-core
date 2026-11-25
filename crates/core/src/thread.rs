@@ -23,7 +23,12 @@ pub enum EventItem {
 }
 
 /// kind: bot|worker|forget|review
-pub fn create(core: &Core, kind: &str, bot_id: Option<i64>, issue_id: Option<i64>) -> anyhow::Result<i64> {
+pub fn create(
+    core: &Core,
+    kind: &str,
+    bot_id: Option<i64>,
+    issue_id: Option<i64>,
+) -> anyhow::Result<i64> {
     core.db.with(|c| {
         c.execute(
             "INSERT INTO threads(kind, bot_id, issue_id, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -75,7 +80,12 @@ pub fn load_live(core: &Core, thread_id: i64) -> anyhow::Result<(Option<String>,
 }
 
 /// Transcript page for the UI: the newest `limit` rows with id < `before_id`, in ascending order.
-pub fn events(core: &Core, thread_id: i64, before_id: Option<i64>, limit: usize) -> anyhow::Result<Vec<EventRow>> {
+pub fn events(
+    core: &Core,
+    thread_id: i64,
+    before_id: Option<i64>,
+    limit: usize,
+) -> anyhow::Result<Vec<EventRow>> {
     core.db.with(|c| {
         let mut stmt = c.prepare(
             "SELECT id, epoch, kind, body, created_at FROM events WHERE thread_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
@@ -114,10 +124,17 @@ pub fn bump_epoch(core: &Core, thread_id: i64) -> anyhow::Result<i64> {
 }
 
 /// Compaction commit: new epoch, a summary event, then `tail` re-appended verbatim. One transaction.
-pub fn commit_compaction(core: &Core, thread_id: i64, summary: &str, tail: &[Message]) -> anyhow::Result<i64> {
+pub fn commit_compaction(
+    core: &Core,
+    thread_id: i64,
+    summary: &str,
+    tail: &[Message],
+) -> anyhow::Result<i64> {
     let summary_body = serde_json::to_string(&serde_json::json!({ "text": summary }))?;
-    let tail: Vec<(String, String)> =
-        tail.iter().map(|m| Ok((serde_json::to_string(m)?, plain_text(m)))).collect::<anyhow::Result<_>>()?;
+    let tail: Vec<(String, String)> = tail
+        .iter()
+        .map(|m| Ok((serde_json::to_string(m)?, plain_text(m))))
+        .collect::<anyhow::Result<_>>()?;
     let epoch = core.db.with(|c| {
         let tx = c.transaction()?;
         let epoch = next_epoch(&tx, thread_id)?;
@@ -135,7 +152,9 @@ pub fn commit_compaction(core: &Core, thread_id: i64, summary: &str, tail: &[Mes
 /// Plain text used for events_fts (text, thinking, tool args, tool results).
 pub fn plain_text(msg: &Message) -> String {
     let content = match msg {
-        Message::User { content, .. } | Message::Assistant { content, .. } | Message::ToolResult { content, .. } => content,
+        Message::User { content, .. }
+        | Message::Assistant { content, .. }
+        | Message::ToolResult { content, .. } => content,
     };
     let mut parts: Vec<String> = Vec::new();
     if let Message::ToolResult { tool_name, .. } = msg {
@@ -144,8 +163,14 @@ pub fn plain_text(msg: &Message) -> String {
     for c in content {
         match c {
             Content::Text { text } => parts.push(text.clone()),
-            Content::Thinking { thinking, redacted: false, .. } => parts.push(thinking.clone()),
-            Content::ToolCall { name, arguments, .. } => parts.push(format!("{name} {arguments}")),
+            Content::Thinking {
+                thinking,
+                redacted: false,
+                ..
+            } => parts.push(thinking.clone()),
+            Content::ToolCall {
+                name, arguments, ..
+            } => parts.push(format!("{name} {arguments}")),
             Content::Thinking { .. } | Content::Image { .. } => {}
         }
     }
@@ -155,7 +180,9 @@ pub fn plain_text(msg: &Message) -> String {
 /// Only the `Text` blocks of a message, joined: what a user sees.
 pub fn visible_text(msg: &Message) -> String {
     let content = match msg {
-        Message::User { content, .. } | Message::Assistant { content, .. } | Message::ToolResult { content, .. } => content,
+        Message::User { content, .. }
+        | Message::Assistant { content, .. }
+        | Message::ToolResult { content, .. } => content,
     };
     let texts: Vec<&str> = content
         .iter()
@@ -168,25 +195,45 @@ pub fn visible_text(msg: &Message) -> String {
 }
 
 fn epoch_of(c: &Connection, thread_id: i64) -> anyhow::Result<i64> {
-    c.query_row("SELECT epoch FROM threads WHERE id = ?1", [thread_id], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| anyhow::anyhow!("thread {thread_id} does not exist"))
+    c.query_row(
+        "SELECT epoch FROM threads WHERE id = ?1",
+        [thread_id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("thread {thread_id} does not exist"))
 }
 
 fn next_epoch(c: &Connection, thread_id: i64) -> anyhow::Result<i64> {
     let epoch = epoch_of(c, thread_id)? + 1;
-    c.execute("UPDATE threads SET epoch = ?1 WHERE id = ?2", params![epoch, thread_id])?;
-    c.execute("DELETE FROM prefix_snapshots WHERE thread_id = ?1", [thread_id])?;
+    c.execute(
+        "UPDATE threads SET epoch = ?1 WHERE id = ?2",
+        params![epoch, thread_id],
+    )?;
+    c.execute(
+        "DELETE FROM prefix_snapshots WHERE thread_id = ?1",
+        [thread_id],
+    )?;
     Ok(epoch)
 }
 
-fn insert_event(c: &Connection, thread_id: i64, epoch: i64, kind: &str, body: &str, text: &str) -> anyhow::Result<i64> {
+fn insert_event(
+    c: &Connection,
+    thread_id: i64,
+    epoch: i64,
+    kind: &str,
+    body: &str,
+    text: &str,
+) -> anyhow::Result<i64> {
     c.execute(
         "INSERT INTO events(thread_id, epoch, kind, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![thread_id, epoch, kind, body, now_ms()],
     )?;
     let id = c.last_insert_rowid();
-    c.execute("INSERT INTO events_fts(rowid, text) VALUES (?1, ?2)", params![id, text])?;
+    c.execute(
+        "INSERT INTO events_fts(rowid, text) VALUES (?1, ?2)",
+        params![id, text],
+    )?;
     Ok(id)
 }
 

@@ -23,7 +23,12 @@ fn model(provider: &str, id: &str, api: &str, base_url: &str) -> Model {
         base_url: base_url.into(),
         reasoning: false,
         input: vec!["text".into()],
-        cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+        cost: ModelCost {
+            input: 3.0,
+            output: 15.0,
+            cache_read: 0.3,
+            cache_write: 3.75,
+        },
         context_window: 200_000,
         max_tokens: 64_000,
         headers: BTreeMap::new(),
@@ -31,7 +36,10 @@ fn model(provider: &str, id: &str, api: &str, base_url: &str) -> Model {
 }
 
 fn user(text: &str) -> Message {
-    Message::User { content: vec![Content::Text { text: text.into() }], timestamp: 1 }
+    Message::User {
+        content: vec![Content::Text { text: text.into() }],
+        timestamp: 1,
+    }
 }
 
 fn assistant(provider: &str, api: &str, content: Vec<Content>, stop_reason: StopReason) -> Message {
@@ -58,12 +66,19 @@ fn tool_result(id: &str, text: &str) -> Message {
 }
 
 fn call(id: &str) -> Content {
-    Content::ToolCall { id: id.into(), name: "get_weather".into(), arguments: json!({"city": "Paris"}) }
+    Content::ToolCall {
+        id: id.into(),
+        name: "get_weather".into(),
+        arguments: json!({"city": "Paris"}),
+    }
 }
 
 fn weather_ctx() -> Context {
     Context {
-        system: vec![SystemBlock { text: "You are helpful.".into(), cache: Some(CacheTtl::Long) }],
+        system: vec![SystemBlock {
+            text: "You are helpful.".into(),
+            cache: Some(CacheTtl::Long),
+        }],
         messages: vec![user("Weather in Paris?")],
         tools: vec![ToolDef {
             name: "get_weather".into(),
@@ -108,16 +123,31 @@ async fn serve(responses: Vec<Canned>) -> (String, Arc<Mutex<Vec<Recorded>>>) {
                 .filter_map(|l| l.split_once(':'))
                 .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
                 .collect();
-            let len: usize = req_headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let len: usize = req_headers
+                .get("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             while buf.len() < header_end + len {
                 let n = sock.read(&mut chunk).await.unwrap();
                 buf.extend_from_slice(&chunk[..n]);
             }
-            let req_body = serde_json::from_slice(&buf[header_end..header_end + len]).unwrap_or(Value::Null);
-            log.lock().unwrap().push(Recorded { path, headers: req_headers, body: req_body });
+            let req_body =
+                serde_json::from_slice(&buf[header_end..header_end + len]).unwrap_or(Value::Null);
+            log.lock().unwrap().push(Recorded {
+                path,
+                headers: req_headers,
+                body: req_body,
+            });
 
-            let mut resp = format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
-            let content_type = if status == 200 { "text/event-stream" } else { "application/json" };
+            let mut resp = format!(
+                "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            let content_type = if status == 200 {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
             resp.push_str(&format!("Content-Type: {content_type}\r\n"));
             for (k, v) in headers {
                 resp.push_str(&format!("{k}: {v}\r\n"));
@@ -136,13 +166,28 @@ fn sse(events: &[Value]) -> String {
 }
 
 fn named_sse(events: &[Value]) -> String {
-    events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect()
+    events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
 }
 
-fn run_stream(model: &Model, ctx: &Context, opts: &StreamOptions, auth: ResolvedAuth) -> EventStream {
+fn run_stream(
+    model: &Model,
+    ctx: &Context,
+    opts: &StreamOptions,
+    auth: ResolvedAuth,
+) -> EventStream {
     let client = Client::builder().build().unwrap();
     let compat = Compat::default();
-    drive(produce(client, model.clone(), compat, ctx.clone(), opts.clone(), async move { Ok(auth) }))
+    drive(produce(
+        client,
+        model.clone(),
+        compat,
+        ctx.clone(),
+        opts.clone(),
+        async move { Ok(auth) },
+    ))
 }
 
 async fn collect(stream: EventStream) -> Vec<Event> {
@@ -150,21 +195,40 @@ async fn collect(stream: EventStream) -> Vec<Event> {
 }
 
 fn key(k: &str) -> ResolvedAuth {
-    ResolvedAuth { api_key: Some(k.into()), ..Default::default() }
+    ResolvedAuth {
+        api_key: Some(k.into()),
+        ..Default::default()
+    }
 }
 
 /// Final message of a successful stream plus checks shared by all providers.
 fn done(events: &[Event]) -> (Vec<Content>, Usage, StopReason, RequestMetrics) {
     assert!(matches!(events.first(), Some(Event::Start)), "{events:?}");
-    let Some(Event::Done { message: Message::Assistant { content, usage, stop_reason, .. }, metrics }) = events.last() else {
+    let Some(Event::Done {
+        message:
+            Message::Assistant {
+                content,
+                usage,
+                stop_reason,
+                ..
+            },
+        metrics,
+    }) = events.last()
+    else {
         panic!("no Done: {events:?}")
     };
     // Every delta index points at the content block of the matching kind.
     for ev in events {
         match ev {
-            Event::TextDelta { index, .. } => assert!(matches!(content[*index], Content::Text { .. })),
-            Event::ThinkingDelta { index, .. } => assert!(matches!(content[*index], Content::Thinking { .. })),
-            Event::ToolCallStart { index, .. } | Event::ToolCallDelta { index, .. } | Event::ToolCallEnd { index, .. } => {
+            Event::TextDelta { index, .. } => {
+                assert!(matches!(content[*index], Content::Text { .. }))
+            }
+            Event::ThinkingDelta { index, .. } => {
+                assert!(matches!(content[*index], Content::Thinking { .. }))
+            }
+            Event::ToolCallStart { index, .. }
+            | Event::ToolCallDelta { index, .. }
+            | Event::ToolCallEnd { index, .. } => {
                 assert!(matches!(content[*index], Content::ToolCall { .. }))
             }
             _ => {}
@@ -177,7 +241,12 @@ fn tool_end(events: &[Event]) -> (String, String, Value) {
     events
         .iter()
         .find_map(|e| match e {
-            Event::ToolCallEnd { id, name, arguments, .. } => Some((id.clone(), name.clone(), arguments.clone())),
+            Event::ToolCallEnd {
+                id,
+                name,
+                arguments,
+                ..
+            } => Some((id.clone(), name.clone(), arguments.clone())),
             _ => None,
         })
         .expect("ToolCallEnd")
@@ -201,14 +270,35 @@ fn approx(a: f64, b: f64) {
 
 #[test]
 fn api_mapping() {
-    assert_eq!(adapter_kind("openai-completions"), Some(AdapterKind::OpenAI));
+    assert_eq!(
+        adapter_kind("openai-completions"),
+        Some(AdapterKind::OpenAI)
+    );
     assert_eq!(adapter_kind("openrouter"), Some(AdapterKind::OpenRouter));
-    assert_eq!(adapter_kind("anthropic-messages"), Some(AdapterKind::Anthropic));
-    assert_eq!(adapter_kind("openai-responses"), Some(AdapterKind::OpenAIResp));
-    assert_eq!(adapter_kind("azure-openai-responses"), Some(AdapterKind::OpenAIResp));
-    assert_eq!(adapter_kind("openai-codex-responses"), Some(AdapterKind::OpenAIResp));
-    assert_eq!(adapter_kind("bedrock-converse-stream"), Some(AdapterKind::BedrockSigv4));
-    assert_eq!(adapter_kind("google-generative-ai"), Some(AdapterKind::Gemini));
+    assert_eq!(
+        adapter_kind("anthropic-messages"),
+        Some(AdapterKind::Anthropic)
+    );
+    assert_eq!(
+        adapter_kind("openai-responses"),
+        Some(AdapterKind::OpenAIResp)
+    );
+    assert_eq!(
+        adapter_kind("azure-openai-responses"),
+        Some(AdapterKind::OpenAIResp)
+    );
+    assert_eq!(
+        adapter_kind("openai-codex-responses"),
+        Some(AdapterKind::OpenAIResp)
+    );
+    assert_eq!(
+        adapter_kind("bedrock-converse-stream"),
+        Some(AdapterKind::BedrockSigv4)
+    );
+    assert_eq!(
+        adapter_kind("google-generative-ai"),
+        Some(AdapterKind::Gemini)
+    );
     assert_eq!(adapter_kind("google-vertex"), Some(AdapterKind::Vertex));
     assert_eq!(adapter_kind("ollama-chat"), Some(AdapterKind::OllamaCloud));
     assert_eq!(adapter_kind("google-gemini-cli"), None);
@@ -217,20 +307,52 @@ fn api_mapping() {
 
 #[test]
 fn targets_endpoint_and_auth() {
-    let url_headers = |m: &Model, auth: &ResolvedAuth| match convert::target(m, &Compat::default(), auth).unwrap().service.auth {
-        genai::resolver::AuthData::RequestOverride { url, headers } => {
-            (url, headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<BTreeMap<_, _>>())
-        }
-        _ => panic!("expected override"),
-    };
-    let codex = model("openai-codex", "gpt-5", "openai-codex-responses", "https://chatgpt.com/backend-api");
-    let (url, h) = url_headers(&codex, &ResolvedAuth { bearer: Some("tok".into()), ..Default::default() });
+    let url_headers =
+        |m: &Model, auth: &ResolvedAuth| match convert::target(m, &Compat::default(), auth)
+            .unwrap()
+            .service
+            .auth
+        {
+            genai::resolver::AuthData::RequestOverride { url, headers } => (
+                url,
+                headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<BTreeMap<_, _>>(),
+            ),
+            _ => panic!("expected override"),
+        };
+    let codex = model(
+        "openai-codex",
+        "gpt-5",
+        "openai-codex-responses",
+        "https://chatgpt.com/backend-api",
+    );
+    let (url, h) = url_headers(
+        &codex,
+        &ResolvedAuth {
+            bearer: Some("tok".into()),
+            ..Default::default()
+        },
+    );
     assert_eq!(url, "https://chatgpt.com/backend-api/codex/responses");
     assert_eq!(h["authorization"], "Bearer tok");
-    let auth = ResolvedAuth { bearer: Some("t".into()), base_url: Some("https://chatgpt.com/backend-api/codex".into()), ..Default::default() };
-    assert_eq!(url_headers(&codex, &auth).0, "https://chatgpt.com/backend-api/codex/responses");
+    let auth = ResolvedAuth {
+        bearer: Some("t".into()),
+        base_url: Some("https://chatgpt.com/backend-api/codex".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        url_headers(&codex, &auth).0,
+        "https://chatgpt.com/backend-api/codex/responses"
+    );
 
-    let mut claude = model("anthropic", "claude", "anthropic-messages", "https://api.anthropic.com");
+    let mut claude = model(
+        "anthropic",
+        "claude",
+        "anthropic-messages",
+        "https://api.anthropic.com",
+    );
     claude.headers.insert("X-Model".into(), "1".into());
     let oauth = ResolvedAuth {
         bearer: Some("oat".into()),
@@ -244,33 +366,72 @@ fn targets_endpoint_and_auth() {
     assert_eq!(h["x-model"], "2");
     assert_eq!(h["anthropic-version"], "2023-06-01");
 
-    let azure = model("azure", "gpt-5", "azure-openai-responses", "https://r.openai.azure.com/openai/v1/");
+    let azure = model(
+        "azure",
+        "gpt-5",
+        "azure-openai-responses",
+        "https://r.openai.azure.com/openai/v1/",
+    );
     let (url, h) = url_headers(&azure, &key("az"));
-    assert!(url.starts_with("https://r.openai.azure.com/openai/v1/responses?api-version="), "{url}");
+    assert!(
+        url.starts_with("https://r.openai.azure.com/openai/v1/responses?api-version="),
+        "{url}"
+    );
     assert_eq!(h["api-key"], "az");
 
-    let mut routed = model("x", "local-id", "openai-completions", "http://localhost:1234/v1");
-    let compat = Compat { request_model_id: Some("wire-id".into()), ..Default::default() };
+    let mut routed = model(
+        "x",
+        "local-id",
+        "openai-completions",
+        "http://localhost:1234/v1",
+    );
+    let compat = Compat {
+        request_model_id: Some("wire-id".into()),
+        ..Default::default()
+    };
     let t = convert::target(&routed, &compat, &ResolvedAuth::default()).unwrap();
     assert_eq!(t.service.model.model_name.to_string(), "wire-id");
     routed.api = "cursor-agent".into();
-    assert!(convert::target(&routed, &compat, &ResolvedAuth::default()).err().unwrap().contains("cursor-agent"));
+    assert!(
+        convert::target(&routed, &compat, &ResolvedAuth::default())
+            .err()
+            .unwrap()
+            .contains("cursor-agent")
+    );
 }
 
 #[test]
 fn transform_drops_foreign_thinking_and_keeps_own() {
-    let thinking = Content::Thinking { thinking: "hmm".into(), signature: Some("sig".into()), redacted: false };
+    let thinking = Content::Thinking {
+        thinking: "hmm".into(),
+        signature: Some("sig".into()),
+        redacted: false,
+    };
     let history = vec![
         user("hi"),
-        assistant("openai", "openai-responses", vec![thinking.clone(), Content::Text { text: "a".into() }], StopReason::Stop),
+        assistant(
+            "openai",
+            "openai-responses",
+            vec![thinking.clone(), Content::Text { text: "a".into() }],
+            StopReason::Stop,
+        ),
         user("again"),
-        assistant("anthropic", "anthropic-messages", vec![thinking.clone(), Content::Text { text: "b".into() }], StopReason::Stop),
+        assistant(
+            "anthropic",
+            "anthropic-messages",
+            vec![thinking.clone(), Content::Text { text: "b".into() }],
+            StopReason::Stop,
+        ),
     ];
     let target = model("anthropic", "claude", "anthropic-messages", "");
     let out = transform_messages(&history, &target, &Compat::default());
-    let Message::Assistant { content, .. } = &out[1] else { panic!() };
+    let Message::Assistant { content, .. } = &out[1] else {
+        panic!()
+    };
     assert_eq!(content, &vec![Content::Text { text: "a".into() }]);
-    let Message::Assistant { content, .. } = &out[3] else { panic!() };
+    let Message::Assistant { content, .. } = &out[3] else {
+        panic!()
+    };
     assert_eq!(content[0], thinking);
 }
 
@@ -279,12 +440,23 @@ fn transform_normalizes_tool_ids_consistently() {
     let long = format!("call_abc|{}", "x".repeat(80));
     let history = vec![
         user("go"),
-        assistant("openai", "openai-responses", vec![call(&long), call("call_abc|y")], StopReason::ToolUse),
+        assistant(
+            "openai",
+            "openai-responses",
+            vec![call(&long), call("call_abc|y")],
+            StopReason::ToolUse,
+        ),
         tool_result(&long, "sunny"),
         tool_result("call_abc|y", "rainy"),
     ];
-    let out = transform_messages(&history, &model("anthropic", "claude", "anthropic-messages", ""), &Compat::default());
-    let Message::Assistant { content, .. } = &out[1] else { panic!() };
+    let out = transform_messages(
+        &history,
+        &model("anthropic", "claude", "anthropic-messages", ""),
+        &Compat::default(),
+    );
+    let Message::Assistant { content, .. } = &out[1] else {
+        panic!()
+    };
     let ids: Vec<&str> = content
         .iter()
         .map(|c| match c {
@@ -293,7 +465,13 @@ fn transform_normalizes_tool_ids_consistently() {
         })
         .collect();
     for id in &ids {
-        assert!(id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{id}");
+        assert!(
+            id.len() <= 64
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "{id}"
+        );
     }
     assert_ne!(ids[0], ids[1]);
     let result_ids: Vec<&str> = out[2..]
@@ -306,38 +484,90 @@ fn transform_normalizes_tool_ids_consistently() {
     assert_eq!(result_ids, ids);
 
     // Chat Completions targets cap ids at 40.
-    let out = transform_messages(&history, &model("openai", "gpt", "openai-completions", ""), &Compat::default());
-    let Message::Assistant { content, .. } = &out[1] else { panic!() };
-    assert!(content.iter().all(|c| matches!(c, Content::ToolCall { id, .. } if id.len() <= 40)));
+    let out = transform_messages(
+        &history,
+        &model("openai", "gpt", "openai-completions", ""),
+        &Compat::default(),
+    );
+    let Message::Assistant { content, .. } = &out[1] else {
+        panic!()
+    };
+    assert!(
+        content
+            .iter()
+            .all(|c| matches!(c, Content::ToolCall { id, .. } if id.len() <= 40))
+    );
 }
 
 #[test]
 fn transform_synthesizes_orphan_results_and_drops_empty() {
     let history = vec![
         user("go"),
-        assistant("openai", "openai-completions", vec![call("a"), call("b")], StopReason::ToolUse),
+        assistant(
+            "openai",
+            "openai-completions",
+            vec![call("a"), call("b")],
+            StopReason::ToolUse,
+        ),
         tool_result("a", "ok"),
         tool_result("zzz", "no call"),
         user("stop"),
-        assistant("openai", "openai-completions", vec![Content::Text { text: String::new() }], StopReason::Aborted),
-        assistant("openai", "openai-completions", vec![call("c")], StopReason::ToolUse),
+        assistant(
+            "openai",
+            "openai-completions",
+            vec![Content::Text {
+                text: String::new(),
+            }],
+            StopReason::Aborted,
+        ),
+        assistant(
+            "openai",
+            "openai-completions",
+            vec![call("c")],
+            StopReason::ToolUse,
+        ),
     ];
-    let out = transform_messages(&history, &model("openai", "gpt", "openai-completions", ""), &Compat::default());
+    let out = transform_messages(
+        &history,
+        &model("openai", "gpt", "openai-completions", ""),
+        &Compat::default(),
+    );
     let summary: Vec<String> = out
         .iter()
         .map(|m| match m {
             Message::User { .. } => "user".into(),
             Message::Assistant { .. } => "assistant".into(),
-            Message::ToolResult { tool_call_id, is_error, .. } => format!("result:{tool_call_id}:{is_error}"),
+            Message::ToolResult {
+                tool_call_id,
+                is_error,
+                ..
+            } => format!("result:{tool_call_id}:{is_error}"),
         })
         .collect();
-    assert_eq!(summary, ["user", "assistant", "result:a:false", "result:b:true", "user", "assistant", "result:c:true"]);
+    assert_eq!(
+        summary,
+        [
+            "user",
+            "assistant",
+            "result:a:false",
+            "result:b:true",
+            "user",
+            "assistant",
+            "result:c:true"
+        ]
+    );
 }
 
 #[test]
 fn cost_uses_per_million_rates_and_1h_write_premium() {
     let m = model("anthropic", "claude", "anthropic-messages", "");
-    let usage = Usage { input: 1_000_000, output: 2_000_000, cache_read: 1_000_000, cache_write: 1_000_000, cost: Cost::default() };
+    let usage = Usage {
+        input: 1_000_000,
+        output: 2_000_000,
+        cache_read: 1_000_000,
+        cache_write: 1_000_000,
+        cost: Cost::default(),
+    };
     let c = cost(&m, &usage, 0);
     approx(c.input, 3.0);
     approx(c.output, 30.0);
@@ -393,19 +623,52 @@ fn anthropic_sse() -> String {
 async fn anthropic_messages_text_and_tool_call() {
     let body = anthropic_sse();
     let (base, seen) = serve(vec![(200, vec![], body)]).await;
-    let mut m = model("anthropic", "claude-sonnet-4-5", "anthropic-messages", &base);
+    let mut m = model(
+        "anthropic",
+        "claude-sonnet-4-5",
+        "anthropic-messages",
+        &base,
+    );
     m.reasoning = true;
-    let opts = StreamOptions { message_cache: Some(CacheTtl::Short), ..Default::default() };
+    let opts = StreamOptions {
+        message_cache: Some(CacheTtl::Short),
+        ..Default::default()
+    };
     let events = collect(run_stream(&m, &weather_ctx(), &opts, key("sk-ant"))).await;
 
     let (content, usage, stop, metrics) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
-    assert_eq!(content[0], Content::Thinking { thinking: "Need the tool.".into(), signature: Some("sig-1".into()), redacted: false });
+    assert_eq!(
+        content[0],
+        Content::Thinking {
+            thinking: "Need the tool.".into(),
+            signature: Some("sig-1".into()),
+            redacted: false
+        }
+    );
     assert_eq!(text_of(&content), "Checking the weather.");
-    assert_eq!(tool_end(&events), ("toolu_01".into(), "get_weather".into(), json!({"city": "Paris"})));
+    assert_eq!(
+        tool_end(&events),
+        (
+            "toolu_01".into(),
+            "get_weather".into(),
+            json!({"city": "Paris"})
+        )
+    );
     assert_eq!(content[2], call("toolu_01"));
-    assert_eq!((usage.input, usage.output, usage.cache_read, usage.cache_write), (10, 42, 1000, 100));
-    approx(usage.cost.total, (10.0 * 3.0 + 42.0 * 15.0 + 1000.0 * 0.3 + 100.0 * 3.75) / 1e6);
+    assert_eq!(
+        (
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write
+        ),
+        (10, 42, 1000, 100)
+    );
+    approx(
+        usage.cost.total,
+        (10.0 * 3.0 + 42.0 * 15.0 + 1000.0 * 0.3 + 100.0 * 3.75) / 1e6,
+    );
     assert_eq!(metrics.http_status, Some(200));
     assert_eq!(metrics.retries, 0);
     assert!(metrics.ttft_ms.is_some());
@@ -414,7 +677,10 @@ async fn anthropic_messages_text_and_tool_call() {
     assert_eq!(req.path, "/v1/messages");
     assert_eq!(req.headers["x-api-key"], "sk-ant");
     assert_eq!(req.headers["anthropic-version"], "2023-06-01");
-    assert_eq!(req.body["system"][0]["cache_control"], json!({"type": "ephemeral", "ttl": "1h"}));
+    assert_eq!(
+        req.body["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
     let last_msg = req.body["messages"].as_array().unwrap().last().unwrap();
     let last_block = last_msg["content"].as_array().unwrap().last().unwrap();
     assert_eq!(last_block["cache_control"]["type"], "ephemeral");
@@ -424,28 +690,53 @@ async fn anthropic_messages_text_and_tool_call() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn openai_completions_text_and_tool_call() {
-    let chunk = |delta: Value, finish: Value| {
-        json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
-    };
+    let chunk = |delta: Value, finish: Value| json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     let mut body = sse(&[
-        chunk(json!({"role": "assistant", "content": "Checking"}), Value::Null),
-        chunk(json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}]}), Value::Null),
-        chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"city\":"}}]}), Value::Null),
-        chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"Paris\"}"}}]}), Value::Null),
+        chunk(
+            json!({"role": "assistant", "content": "Checking"}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"city\":"}}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"Paris\"}"}}]}),
+            Value::Null,
+        ),
         chunk(json!({}), json!("tool_calls")),
         json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1", "choices": [],
             "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150, "prompt_tokens_details": {"cached_tokens": 100}}}),
     ]);
     body.push_str("data: [DONE]\n\n");
     let (base, seen) = serve(vec![(200, vec![], body)]).await;
-    let m = model("openai", "gpt-4.1", "openai-completions", &format!("{base}/v1"));
-    let opts = StreamOptions { session_id: Some("sess-1".into()), ..Default::default() };
+    let m = model(
+        "openai",
+        "gpt-4.1",
+        "openai-completions",
+        &format!("{base}/v1"),
+    );
+    let opts = StreamOptions {
+        session_id: Some("sess-1".into()),
+        ..Default::default()
+    };
     let events = collect(run_stream(&m, &weather_ctx(), &opts, key("sk-oa"))).await;
 
     let (content, usage, stop, _) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(text_of(&content), "Checking");
-    assert_eq!(tool_end(&events), ("call_1".into(), "get_weather".into(), json!({"city": "Paris"})));
+    assert_eq!(
+        tool_end(&events),
+        (
+            "call_1".into(),
+            "get_weather".into(),
+            json!({"city": "Paris"})
+        )
+    );
     let deltas: String = events
         .iter()
         .filter_map(|e| match e {
@@ -454,15 +745,29 @@ async fn openai_completions_text_and_tool_call() {
         })
         .collect();
     assert_eq!(deltas, "{\"city\":\"Paris\"}");
-    assert_eq!((usage.input, usage.output, usage.cache_read, usage.cache_write), (20, 30, 100, 0));
-    approx(usage.cost.total, (20.0 * 3.0 + 30.0 * 15.0 + 100.0 * 0.3) / 1e6);
+    assert_eq!(
+        (
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write
+        ),
+        (20, 30, 100, 0)
+    );
+    approx(
+        usage.cost.total,
+        (20.0 * 3.0 + 30.0 * 15.0 + 100.0 * 0.3) / 1e6,
+    );
 
     let req = &seen.lock().unwrap()[0];
     assert_eq!(req.path, "/v1/chat/completions");
     assert_eq!(req.headers["authorization"], "Bearer sk-oa");
     assert_eq!(req.body["model"], "gpt-4.1");
     assert_eq!(req.body["prompt_cache_key"], "sess-1");
-    assert_eq!(req.body["messages"][0], json!({"role": "system", "content": "You are helpful."}));
+    assert_eq!(
+        req.body["messages"][0],
+        json!({"role": "system", "content": "You are helpful."})
+    );
     assert_eq!(req.body["tools"][0]["function"]["name"], "get_weather");
 }
 
@@ -485,15 +790,28 @@ async fn openai_responses_text_and_tool_call() {
     let body = responses_sse();
     let (base, seen) = serve(vec![(200, vec![], body)]).await;
     let m = model("openai", "gpt-5", "openai-responses", &format!("{base}/v1"));
-    let opts = StreamOptions { session_id: Some("sess-2".into()), ..Default::default() };
+    let opts = StreamOptions {
+        session_id: Some("sess-2".into()),
+        ..Default::default()
+    };
     let events = collect(run_stream(&m, &weather_ctx(), &opts, key("sk-resp"))).await;
 
     let (content, usage, stop, _) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(text_of(&content), "Checking");
-    assert_eq!(tool_end(&events), ("call_1".into(), "get_weather".into(), json!({"city": "Paris"})));
+    assert_eq!(
+        tool_end(&events),
+        (
+            "call_1".into(),
+            "get_weather".into(),
+            json!({"city": "Paris"})
+        )
+    );
     assert_eq!((usage.input, usage.output, usage.cache_read), (50, 20, 150));
-    approx(usage.cost.total, (50.0 * 3.0 + 20.0 * 15.0 + 150.0 * 0.3) / 1e6);
+    approx(
+        usage.cost.total,
+        (50.0 * 3.0 + 20.0 * 15.0 + 150.0 * 0.3) / 1e6,
+    );
 
     let req = &seen.lock().unwrap()[0];
     assert_eq!(req.path, "/v1/responses");
@@ -516,23 +834,49 @@ fn gemini_sse() -> String {
 async fn google_generative_ai_text_and_tool_call() {
     let body = gemini_sse();
     let (base, seen) = serve(vec![(200, vec![], body)]).await;
-    let m = model("google", "gemini-2.5-flash", "google-generative-ai", &format!("{base}/v1beta"));
-    let events = collect(run_stream(&m, &weather_ctx(), &StreamOptions::default(), key("g-key"))).await;
+    let m = model(
+        "google",
+        "gemini-2.5-flash",
+        "google-generative-ai",
+        &format!("{base}/v1beta"),
+    );
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("g-key"),
+    ))
+    .await;
 
     let (content, usage, stop, _) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(text_of(&content), "Checking");
     let (_, name, args) = tool_end(&events);
-    assert_eq!((name.as_str(), args), ("get_weather", json!({"city": "Paris"})));
+    assert_eq!(
+        (name.as_str(), args),
+        ("get_weather", json!({"city": "Paris"}))
+    );
     assert!(has_signature(&content, "gsig"), "{content:?}");
-    assert_eq!((usage.input, usage.output, usage.cache_read), (200, 25, 100));
-    approx(usage.cost.total, (200.0 * 3.0 + 25.0 * 15.0 + 100.0 * 0.3) / 1e6);
+    assert_eq!(
+        (usage.input, usage.output, usage.cache_read),
+        (200, 25, 100)
+    );
+    approx(
+        usage.cost.total,
+        (200.0 * 3.0 + 25.0 * 15.0 + 100.0 * 0.3) / 1e6,
+    );
 
     let req = &seen.lock().unwrap()[0];
-    assert_eq!(req.path, "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+    assert_eq!(
+        req.path,
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+    );
     assert_eq!(req.headers["x-goog-api-key"], "g-key");
     assert!(!req.headers.contains_key("authorization"));
-    assert_eq!(req.body["tools"][0]["functionDeclarations"][0]["name"], "get_weather");
+    assert_eq!(
+        req.body["tools"][0]["functionDeclarations"][0]["name"],
+        "get_weather"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -541,12 +885,30 @@ async fn retries_429_honoring_retry_after_then_succeeds() {
         json!({"id": "c", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]}),
     ]) + "data: [DONE]\n\n";
     let (base, seen) = serve(vec![
-        (429, vec![("retry-after", "0"), ("x-ratelimit-remaining-requests", "0")], r#"{"error":"slow down"}"#.into()),
+        (
+            429,
+            vec![
+                ("retry-after", "0"),
+                ("x-ratelimit-remaining-requests", "0"),
+            ],
+            r#"{"error":"slow down"}"#.into(),
+        ),
         (200, vec![], ok),
     ])
     .await;
-    let m = model("openai", "gpt-4.1", "openai-completions", &format!("{base}/v1"));
-    let events = collect(run_stream(&m, &weather_ctx(), &StreamOptions::default(), key("k"))).await;
+    let m = model(
+        "openai",
+        "gpt-4.1",
+        "openai-completions",
+        &format!("{base}/v1"),
+    );
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("k"),
+    ))
+    .await;
     let (content, _, stop, metrics) = done(&events);
     assert_eq!(text_of(&content), "hi");
     assert_eq!(stop, StopReason::Stop);
@@ -558,9 +920,26 @@ async fn retries_429_honoring_retry_after_then_succeeds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn non_retryable_error_is_terminal() {
     let (base, _) = serve(vec![(400, vec![], r#"{"error":"bad request"}"#.into())]).await;
-    let m = model("openai", "gpt-4.1", "openai-completions", &format!("{base}/v1"));
-    let events = collect(run_stream(&m, &weather_ctx(), &StreamOptions::default(), key("k"))).await;
-    let Some(Event::Error { message: Message::Assistant { stop_reason, error, .. }, metrics }) = events.last() else {
+    let m = model(
+        "openai",
+        "gpt-4.1",
+        "openai-completions",
+        &format!("{base}/v1"),
+    );
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("k"),
+    ))
+    .await;
+    let Some(Event::Error {
+        message: Message::Assistant {
+            stop_reason, error, ..
+        },
+        metrics,
+    }) = events.last()
+    else {
         panic!("{events:?}")
     };
     assert_eq!(*stop_reason, StopReason::Error);
@@ -573,49 +952,120 @@ async fn non_retryable_error_is_terminal() {
 async fn cancellation_and_unknown_api() {
     let token = tokio_util::sync::CancellationToken::new();
     token.cancel();
-    let m = model("openai", "gpt-4.1", "openai-completions", "http://127.0.0.1:9/v1");
-    let opts = StreamOptions { cancel: Some(token), ..Default::default() };
+    let m = model(
+        "openai",
+        "gpt-4.1",
+        "openai-completions",
+        "http://127.0.0.1:9/v1",
+    );
+    let opts = StreamOptions {
+        cancel: Some(token),
+        ..Default::default()
+    };
     let events = collect(run_stream(&m, &weather_ctx(), &opts, key("k"))).await;
-    assert!(matches!(events.last(), Some(Event::Error { message: Message::Assistant { stop_reason: StopReason::Aborted, .. }, .. })));
+    assert!(matches!(
+        events.last(),
+        Some(Event::Error {
+            message: Message::Assistant {
+                stop_reason: StopReason::Aborted,
+                ..
+            },
+            ..
+        })
+    ));
 
     let m = model("cursor", "x", "cursor-agent", "https://api2.cursor.sh");
-    let events = collect(run_stream(&m, &weather_ctx(), &StreamOptions::default(), key("k"))).await;
-    let Some(Event::Error { message: Message::Assistant { error: Some(e), .. }, .. }) = events.last() else { panic!() };
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("k"),
+    ))
+    .await;
+    let Some(Event::Error {
+        message: Message::Assistant { error: Some(e), .. },
+        ..
+    }) = events.last()
+    else {
+        panic!()
+    };
     assert!(e.contains("cursor-agent"), "{e}");
 }
 
 #[test]
 fn claude_oauth_shaping_prefixes_system_and_tools() {
     let mut ctx = weather_ctx();
-    ctx.messages.push(assistant("anthropic", "anthropic-messages", vec![call("t1")], StopReason::ToolUse));
+    ctx.messages.push(assistant(
+        "anthropic",
+        "anthropic-messages",
+        vec![call("t1")],
+        StopReason::ToolUse,
+    ));
     ctx.messages.push(tool_result("t1", "sunny"));
-    let auth = ResolvedAuth { system_prefix: Some("You are Claude Code.".into()), tool_prefix: Some("_".into()), ..Default::default() };
+    let auth = ResolvedAuth {
+        system_prefix: Some("You are Claude Code.".into()),
+        tool_prefix: Some("_".into()),
+        ..Default::default()
+    };
     let shaped = shape_context(ctx, &auth);
     assert_eq!(shaped.system[0].text, "You are Claude Code.");
     assert_eq!(shaped.system[1].text, "You are helpful.");
     assert_eq!(shaped.tools[0].name, "_get_weather");
-    assert!(matches!(&shaped.messages[1], Message::Assistant { content, .. } if matches!(&content[0], Content::ToolCall { name, .. } if name == "_get_weather")));
-    assert!(matches!(&shaped.messages[2], Message::ToolResult { tool_name, .. } if tool_name == "_get_weather"));
+    assert!(
+        matches!(&shaped.messages[1], Message::Assistant { content, .. } if matches!(&content[0], Content::ToolCall { name, .. } if name == "_get_weather"))
+    );
+    assert!(
+        matches!(&shaped.messages[2], Message::ToolResult { tool_name, .. } if tool_name == "_get_weather")
+    );
     assert_eq!(strip_prefix("_get_weather", "_"), "get_weather");
 }
 
 fn bearer(t: &str) -> ResolvedAuth {
-    ResolvedAuth { bearer: Some(t.into()), ..Default::default() }
+    ResolvedAuth {
+        bearer: Some(t.into()),
+        ..Default::default()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vertex_anthropic_raw_predict() {
     let (base, seen) = serve(vec![(200, vec![], anthropic_sse())]).await;
     let path = "/v1/projects/p1/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict";
-    let mut m = model("google-vertex", "claude-sonnet-4-5@20250929", "anthropic-messages", &format!("{base}{path}"));
+    let mut m = model(
+        "google-vertex",
+        "claude-sonnet-4-5@20250929",
+        "anthropic-messages",
+        &format!("{base}{path}"),
+    );
     m.reasoning = true;
-    let events = collect(run_stream(&m, &weather_ctx(), &StreamOptions::default(), bearer("ya29.tok"))).await;
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        bearer("ya29.tok"),
+    ))
+    .await;
 
     let (content, usage, stop, _) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(text_of(&content), "Checking the weather.");
-    assert_eq!(tool_end(&events), ("toolu_01".into(), "get_weather".into(), json!({"city": "Paris"})));
-    assert_eq!((usage.input, usage.output, usage.cache_read, usage.cache_write), (10, 42, 1000, 100));
+    assert_eq!(
+        tool_end(&events),
+        (
+            "toolu_01".into(),
+            "get_weather".into(),
+            json!({"city": "Paris"})
+        )
+    );
+    assert_eq!(
+        (
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write
+        ),
+        (10, 42, 1000, 100)
+    );
 
     let req = &seen.lock().unwrap()[0];
     assert_eq!(req.path, path);
@@ -624,46 +1074,97 @@ async fn vertex_anthropic_raw_predict() {
     assert!(!req.headers.contains_key("anthropic-version"));
     assert_eq!(req.body["anthropic_version"], "vertex-2023-10-16");
     assert!(req.body.get("model").is_none(), "{}", req.body);
-    assert_eq!(req.body["system"][0]["cache_control"], json!({"type": "ephemeral", "ttl": "1h"}));
+    assert_eq!(
+        req.body["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
     assert_eq!(req.body["tools"][0]["name"], "get_weather");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vertex_gemini_with_oauth() {
     let (base, seen) = serve(vec![(200, vec![], gemini_sse())]).await;
-    let m = model("google-vertex", "gemini-2.5-pro", "google-vertex", "https://{location}-aiplatform.googleapis.com");
-    let auth = ResolvedAuth { base_url: Some(format!("{base}/v1/projects/p1/locations/us-central1")), ..bearer("ya29.v") };
-    let events = collect(run_stream(&m, &weather_ctx(), &StreamOptions::default(), auth)).await;
+    let m = model(
+        "google-vertex",
+        "gemini-2.5-pro",
+        "google-vertex",
+        "https://{location}-aiplatform.googleapis.com",
+    );
+    let auth = ResolvedAuth {
+        base_url: Some(format!("{base}/v1/projects/p1/locations/us-central1")),
+        ..bearer("ya29.v")
+    };
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        auth,
+    ))
+    .await;
 
     let (content, usage, stop, _) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(text_of(&content), "Checking");
     let (_, name, args) = tool_end(&events);
-    assert_eq!((name.as_str(), args), ("get_weather", json!({"city": "Paris"})));
+    assert_eq!(
+        (name.as_str(), args),
+        ("get_weather", json!({"city": "Paris"}))
+    );
     assert!(has_signature(&content, "gsig"));
-    assert_eq!((usage.input, usage.output, usage.cache_read), (200, 25, 100));
+    assert_eq!(
+        (usage.input, usage.output, usage.cache_read),
+        (200, 25, 100)
+    );
 
     let req = &seen.lock().unwrap()[0];
-    assert_eq!(req.path, "/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+    assert_eq!(
+        req.path,
+        "/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
     assert_eq!(req.headers["authorization"], "Bearer ya29.v");
     assert!(!req.headers.contains_key("x-goog-api-key"));
-    assert_eq!(req.body["systemInstruction"]["parts"][0]["text"], "You are helpful.");
+    assert_eq!(
+        req.body["systemInstruction"]["parts"][0]["text"],
+        "You are helpful."
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn azure_responses_api_key() {
     let (base, seen) = serve(vec![(200, vec![], responses_sse())]).await;
-    let m = model("azure", "gpt-5", "azure-openai-responses", &format!("{base}/openai/v1"));
-    let events = collect(run_stream(&m, &weather_ctx(), &StreamOptions::default(), key("az-key"))).await;
+    let m = model(
+        "azure",
+        "gpt-5",
+        "azure-openai-responses",
+        &format!("{base}/openai/v1"),
+    );
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("az-key"),
+    ))
+    .await;
 
     let (content, usage, stop, _) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(text_of(&content), "Checking");
-    assert_eq!(tool_end(&events), ("call_1".into(), "get_weather".into(), json!({"city": "Paris"})));
+    assert_eq!(
+        tool_end(&events),
+        (
+            "call_1".into(),
+            "get_weather".into(),
+            json!({"city": "Paris"})
+        )
+    );
     assert_eq!((usage.input, usage.output, usage.cache_read), (50, 20, 150));
 
     let req = &seen.lock().unwrap()[0];
-    assert!(req.path.starts_with("/openai/v1/responses?api-version="), "{}", req.path);
+    assert!(
+        req.path.starts_with("/openai/v1/responses?api-version="),
+        "{}",
+        req.path
+    );
     assert_eq!(req.headers["api-key"], "az-key");
     assert!(!req.headers.contains_key("authorization"));
     assert_eq!(req.body["instructions"], "You are helpful.");
@@ -684,15 +1185,38 @@ async fn ollama_chat_ndjson() {
     let (base, seen) = serve(vec![(200, vec![], body)]).await;
     let mut m = model("ollama-cloud", "qwen3", "ollama-chat", &base);
     m.reasoning = true;
-    let events = collect(run_stream(&m, &weather_ctx(), &StreamOptions::default(), key("ol-key"))).await;
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("ol-key"),
+    ))
+    .await;
 
     let (content, usage, stop, _) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
-    assert_eq!(content[0], Content::Thinking { thinking: "Need weather.".into(), signature: None, redacted: false });
+    assert_eq!(
+        content[0],
+        Content::Thinking {
+            thinking: "Need weather.".into(),
+            signature: None,
+            redacted: false
+        }
+    );
     assert_eq!(text_of(&content), "Checking");
-    assert_eq!(tool_end(&events), ("call_o1".into(), "get_weather".into(), json!({"city": "Paris"})));
+    assert_eq!(
+        tool_end(&events),
+        (
+            "call_o1".into(),
+            "get_weather".into(),
+            json!({"city": "Paris"})
+        )
+    );
     assert_eq!((usage.input, usage.output, usage.cache_read), (30, 12, 20));
-    approx(usage.cost.total, (30.0 * 3.0 + 12.0 * 15.0 + 20.0 * 0.3) / 1e6);
+    approx(
+        usage.cost.total,
+        (30.0 * 3.0 + 12.0 * 15.0 + 20.0 * 0.3) / 1e6,
+    );
 
     let req = &seen.lock().unwrap()[0];
     assert_eq!(req.path, "/api/chat");
@@ -705,42 +1229,80 @@ async fn ollama_chat_ndjson() {
 #[tokio::test(flavor = "multi_thread")]
 async fn openrouter_reasoning_details_round_trip() {
     let detail = json!({"type": "reasoning.text", "text": "Need weather.", "signature": "or-sig", "format": "anthropic-claude-v1", "index": 0});
-    let chunk = |delta: Value, finish: Value| {
-        json!({"id": "gen-1", "object": "chat.completion.chunk", "model": "anthropic/claude-sonnet-4.5", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
-    };
+    let chunk = |delta: Value, finish: Value| json!({"id": "gen-1", "object": "chat.completion.chunk", "model": "anthropic/claude-sonnet-4.5", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     let first = sse(&[
-        chunk(json!({"role": "assistant", "content": "", "reasoning": "Need weather.", "reasoning_details": [detail]}), Value::Null),
+        chunk(
+            json!({"role": "assistant", "content": "", "reasoning": "Need weather.", "reasoning_details": [detail]}),
+            Value::Null,
+        ),
         chunk(json!({"content": "Checking"}), Value::Null),
-        chunk(json!({"tool_calls": [{"index": 0, "id": "toolu_or", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]}), Value::Null),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": "toolu_or", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]}),
+            Value::Null,
+        ),
         chunk(json!({}), json!("tool_calls")),
         json!({"id": "gen-1", "object": "chat.completion.chunk", "model": "anthropic/claude-sonnet-4.5", "choices": [],
             "usage": {"prompt_tokens": 400, "completion_tokens": 40, "total_tokens": 440, "prompt_tokens_details": {"cached_tokens": 300, "cache_write_tokens": 50}}}),
     ]) + "data: [DONE]\n\n";
-    let second = sse(&[chunk(json!({"role": "assistant", "content": "Sunny."}), json!("stop"))]) + "data: [DONE]\n\n";
+    let second = sse(&[chunk(
+        json!({"role": "assistant", "content": "Sunny."}),
+        json!("stop"),
+    )]) + "data: [DONE]\n\n";
     let (base, seen) = serve(vec![(200, vec![], first), (200, vec![], second)]).await;
-    let mut m = model("openrouter", "anthropic/claude-sonnet-4.5", "openrouter", &format!("{base}/api/v1"));
+    let mut m = model(
+        "openrouter",
+        "anthropic/claude-sonnet-4.5",
+        "openrouter",
+        &format!("{base}/api/v1"),
+    );
     m.reasoning = true;
-    let opts = StreamOptions { session_id: Some("s".into()), reasoning: Some(Effort::Medium), ..Default::default() };
+    let opts = StreamOptions {
+        session_id: Some("s".into()),
+        reasoning: Some(Effort::Medium),
+        ..Default::default()
+    };
     let mut ctx = weather_ctx();
     let events = collect(run_stream(&m, &ctx, &opts, key("or-key"))).await;
 
     let (content, usage, stop, _) = done(&events);
     assert_eq!(stop, StopReason::ToolUse);
-    assert!(matches!(&content[0], Content::Thinking { thinking, signature: None, .. } if thinking == "Need weather."), "{content:?}");
+    assert!(
+        matches!(&content[0], Content::Thinking { thinking, signature: None, .. } if thinking == "Need weather."),
+        "{content:?}"
+    );
     assert_eq!(text_of(&content), "Checking");
-    assert_eq!(tool_end(&events), ("toolu_or".into(), "get_weather".into(), json!({"city": "Paris"})));
+    assert_eq!(
+        tool_end(&events),
+        (
+            "toolu_or".into(),
+            "get_weather".into(),
+            json!({"city": "Paris"})
+        )
+    );
     let stored: Vec<Value> = content
         .iter()
         .filter_map(|c| match c {
-            Content::Thinking { signature: Some(s), .. } => serde_json::from_str(s).ok(),
+            Content::Thinking {
+                signature: Some(s), ..
+            } => serde_json::from_str(s).ok(),
             _ => None,
         })
         .collect();
     assert_eq!(stored, vec![detail.clone()]);
-    assert_eq!((usage.input, usage.output, usage.cache_read, usage.cache_write), (50, 40, 300, 50));
+    assert_eq!(
+        (
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write
+        ),
+        (50, 40, 300, 50)
+    );
 
     // The next turn replays the details verbatim.
-    let Some(Event::Done { message, .. }) = events.last() else { unreachable!() };
+    let Some(Event::Done { message, .. }) = events.last() else {
+        unreachable!()
+    };
     ctx.messages.push(message.clone());
     ctx.messages.push(tool_result("toolu_or", "sunny"));
     let events = collect(run_stream(&m, &ctx, &opts, key("or-key"))).await;
@@ -770,76 +1332,198 @@ fn mistral_compat() -> Compat {
 
 #[test]
 fn completions_compat_shapes_history() {
-    let m = model("mistral", "devstral", "openai-completions", "https://api.mistral.ai/v1");
+    let m = model(
+        "mistral",
+        "devstral",
+        "openai-completions",
+        "https://api.mistral.ai/v1",
+    );
     let mut ctx = weather_ctx();
-    ctx.system.push(SystemBlock { text: "Second.".into(), cache: None });
+    ctx.system.push(SystemBlock {
+        text: "Second.".into(),
+        cache: None,
+    });
     ctx.messages.extend([
-        assistant("openai", "openai-responses", vec![call("call_abc|fc_123456789")], StopReason::ToolUse),
+        assistant(
+            "openai",
+            "openai-responses",
+            vec![call("call_abc|fc_123456789")],
+            StopReason::ToolUse,
+        ),
         tool_result("call_abc|fc_123456789", "sunny"),
         user("thanks"),
     ]);
-    let req = convert::chat_request(&m, &mistral_compat(), AdapterKind::OpenAI, &ctx, &StreamOptions::default());
+    let req = convert::chat_request(
+        &m,
+        &mistral_compat(),
+        AdapterKind::OpenAI,
+        &ctx,
+        &StreamOptions::default(),
+    );
     let roles: Vec<ChatRole> = req.messages.iter().map(|m| m.role.clone()).collect();
     // One joined system message (no multi_system), a bridge between tool result and user.
-    assert_eq!(roles, [ChatRole::System, ChatRole::User, ChatRole::Assistant, ChatRole::Tool, ChatRole::Assistant, ChatRole::User]);
-    assert_eq!(req.messages[0].content.joined_texts().unwrap(), "You are helpful.\n\nSecond.");
+    assert_eq!(
+        roles,
+        [
+            ChatRole::System,
+            ChatRole::User,
+            ChatRole::Assistant,
+            ChatRole::Tool,
+            ChatRole::Assistant,
+            ChatRole::User
+        ]
+    );
+    assert_eq!(
+        req.messages[0].content.joined_texts().unwrap(),
+        "You are helpful.\n\nSecond."
+    );
     let id = &req.messages[2].content.tool_calls()[0].call_id;
     assert_eq!(id.len(), 9);
     assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
 
-    let opts = StreamOptions { temperature: Some(0.5), ..Default::default() };
-    let o = convert::chat_options(&m, &mistral_compat(), AdapterKind::OpenAI, &req, &opts, None);
+    let opts = StreamOptions {
+        temperature: Some(0.5),
+        ..Default::default()
+    };
+    let o = convert::chat_options(
+        &m,
+        &mistral_compat(),
+        AdapterKind::OpenAI,
+        &req,
+        &opts,
+        None,
+    );
     assert!(o.temperature.is_none());
     let messages = &o.extra_body.as_ref().unwrap()["messages"];
-    assert_eq!(messages[3], json!({"role": "tool", "tool_call_id": id, "name": "get_weather", "content": "sunny"}));
-    assert_eq!(messages[4], json!({"role": "assistant", "content": "I have processed the tool results."}));
+    assert_eq!(
+        messages[3],
+        json!({"role": "tool", "tool_call_id": id, "name": "get_weather", "content": "sunny"})
+    );
+    assert_eq!(
+        messages[4],
+        json!({"role": "assistant", "content": "I have processed the tool results."})
+    );
     assert_eq!(messages[2]["tool_calls"][0]["id"], json!(id));
 
     // Hosts that accept several system messages keep the blocks apart.
-    let multi = Compat { multi_system: true, ..Default::default() };
-    let req = convert::chat_request(&m, &multi, AdapterKind::OpenAI, &ctx, &StreamOptions::default());
-    assert_eq!(req.messages.iter().filter(|m| m.role == ChatRole::System).count(), 2);
+    let multi = Compat {
+        multi_system: true,
+        ..Default::default()
+    };
+    let req = convert::chat_request(
+        &m,
+        &multi,
+        AdapterKind::OpenAI,
+        &ctx,
+        &StreamOptions::default(),
+    );
+    assert_eq!(
+        req.messages
+            .iter()
+            .filter(|m| m.role == ChatRole::System)
+            .count(),
+        2
+    );
 }
 
 #[test]
 fn completions_compat_reasoning_content_placeholders() {
-    let m = model("deepseek", "deepseek-v4", "openai-completions", "https://api.deepseek.com/v1");
+    let m = model(
+        "deepseek",
+        "deepseek-v4",
+        "openai-completions",
+        "https://api.deepseek.com/v1",
+    );
     let mut ctx = weather_ctx();
     ctx.messages.extend([
-        assistant("openai", "openai-responses", vec![call("c1")], StopReason::ToolUse),
+        assistant(
+            "openai",
+            "openai-responses",
+            vec![call("c1")],
+            StopReason::ToolUse,
+        ),
         tool_result("c1", "sunny"),
-        assistant("openai", "openai-responses", vec![Content::Text { text: "Sunny.".into() }], StopReason::Stop),
+        assistant(
+            "openai",
+            "openai-responses",
+            vec![Content::Text {
+                text: "Sunny.".into(),
+            }],
+            StopReason::Stop,
+        ),
         user("ok"),
     ]);
     let reasoning = |compat: &Compat| -> Vec<Option<String>> {
-        convert::chat_request(&m, compat, AdapterKind::OpenAI, &ctx, &StreamOptions::default())
-            .messages
-            .iter()
-            .filter(|m| m.role == ChatRole::Assistant)
-            .map(|m| {
-                m.content.iter().find_map(|p| match p {
-                    ContentPart::ReasoningContent(r) => Some(r.clone()),
-                    _ => None,
-                })
+        convert::chat_request(
+            &m,
+            compat,
+            AdapterKind::OpenAI,
+            &ctx,
+            &StreamOptions::default(),
+        )
+        .messages
+        .iter()
+        .filter(|m| m.role == ChatRole::Assistant)
+        .map(|m| {
+            m.content.iter().find_map(|p| match p {
+                ContentPart::ReasoningContent(r) => Some(r.clone()),
+                _ => None,
             })
-            .collect()
+        })
+        .collect()
     };
-    let strict_all = Compat { reasoning_for_tool_calls: true, reasoning_all_turns: true, ..Default::default() };
-    assert_eq!(reasoning(&strict_all), [Some(String::new()), Some(String::new())]);
-    let tool_turns_only = Compat { reasoning_for_tool_calls: true, synthetic_reasoning: true, ..Default::default() };
+    let strict_all = Compat {
+        reasoning_for_tool_calls: true,
+        reasoning_all_turns: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        reasoning(&strict_all),
+        [Some(String::new()), Some(String::new())]
+    );
+    let tool_turns_only = Compat {
+        reasoning_for_tool_calls: true,
+        synthetic_reasoning: true,
+        ..Default::default()
+    };
     assert_eq!(reasoning(&tool_turns_only), [Some(".".to_string()), None]);
     assert_eq!(reasoning(&Compat::default()), [None, None]);
 }
 
 #[test]
 fn images_are_replaced_for_text_only_models() {
-    let m = model("x", "text-only", "openai-completions", "http://localhost/v1");
+    let m = model(
+        "x",
+        "text-only",
+        "openai-completions",
+        "http://localhost/v1",
+    );
     let mut ctx = weather_ctx();
     ctx.messages = vec![Message::User {
-        content: vec![Content::Text { text: "see".into() }, Content::Image { mime_type: "image/png".into(), data: "AAAA".into() }],
+        content: vec![
+            Content::Text { text: "see".into() },
+            Content::Image {
+                mime_type: "image/png".into(),
+                data: "AAAA".into(),
+            },
+        ],
         timestamp: 1,
     }];
-    let req = convert::chat_request(&m, &Compat::default(), AdapterKind::OpenAI, &ctx, &StreamOptions::default());
-    let user = req.messages.iter().find(|m| m.role == ChatRole::User).unwrap();
-    assert!(user.content.iter().all(|p| matches!(p, ContentPart::Text(_))));
+    let req = convert::chat_request(
+        &m,
+        &Compat::default(),
+        AdapterKind::OpenAI,
+        &ctx,
+        &StreamOptions::default(),
+    );
+    let user = req
+        .messages
+        .iter()
+        .find(|m| m.role == ChatRole::User)
+        .unwrap();
+    assert!(
+        user.content
+            .iter()
+            .all(|p| matches!(p, ContentPart::Text(_)))
+    );
 }

@@ -8,7 +8,11 @@ use super::testutil::{json_handler, model, serve};
 use super::*;
 
 fn query(url: &str) -> BTreeMap<String, String> {
-    url::Url::parse(url).unwrap().query_pairs().into_owned().collect()
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect()
 }
 
 #[test]
@@ -57,7 +61,12 @@ fn codex_authorize_url() {
 #[test]
 fn google_authorize_urls() {
     let cli = google::client("google-gemini-cli");
-    let q = query(&google::authorize_url(&cli, None, "st", "http://127.0.0.1:8085/oauth2callback"));
+    let q = query(&google::authorize_url(
+        &cli,
+        None,
+        "st",
+        "http://127.0.0.1:8085/oauth2callback",
+    ));
     assert!(q["client_id"].starts_with("681255809395-"));
     assert_eq!(q["access_type"], "offline");
     assert_eq!(q["prompt"], "consent");
@@ -65,20 +74,41 @@ fn google_authorize_urls() {
 
     let ag = google::client("google-antigravity");
     let pkce = oauth::pkce();
-    let q = query(&google::authorize_url(&ag, Some(&pkce), "st", "http://127.0.0.1:51121/oauth-callback"));
+    let q = query(&google::authorize_url(
+        &ag,
+        Some(&pkce),
+        "st",
+        "http://127.0.0.1:51121/oauth-callback",
+    ));
     assert!(q["client_id"].starts_with("1071006060591-"));
     assert_eq!(q["code_challenge"], pkce.challenge);
     assert!(q["scope"].contains("auth/cclog"));
-    assert!(oauth::b64decode("R09DU1BYLTR1SGdNUG0tMW83U2stZ2VWNkN1NWNsWEZzeGw=").starts_with("GOCSPX-"));
+    assert!(
+        oauth::b64decode("R09DU1BYLTR1SGdNUG0tMW83U2stZ2VWNkN1NWNsWEZzeGw=").starts_with("GOCSPX-")
+    );
 }
 
 #[test]
 fn copilot_domains_and_base_urls() {
     assert_eq!(copilot::normalize_domain("").unwrap(), None);
-    assert_eq!(copilot::normalize_domain("https://github.com/").unwrap(), None);
-    assert_eq!(copilot::normalize_domain("Company.GHE.com").unwrap().as_deref(), Some("company.ghe.com"));
-    assert_eq!(copilot::base_url(None, None), "https://api.githubcopilot.com");
-    assert_eq!(copilot::base_url(Some("company.ghe.com"), None), "https://copilot-api.company.ghe.com");
+    assert_eq!(
+        copilot::normalize_domain("https://github.com/").unwrap(),
+        None
+    );
+    assert_eq!(
+        copilot::normalize_domain("Company.GHE.com")
+            .unwrap()
+            .as_deref(),
+        Some("company.ghe.com")
+    );
+    assert_eq!(
+        copilot::base_url(None, None),
+        "https://api.githubcopilot.com"
+    );
+    assert_eq!(
+        copilot::base_url(Some("company.ghe.com"), None),
+        "https://copilot-api.company.ghe.com"
+    );
     assert_eq!(
         copilot::base_url(None, Some("https://api.business.githubcopilot.com/")),
         "https://api.business.githubcopilot.com"
@@ -87,7 +117,10 @@ fn copilot_domains_and_base_urls() {
 
 #[test]
 fn pasted_codes() {
-    assert_eq!(oauth::parse_pasted("http://localhost:1/cb?code=abc&state=s1", "s1").unwrap(), "abc");
+    assert_eq!(
+        oauth::parse_pasted("http://localhost:1/cb?code=abc&state=s1", "s1").unwrap(),
+        "abc"
+    );
     assert!(oauth::parse_pasted("http://localhost:1/cb?code=abc&state=bad", "s1").is_err());
     assert_eq!(oauth::parse_pasted("abc#s1", "s1").unwrap(), "abc");
     assert!(oauth::parse_pasted("abc#zzz", "s1").is_err());
@@ -97,12 +130,21 @@ fn pasted_codes() {
 
 #[tokio::test]
 async fn callback_server_returns_code() {
-    let cb = oauth::Callback::bind("127.0.0.1", 0, "/cb", true).await.unwrap();
+    let cb = oauth::Callback::bind("127.0.0.1", 0, "/cb", true)
+        .await
+        .unwrap();
     let uri = cb.redirect_uri.clone();
     let waiter = tokio::spawn(cb.wait("s1"));
     let client = reqwest::Client::new();
-    assert_eq!(client.get(format!("{uri}x")).send().await.unwrap().status(), 404);
-    let ok = client.get(format!("{uri}?code=c0de&state=s1")).send().await.unwrap();
+    assert_eq!(
+        client.get(format!("{uri}x")).send().await.unwrap().status(),
+        404
+    );
+    let ok = client
+        .get(format!("{uri}?code=c0de&state=s1"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(ok.status(), 200);
     assert_eq!(waiter.await.unwrap().unwrap(), "c0de");
 }
@@ -111,36 +153,76 @@ async fn callback_server_returns_code() {
 async fn resolution_order_oauth_then_stored_then_env() {
     let m = model("openai", "gpt", "https://api.openai.com/v1");
     let store = AuthStore::in_memory().with_env(&[("OPENAI_API_KEY", "env-key")]);
-    assert_eq!(store.resolve(&m).await.unwrap().api_key.as_deref(), Some("env-key"));
+    assert_eq!(
+        store.resolve(&m).await.unwrap().api_key.as_deref(),
+        Some("env-key")
+    );
     store.set_api_key("openai", "stored-key").unwrap();
-    assert_eq!(store.resolve(&m).await.unwrap().api_key.as_deref(), Some("stored-key"));
+    assert_eq!(
+        store.resolve(&m).await.unwrap().api_key.as_deref(),
+        Some("stored-key")
+    );
 
     let xai = model("xai-oauth", "grok-4.6", "https://api.x.ai/v1");
     let store = AuthStore::in_memory().with_env(&[("XAI_API_KEY", "xai-env")]);
-    assert_eq!(store.resolve(&xai).await.unwrap().bearer.as_deref(), Some("xai-env"));
+    assert_eq!(
+        store.resolve(&xai).await.unwrap().bearer.as_deref(),
+        Some("xai-env")
+    );
     store.set_api_key("xai-oauth", "xai-stored").unwrap();
-    assert_eq!(store.resolve(&xai).await.unwrap().bearer.as_deref(), Some("xai-stored"));
-    let cred = OAuthCred { access: "oauth-tok".into(), refresh: "r".into(), expires: now_ms() + 3_600_000, ..Default::default() };
+    assert_eq!(
+        store.resolve(&xai).await.unwrap().bearer.as_deref(),
+        Some("xai-stored")
+    );
+    let cred = OAuthCred {
+        access: "oauth-tok".into(),
+        refresh: "r".into(),
+        expires: now_ms() + 3_600_000,
+        ..Default::default()
+    };
     store.insert_oauth("xai-oauth", cred);
-    assert_eq!(store.resolve(&xai).await.unwrap().bearer.as_deref(), Some("oauth-tok"));
+    assert_eq!(
+        store.resolve(&xai).await.unwrap().bearer.as_deref(),
+        Some("oauth-tok")
+    );
 
     let statuses = store.status();
-    let sources: Vec<_> = statuses.iter().filter(|s| s.provider == "xai-oauth").map(|s| s.source).collect();
-    assert_eq!(sources, [CredentialSource::Oauth, CredentialSource::ApiKey, CredentialSource::Env]);
+    let sources: Vec<_> = statuses
+        .iter()
+        .filter(|s| s.provider == "xai-oauth")
+        .map(|s| s.source)
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            CredentialSource::Oauth,
+            CredentialSource::ApiKey,
+            CredentialSource::Env
+        ]
+    );
     store.remove("xai-oauth").unwrap();
-    assert_eq!(store.resolve(&xai).await.unwrap().bearer.as_deref(), Some("xai-env"));
+    assert_eq!(
+        store.resolve(&xai).await.unwrap().bearer.as_deref(),
+        Some("xai-env")
+    );
 }
 
 #[tokio::test]
 async fn anthropic_env_oauth_token_wins_and_gets_claude_code_shaping() {
     let m = model("anthropic", "claude-opus-5-5", "https://api.anthropic.com");
-    let store = AuthStore::in_memory().with_env(&[("ANTHROPIC_API_KEY", "sk-ant-api"), ("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-x")]);
+    let store = AuthStore::in_memory().with_env(&[
+        ("ANTHROPIC_API_KEY", "sk-ant-api"),
+        ("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-x"),
+    ]);
     let a = store.resolve(&m).await.unwrap();
     assert_eq!(a.bearer.as_deref(), Some("sk-ant-oat01-x"));
     assert_eq!(a.api_key, None);
     assert!(a.headers["anthropic-beta"].contains("oauth-2025-04-20"));
     assert!(a.headers["User-Agent"].starts_with("claude-cli/"));
-    assert_eq!(a.system_prefix.as_deref(), Some("You are Claude Code, Anthropic's official CLI for Claude."));
+    assert_eq!(
+        a.system_prefix.as_deref(),
+        Some("You are Claude Code, Anthropic's official CLI for Claude.")
+    );
     assert_eq!(a.tool_prefix.as_deref(), Some("_"));
 
     let store = AuthStore::in_memory().with_env(&[("ANTHROPIC_API_KEY", "sk-ant-api")]);
@@ -152,21 +234,52 @@ async fn anthropic_env_oauth_token_wins_and_gets_claude_code_shaping() {
 #[tokio::test]
 async fn missing_credentials_name_provider_and_fix() {
     let store = AuthStore::in_memory().with_env(&[]);
-    let err = store.resolve(&model("anthropic", "claude", "https://api.anthropic.com")).await.unwrap_err().to_string();
-    assert!(err.contains("anthropic") && err.contains("Claude Pro/Max") && err.contains("ANTHROPIC_API_KEY"), "{err}");
-    let local = store.resolve(&model("lm-studio", "qwen", "http://localhost:1234/v1")).await.unwrap();
+    let err = store
+        .resolve(&model("anthropic", "claude", "https://api.anthropic.com"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("anthropic")
+            && err.contains("Claude Pro/Max")
+            && err.contains("ANTHROPIC_API_KEY"),
+        "{err}"
+    );
+    let local = store
+        .resolve(&model("lm-studio", "qwen", "http://localhost:1234/v1"))
+        .await
+        .unwrap();
     assert!(local.api_key.is_none() && local.bearer.is_none());
 }
 
 #[tokio::test]
 async fn codex_and_copilot_shaping() {
     let claims = json!({ "https://api.openai.com/auth": { "chatgpt_account_id": "acct-1" } });
-    let jwt = format!("h.{}.s", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, claims.to_string()));
-    let store = AuthStore::in_memory().with_env(&[("OPENAI_CODEX_OAUTH_TOKEN", jwt.as_str()), ("COPILOT_GITHUB_TOKEN", "gho_x")]);
-    let a = store.resolve(&model("openai-codex", "gpt-5.5", "https://chatgpt.com/backend-api")).await.unwrap();
+    let jwt = format!(
+        "h.{}.s",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            claims.to_string()
+        )
+    );
+    let store = AuthStore::in_memory().with_env(&[
+        ("OPENAI_CODEX_OAUTH_TOKEN", jwt.as_str()),
+        ("COPILOT_GITHUB_TOKEN", "gho_x"),
+    ]);
+    let a = store
+        .resolve(&model(
+            "openai-codex",
+            "gpt-5.5",
+            "https://chatgpt.com/backend-api",
+        ))
+        .await
+        .unwrap();
     assert_eq!(a.bearer.as_deref(), Some(jwt.as_str()));
     assert_eq!(a.headers["chatgpt-account-id"], "acct-1");
-    assert_eq!(a.base_url.as_deref(), Some("https://chatgpt.com/backend-api/codex"));
+    assert_eq!(
+        a.base_url.as_deref(),
+        Some("https://chatgpt.com/backend-api/codex")
+    );
 
     let m = model("github-copilot", "gpt-5.5", "https://api.githubcopilot.com");
     let a = store.resolve(&m).await.unwrap();
@@ -175,13 +288,19 @@ async fn codex_and_copilot_shaping() {
     assert_eq!(a.base_url.as_deref(), Some("https://api.githubcopilot.com"));
 
     let mut ctx = Context::default();
-    ctx.messages.push(Message::User { content: vec![Content::Text { text: "hi".into() }], timestamp: 0 });
+    ctx.messages.push(Message::User {
+        content: vec![Content::Text { text: "hi".into() }],
+        timestamp: 0,
+    });
     let h = request_headers(&m, &ctx, &StreamOptions::default());
     assert_eq!(h["X-Initiator"], "user");
     ctx.messages.push(Message::ToolResult {
         tool_call_id: "1".into(),
         tool_name: "t".into(),
-        content: vec![Content::Image { mime_type: "image/png".into(), data: "AA==".into() }],
+        content: vec![Content::Image {
+            mime_type: "image/png".into(),
+            data: "AA==".into(),
+        }],
         is_error: false,
         timestamp: 0,
     });
@@ -204,12 +323,19 @@ fn expired(refresh: &str) -> OAuthCred {
 async fn claude_refresh_is_single_flight_and_persisted() {
     let (base, log) = serve(json_handler(|r| {
         assert_eq!(r.path, "/v1/oauth/token");
-        (200, json!({ "access_token": "new", "refresh_token": "r2", "expires_in": 28800 }).to_string())
+        (
+            200,
+            json!({ "access_token": "new", "refresh_token": "r2", "expires_in": 28800 })
+                .to_string(),
+        )
     }))
     .await;
     let dir = std::env::temp_dir().join(format!("herness-auth-{}", oauth::random_state()));
     let path = dir.join("credentials.json");
-    let mut store = AuthStore::open(&path).unwrap().with_env(&[]);
+    let secrets = Arc::new(secrets::MemSecrets::default());
+    let mut store = AuthStore::open_with(&path, Some(secrets.clone()))
+        .unwrap()
+        .with_env(&[]);
     store.net.redirect("https://api.anthropic.com", &base);
     store.insert_oauth("anthropic", expired("r1"));
     let store = Arc::new(store);
@@ -232,16 +358,21 @@ async fn claude_refresh_is_single_flight_and_persisted() {
     assert!(reqs[0].headers.contains("anthropic-beta: oauth-2025-04-20"));
     drop(reqs);
 
-    let reopened = AuthStore::open(&path).unwrap();
+    let reopened = AuthStore::open_with(&path, Some(secrets.clone())).unwrap();
     let cred = reopened.oauth_cred("anthropic").unwrap();
     assert_eq!((cred.access.as_str(), cred.refresh.as_str()), ("new", "r2"));
     assert_eq!(cred.email.as_deref(), Some("me@example.com"));
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(!file.contains("\"new\"") && !file.contains("r2"), "{file}");
     // expires_in minus the 5 min skew
     assert!((cred.expires - (now_ms() + 28_800_000 - 300_000)).abs() < 5_000);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -251,37 +382,161 @@ async fn fresh_token_is_not_refreshed() {
     let (base, log) = serve(json_handler(|_| (500, "{}".into()))).await;
     let mut store = AuthStore::in_memory().with_env(&[]);
     store.net.redirect("https://api.anthropic.com", &base);
-    store.insert_oauth("anthropic", OAuthCred { expires: now_ms() + 3_600_000, ..expired("r1") });
-    let a = store.resolve(&model("anthropic", "c", "https://api.anthropic.com")).await.unwrap();
+    store.insert_oauth(
+        "anthropic",
+        OAuthCred {
+            expires: now_ms() + 3_600_000,
+            ..expired("r1")
+        },
+    );
+    let a = store
+        .resolve(&model("anthropic", "c", "https://api.anthropic.com"))
+        .await
+        .unwrap();
     assert_eq!(a.bearer.as_deref(), Some("old"));
     assert!(log.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn refresh_failure_names_provider_and_fix() {
-    let (base, _log) = serve(json_handler(|_| (400, json!({ "error": "invalid_grant" }).to_string()))).await;
+    let (base, _log) = serve(json_handler(|_| {
+        (400, json!({ "error": "invalid_grant" }).to_string())
+    }))
+    .await;
     let mut store = AuthStore::in_memory().with_env(&[]);
     store.net.redirect("https://auth.openai.com", &base);
     store.insert_oauth("openai-codex", expired("r1"));
-    let err = store.resolve(&model("openai-codex", "gpt-5.5", "https://chatgpt.com/backend-api")).await.unwrap_err();
+    let err = store
+        .resolve(&model(
+            "openai-codex",
+            "gpt-5.5",
+            "https://chatgpt.com/backend-api",
+        ))
+        .await
+        .unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("ChatGPT") && msg.contains("invalid_grant") && msg.contains("Log in"), "{msg}");
+    assert!(
+        msg.contains("ChatGPT") && msg.contains("invalid_grant") && msg.contains("Log in"),
+        "{msg}"
+    );
 }
 
 #[tokio::test]
 async fn google_refresh_keeps_refresh_token_and_project() {
-    let (base, log) = serve(json_handler(|_| (200, json!({ "access_token": "g2", "expires_in": 3599 }).to_string()))).await;
+    let (base, log) = serve(json_handler(|_| {
+        (
+            200,
+            json!({ "access_token": "g2", "expires_in": 3599 }).to_string(),
+        )
+    }))
+    .await;
     let mut store = AuthStore::in_memory().with_env(&[]);
     store.net.redirect("https://oauth2.googleapis.com", &base);
-    store.insert_oauth("google-gemini-cli", OAuthCred { project_id: Some("proj-1".into()), ..expired("g-refresh") });
-    let a = store.resolve(&model("google-gemini-cli", "gemini-2.5-pro", "https://cloudcode-pa.googleapis.com")).await.unwrap();
+    store.insert_oauth(
+        "google-gemini-cli",
+        OAuthCred {
+            project_id: Some("proj-1".into()),
+            ..expired("g-refresh")
+        },
+    );
+    let a = store
+        .resolve(&model(
+            "google-gemini-cli",
+            "gemini-2.5-pro",
+            "https://cloudcode-pa.googleapis.com",
+        ))
+        .await
+        .unwrap();
     assert_eq!(a.bearer.as_deref(), Some("g2"));
     assert_eq!(a.project_id.as_deref(), Some("proj-1"));
     assert!(a.headers["User-Agent"].starts_with("GeminiCLI/"));
     let cred = store.oauth_cred("google-gemini-cli").unwrap();
     assert_eq!(cred.refresh, "g-refresh");
     let body = &log.lock().unwrap()[0].body;
-    assert!(body.contains("grant_type=refresh_token") && body.contains("client_secret=GOCSPX-"), "{body}");
+    assert!(
+        body.contains("grant_type=refresh_token") && body.contains("client_secret=GOCSPX-"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn secrets_live_in_keychain_not_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials.json");
+    let secrets = Arc::new(secrets::MemSecrets::default());
+    let store = AuthStore::open_with(&path, Some(secrets.clone()))
+        .unwrap()
+        .with_env(&[]);
+    store.set_api_key("openai", "sk-secret").unwrap();
+    let cred = OAuthCred {
+        access: "acc-secret".into(),
+        refresh: "ref-secret".into(),
+        expires: now_ms() + 3_600_000,
+        email: Some("me@example.com".into()),
+        ..Default::default()
+    };
+    store.insert_oauth("anthropic", cred.clone());
+
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(!file.contains("secret"), "{file}");
+    assert!(
+        file.contains("me@example.com") && file.contains("openai"),
+        "{file}"
+    );
+    let kc = secrets.0.lock().unwrap().clone();
+    assert_eq!(kc["openai:api_key"], "sk-secret");
+    assert!(
+        kc["anthropic:oauth"].contains("acc-secret")
+            && kc["anthropic:oauth"].contains("ref-secret")
+    );
+
+    let reopened = AuthStore::open_with(&path, Some(secrets.clone()))
+        .unwrap()
+        .with_env(&[]);
+    assert_eq!(reopened.oauth_cred("anthropic"), Some(cred));
+    let a = reopened
+        .resolve(&model("openai", "gpt", "https://api.openai.com/v1"))
+        .await
+        .unwrap();
+    assert_eq!(a.api_key.as_deref(), Some("sk-secret"));
+
+    reopened.remove("openai").unwrap();
+    reopened.remove("anthropic").unwrap();
+    assert!(secrets.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn open_migrates_file_secrets_into_keychain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials.json");
+    let legacy = json!({
+        "api_keys": { "openai": "sk-legacy" },
+        "oauth": { "anthropic": { "access": "acc-legacy", "refresh": "ref-legacy", "expires": 1, "email": "me@example.com" } },
+    });
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    let secrets = Arc::new(secrets::MemSecrets::default());
+    let store = AuthStore::open_with(&path, Some(secrets.clone())).unwrap();
+
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(!file.contains("legacy"), "{file}");
+    assert!(file.contains("me@example.com"), "{file}");
+    assert_eq!(secrets.0.lock().unwrap()["openai:api_key"], "sk-legacy");
+    let cred = store.oauth_cred("anthropic").unwrap();
+    assert_eq!(
+        (cred.access.as_str(), cred.refresh.as_str(), cred.expires),
+        ("acc-legacy", "ref-legacy", 1)
+    );
+
+    // Entries whose Keychain item vanished are dropped.
+    secrets.0.lock().unwrap().remove("openai:api_key");
+    let reopened = AuthStore::open_with(&path, Some(secrets.clone())).unwrap();
+    assert!(
+        reopened
+            .status()
+            .iter()
+            .all(|s| s.source != CredentialSource::ApiKey || s.provider != "openai")
+    );
+    assert!(reopened.oauth_cred("anthropic").is_some());
 }
 
 struct NoUi;

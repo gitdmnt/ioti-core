@@ -48,10 +48,10 @@ pub struct Memory {
     pub expires_at: Option<i64>,
 }
 
-const COLS: &str = "m.id, m.bot_id, m.project_id, m.layer, m.text, m.created_at, m.updated_at, m.expires_at";
+const COLS: &str =
+    "m.id, m.bot_id, m.project_id, m.layer, m.text, m.created_at, m.updated_at, m.expires_at";
 /// `?1` = bot_id, `?2` = project_id, `?3` = now.
-const SCOPE_LIVE: &str =
-    "((?1 IS NOT NULL AND m.bot_id = ?1) OR (?2 IS NOT NULL AND m.project_id = ?2)) AND (m.expires_at IS NULL OR m.expires_at > ?3)";
+const SCOPE_LIVE: &str = "((?1 IS NOT NULL AND m.bot_id = ?1) OR (?2 IS NOT NULL AND m.project_id = ?2)) AND (m.expires_at IS NULL OR m.expires_at > ?3)";
 
 fn row(r: &Row) -> rusqlite::Result<Memory> {
     Ok(Memory {
@@ -67,15 +67,28 @@ fn row(r: &Row) -> rusqlite::Result<Memory> {
 }
 
 fn check_layer(layer: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(LAYERS.contains(&layer), "unknown memory layer `{layer}`; use one of: {}", LAYERS.join(", "));
+    anyhow::ensure!(
+        LAYERS.contains(&layer),
+        "unknown memory layer `{layer}`; use one of: {}",
+        LAYERS.join(", ")
+    );
     Ok(())
 }
 
 /// Adds a memory. Notes without `expires_at` expire after 7 days. Profile adds fail when the cap is reached.
-pub fn add(core: &Core, scope: Scope, layer: &str, text: &str, expires_at: Option<i64>) -> anyhow::Result<i64> {
+pub fn add(
+    core: &Core,
+    scope: Scope,
+    layer: &str,
+    text: &str,
+    expires_at: Option<i64>,
+) -> anyhow::Result<i64> {
     check_layer(layer)?;
     let text = text.trim();
-    anyhow::ensure!(!text.is_empty(), "memory text is empty; provide the fact to store");
+    anyhow::ensure!(
+        !text.is_empty(),
+        "memory text is empty; provide the fact to store"
+    );
     let now = now_ms();
     let expires_at = expires_at.or((layer == "note").then_some(now + NOTE_TTL_MS));
     let (bot_id, project_id) = scope.ids();
@@ -93,20 +106,30 @@ pub fn add(core: &Core, scope: Scope, layer: &str, text: &str, expires_at: Optio
 
 pub fn get(core: &Core, id: i64) -> anyhow::Result<Memory> {
     core.db.with(|c| {
-        c.query_row(&format!("SELECT {COLS} FROM memories m WHERE m.id = ?1"), [id], row)
-            .map_err(|_| anyhow::anyhow!("memory {id} does not exist"))
+        c.query_row(
+            &format!("SELECT {COLS} FROM memories m WHERE m.id = ?1"),
+            [id],
+            row,
+        )
+        .map_err(|_| anyhow::anyhow!("memory {id} does not exist"))
     })
 }
 
 pub fn update(core: &Core, id: i64, text: &str) -> anyhow::Result<()> {
     let text = text.trim();
-    anyhow::ensure!(!text.is_empty(), "memory text is empty; delete the memory instead");
+    anyhow::ensure!(
+        !text.is_empty(),
+        "memory text is empty; delete the memory instead"
+    );
     let m = get(core, id)?;
     core.db.with(|c| {
         if m.layer == "profile" {
             check_profile_cap(c, m.bot_id, m.project_id, Some(id), text)?;
         }
-        c.execute("UPDATE memories SET text = ?1, updated_at = ?2 WHERE id = ?3", params![text, now_ms(), id])?;
+        c.execute(
+            "UPDATE memories SET text = ?1, updated_at = ?2 WHERE id = ?3",
+            params![text, now_ms(), id],
+        )?;
         Ok(())
     })
 }
@@ -118,14 +141,22 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
     })
 }
 
-fn check_profile_cap(c: &Connection, bot_id: Option<i64>, project_id: Option<i64>, replacing: Option<i64>, text: &str) -> anyhow::Result<()> {
+fn check_profile_cap(
+    c: &Connection,
+    bot_id: Option<i64>,
+    project_id: Option<i64>,
+    replacing: Option<i64>,
+    text: &str,
+) -> anyhow::Result<()> {
     let (n, chars): (i64, i64) = c.query_row(
         "SELECT COUNT(*), COALESCE(SUM(LENGTH(text)), 0) FROM memories m
          WHERE m.layer = 'profile' AND ((?1 IS NOT NULL AND m.bot_id = ?1) OR (?2 IS NOT NULL AND m.project_id = ?2)) AND m.id IS NOT ?3",
         params![bot_id, project_id, replacing],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if n as usize + 1 > PROFILE_MAX_FACTS || chars as usize + text.chars().count() > PROFILE_MAX_CHARS {
+    if n as usize + 1 > PROFILE_MAX_FACTS
+        || chars as usize + text.chars().count() > PROFILE_MAX_CHARS
+    {
         anyhow::bail!(
             "profile is full ({PROFILE_MAX_FACTS} facts / {PROFILE_MAX_CHARS} chars). Replace or remove an outdated profile fact, \
              or store this in the `log` or `archive` layer instead"
@@ -147,7 +178,13 @@ pub fn list(core: &Core, scope: Scope, layer: Option<&str>) -> anyhow::Result<Ve
 }
 
 /// FTS5 search (bm25 order); falls back to substring match (CJK text has no word breaks for FTS).
-pub fn search(core: &Core, scope: Scope, query: &str, layer: Option<&str>, limit: usize) -> anyhow::Result<Vec<Memory>> {
+pub fn search(
+    core: &Core,
+    scope: Scope,
+    query: &str,
+    layer: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<Vec<Memory>> {
     let (bot_id, project_id) = scope.ids();
     let fts = fts_query(query);
     let found = core.db.with(|c| {
@@ -171,7 +208,11 @@ pub fn search(core: &Core, scope: Scope, query: &str, layer: Option<&str>, limit
         }
         Ok(out)
     })?;
-    let op = if found.is_empty() { "search_miss" } else { "search_hit" };
+    let op = if found.is_empty() {
+        "search_miss"
+    } else {
+        "search_hit"
+    };
     if let Err(e) = stats::record_memory_op(core, scope.bot_id(), op, layer, 1) {
         tracing::warn!("record_memory_op failed: {e:#}");
     }
@@ -190,7 +231,12 @@ fn fts_query(q: &str) -> String {
 }
 
 /// Log items for the prompt: FTS matches for `query` first, then the most recent, up to `limit`; oldest first.
-pub fn relevant_log(core: &Core, scope: Scope, query: &str, limit: usize) -> anyhow::Result<Vec<Memory>> {
+pub fn relevant_log(
+    core: &Core,
+    scope: Scope,
+    query: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<Memory>> {
     let (bot_id, project_id) = scope.ids();
     let fts = fts_query(query);
     let mut items: Vec<Memory> = core.db.with(|c| {
@@ -236,7 +282,11 @@ pub fn render_items(items: &[Memory]) -> String {
         .iter()
         .map(|m| {
             let date = chrono::DateTime::from_timestamp_millis(m.created_at)
-                .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                .map(|d| {
+                    d.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d")
+                        .to_string()
+                })
                 .unwrap_or_default();
             format!("- (#{}, {date}) {}\n", m.id, m.text)
         })
@@ -253,7 +303,11 @@ pub fn render_for_prompt(core: &Core, scope: Scope) -> anyhow::Result<String> {
     }
     let log = relevant_log(core, scope, "", LOG_LIMIT)?;
     if !log.is_empty() {
-        out.push_str(if out.is_empty() { "## Log\n\n" } else { "\n## Log\n\n" });
+        out.push_str(if out.is_empty() {
+            "## Log\n\n"
+        } else {
+            "\n## Log\n\n"
+        });
         out.push_str(&render_items(&log));
     }
     Ok(out)
@@ -270,7 +324,12 @@ pub fn led_projects(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(i64, String
 
 /// Hard-deletes expired notes.
 pub fn purge_expired(core: &Core) -> anyhow::Result<usize> {
-    core.db.with(|c| Ok(c.execute("DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?1", [now_ms()])?))
+    core.db.with(|c| {
+        Ok(c.execute(
+            "DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            [now_ms()],
+        )?)
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -306,28 +365,67 @@ skip small talk and anything already stored; reply {\"ops\": []} when nothing is
 
 /// Post-turn update pass: one LLM call shown the profile and recent log (with ids) plus the turn.
 /// Replace/remove ops may only target the ids that were shown.
-pub async fn update_pass(core: &Core, bot_id: i64, model: &Model, turn: &[Message]) -> anyhow::Result<UpdateReport> {
+pub async fn update_pass(
+    core: &Core,
+    bot_id: i64,
+    model: &Model,
+    turn: &[Message],
+) -> anyhow::Result<UpdateReport> {
     let scope = Scope::Bot(bot_id);
     let profile = list(core, scope, Some("profile"))?;
-    let query: Vec<String> = turn.iter().filter(|m| matches!(m, Message::User { .. })).map(thread::visible_text).collect();
+    let query: Vec<String> = turn
+        .iter()
+        .filter(|m| matches!(m, Message::User { .. }))
+        .map(thread::visible_text)
+        .collect();
     let log = relevant_log(core, scope, &query.join(" "), LOG_LIMIT)?;
     let shown: HashSet<i64> = profile.iter().chain(&log).map(|m| m.id).collect();
 
     let mut prompt = String::from("# Current profile\n\n");
-    prompt.push_str(&if profile.is_empty() { "(empty)\n".into() } else { render_items(&profile) });
+    prompt.push_str(&if profile.is_empty() {
+        "(empty)\n".into()
+    } else {
+        render_items(&profile)
+    });
     prompt.push_str("\n# Recent log\n\n");
-    prompt.push_str(&if log.is_empty() { "(empty)\n".into() } else { render_items(&log) });
+    prompt.push_str(&if log.is_empty() {
+        "(empty)\n".into()
+    } else {
+        render_items(&log)
+    });
     prompt.push_str("\n# Latest turn\n\n");
     prompt.push_str(&transcript(turn, 20_000));
 
     let ctx = Context {
-        system: vec![SystemBlock { text: UPDATE_PROMPT.into(), cache: None }],
-        messages: vec![Message::User { content: vec![router::Content::Text { text: prompt }], timestamp: now_ms() }],
+        system: vec![SystemBlock {
+            text: UPDATE_PROMPT.into(),
+            cache: None,
+        }],
+        messages: vec![Message::User {
+            content: vec![router::Content::Text { text: prompt }],
+            timestamp: now_ms(),
+        }],
         tools: vec![],
     };
-    let opts = StreamOptions { max_tokens: Some(2_000), ..Default::default() };
-    let attribution = Attribution { thread_kind: "memory".into(), bot_id: Some(bot_id), ..Default::default() };
-    let reply = agent::complete(core, core.llm.as_ref(), None, model, &ctx, &opts, &attribution).await?;
+    let opts = StreamOptions {
+        max_tokens: Some(2_000),
+        ..Default::default()
+    };
+    let attribution = Attribution {
+        thread_kind: "memory".into(),
+        bot_id: Some(bot_id),
+        ..Default::default()
+    };
+    let reply = agent::complete(
+        core,
+        core.llm.as_ref(),
+        None,
+        model,
+        &ctx,
+        &opts,
+        &attribution,
+    )
+    .await?;
     let ops = parse_ops(&thread::visible_text(&reply))?;
 
     let mut report = UpdateReport::default();
@@ -345,7 +443,11 @@ pub async fn update_pass(core: &Core, bot_id: i64, model: &Model, turn: &[Messag
                 let layer = get(core, id).ok().map(|m| m.layer);
                 ("remove", layer, delete(core, id))
             }
-            _ => ("rejected", None, Err(anyhow::anyhow!("op targets an id that was not shown"))),
+            _ => (
+                "rejected",
+                None,
+                Err(anyhow::anyhow!("op targets an id that was not shown")),
+            ),
         };
         match result {
             Ok(()) => {
@@ -354,7 +456,9 @@ pub async fn update_pass(core: &Core, bot_id: i64, model: &Model, turn: &[Messag
                     "replace" => report.replaced += 1,
                     _ => report.removed += 1,
                 }
-                if let Err(e) = stats::record_memory_op(core, Some(bot_id), name, layer.as_deref(), 1) {
+                if let Err(e) =
+                    stats::record_memory_op(core, Some(bot_id), name, layer.as_deref(), 1)
+                {
                     tracing::warn!("record_memory_op failed: {e:#}");
                 }
             }
@@ -385,22 +489,39 @@ pub fn transcript(messages: &[Message], max_chars: usize) -> String {
             Message::Assistant { content, .. } => {
                 let mut s = thread::visible_text(m);
                 for c in content {
-                    if let router::Content::ToolCall { name, arguments, .. } = c {
-                        s.push_str(&format!("\n[called {name} {}]", clip(&arguments.to_string(), 200)));
+                    if let router::Content::ToolCall {
+                        name, arguments, ..
+                    } = c
+                    {
+                        s.push_str(&format!(
+                            "\n[called {name} {}]",
+                            clip(&arguments.to_string(), 200)
+                        ));
                     }
                 }
                 ("Assistant", s)
             }
-            Message::ToolResult { tool_name, .. } => ("Tool", format!("{tool_name}: {}", clip(&thread::visible_text(m), 500))),
+            Message::ToolResult { tool_name, .. } => (
+                "Tool",
+                format!("{tool_name}: {}", clip(&thread::visible_text(m), 500)),
+            ),
         };
         out.push_str(&format!("{who}: {}\n\n", body.trim()));
     }
     let n = out.chars().count();
-    if n > max_chars { out.chars().skip(n - max_chars).collect() } else { out }
+    if n > max_chars {
+        out.chars().skip(n - max_chars).collect()
+    } else {
+        out
+    }
 }
 
 fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
 }
 
 #[cfg(test)]
@@ -412,7 +533,16 @@ mod tests {
     use crate::bots::{self, BotInput};
 
     fn bot(core: &Core) -> i64 {
-        bots::create(core, &BotInput { name: "B".into(), model: "test/m".into(), ..Default::default() }).unwrap().id
+        bots::create(
+            core,
+            &BotInput {
+                name: "B".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id
     }
 
     #[test]
@@ -426,19 +556,43 @@ mod tests {
 
         let hits = search(&core, Scope::Bot(a), "kyoto trip", None, 10).unwrap();
         assert_eq!(hits.iter().map(|m| m.id).collect::<Vec<_>>(), vec![kyoto]);
-        assert!(search(&core, Scope::Bot(a), "kyoto", Some("profile"), 10).unwrap().is_empty());
+        assert!(
+            search(&core, Scope::Bot(a), "kyoto", Some("profile"), 10)
+                .unwrap()
+                .is_empty()
+        );
         // CJK has no word breaks: substring fallback.
-        assert_eq!(search(&core, Scope::Bot(a), "東京", None, 10).unwrap().len(), 1);
+        assert_eq!(
+            search(&core, Scope::Bot(a), "東京", None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
         // FTS follows updates and deletes.
         update(&core, kyoto, "Visited Osaka").unwrap();
-        assert!(search(&core, Scope::Bot(a), "kyoto", None, 10).unwrap().is_empty());
+        assert!(
+            search(&core, Scope::Bot(a), "kyoto", None, 10)
+                .unwrap()
+                .is_empty()
+        );
         delete(&core, kyoto).unwrap();
-        assert!(search(&core, Scope::Bot(a), "osaka", None, 10).unwrap().is_empty());
+        assert!(
+            search(&core, Scope::Bot(a), "osaka", None, 10)
+                .unwrap()
+                .is_empty()
+        );
 
         // Expired notes are invisible and purged.
         add(&core, Scope::Bot(a), "note", "stale", Some(now_ms() - 1)).unwrap();
         let fresh = add(&core, Scope::Bot(a), "note", "fresh", None).unwrap();
-        assert_eq!(list(&core, Scope::Bot(a), Some("note")).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), vec![fresh]);
+        assert_eq!(
+            list(&core, Scope::Bot(a), Some("note"))
+                .unwrap()
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            vec![fresh]
+        );
         assert!(get(&core, fresh).unwrap().expires_at.unwrap() > now_ms() + NOTE_TTL_MS - 60_000);
         assert_eq!(purge_expired(&core).unwrap(), 1);
 
@@ -448,7 +602,16 @@ mod tests {
         }
         let err = add(&core, Scope::Bot(b), "profile", "one too many", None).unwrap_err();
         assert!(err.to_string().contains("profile is full"));
-        assert!(add(&core, Scope::Bot(a), "profile", &"x".repeat(PROFILE_MAX_CHARS), None).is_err());
+        assert!(
+            add(
+                &core,
+                Scope::Bot(a),
+                "profile",
+                &"x".repeat(PROFILE_MAX_CHARS),
+                None
+            )
+            .is_err()
+        );
         assert!(add(&core, Scope::Bot(b), "bogus", "x", None).is_err());
     }
 
@@ -467,20 +630,42 @@ mod tests {
         let reply = format!(r#"Sure: {{"ops":[{}]}}"#, ops.join(","));
         let (core, llm, _dir) = testutil::core(vec![ScriptedLlm::text(&reply)], 200_000);
         let b = bot(&core);
-        assert_eq!(add(&core, Scope::Bot(b), "profile", "Name is Naoto", None).unwrap(), profile);
+        assert_eq!(
+            add(&core, Scope::Bot(b), "profile", "Name is Naoto", None).unwrap(),
+            profile
+        );
         for i in 0..LOG_LIMIT + 5 {
             add(&core, Scope::Bot(b), "log", &format!("event {i}"), None).unwrap();
         }
 
-        let turn = vec![Message::User { content: vec![router::Content::Text { text: "hi".into() }], timestamp: 0 }];
-        let report = update_pass(&core, b, &testutil::model(200_000), &turn).await.unwrap();
-        assert_eq!(report, UpdateReport { added: 1, replaced: 1, removed: 1, rejected: 3 });
+        let turn = vec![Message::User {
+            content: vec![router::Content::Text { text: "hi".into() }],
+            timestamp: 0,
+        }];
+        let report = update_pass(&core, b, &testutil::model(200_000), &turn)
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            UpdateReport {
+                added: 1,
+                replaced: 1,
+                removed: 1,
+                rejected: 3
+            }
+        );
         assert!(get(&core, unseen).is_ok(), "unseen id must survive");
         assert_eq!(get(&core, unseen + 1).unwrap().text, "event 1");
         assert!(get(&core, profile).is_err());
         assert_eq!(get(&core, shown_log).unwrap().text, "event updated");
-        assert_eq!(list(&core, Scope::Bot(b), Some("profile")).unwrap()[0].text, "Prefers Rust");
+        assert_eq!(
+            list(&core, Scope::Bot(b), Some("profile")).unwrap()[0].text,
+            "Prefers Rust"
+        );
         let prompt = thread::visible_text(&llm.seen.lock().unwrap()[0].messages[0]);
-        assert!(prompt.contains(&format!("(#{profile},")) && !prompt.contains(&format!("(#{unseen},")), "{prompt}");
+        assert!(
+            prompt.contains(&format!("(#{profile},")) && !prompt.contains(&format!("(#{unseen},")),
+            "{prompt}"
+        );
     }
 }

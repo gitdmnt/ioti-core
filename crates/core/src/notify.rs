@@ -28,10 +28,16 @@ pub async fn send(core: &Core, n: Notification) -> anyhow::Result<()> {
 
 /// Recomputes needs_input + review count and emits CoreEvent::Badge.
 pub fn refresh_badge(core: &Core) -> anyhow::Result<()> {
-    let count: i64 = core
-        .db
-        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM issues WHERE state IN ('needs_input', 'review')", [], |r| r.get(0))?))?;
-    core.emit(CoreEvent::Badge { count: count as u32 });
+    let count: i64 = core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM issues WHERE state IN ('needs_input', 'review')",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    core.emit(CoreEvent::Badge {
+        count: count as u32,
+    });
     Ok(())
 }
 
@@ -52,9 +58,11 @@ pub async fn test_send(core: &Core, channel: &str) -> anyhow::Result<()> {
     };
     deliver(core, &n, "test", &[ch], None).await?;
     let (ok, error): (bool, Option<String>) = core.db.with(|c| {
-        Ok(c.query_row("SELECT ok, error FROM notification_log WHERE kind = 'test' ORDER BY id DESC LIMIT 1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?)
+        Ok(c.query_row(
+            "SELECT ok, error FROM notification_log WHERE kind = 'test' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     })?;
     if !ok {
         anyhow::bail!("{channel} delivery failed: {}", error.unwrap_or_default());
@@ -81,7 +89,10 @@ pub fn start(core: Arc<Core>) {
 /// One pass of the background checks; each alert fires once per period (keyed in notification_log).
 pub async fn tick(core: &Core) -> anyhow::Result<()> {
     escalate(core).await?;
-    for b in crate::stats::budgets(core)?.into_iter().filter(|b| b.exceeded) {
+    for b in crate::stats::budgets(core)?
+        .into_iter()
+        .filter(|b| b.exceeded)
+    {
         let scope = match b.project_id {
             Some(p) => format!("project {p}"),
             None => b.scope.clone(),
@@ -94,12 +105,23 @@ pub async fn tick(core: &Core) -> anyhow::Result<()> {
             issue_id: None,
             bot_id: None,
         };
-        let key = format!("budget:{}:{}:{}", b.scope, b.project_id.unwrap_or(0), b.period_start);
+        let key = format!(
+            "budget:{}:{}:{}",
+            b.scope,
+            b.project_id.unwrap_or(0),
+            b.period_start
+        );
         let channels = routes(core, n.kind)?;
         deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await?;
     }
-    let threshold = core.db.setting::<f64>("quota_low_threshold")?.unwrap_or(0.9);
-    for q in crate::stats::quota(core)?.into_iter().filter(|q| q.used_fraction >= threshold) {
+    let threshold = core
+        .db
+        .setting::<f64>("quota_low_threshold")?
+        .unwrap_or(0.9);
+    for q in crate::stats::quota(core)?
+        .into_iter()
+        .filter(|q| q.used_fraction >= threshold)
+    {
         let n = Notification {
             kind: NotificationKind::QuotaLow,
             title: format!("Quota low: {} {}", q.provider, q.window),
@@ -108,7 +130,12 @@ pub async fn tick(core: &Core) -> anyhow::Result<()> {
             issue_id: None,
             bot_id: None,
         };
-        let key = format!("quota:{}:{}:{}", q.provider, q.window, q.resets_at.unwrap_or(0));
+        let key = format!(
+            "quota:{}:{}:{}",
+            q.provider,
+            q.window,
+            q.resets_at.unwrap_or(0)
+        );
         let channels = routes(core, n.kind)?;
         deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await?;
     }
@@ -139,7 +166,14 @@ async fn escalate(core: &Core) -> anyhow::Result<()> {
             issue_id: Some(id),
             bot_id: None,
         };
-        deliver(core, &n, kind_str(n.kind), &[Channel::Discord], Some(format!("escalate:{id}:{since}"))).await?;
+        deliver(
+            core,
+            &n,
+            kind_str(n.kind),
+            &[Channel::Discord],
+            Some(format!("escalate:{id}:{since}")),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -173,13 +207,19 @@ fn kind_str(kind: NotificationKind) -> &'static str {
 }
 
 fn webhook_url(core: &Core) -> anyhow::Result<Option<String>> {
-    Ok(core.db.setting::<String>("discord_webhook_url")?.filter(|u| !u.trim().is_empty()))
+    Ok(core
+        .db
+        .setting::<String>("discord_webhook_url")?
+        .filter(|u| !u.trim().is_empty()))
 }
 
 /// Channels for `kind`: `notify_routes[kind]` when set, else os (+ discord for actionable kinds).
 /// Discord is dropped when no webhook is configured.
 fn routes(core: &Core, kind: NotificationKind) -> anyhow::Result<Vec<Channel>> {
-    let custom = core.db.setting::<HashMap<String, Vec<String>>>("notify_routes")?.unwrap_or_default();
+    let custom = core
+        .db
+        .setting::<HashMap<String, Vec<String>>>("notify_routes")?
+        .unwrap_or_default();
     let mut channels = match custom.get(kind_str(kind)) {
         Some(names) => names
             .iter()
@@ -192,7 +232,10 @@ fn routes(core: &Core, kind: NotificationKind) -> anyhow::Result<Vec<Channel>> {
         None => {
             use NotificationKind::*;
             let mut v = vec![Channel::Os];
-            if matches!(kind, IssueDone | IssueFailed | NeedsInput | ReviewReady | BudgetExceeded | QuotaLow) {
+            if matches!(
+                kind,
+                IssueDone | IssueFailed | NeedsInput | ReviewReady | BudgetExceeded | QuotaLow
+            ) {
                 v.push(Channel::Discord);
             }
             v
@@ -205,7 +248,13 @@ fn routes(core: &Core, kind: NotificationKind) -> anyhow::Result<Vec<Channel>> {
 }
 
 /// Reserves log rows (dedupe check and insert under one lock), then delivers on each channel.
-async fn deliver(core: &Core, n: &Notification, kind: &str, channels: &[Channel], key: Option<String>) -> anyhow::Result<()> {
+async fn deliver(
+    core: &Core,
+    n: &Notification,
+    kind: &str,
+    channels: &[Channel],
+    key: Option<String>,
+) -> anyhow::Result<()> {
     if channels.is_empty() {
         return Ok(());
     }
@@ -237,7 +286,9 @@ async fn deliver(core: &Core, n: &Notification, kind: &str, channels: &[Channel]
         tx.commit()?;
         Ok(Some(ids))
     })?;
-    let Some(reserved) = reserved else { return Ok(()) };
+    let Some(reserved) = reserved else {
+        return Ok(());
+    };
 
     for (ch, log_id) in reserved {
         let (attempts, result) = match ch {
@@ -254,7 +305,10 @@ async fn deliver(core: &Core, n: &Notification, kind: &str, channels: &[Channel]
             },
         };
         if let Err(e) = &result {
-            tracing::warn!("notification via {} failed after {attempts} attempts: {e}", ch.as_str());
+            tracing::warn!(
+                "notification via {} failed after {attempts} attempts: {e}",
+                ch.as_str()
+            );
         }
         core.db.with(|c| {
             c.execute(
@@ -277,14 +331,24 @@ fn embed(core: &Core, n: &Notification) -> anyhow::Result<serde_json::Value> {
     let mut fields = Vec::new();
     if let Some(issue) = n.issue_id {
         let (cost, started, finished): (f64, Option<i64>, Option<i64>) = core.db.with(|c| {
-            let cost = c.query_row("SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE issue_id = ?1", [issue], |r| r.get(0))?;
+            let cost = c.query_row(
+                "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE issue_id = ?1",
+                [issue],
+                |r| r.get(0),
+            )?;
             let times = c
-                .query_row("SELECT started_at, finished_at FROM issues WHERE id = ?1", [issue], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row(
+                    "SELECT started_at, finished_at FROM issues WHERE id = ?1",
+                    [issue],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()?
                 .unwrap_or((None, None));
             Ok((cost, times.0, times.1))
         })?;
-        fields.push(serde_json::json!({"name": "Cost", "value": format!("${cost:.2}"), "inline": true}));
+        fields.push(
+            serde_json::json!({"name": "Cost", "value": format!("${cost:.2}"), "inline": true}),
+        );
         if let (Some(s), Some(f)) = (started, finished) {
             let secs = (f - s).max(0) / 1000;
             fields.push(serde_json::json!({"name": "Duration", "value": format!("{}m {}s", secs / 60, secs % 60), "inline": true}));
@@ -312,7 +376,10 @@ fn truncate(s: &str, max_chars: usize) -> String {
 /// POSTs with retries: 429 waits `retry_after` (body seconds, else Retry-After header), 5xx/network back off
 /// exponentially, other 4xx fail at once. Returns (attempts, result); errors carry status only.
 async fn post_discord(url: &str, payload: &serde_json::Value) -> (u32, Result<(), String>) {
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(15)).build() {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
         Ok(c) => c,
         Err(e) => return (0, Err(format!("client: {e}"))),
     };
@@ -328,15 +395,27 @@ async fn post_discord(url: &str, payload: &serde_json::Value) -> (u32, Result<()
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<f64>().ok());
                 let body = resp.json::<serde_json::Value>().await.ok();
-                let secs = body.as_ref().and_then(|b| b.get("retry_after")).and_then(|v| v.as_f64()).or(header);
+                let secs = body
+                    .as_ref()
+                    .and_then(|b| b.get("retry_after"))
+                    .and_then(|v| v.as_f64())
+                    .or(header);
                 if let Some(secs) = secs {
                     wait = Duration::from_secs_f64(secs.clamp(0.0, 60.0));
                 }
                 last_err = "http 429".into();
             }
-            Ok(resp) if resp.status().is_server_error() => last_err = format!("http {}", resp.status().as_u16()),
+            Ok(resp) if resp.status().is_server_error() => {
+                last_err = format!("http {}", resp.status().as_u16())
+            }
             Ok(resp) => return (attempt, Err(format!("http {}", resp.status().as_u16()))),
-            Err(e) => last_err = if e.is_timeout() { "timeout".into() } else { "network".into() },
+            Err(e) => {
+                last_err = if e.is_timeout() {
+                    "timeout".into()
+                } else {
+                    "network".into()
+                }
+            }
         }
         if attempt < DISCORD_ATTEMPTS {
             tokio::time::sleep(wait).await;
@@ -356,15 +435,29 @@ mod tests {
 
     fn core() -> Arc<Core> {
         let dir = std::env::temp_dir().join(format!("herness-notify-{}", std::process::id()));
-        Core::open_in_memory(dir, Arc::new(router::ScriptedLlm::new([])), Arc::new(router::Catalog::from_models(vec![]))).unwrap()
+        Core::open_in_memory(
+            dir,
+            Arc::new(router::ScriptedLlm::new([])),
+            Arc::new(router::Catalog::from_models(vec![])),
+        )
+        .unwrap()
     }
 
     fn note(kind: NotificationKind, issue_id: Option<i64>) -> Notification {
-        Notification { kind, title: "Issue #1 done".into(), body: "3 files changed".into(), link: Some("herness://issue/1".into()), issue_id, bot_id: None }
+        Notification {
+            kind,
+            title: "Issue #1 done".into(),
+            body: "3 files changed".into(),
+            link: Some("herness://issue/1".into()),
+            issue_id,
+            bot_id: None,
+        }
     }
 
     /// Serves one scripted (status, body) per connection; returns the URL and the received JSON bodies.
-    async fn mock_webhook(responses: Vec<(u16, &'static str)>) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+    async fn mock_webhook(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/webhook", listener.local_addr().unwrap());
         let handle = tokio::spawn(async move {
@@ -406,8 +499,11 @@ mod tests {
     fn log_rows(core: &Core) -> Vec<(String, String, bool, i64)> {
         core.db
             .with(|c| {
-                let mut st = c.prepare("SELECT kind, channel, ok, attempts FROM notification_log ORDER BY id")?;
-                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                let mut st = c.prepare(
+                    "SELECT kind, channel, ok, attempts FROM notification_log ORDER BY id",
+                )?;
+                let rows =
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
                 Ok(rows.collect::<Result<_, _>>()?)
             })
             .unwrap()
@@ -416,26 +512,59 @@ mod tests {
     #[test]
     fn routing_defaults() {
         let core = core();
-        assert_eq!(routes(&core, NotificationKind::IssueDone).unwrap(), vec![Channel::Os]);
-        core.db.set_setting("discord_webhook_url", &"http://x").unwrap();
-        assert_eq!(routes(&core, NotificationKind::IssueDone).unwrap(), vec![Channel::Os, Channel::Discord]);
-        assert_eq!(routes(&core, NotificationKind::QuotaLow).unwrap(), vec![Channel::Os, Channel::Discord]);
-        assert_eq!(routes(&core, NotificationKind::RoutineResult).unwrap(), vec![Channel::Os]);
-        let custom: HashMap<&str, Vec<&str>> = [("routine_result", vec!["discord"]), ("issue_done", vec![])].into();
+        assert_eq!(
+            routes(&core, NotificationKind::IssueDone).unwrap(),
+            vec![Channel::Os]
+        );
+        core.db
+            .set_setting("discord_webhook_url", &"http://x")
+            .unwrap();
+        assert_eq!(
+            routes(&core, NotificationKind::IssueDone).unwrap(),
+            vec![Channel::Os, Channel::Discord]
+        );
+        assert_eq!(
+            routes(&core, NotificationKind::QuotaLow).unwrap(),
+            vec![Channel::Os, Channel::Discord]
+        );
+        assert_eq!(
+            routes(&core, NotificationKind::RoutineResult).unwrap(),
+            vec![Channel::Os]
+        );
+        let custom: HashMap<&str, Vec<&str>> =
+            [("routine_result", vec!["discord"]), ("issue_done", vec![])].into();
         core.db.set_setting("notify_routes", &custom).unwrap();
-        assert_eq!(routes(&core, NotificationKind::RoutineResult).unwrap(), vec![Channel::Discord]);
-        assert!(routes(&core, NotificationKind::IssueDone).unwrap().is_empty());
-        assert_eq!(routes(&core, NotificationKind::NeedsInput).unwrap(), vec![Channel::Os, Channel::Discord]);
+        assert_eq!(
+            routes(&core, NotificationKind::RoutineResult).unwrap(),
+            vec![Channel::Discord]
+        );
+        assert!(
+            routes(&core, NotificationKind::IssueDone)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            routes(&core, NotificationKind::NeedsInput).unwrap(),
+            vec![Channel::Os, Channel::Discord]
+        );
     }
 
     #[tokio::test]
     async fn dedupes_same_kind_and_issue() {
         let core = core();
         let mut rx = core.events.subscribe();
-        send(&core, note(NotificationKind::IssueDone, Some(1))).await.unwrap();
-        send(&core, note(NotificationKind::IssueDone, Some(1))).await.unwrap();
-        send(&core, note(NotificationKind::IssueDone, Some(2))).await.unwrap();
-        send(&core, note(NotificationKind::IssueFailed, Some(1))).await.unwrap();
+        send(&core, note(NotificationKind::IssueDone, Some(1)))
+            .await
+            .unwrap();
+        send(&core, note(NotificationKind::IssueDone, Some(1)))
+            .await
+            .unwrap();
+        send(&core, note(NotificationKind::IssueDone, Some(2)))
+            .await
+            .unwrap();
+        send(&core, note(NotificationKind::IssueFailed, Some(1)))
+            .await
+            .unwrap();
         let mut n = 0;
         while let Ok(ev) = rx.try_recv() {
             assert!(matches!(ev, CoreEvent::Notification(_)));
@@ -448,22 +577,45 @@ mod tests {
     #[tokio::test]
     async fn discord_embed_and_429_retry_after() {
         let core = core();
-        let (url, server) = mock_webhook(vec![(429, r#"{"message":"rate limited","retry_after":0.3,"global":false}"#), (204, "")]).await;
+        let (url, server) = mock_webhook(vec![
+            (
+                429,
+                r#"{"message":"rate limited","retry_after":0.3,"global":false}"#,
+            ),
+            (204, ""),
+        ])
+        .await;
         core.db.set_setting("discord_webhook_url", &url).unwrap();
         let started = Instant::now();
-        send(&core, note(NotificationKind::IssueDone, Some(7))).await.unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(300), "retry_after not honored");
+        send(&core, note(NotificationKind::IssueDone, Some(7)))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "retry_after not honored"
+        );
         let bodies = server.await.unwrap();
         assert_eq!(bodies.len(), 2);
         let e = &bodies[1]["embeds"][0];
         assert_eq!(e["title"], "Issue #1 done");
         assert_eq!(e["description"], "3 files changed");
         let fields = e["fields"].as_array().unwrap();
-        assert!(fields.iter().any(|f| f["name"] == "Cost" && f["value"] == "$0.00"));
-        assert!(fields.iter().any(|f| f["name"] == "Open" && f["value"] == "herness://issue/1"));
+        assert!(
+            fields
+                .iter()
+                .any(|f| f["name"] == "Cost" && f["value"] == "$0.00")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|f| f["name"] == "Open" && f["value"] == "herness://issue/1")
+        );
         assert_eq!(
             log_rows(&core),
-            vec![("issue_done".into(), "os".into(), true, 1), ("issue_done".into(), "discord".into(), true, 2)]
+            vec![
+                ("issue_done".into(), "os".into(), true, 1),
+                ("issue_done".into(), "discord".into(), true, 2)
+            ]
         );
     }
 
@@ -476,7 +628,13 @@ mod tests {
         assert_eq!(server.await.unwrap().len(), 1);
         let (error, attempts): (String, i64) = core
             .db
-            .with(|c| Ok(c.query_row("SELECT error, attempts FROM notification_log WHERE channel = 'discord'", [], |r| Ok((r.get(0)?, r.get(1)?)))?))
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT error, attempts FROM notification_log WHERE channel = 'discord'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
             .unwrap();
         assert_eq!((error.as_str(), attempts), ("http 400", 1));
     }
@@ -496,7 +654,10 @@ mod tests {
             .unwrap();
         let mut rx = core.events.subscribe();
         refresh_badge(&core).unwrap();
-        assert!(matches!(rx.try_recv().unwrap(), CoreEvent::Badge { count: 2 }));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            CoreEvent::Badge { count: 2 }
+        ));
     }
 
     #[tokio::test]
@@ -505,7 +666,12 @@ mod tests {
         let (url, server) = mock_webhook(vec![(204, ""), (204, "")]).await;
         core.db.set_setting("discord_webhook_url", &url).unwrap();
         core.db.set_setting("budget_daily_usd", &1.0).unwrap();
-        core.db.set_setting("notify_routes", &HashMap::from([("budget_exceeded", vec!["discord"])])).unwrap();
+        core.db
+            .set_setting(
+                "notify_routes",
+                &HashMap::from([("budget_exceeded", vec!["discord"])]),
+            )
+            .unwrap();
         let old = now_ms() - 20 * 60_000;
         core.db
             .with(|c| {
@@ -525,8 +691,18 @@ mod tests {
         tick(&core).await.unwrap();
         let bodies = server.await.unwrap();
         assert_eq!(bodies.len(), 2);
-        assert!(bodies[0]["embeds"][0]["title"].as_str().unwrap().starts_with("Still waiting"));
-        assert!(bodies[1]["embeds"][0]["title"].as_str().unwrap().starts_with("Budget exceeded"));
+        assert!(
+            bodies[0]["embeds"][0]["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("Still waiting")
+        );
+        assert!(
+            bodies[1]["embeds"][0]["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("Budget exceeded")
+        );
         assert_eq!(log_rows(&core).len(), 2);
     }
 }

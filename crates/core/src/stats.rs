@@ -30,13 +30,18 @@ pub struct RequestRecord<'a> {
 /// Returns the request row id. Computes cost_no_cache and cache_break (vs. the previous request on the thread).
 pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
     let (usage, stop_reason) = match r.message {
-        Message::Assistant { usage, stop_reason, .. } => (*usage, *stop_reason),
+        Message::Assistant {
+            usage, stop_reason, ..
+        } => (*usage, *stop_reason),
         _ => anyhow::bail!("record_request: message is not an assistant message"),
     };
     let rates = r.model.cost;
     let cost_no_cache = cost_no_cache(&usage, rates.input);
     let error_kind = error_kind(stop_reason, r.metrics.http_status);
-    let stop = serde_json::to_value(stop_reason)?.as_str().unwrap_or_default().to_owned();
+    let stop = serde_json::to_value(stop_reason)?
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let sections = serde_json::to_string(r.sections)?;
     let hashes = serde_json::to_string(r.prefix_hashes)?;
 
@@ -115,13 +120,25 @@ fn cost_no_cache(u: &Usage, input_rate_per_m: f64) -> f64 {
 /// Tokens the previous request left in the cache but this one did not read, priced as the
 /// difference between what they cost now (cache write or plain input) and a cache read.
 fn cache_miss_cost(u: &Usage, prev_cached: u64, rates: router::ModelCost) -> f64 {
-    let missed = prev_cached.saturating_sub(u.cache_read).min(u.input + u.cache_write);
-    let rate = if u.cache_write > 0 { rates.cache_write } else { rates.input };
+    let missed = prev_cached
+        .saturating_sub(u.cache_read)
+        .min(u.input + u.cache_write);
+    let rate = if u.cache_write > 0 {
+        rates.cache_write
+    } else {
+        rates.input
+    };
     missed as f64 * (rate - rates.cache_read).max(0.0) / 1e6
 }
 
-fn first_changed_section(prev: &BTreeMap<String, String>, cur: &BTreeMap<String, String>) -> Option<String> {
-    let extra = prev.keys().chain(cur.keys()).filter(|k| !SECTION_ORDER.contains(&k.as_str()));
+fn first_changed_section(
+    prev: &BTreeMap<String, String>,
+    cur: &BTreeMap<String, String>,
+) -> Option<String> {
+    let extra = prev
+        .keys()
+        .chain(cur.keys())
+        .filter(|k| !SECTION_ORDER.contains(&k.as_str()));
     let mut extra: Vec<&String> = extra.collect();
     extra.sort();
     extra.dedup();
@@ -182,7 +199,13 @@ pub fn record_tool(core: &Core, r: &ToolRecord) -> anyhow::Result<()> {
 }
 
 /// memory_ops row: op add|replace|remove|search_hit|search_miss|compaction
-pub fn record_memory_op(core: &Core, bot_id: Option<i64>, op: &str, layer: Option<&str>, n: i64) -> anyhow::Result<()> {
+pub fn record_memory_op(
+    core: &Core,
+    bot_id: Option<i64>,
+    op: &str,
+    layer: Option<&str>,
+    n: i64,
+) -> anyhow::Result<()> {
     core.db.with(|c| {
         c.execute(
             "INSERT INTO memory_ops (ts, bot_id, op, layer, n) VALUES (?1,?2,?3,?4,?5)",
@@ -193,7 +216,13 @@ pub fn record_memory_op(core: &Core, bot_id: Option<i64>, op: &str, layer: Optio
 }
 
 /// Called by CoreIssues on every issue state change (feeds success rate, time-to-done, interventions).
-pub fn record_issue_transition(core: &Core, issue_id: i64, project_id: i64, from: Option<&str>, to: &str) -> anyhow::Result<()> {
+pub fn record_issue_transition(
+    core: &Core,
+    issue_id: i64,
+    project_id: i64,
+    from: Option<&str>,
+    to: &str,
+) -> anyhow::Result<()> {
     core.db.with(|c| {
         c.execute(
             "INSERT INTO issue_transitions (ts, issue_id, project_id, from_state, to_state) VALUES (?1,?2,?3,?4,?5)",
@@ -258,7 +287,10 @@ impl Filter {
             add(format!("{r}bot_id = ?"), v.into());
         }
         if let Some(v) = &self.model {
-            add(format!("{r}provider || '/' || {r}model = ?"), v.clone().into());
+            add(
+                format!("{r}provider || '/' || {r}model = ?"),
+                v.clone().into(),
+            );
         }
         if let Some(v) = &self.provider {
             add(format!("{r}provider = ?"), v.clone().into());
@@ -333,7 +365,8 @@ pub struct Totals {
 impl Totals {
     fn from_row(row: &rusqlite::Row, at: usize) -> rusqlite::Result<Self> {
         let g = |i: usize| row.get::<_, i64>(at + i);
-        let (requests, errors, input, output, read, write) = (g(0)?, g(1)?, g(2)?, g(3)?, g(4)?, g(5)?);
+        let (requests, errors, input, output, read, write) =
+            (g(0)?, g(1)?, g(2)?, g(3)?, g(4)?, g(5)?);
         let cost: f64 = row.get(at + 6)?;
         let cost_no_cache: f64 = row.get(at + 7)?;
         let gen_out = g(10)?;
@@ -380,9 +413,19 @@ pub fn time_series(core: &Core, f: &Filter, bucket_ms: i64) -> anyhow::Result<Ve
     let sql = format!(
         "SELECT ((r.ts + ?) / ?) * ? - ? AS b, {TOTALS_SQL} FROM requests r WHERE {w} GROUP BY b ORDER BY b"
     );
-    let mut params: Vec<Value> = vec![offset.into(), bucket_ms.into(), bucket_ms.into(), offset.into()];
+    let mut params: Vec<Value> = vec![
+        offset.into(),
+        bucket_ms.into(),
+        bucket_ms.into(),
+        offset.into(),
+    ];
     params.append(&mut p);
-    query(core, &sql, params, |row| Ok(SeriesPoint { ts: row.get(0)?, totals: Totals::from_row(row, 1)? }))
+    query(core, &sql, params, |row| {
+        Ok(SeriesPoint {
+            ts: row.get(0)?,
+            totals: Totals::from_row(row, 1)?,
+        })
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -400,8 +443,14 @@ pub fn breakdown(core: &Core, f: &Filter, by: &str) -> anyhow::Result<Vec<Breakd
     let (key, label) = match by {
         "model" => ("r.provider || '/' || r.model", "NULL"),
         "provider" => ("r.provider", "NULL"),
-        "project" => ("CAST(r.project_id AS TEXT)", "(SELECT name FROM projects WHERE id = r.project_id)"),
-        "bot" => ("CAST(r.bot_id AS TEXT)", "(SELECT name FROM bots WHERE id = r.bot_id)"),
+        "project" => (
+            "CAST(r.project_id AS TEXT)",
+            "(SELECT name FROM projects WHERE id = r.project_id)",
+        ),
+        "bot" => (
+            "CAST(r.bot_id AS TEXT)",
+            "(SELECT name FROM bots WHERE id = r.bot_id)",
+        ),
         "thread_kind" => ("r.thread_kind", "NULL"),
         other => anyhow::bail!("unknown breakdown dimension {other}"),
     };
@@ -409,7 +458,13 @@ pub fn breakdown(core: &Core, f: &Filter, by: &str) -> anyhow::Result<Vec<Breakd
     let sql = format!(
         "SELECT COALESCE({key}, '') AS k, MAX({label}), {TOTALS_SQL} FROM requests r WHERE {w} GROUP BY k ORDER BY SUM(r.cost_total) DESC"
     );
-    query(core, &sql, p, |row| Ok(BreakdownRow { key: row.get(0)?, label: row.get(1)?, totals: Totals::from_row(row, 2)? }))
+    query(core, &sql, p, |row| {
+        Ok(BreakdownRow {
+            key: row.get(0)?,
+            label: row.get(1)?,
+            totals: Totals::from_row(row, 2)?,
+        })
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -433,8 +488,16 @@ pub fn tools(core: &Core, f: &Filter) -> anyhow::Result<Vec<ToolStats>> {
         "SELECT t.tool, t.duration_ms, t.is_error, t.args_chars, t.result_chars, t.truncated
          FROM tool_calls t LEFT JOIN requests r ON r.id = t.request_id WHERE {w} ORDER BY t.tool, t.duration_ms"
     );
-    let rows: Vec<(String, i64, bool, i64, i64, bool)> =
-        query(core, &sql, p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+    let rows: Vec<(String, i64, bool, i64, i64, bool)> = query(core, &sql, p, |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })?;
     let mut out = Vec::new();
     for chunk in rows.chunk_by(|a, b| a.0 == b.0) {
         let n = chunk.len() as f64;
@@ -479,7 +542,12 @@ pub struct IssueStats {
 
 /// Issue outcomes. Uses `from`/`to` (on finished_at / transition ts) and `project_id` only.
 pub fn issues(core: &Core, f: &Filter) -> anyhow::Result<IssueStats> {
-    let scope = Filter { from: f.from, to: f.to, project_id: f.project_id, ..Default::default() };
+    let scope = Filter {
+        from: f.from,
+        to: f.to,
+        project_id: f.project_id,
+        ..Default::default()
+    };
     let (wi, pi) = scope.clause("i.finished_at", "i.");
     let sql = format!(
         "SELECT COUNT(*), COALESCE(SUM(i.state = 'done'), 0), COALESCE(SUM(i.state = 'failed'), 0),
@@ -511,7 +579,8 @@ pub fn issues(core: &Core, f: &Filter) -> anyhow::Result<IssueStats> {
                 COALESCE(SUM(t.from_state = 'review' AND t.to_state NOT IN ('done', 'review')), 0)
          FROM issue_transitions t WHERE {wt}"
     );
-    (s.needs_input, s.review_rejections) = query(core, &sql, pt, |r| Ok((r.get(0)?, r.get(1)?)))?.remove(0);
+    (s.needs_input, s.review_rejections) =
+        query(core, &sql, pt, |r| Ok((r.get(0)?, r.get(1)?)))?.remove(0);
     Ok(s)
 }
 
@@ -531,7 +600,12 @@ pub struct LeaderboardRow {
 
 /// Model leaderboard on finished issues, per label. Uses `from`/`to` (finished_at) and `project_id`.
 pub fn leaderboard(core: &Core, f: &Filter) -> anyhow::Result<Vec<LeaderboardRow>> {
-    let scope = Filter { from: f.from, to: f.to, project_id: f.project_id, ..Default::default() };
+    let scope = Filter {
+        from: f.from,
+        to: f.to,
+        project_id: f.project_id,
+        ..Default::default()
+    };
     let (w, p) = scope.clause("i.finished_at", "i.");
     // SQLite returns the bare column `m` from the row holding MAX(c).
     let sql = format!(
@@ -609,11 +683,21 @@ pub fn cache_diagnostics(core: &Core, f: &Filter) -> anyhow::Result<CacheDiagnos
              WHERE r.cache_break IS NOT NULL AND {w} GROUP BY r.cache_break ORDER BY COUNT(*) DESC"
         ),
         p.clone(),
-        |r| Ok(CacheBreakRow { section: r.get(0)?, count: r.get(1)?, miss_cost: r.get(2)? }),
+        |r| {
+            Ok(CacheBreakRow {
+                section: r.get(0)?,
+                count: r.get(1)?,
+                miss_cost: r.get(2)?,
+            })
+        },
     )?;
-    let miss_cost_total =
-        query(core, &format!("SELECT COALESCE(SUM(r.cache_miss_cost), 0) FROM requests r WHERE {w}"), p.clone(), |r| r.get(0))?
-            .remove(0);
+    let miss_cost_total = query(
+        core,
+        &format!("SELECT COALESCE(SUM(r.cache_miss_cost), 0) FROM requests r WHERE {w}"),
+        p.clone(),
+        |r| r.get(0),
+    )?
+    .remove(0);
     let by_epoch = query(
         core,
         &format!(
@@ -653,7 +737,12 @@ pub fn cache_diagnostics(core: &Core, f: &Filter) -> anyhow::Result<CacheDiagnos
             })
         },
     )?;
-    Ok(CacheDiagnostics { breaks, miss_cost_total, by_epoch, compactions })
+    Ok(CacheDiagnostics {
+        breaks,
+        miss_cost_total,
+        by_epoch,
+        compactions,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -672,8 +761,16 @@ pub struct ContextPoint {
 }
 
 /// Context composition of one thread over time (honours `from`/`to`).
-pub fn context_composition(core: &Core, thread_id: i64, f: &Filter) -> anyhow::Result<Vec<ContextPoint>> {
-    let scope = Filter { from: f.from, to: f.to, ..Default::default() };
+pub fn context_composition(
+    core: &Core,
+    thread_id: i64,
+    f: &Filter,
+) -> anyhow::Result<Vec<ContextPoint>> {
+    let scope = Filter {
+        from: f.from,
+        to: f.to,
+        ..Default::default()
+    };
     let (w, mut p) = scope.clause("r.ts", "r.");
     let sql = format!(
         "SELECT r.id, r.ts, r.epoch, r.sections, r.input_tokens + r.cache_read_tokens + r.cache_write_tokens, r.context_window,
@@ -750,7 +847,9 @@ pub fn provider_health(core: &Core, f: &Filter) -> anyhow::Result<Vec<ProviderHe
     )?;
     let durations: Vec<(String, i64)> = query(
         core,
-        &format!("SELECT r.provider, r.duration_ms FROM requests r WHERE {w} ORDER BY r.provider, r.duration_ms"),
+        &format!(
+            "SELECT r.provider, r.duration_ms FROM requests r WHERE {w} ORDER BY r.provider, r.duration_ms"
+        ),
         p,
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -791,7 +890,11 @@ pub fn quota(core: &Core) -> anyhow::Result<Vec<QuotaStatus>> {
     let mut out = Vec::new();
     for chunk in rows.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
         let last = chunk.last().unwrap();
-        let points: Vec<(i64, f64)> = chunk.iter().filter(|r| r.4 == last.4).map(|r| (r.2, r.3)).collect();
+        let points: Vec<(i64, f64)> = chunk
+            .iter()
+            .filter(|r| r.4 == last.4)
+            .map(|r| (r.2, r.3))
+            .collect();
         out.push(forecast(&last.0, &last.1, &points, last.4));
     }
     Ok(out)
@@ -799,8 +902,16 @@ pub fn quota(core: &Core) -> anyhow::Result<Vec<QuotaStatus>> {
 
 /// `points` are (ts, used_fraction) ascending within one reset window; the burn is measured
 /// since the last drop (a reset not reflected in resets_at).
-fn forecast(provider: &str, window: &str, points: &[(i64, f64)], resets_at: Option<i64>) -> QuotaStatus {
-    let start = points.windows(2).rposition(|w| w[1].1 < w[0].1).map_or(0, |i| i + 1);
+fn forecast(
+    provider: &str,
+    window: &str,
+    points: &[(i64, f64)],
+    resets_at: Option<i64>,
+) -> QuotaStatus {
+    let start = points
+        .windows(2)
+        .rposition(|w| w[1].1 < w[0].1)
+        .map_or(0, |i| i + 1);
     let run = &points[start..];
     let (t0, u0) = run[0];
     let (t1, u1) = *run.last().unwrap();
@@ -843,13 +954,21 @@ pub fn budgets(core: &Core) -> anyhow::Result<Vec<BudgetStatus>> {
     };
     let periods = [
         ("daily", "budget_daily_usd", local_ms(today)),
-        ("monthly", "budget_monthly_usd", local_ms(today.with_day(1).unwrap())),
+        (
+            "monthly",
+            "budget_monthly_usd",
+            local_ms(today.with_day(1).unwrap()),
+        ),
     ];
     let mut out = Vec::new();
     for (scope, key, start) in periods {
         if let Some(limit) = core.db.setting::<f64>(key)? {
             let spent: f64 = core.db.with(|c| {
-                Ok(c.query_row("SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE ts >= ?1", [start], |r| r.get(0))?)
+                Ok(c.query_row(
+                    "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE ts >= ?1",
+                    [start],
+                    |r| r.get(0),
+                )?)
             })?;
             out.push(BudgetStatus {
                 scope: scope.into(),
@@ -902,27 +1021,57 @@ pub struct MemoryStats {
 
 /// Memory ops and counts. Uses `from`/`to` and `bot_id`.
 pub fn memory(core: &Core, f: &Filter) -> anyhow::Result<MemoryStats> {
-    let scope = Filter { from: f.from, to: f.to, bot_id: f.bot_id, ..Default::default() };
+    let scope = Filter {
+        from: f.from,
+        to: f.to,
+        bot_id: f.bot_id,
+        ..Default::default()
+    };
     let (w, p) = scope.clause("m.ts", "m.");
     let ops = query(
         core,
-        &format!("SELECT m.op, m.layer, SUM(m.n) FROM memory_ops m WHERE {w} GROUP BY m.op, m.layer ORDER BY m.op, m.layer"),
+        &format!(
+            "SELECT m.op, m.layer, SUM(m.n) FROM memory_ops m WHERE {w} GROUP BY m.op, m.layer ORDER BY m.op, m.layer"
+        ),
         p,
-        |r| Ok(MemoryOpRow { op: r.get(0)?, layer: r.get(1)?, n: r.get(2)? }),
+        |r| {
+            Ok(MemoryOpRow {
+                op: r.get(0)?,
+                layer: r.get(1)?,
+                n: r.get(2)?,
+            })
+        },
     )?;
     let bot: Vec<Value> = f.bot_id.map(Value::from).into_iter().collect();
-    let bot_cond = if f.bot_id.is_some() { "bot_id = ?" } else { "1=1" };
+    let bot_cond = if f.bot_id.is_some() {
+        "bot_id = ?"
+    } else {
+        "1=1"
+    };
     let layers = query(
         core,
-        &format!("SELECT layer, COUNT(*) FROM memories WHERE {bot_cond} GROUP BY layer ORDER BY layer"),
+        &format!(
+            "SELECT layer, COUNT(*) FROM memories WHERE {bot_cond} GROUP BY layer ORDER BY layer"
+        ),
         bot.clone(),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let (wa, pa) = scope.clause("a.ts", "a.");
-    let forget_runs = query(core, &format!("SELECT COUNT(*) FROM forget_audit a WHERE {wa}"), pa, |r| r.get(0))?.remove(0);
+    let forget_runs = query(
+        core,
+        &format!("SELECT COUNT(*) FROM forget_audit a WHERE {wa}"),
+        pa,
+        |r| r.get(0),
+    )?
+    .remove(0);
     let sum = |op: &str| ops.iter().filter(|o| o.op == op).map(|o| o.n).sum::<i64>() as f64;
     let search_hit_rate = ratio(sum("search_hit"), sum("search_hit") + sum("search_miss"));
-    Ok(MemoryStats { ops, layers, search_hit_rate, forget_runs })
+    Ok(MemoryStats {
+        ops,
+        layers,
+        search_hit_rate,
+        forget_runs,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1007,11 +1156,23 @@ fn request_row(r: &rusqlite::Row) -> rusqlite::Result<RequestRow> {
 }
 
 /// Newest first.
-pub fn requests(core: &Core, f: &Filter, limit: i64, offset: i64) -> anyhow::Result<Vec<RequestRow>> {
+pub fn requests(
+    core: &Core,
+    f: &Filter,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<Vec<RequestRow>> {
     let (w, mut p) = f.clause("r.ts", "r.");
     p.push(limit.into());
     p.push(offset.into());
-    query(core, &format!("SELECT {REQUEST_COLS} FROM requests r WHERE {w} ORDER BY r.id DESC LIMIT ? OFFSET ?"), p, request_row)
+    query(
+        core,
+        &format!(
+            "SELECT {REQUEST_COLS} FROM requests r WHERE {w} ORDER BY r.id DESC LIMIT ? OFFSET ?"
+        ),
+        p,
+        request_row,
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1027,30 +1188,42 @@ pub struct ToolCallRow {
 }
 
 /// Request detail drawer: the request and its tool calls.
-pub fn request_detail(core: &Core, id: i64) -> anyhow::Result<Option<(RequestRow, Vec<ToolCallRow>)>> {
-    let Some(req) = query(core, &format!("SELECT {REQUEST_COLS} FROM requests r WHERE r.id = ?"), vec![id.into()], request_row)?
-        .pop()
-    else {
+pub fn request_detail(
+    core: &Core,
+    id: i64,
+) -> anyhow::Result<Option<(RequestRow, Vec<ToolCallRow>)>> {
+    let Some(req) = query(
+        core,
+        &format!("SELECT {REQUEST_COLS} FROM requests r WHERE r.id = ?"),
+        vec![id.into()],
+        request_row,
+    )?
+    .pop() else {
         return Ok(None);
     };
     let tools = query(
         core,
-        "SELECT id, ts, tool, duration_ms, is_error, args_chars, result_chars, truncated FROM tool_calls WHERE request_id = ? ORDER BY id",
+        &format!("SELECT {TOOL_COLS} FROM tool_calls t WHERE t.request_id = ? ORDER BY t.id"),
         vec![id.into()],
-        |r| {
-            Ok(ToolCallRow {
-                id: r.get(0)?,
-                ts: r.get(1)?,
-                tool: r.get(2)?,
-                duration_ms: r.get(3)?,
-                is_error: r.get(4)?,
-                args_chars: r.get(5)?,
-                result_chars: r.get(6)?,
-                truncated: r.get(7)?,
-            })
-        },
+        tool_call_row,
     )?;
     Ok(Some((req, tools)))
+}
+
+const TOOL_COLS: &str =
+    "t.id, t.ts, t.tool, t.duration_ms, t.is_error, t.args_chars, t.result_chars, t.truncated";
+
+fn tool_call_row(r: &rusqlite::Row) -> rusqlite::Result<ToolCallRow> {
+    Ok(ToolCallRow {
+        id: r.get(0)?,
+        ts: r.get(1)?,
+        tool: r.get(2)?,
+        duration_ms: r.get(3)?,
+        is_error: r.get(4)?,
+        args_chars: r.get(5)?,
+        result_chars: r.get(6)?,
+        truncated: r.get(7)?,
+    })
 }
 
 /// CSV of `requests` or `tool_calls` rows matching the filter (all columns, header first).
@@ -1058,17 +1231,30 @@ pub fn export_csv(core: &Core, table: &str, f: &Filter) -> anyhow::Result<String
     let sql = match table {
         "requests" => {
             let (w, p) = f.clause("r.ts", "r.");
-            (format!("SELECT r.* FROM requests r WHERE {w} ORDER BY r.id"), p)
+            (
+                format!("SELECT r.* FROM requests r WHERE {w} ORDER BY r.id"),
+                p,
+            )
         }
         "tool_calls" => {
             let (w, p) = f.clause("t.ts", "r.");
-            (format!("SELECT t.* FROM tool_calls t LEFT JOIN requests r ON r.id = t.request_id WHERE {w} ORDER BY t.id"), p)
+            (
+                format!(
+                    "SELECT t.* FROM tool_calls t LEFT JOIN requests r ON r.id = t.request_id WHERE {w} ORDER BY t.id"
+                ),
+                p,
+            )
         }
         other => anyhow::bail!("cannot export {other}"),
     };
     core.db.with(|c| {
         let mut st = c.prepare(&sql.0)?;
-        let mut out = st.column_names().iter().map(|n| csv_field(n)).collect::<Vec<_>>().join(",");
+        let mut out = st
+            .column_names()
+            .iter()
+            .map(|n| csv_field(n))
+            .collect::<Vec<_>>()
+            .join(",");
         out.push('\n');
         let cols = st.column_count();
         let mut rows = st.query(rusqlite::params_from_iter(sql.1))?;
@@ -1077,7 +1263,9 @@ pub fn export_csv(core: &Core, table: &str, f: &Filter) -> anyhow::Result<String
                 .map(|i| match row.get_ref(i) {
                     Ok(rusqlite::types::ValueRef::Integer(v)) => v.to_string(),
                     Ok(rusqlite::types::ValueRef::Real(v)) => v.to_string(),
-                    Ok(rusqlite::types::ValueRef::Text(v)) => csv_field(&String::from_utf8_lossy(v)),
+                    Ok(rusqlite::types::ValueRef::Text(v)) => {
+                        csv_field(&String::from_utf8_lossy(v))
+                    }
                     _ => String::new(),
                 })
                 .collect();
@@ -1089,7 +1277,227 @@ pub fn export_csv(core: &Core, table: &str, f: &Filter) -> anyhow::Result<String
 }
 
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_owned() }
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+const OTLP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const OTLP_BATCH: i64 = 500;
+/// Serializes the background loop and `export_otlp` calls so a batch is never sent twice.
+static OTLP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Last exported row ids, persisted as setting `otlp_cursor`. Tool calls have their own cursor because they are
+/// recorded after their request; span ids are derived from row ids, so a late child still links to its parent.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct OtlpCursor {
+    pub requests: i64,
+    pub tool_calls: i64,
+}
+
+/// Exports new rows every 30 s while setting `otlp_endpoint` is set. A failed batch leaves the cursor in place,
+/// so the next tick retries it.
+pub fn start_otlp(core: std::sync::Arc<Core>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(OTLP_INTERVAL);
+        loop {
+            tick.tick().await;
+            match core.db.setting::<String>("otlp_endpoint") {
+                Ok(Some(url)) if !url.trim().is_empty() => {
+                    if let Err(e) = export_otlp(&core).await {
+                        tracing::warn!("otlp export: {e:#}");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("otlp export: {e:#}"),
+            }
+        }
+    });
+}
+
+/// POSTs every row past the cursor to `{otlp_endpoint}/v1/traces` (OTLP/HTTP JSON) in batches, advancing the
+/// cursor after each accepted batch. Returns the number of spans sent.
+pub async fn export_otlp(core: &Core) -> anyhow::Result<usize> {
+    let _guard = OTLP_LOCK.lock().await;
+    let endpoint = core
+        .db
+        .setting::<String>("otlp_endpoint")?
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .unwrap_or_default();
+    anyhow::ensure!(!endpoint.is_empty(), "otlp_endpoint is not set");
+    let url = if endpoint.ends_with("/v1/traces") {
+        endpoint
+    } else {
+        format!("{endpoint}/v1/traces")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let mut cursor: OtlpCursor = core.db.setting("otlp_cursor")?.unwrap_or_default();
+    let mut sent = 0;
+    loop {
+        let reqs = query(
+            core,
+            &format!("SELECT {REQUEST_COLS} FROM requests r WHERE r.id > ? ORDER BY r.id LIMIT ?"),
+            vec![cursor.requests.into(), OTLP_BATCH.into()],
+            request_row,
+        )?;
+        // Parent request ts (part of the trace id) via join; orphans (request deleted) get None and are skipped.
+        let tools = query(
+            core,
+            &format!(
+                "SELECT {TOOL_COLS}, t.request_id, r.ts FROM tool_calls t LEFT JOIN requests r ON r.id = t.request_id WHERE t.id > ? ORDER BY t.id LIMIT ?"
+            ),
+            vec![cursor.tool_calls.into(), OTLP_BATCH.into()],
+            |r| {
+                Ok((
+                    tool_call_row(r)?,
+                    r.get::<_, Option<i64>>(8)?.zip(r.get::<_, Option<i64>>(9)?),
+                ))
+            },
+        )?;
+        if reqs.is_empty() && tools.is_empty() {
+            return Ok(sent);
+        }
+        let (payload, spans) = otlp_payload(&reqs, &tools);
+        if spans > 0 {
+            let resp = client.post(&url).json(&payload).send().await?;
+            anyhow::ensure!(
+                resp.status().is_success(),
+                "collector returned http {}",
+                resp.status().as_u16()
+            );
+            sent += spans;
+        }
+        cursor.requests = reqs.last().map_or(cursor.requests, |r| r.id);
+        cursor.tool_calls = tools.last().map_or(cursor.tool_calls, |t| t.0.id);
+        core.db.set_setting("otlp_cursor", &cursor)?;
+    }
+}
+
+/// Trace per request: `{ts:016x}{id:016x}` (ts keeps ids unique across DB resets). Request span id is the row id;
+/// tool span ids set the top bit.
+fn otlp_trace_id(request_ts: i64, request_id: i64) -> String {
+    format!("{request_ts:016x}{request_id:016x}")
+}
+
+fn otlp_span_id(id: i64, tool: bool) -> String {
+    format!("{:016x}", id as u64 | if tool { 1 << 63 } else { 0 })
+}
+
+fn otlp_nanos(ms: i64) -> String {
+    (ms.max(0) as u128 * 1_000_000).to_string()
+}
+
+/// OTLP AnyValue from JSON; null drops the attribute. Integers become `intValue` strings (proto3 JSON int64).
+fn otlp_any(v: serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::{Value as J, json};
+    Some(match v {
+        J::Null | J::Object(_) => return None,
+        J::Bool(b) => json!({ "boolValue": b }),
+        J::Number(n) => match n.as_i64() {
+            Some(i) => json!({ "intValue": i.to_string() }),
+            None => json!({ "doubleValue": n }),
+        },
+        J::String(s) => json!({ "stringValue": s }),
+        J::Array(a) => {
+            json!({ "arrayValue": { "values": a.into_iter().filter_map(otlp_any).collect::<Vec<_>>() } })
+        }
+    })
+}
+
+fn otlp_attrs(pairs: Vec<(&str, serde_json::Value)>) -> Vec<serde_json::Value> {
+    pairs
+        .into_iter()
+        .filter_map(|(k, v)| Some(serde_json::json!({ "key": k, "value": otlp_any(v)? })))
+        .collect()
+}
+
+/// ExportTraceServiceRequest: one CLIENT span per request (gen_ai semantic conventions; `gen_ai.usage.cost` in USD
+/// and `gen_ai.server.time_to_first_token` in seconds are herness extensions) and one INTERNAL child span per tool
+/// call. Numbers, ids and names only. Returns (payload, span count).
+fn otlp_payload(
+    reqs: &[RequestRow],
+    tools: &[(ToolCallRow, Option<(i64, i64)>)],
+) -> (serde_json::Value, usize) {
+    use serde_json::json;
+    let status = |error: bool| json!({ "code": if error { 2 } else { 0 } });
+    let mut spans: Vec<serde_json::Value> = reqs
+        .iter()
+        .map(|r| {
+            json!({
+                "traceId": otlp_trace_id(r.ts, r.id),
+                "spanId": otlp_span_id(r.id, false),
+                "name": format!("chat {}", r.model),
+                "kind": 3,
+                "startTimeUnixNano": otlp_nanos(r.ts - r.duration_ms),
+                "endTimeUnixNano": otlp_nanos(r.ts),
+                "attributes": otlp_attrs(vec![
+                    ("gen_ai.operation.name", json!("chat")),
+                    ("gen_ai.system", json!(r.provider)),
+                    ("gen_ai.provider.name", json!(r.provider)),
+                    ("gen_ai.request.model", json!(r.model)),
+                    ("gen_ai.response.finish_reasons", json!([r.stop_reason])),
+                    ("gen_ai.conversation.id", json!(r.thread_id.map(|t| t.to_string()))),
+                    ("gen_ai.usage.input_tokens", json!(r.input_tokens)),
+                    ("gen_ai.usage.output_tokens", json!(r.output_tokens)),
+                    ("gen_ai.usage.cache_read.input_tokens", json!(r.cache_read_tokens)),
+                    ("gen_ai.usage.cache_creation.input_tokens", json!(r.cache_write_tokens)),
+                    ("gen_ai.usage.cost", json!(r.cost_total)),
+                    ("gen_ai.server.time_to_first_token", json!(r.ttft_ms.map(|t| t as f64 / 1000.0))),
+                    ("error.type", json!(r.error_kind)),
+                    ("http.response.status_code", json!(r.http_status)),
+                    ("herness.api", json!(r.api)),
+                    ("herness.thread_kind", json!(r.thread_kind)),
+                    ("herness.thread_id", json!(r.thread_id)),
+                    ("herness.epoch", json!(r.epoch)),
+                    ("herness.bot_id", json!(r.bot_id)),
+                    ("herness.project_id", json!(r.project_id)),
+                    ("herness.issue_id", json!(r.issue_id)),
+                    ("herness.retries", json!(r.retries)),
+                    ("herness.context_window", json!(r.context_window)),
+                    ("herness.cost_no_cache", json!(r.cost_no_cache)),
+                    ("herness.cache_break", json!(r.cache_break)),
+                    ("herness.cache_miss_cost", json!(r.cache_miss_cost)),
+                ]),
+                "status": status(r.error_kind.is_some()),
+            })
+        })
+        .collect();
+    spans.extend(tools.iter().filter_map(|(t, parent)| {
+        let (request_id, request_ts) = (*parent)?;
+        Some(json!({
+            "traceId": otlp_trace_id(request_ts, request_id),
+            "spanId": otlp_span_id(t.id, true),
+            "parentSpanId": otlp_span_id(request_id, false),
+            "name": format!("execute_tool {}", t.tool),
+            "kind": 1,
+            "startTimeUnixNano": otlp_nanos(t.ts - t.duration_ms),
+            "endTimeUnixNano": otlp_nanos(t.ts),
+            "attributes": otlp_attrs(vec![
+                ("gen_ai.operation.name", json!("execute_tool")),
+                ("gen_ai.tool.name", json!(t.tool)),
+                ("error.type", json!(t.is_error.then_some("tool_error"))),
+                ("herness.tool.args_chars", json!(t.args_chars)),
+                ("herness.tool.result_chars", json!(t.result_chars)),
+                ("herness.tool.truncated", json!(t.truncated)),
+            ]),
+            "status": status(t.is_error),
+        }))
+    }));
+    let n = spans.len();
+    let payload = json!({
+        "resourceSpans": [{
+            "resource": { "attributes": otlp_attrs(vec![("service.name", json!("my-herness"))]) },
+            "scopeSpans": [{
+                "scope": { "name": "my-herness", "version": env!("CARGO_PKG_VERSION") },
+                "spans": spans,
+            }],
+        }],
+    });
+    (payload, n)
 }
 
 #[cfg(test)]
@@ -1102,7 +1510,12 @@ mod tests {
 
     fn core() -> Arc<Core> {
         let dir = std::env::temp_dir().join(format!("herness-stats-{}", std::process::id()));
-        Core::open_in_memory(dir, Arc::new(router::ScriptedLlm::new([])), Arc::new(router::Catalog::from_models(vec![]))).unwrap()
+        Core::open_in_memory(
+            dir,
+            Arc::new(router::ScriptedLlm::new([])),
+            Arc::new(router::Catalog::from_models(vec![])),
+        )
+        .unwrap()
     }
 
     fn model() -> Model {
@@ -1114,7 +1527,12 @@ mod tests {
             base_url: String::new(),
             reasoning: true,
             input: vec!["text".into()],
-            cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+            cost: ModelCost {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.3,
+                cache_write: 3.75,
+            },
             context_window: 200_000,
             max_tokens: 8192,
             headers: Default::default(),
@@ -1130,13 +1548,22 @@ mod tests {
             cache_write: write as f64 * m.cache_write / 1e6,
             total: 0.0,
         };
-        let cost = Cost { total: cost.input + cost.output + cost.cache_read + cost.cache_write, ..cost };
+        let cost = Cost {
+            total: cost.input + cost.output + cost.cache_read + cost.cache_write,
+            ..cost
+        };
         Message::Assistant {
             content: vec![],
             provider: "anthropic".into(),
             model: "claude".into(),
             api: "anthropic-messages".into(),
-            usage: Usage { input, output, cache_read: read, cache_write: write, cost },
+            usage: Usage {
+                input,
+                output,
+                cache_read: read,
+                cache_write: write,
+                cost,
+            },
             stop_reason: stop,
             error: None,
             timestamp: 0,
@@ -1144,15 +1571,40 @@ mod tests {
     }
 
     fn hashes(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
-    fn record(core: &Core, thread: Option<i64>, msg: &Message, metrics: &RequestMetrics, h: &BTreeMap<String, String>) -> i64 {
-        let attribution = Attribution { thread_kind: "bot".into(), bot_id: Some(1), project_id: None, issue_id: None };
-        let sections = BTreeMap::from([("system".to_string(), 1000u64), ("history".to_string(), 9000)]);
+    fn record(
+        core: &Core,
+        thread: Option<i64>,
+        msg: &Message,
+        metrics: &RequestMetrics,
+        h: &BTreeMap<String, String>,
+    ) -> i64 {
+        let attribution = Attribution {
+            thread_kind: "bot".into(),
+            bot_id: Some(1),
+            project_id: None,
+            issue_id: None,
+        };
+        let sections = BTreeMap::from([
+            ("system".to_string(), 1000u64),
+            ("history".to_string(), 9000),
+        ]);
         record_request(
             core,
-            &RequestRecord { thread_id: thread, attribution: &attribution, model: &model(), message: msg, metrics, sections: &sections, prefix_hashes: h },
+            &RequestRecord {
+                thread_id: thread,
+                attribution: &attribution,
+                model: &model(),
+                message: msg,
+                metrics,
+                sections: &sections,
+                prefix_hashes: h,
+            },
         )
         .unwrap()
     }
@@ -1160,11 +1612,44 @@ mod tests {
     #[test]
     fn cost_no_cache_and_cache_break() {
         let core = core();
-        let metrics = RequestMetrics { duration_ms: 2000, ttft_ms: Some(500), ..Default::default() };
-        let first = record(&core, Some(9), &assistant(100, 50, 0, 10_000, StopReason::Stop), &metrics, &hashes(&[("tools", "a"), ("system", "b"), ("memory", "c")]));
-        let second = record(&core, Some(9), &assistant(100, 50, 10_000, 0, StopReason::ToolUse), &metrics, &hashes(&[("tools", "a"), ("system", "b"), ("memory", "c")]));
-        let third = record(&core, Some(9), &assistant(10_100, 50, 0, 0, StopReason::Stop), &metrics, &hashes(&[("tools", "a"), ("system", "X"), ("memory", "Y")]));
-        let fourth = record(&core, Some(9), &assistant(10, 5, 0, 0, StopReason::Stop), &metrics, &hashes(&[("tools", "a"), ("system", "X"), ("memory", "Y"), ("zz", "1")]));
+        let metrics = RequestMetrics {
+            duration_ms: 2000,
+            ttft_ms: Some(500),
+            ..Default::default()
+        };
+        let first = record(
+            &core,
+            Some(9),
+            &assistant(100, 50, 0, 10_000, StopReason::Stop),
+            &metrics,
+            &hashes(&[("tools", "a"), ("system", "b"), ("memory", "c")]),
+        );
+        let second = record(
+            &core,
+            Some(9),
+            &assistant(100, 50, 10_000, 0, StopReason::ToolUse),
+            &metrics,
+            &hashes(&[("tools", "a"), ("system", "b"), ("memory", "c")]),
+        );
+        let third = record(
+            &core,
+            Some(9),
+            &assistant(10_100, 50, 0, 0, StopReason::Stop),
+            &metrics,
+            &hashes(&[("tools", "a"), ("system", "X"), ("memory", "Y")]),
+        );
+        let fourth = record(
+            &core,
+            Some(9),
+            &assistant(10, 5, 0, 0, StopReason::Stop),
+            &metrics,
+            &hashes(&[
+                ("tools", "a"),
+                ("system", "X"),
+                ("memory", "Y"),
+                ("zz", "1"),
+            ]),
+        );
         let rows = requests(&core, &Filter::default(), 10, 0).unwrap();
         let get = |id: i64| rows.iter().find(|r| r.id == id).unwrap().clone();
 
@@ -1182,7 +1667,13 @@ mod tests {
         assert!((get(third).cache_miss_cost - 10_000.0 * (3.0 - 0.3) / 1e6).abs() < 1e-12);
         assert_eq!(get(fourth).cache_break.as_deref(), Some("zz"));
 
-        let other = record(&core, Some(10), &assistant(1, 1, 0, 0, StopReason::Stop), &metrics, &hashes(&[("system", "Q")]));
+        let other = record(
+            &core,
+            Some(10),
+            &assistant(1, 1, 0, 0, StopReason::Stop),
+            &metrics,
+            &hashes(&[("system", "Q")]),
+        );
         assert_eq!(get_break(&core, other), None);
     }
 
@@ -1204,16 +1695,82 @@ mod tests {
     #[test]
     fn overview_on_seeded_rows() {
         let core = core();
-        let ok = RequestMetrics { duration_ms: 3000, ttft_ms: Some(1000), http_status: Some(200), ..Default::default() };
-        let rate_limited = RequestMetrics { duration_ms: 100, ttft_ms: None, http_status: Some(429), retries: 2, ..Default::default() };
-        record(&core, Some(1), &assistant(1000, 200, 0, 0, StopReason::Stop), &ok, &BTreeMap::new());
-        record(&core, Some(1), &assistant(200, 200, 800, 0, StopReason::Stop), &ok, &BTreeMap::new());
-        record(&core, Some(1), &assistant(0, 0, 0, 0, StopReason::Error), &rate_limited, &BTreeMap::new());
-        record_tool(&core, &ToolRecord { request_id: Some(1), thread_id: 1, issue_id: None, tool: "read", duration_ms: 10, is_error: false, args_chars: 20, result_chars: 1000, truncated: false }).unwrap();
-        record_tool(&core, &ToolRecord { request_id: Some(1), thread_id: 1, issue_id: None, tool: "read", duration_ms: 30, is_error: true, args_chars: 20, result_chars: 50, truncated: true }).unwrap();
+        let ok = RequestMetrics {
+            duration_ms: 3000,
+            ttft_ms: Some(1000),
+            http_status: Some(200),
+            ..Default::default()
+        };
+        let rate_limited = RequestMetrics {
+            duration_ms: 100,
+            ttft_ms: None,
+            http_status: Some(429),
+            retries: 2,
+            ..Default::default()
+        };
+        record(
+            &core,
+            Some(1),
+            &assistant(1000, 200, 0, 0, StopReason::Stop),
+            &ok,
+            &BTreeMap::new(),
+        );
+        record(
+            &core,
+            Some(1),
+            &assistant(200, 200, 800, 0, StopReason::Stop),
+            &ok,
+            &BTreeMap::new(),
+        );
+        record(
+            &core,
+            Some(1),
+            &assistant(0, 0, 0, 0, StopReason::Error),
+            &rate_limited,
+            &BTreeMap::new(),
+        );
+        record_tool(
+            &core,
+            &ToolRecord {
+                request_id: Some(1),
+                thread_id: 1,
+                issue_id: None,
+                tool: "read",
+                duration_ms: 10,
+                is_error: false,
+                args_chars: 20,
+                result_chars: 1000,
+                truncated: false,
+            },
+        )
+        .unwrap();
+        record_tool(
+            &core,
+            &ToolRecord {
+                request_id: Some(1),
+                thread_id: 1,
+                issue_id: None,
+                tool: "read",
+                duration_ms: 30,
+                is_error: true,
+                args_chars: 20,
+                result_chars: 50,
+                truncated: true,
+            },
+        )
+        .unwrap();
 
         let o = overview(&core, &Filter::default()).unwrap();
-        assert_eq!((o.requests, o.errors, o.input_tokens, o.output_tokens, o.cache_read_tokens), (3, 1, 1200, 400, 800));
+        assert_eq!(
+            (
+                o.requests,
+                o.errors,
+                o.input_tokens,
+                o.output_tokens,
+                o.cache_read_tokens
+            ),
+            (3, 1, 1200, 400, 800)
+        );
         assert!((o.error_rate - 1.0 / 3.0).abs() < 1e-9);
         assert!((o.cache_read_rate - 800.0 / 2000.0).abs() < 1e-9);
         assert!((o.cache_savings - 800.0 * (3.0 - 0.3) / 1e6).abs() < 1e-9);
@@ -1221,27 +1778,64 @@ mod tests {
         assert!((o.output_tokens_per_s - 100.0).abs() < 1e-9);
         assert_eq!(o.avg_ttft_ms, Some(1000.0));
 
-        let none = overview(&core, &Filter { provider: Some("openai".into()), ..Default::default() }).unwrap();
+        let none = overview(
+            &core,
+            &Filter {
+                provider: Some("openai".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(none.requests, 0);
-        let m = overview(&core, &Filter { model: Some("anthropic/claude".into()), ..Default::default() }).unwrap();
+        let m = overview(
+            &core,
+            &Filter {
+                model: Some("anthropic/claude".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(m.requests, 3);
 
         let by_model = breakdown(&core, &Filter::default(), "model").unwrap();
         assert_eq!(by_model.len(), 1);
         assert_eq!(by_model[0].key, "anthropic/claude");
-        assert_eq!(time_series(&core, &Filter::default(), 86_400_000).unwrap().iter().map(|p| p.totals.requests).sum::<i64>(), 3);
+        assert_eq!(
+            time_series(&core, &Filter::default(), 86_400_000)
+                .unwrap()
+                .iter()
+                .map(|p| p.totals.requests)
+                .sum::<i64>(),
+            3
+        );
 
         let health = provider_health(&core, &Filter::default()).unwrap();
-        assert_eq!((health[0].http_429, health[0].retries, health[0].p50_duration_ms), (1, 2, Some(3000)));
+        assert_eq!(
+            (
+                health[0].http_429,
+                health[0].retries,
+                health[0].p50_duration_ms
+            ),
+            (1, 2, Some(3000))
+        );
 
         let t = tools(&core, &Filter::default()).unwrap();
-        assert_eq!((t[0].calls, t[0].errors, t[0].p50_ms, t[0].p95_ms), (2, 1, Some(10), Some(30)));
+        assert_eq!(
+            (t[0].calls, t[0].errors, t[0].p50_ms, t[0].p95_ms),
+            (2, 1, Some(10), Some(30))
+        );
         assert_eq!(t[0].truncation_rate, 0.5);
 
         let csv = export_csv(&core, "requests", &Filter::default()).unwrap();
         assert_eq!(csv.lines().count(), 4);
         assert!(csv.starts_with("id,ts,thread_id,epoch,"));
-        assert_eq!(export_csv(&core, "tool_calls", &Filter::default()).unwrap().lines().count(), 3);
+        assert_eq!(
+            export_csv(&core, "tool_calls", &Filter::default())
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
     }
 
     #[test]
@@ -1283,9 +1877,21 @@ mod tests {
         assert_eq!((s.needs_input, s.review_rejections), (1, 1));
 
         let board = leaderboard(&core, &Filter::default()).unwrap();
-        let row = |label: &str, model: &str| board.iter().find(|r| r.label == label && r.model == model).unwrap().clone();
-        assert_eq!((row("*", "x/claude").issues, row("*", "x/claude").done), (2, 1));
-        assert_eq!((row("*", "x/gpt").issues, row("*", "x/gpt").success_rate), (1, 1.0));
+        let row = |label: &str, model: &str| {
+            board
+                .iter()
+                .find(|r| r.label == label && r.model == model)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            (row("*", "x/claude").issues, row("*", "x/claude").done),
+            (2, 1)
+        );
+        assert_eq!(
+            (row("*", "x/gpt").issues, row("*", "x/gpt").success_rate),
+            (1, 1.0)
+        );
         assert!((row("*", "x/gpt").avg_cost - 0.6).abs() < 1e-9);
         assert_eq!(row("bug", "x/claude").issues, 2);
         assert_eq!(board.len(), 3);
@@ -1295,19 +1901,38 @@ mod tests {
     fn quota_forecast() {
         let h = 3_600_000;
         // 0.2 -> 0.4 over 2h: 0.1/h, 6h to exhaustion, reset in 4h.
-        let q = forecast("anthropic", "5h", &[(0, 0.2), (h, 0.3), (2 * h, 0.4)], Some(6 * h));
+        let q = forecast(
+            "anthropic",
+            "5h",
+            &[(0, 0.2), (h, 0.3), (2 * h, 0.4)],
+            Some(6 * h),
+        );
         assert!((q.burn_per_hour.unwrap() - 0.1).abs() < 1e-9);
         assert_eq!(q.exhausts_at, Some(8 * h));
         assert_eq!(q.exhausts_before_reset, Some(false));
         // A drop restarts the measurement.
-        let q = forecast("anthropic", "5h", &[(0, 0.9), (h, 0.1), (2 * h, 0.6)], Some(3 * h));
+        let q = forecast(
+            "anthropic",
+            "5h",
+            &[(0, 0.9), (h, 0.1), (2 * h, 0.6)],
+            Some(3 * h),
+        );
         assert!((q.burn_per_hour.unwrap() - 0.5).abs() < 1e-9);
         assert_eq!(q.exhausts_before_reset, Some(true));
         let q = forecast("anthropic", "5h", &[(0, 0.5)], None);
         assert_eq!((q.burn_per_hour, q.exhausts_at), (None, None));
 
         let core = core();
-        record_quota(&core, &[router::quota::QuotaWindow { provider: "codex".into(), window: "weekly".into(), used_fraction: 0.3, resets_at: None }]).unwrap();
+        record_quota(
+            &core,
+            &[router::quota::QuotaWindow {
+                provider: "codex".into(),
+                window: "weekly".into(),
+                used_fraction: 0.3,
+                resets_at: None,
+            }],
+        )
+        .unwrap();
         let all = quota(&core).unwrap();
         assert_eq!((all.len(), all[0].used_fraction), (1, 0.3));
     }
@@ -1317,16 +1942,252 @@ mod tests {
         let core = core();
         core.db.set_setting("budget_monthly_usd", &5.0).unwrap();
         let m = assistant(1_000_000, 0, 0, 0, StopReason::Stop);
-        record(&core, None, &m, &RequestMetrics::default(), &BTreeMap::new());
+        record(
+            &core,
+            None,
+            &m,
+            &RequestMetrics::default(),
+            &BTreeMap::new(),
+        );
         let b = budgets(&core).unwrap();
         assert_eq!(b.len(), 1);
-        assert_eq!((b[0].scope.as_str(), b[0].spent_usd, b[0].exceeded), ("monthly", 3.0, false));
+        assert_eq!(
+            (b[0].scope.as_str(), b[0].spent_usd, b[0].exceeded),
+            ("monthly", 3.0, false)
+        );
 
         record_memory_op(&core, Some(1), "search_hit", Some("log"), 3).unwrap();
         record_memory_op(&core, Some(1), "search_miss", None, 1).unwrap();
-        let s = memory(&core, &Filter { bot_id: Some(1), ..Default::default() }).unwrap();
+        let s = memory(
+            &core,
+            &Filter {
+                bot_id: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(s.ops.len(), 2);
         assert_eq!(s.search_hit_rate, 0.75);
+    }
+
+    /// Answers each connection with the next scripted status; returns the base URL and the (path, JSON body) pairs.
+    async fn mock_collector(
+        statuses: Vec<u16>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<Vec<(String, serde_json::Value)>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut got = Vec::new();
+            for status in statuses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+                let header_end = loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                let path = head.split_whitespace().nth(1).unwrap().to_owned();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap_or(0);
+                while buf.len() < header_end + len {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                got.push((
+                    path,
+                    serde_json::from_slice(&buf[header_end..header_end + len]).unwrap(),
+                ));
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.ok();
+            }
+            got
+        });
+        (url, handle)
+    }
+
+    fn attr<'a>(span: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+        &span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == key)
+            .unwrap_or_else(|| panic!("no {key}"))["value"]
+    }
+
+    #[tokio::test]
+    async fn otlp_export_to_mock_collector() {
+        let core = core();
+        assert!(export_otlp(&core).await.is_err(), "no endpoint set");
+        let ok = RequestMetrics {
+            duration_ms: 2000,
+            ttft_ms: Some(500),
+            http_status: Some(200),
+            ..Default::default()
+        };
+        let failed = RequestMetrics {
+            duration_ms: 100,
+            http_status: Some(429),
+            ..Default::default()
+        };
+        let first = record(
+            &core,
+            Some(7),
+            &assistant(100, 50, 30, 20, StopReason::ToolUse),
+            &ok,
+            &BTreeMap::new(),
+        );
+        let second = record(
+            &core,
+            Some(7),
+            &assistant(0, 0, 0, 0, StopReason::Error),
+            &failed,
+            &BTreeMap::new(),
+        );
+        for (tool, is_error) in [("read", false), ("bash", true)] {
+            let rec = ToolRecord {
+                request_id: Some(first),
+                thread_id: 7,
+                issue_id: None,
+                tool,
+                duration_ms: 40,
+                is_error,
+                args_chars: 10,
+                result_chars: 99,
+                truncated: false,
+            };
+            record_tool(&core, &rec).unwrap();
+        }
+
+        let (url, collector) = mock_collector(vec![500, 200]).await;
+        core.db
+            .set_setting("otlp_endpoint", &format!("{url}/"))
+            .unwrap();
+        assert!(export_otlp(&core).await.is_err());
+        assert_eq!(
+            core.db.setting::<OtlpCursor>("otlp_cursor").unwrap(),
+            None,
+            "failure must not advance the cursor"
+        );
+        assert_eq!(export_otlp(&core).await.unwrap(), 4);
+        assert_eq!(
+            core.db.setting::<OtlpCursor>("otlp_cursor").unwrap(),
+            Some(OtlpCursor {
+                requests: second,
+                tool_calls: 2
+            })
+        );
+        let got = collector.await.unwrap();
+        assert_eq!(got[0], got[1], "the failed batch is retried unchanged");
+        let (path, body) = &got[1];
+        assert_eq!(path, "/v1/traces");
+
+        let rs = &body["resourceSpans"][0];
+        assert_eq!(
+            attr(&rs["resource"], "service.name")["stringValue"],
+            "my-herness"
+        );
+        let spans = rs["scopeSpans"][0]["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 4);
+        let (req, err, tools) = (&spans[0], &spans[1], &spans[2..]);
+        assert_eq!(
+            (req["name"].as_str(), req["kind"].as_i64()),
+            (Some("chat claude"), Some(3))
+        );
+        assert_eq!(
+            attr(req, "gen_ai.provider.name")["stringValue"],
+            "anthropic"
+        );
+        assert_eq!(attr(req, "gen_ai.request.model")["stringValue"], "claude");
+        assert_eq!(attr(req, "gen_ai.usage.input_tokens")["intValue"], "100");
+        assert_eq!(attr(req, "gen_ai.usage.output_tokens")["intValue"], "50");
+        assert_eq!(
+            attr(req, "gen_ai.usage.cache_read.input_tokens")["intValue"],
+            "30"
+        );
+        assert_eq!(
+            attr(req, "gen_ai.usage.cache_creation.input_tokens")["intValue"],
+            "20"
+        );
+        assert_eq!(
+            attr(req, "gen_ai.server.time_to_first_token")["doubleValue"],
+            0.5
+        );
+        assert!(
+            attr(req, "gen_ai.usage.cost")["doubleValue"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(
+            attr(req, "gen_ai.response.finish_reasons")["arrayValue"]["values"][0]["stringValue"],
+            "tool_use"
+        );
+        assert_eq!(req["status"]["code"], 0);
+        let end: u128 = req["endTimeUnixNano"].as_str().unwrap().parse().unwrap();
+        let start: u128 = req["startTimeUnixNano"].as_str().unwrap().parse().unwrap();
+        assert_eq!(end - start, 2_000_000_000);
+        assert_eq!(attr(err, "error.type")["stringValue"], "http_429");
+        assert_eq!(err["status"]["code"], 2);
+        assert_ne!(err["traceId"], req["traceId"]);
+        for t in tools {
+            assert_eq!(t["traceId"], req["traceId"]);
+            assert_eq!(t["parentSpanId"], req["spanId"]);
+            assert_ne!(t["spanId"], req["spanId"]);
+            assert_eq!(t["traceId"].as_str().unwrap().len(), 32);
+            assert_eq!(t["spanId"].as_str().unwrap().len(), 16);
+        }
+        assert_eq!(attr(&tools[1], "gen_ai.tool.name")["stringValue"], "bash");
+        assert_eq!(
+            (
+                attr(&tools[1], "error.type")["stringValue"].as_str(),
+                tools[1]["status"]["code"].as_i64()
+            ),
+            (Some("tool_error"), Some(2))
+        );
+
+        // Nothing new: no request is made (the mock is gone, so a POST would fail).
+        assert_eq!(export_otlp(&core).await.unwrap(), 0);
+        // A late tool call is exported alone and still links to its request.
+        let (url, collector) = mock_collector(vec![200]).await;
+        core.db.set_setting("otlp_endpoint", &url).unwrap();
+        let rec = ToolRecord {
+            request_id: Some(first),
+            thread_id: 7,
+            issue_id: None,
+            tool: "grep",
+            duration_ms: 1,
+            is_error: false,
+            args_chars: 1,
+            result_chars: 1,
+            truncated: false,
+        };
+        record_tool(&core, &rec).unwrap();
+        assert_eq!(export_otlp(&core).await.unwrap(), 1);
+        let got = collector.await.unwrap();
+        assert_eq!(
+            got[0].1["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["parentSpanId"],
+            req["spanId"]
+        );
+        assert_eq!(
+            core.db.setting::<OtlpCursor>("otlp_cursor").unwrap(),
+            Some(OtlpCursor {
+                requests: second,
+                tool_calls: 3
+            })
+        );
     }
 }
 
@@ -1342,8 +2203,12 @@ mod bench {
     #[ignore]
     fn queries_on_1m_requests() {
         let dir = std::env::temp_dir().join("herness-stats-bench");
-        let core =
-            Core::open_in_memory(dir, Arc::new(router::ScriptedLlm::new([])), Arc::new(router::Catalog::from_models(vec![]))).unwrap();
+        let core = Core::open_in_memory(
+            dir,
+            Arc::new(router::ScriptedLlm::new([])),
+            Arc::new(router::Catalog::from_models(vec![])),
+        )
+        .unwrap();
         core.db
             .with(|c| {
                 c.execute_batch(
@@ -1361,7 +2226,11 @@ mod bench {
             })
             .unwrap();
         let all = Filter::default();
-        let month = Filter { from: Some(2_600_000_000 - 30 * 86_400_000), project_id: Some(3), ..Default::default() };
+        let month = Filter {
+            from: Some(2_600_000_000 - 30 * 86_400_000),
+            project_id: Some(3),
+            ..Default::default()
+        };
         for (name, f) in [("all", &all), ("30d+project", &month)] {
             let t = Instant::now();
             overview(&core, f).unwrap();
@@ -1375,7 +2244,9 @@ mod bench {
             let t = Instant::now();
             cache_diagnostics(&core, f).unwrap();
             let c = t.elapsed();
-            println!("{name}: overview {o:?}, daily series {s:?}, by model {b:?}, cache diagnostics {c:?}");
+            println!(
+                "{name}: overview {o:?}, daily series {s:?}, by model {b:?}, cache diagnostics {c:?}"
+            );
         }
     }
 }
