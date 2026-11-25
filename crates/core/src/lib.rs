@@ -2,6 +2,7 @@
 
 pub mod db;
 pub mod events;
+pub mod migrate;
 
 // CoreBots
 pub mod agent;
@@ -53,7 +54,8 @@ impl Core {
         catalog: Arc<Catalog>,
     ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
-        let db = Db::open(&data_dir.join("herness.db"))?;
+        migrate::migrate_db_file(&data_dir)?;
+        let db = Db::open(&data_dir.join(migrate::DB))?;
         Ok(Self::with_db(db, data_dir, llm, catalog))
     }
 
