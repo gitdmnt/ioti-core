@@ -115,7 +115,7 @@ pub(super) fn body(
     // Off, or a level with no room left for an answer, which omp sends as thinking-off too.
     if let (None, Some(p)) = (&thinking, &plan) {
         let off = p.off();
-        thinking = Some(off_fields(compat, &off, base_max, vertex));
+        thinking = Some(off_fields(compat, &off, base_max));
         plan = Some(off);
     }
     let mut body = Map::new();
@@ -153,6 +153,9 @@ pub(super) fn body(
         body.insert("tools".into(), Value::Array(tools));
     }
     let (thinking, effort) = thinking.map_or((None, None), |t| (t.thinking, t.effort));
+    // Vertex rawPredict takes the effort beta only in the body, so omp drops `output_config.effort`
+    // there at every level (omp #5614).
+    let effort = effort.filter(|_| !vertex);
     // Sampling parameters are rejected while thinking (omp: only without `thinking` or with `disabled`).
     let sampling = thinking.as_ref().is_none_or(|t| t["type"] == "disabled");
     if let Some(t) = thinking {
@@ -182,8 +185,8 @@ struct ThinkingFields {
 /// Thinking-off (omp anthropic-messages with `thinkingEnabled: false`): the host's `disabledThinking`
 /// override, else `between_tools` where `disabled` is rejected (Sonnet 5.5), else, on adaptive-only Claude
 /// (Opus 4.6+, Sonnet 4.6+), no `thinking` and the lowest effort, since adaptive thinking cannot be
-/// switched off; everything else takes `disabled`. Vertex rawPredict cannot take `output_config.effort`.
-fn off_fields(compat: &Compat, plan: &Plan, base_max: u64, vertex: bool) -> ThinkingFields {
+/// switched off; everything else takes `disabled`.
+fn off_fields(compat: &Compat, plan: &Plan, base_max: u64) -> ThinkingFields {
     let between = || {
         (
             Some(json!({"type": "between_tools"})),
@@ -204,7 +207,7 @@ fn off_fields(compat: &Compat, plan: &Plan, base_max: u64, vertex: bool) -> Thin
         }
         Some(_) => (Some(json!({"type": "disabled"})), None),
         None if compat.between_tools => between(),
-        None if adaptive_only => (None, (!vertex).then(|| "low".to_string())),
+        None if adaptive_only => (None, Some("low".to_string())),
         None => (Some(json!({"type": "disabled"})), None),
     };
     ThinkingFields {

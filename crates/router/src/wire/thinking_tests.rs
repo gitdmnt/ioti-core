@@ -171,6 +171,37 @@ fn sampling_dropped_where_the_model_rejects_it() {
 }
 
 #[test]
+fn vertex_claude_sends_no_effort() {
+    let c = catalog();
+    let vertex = |r: &str, e| {
+        let (m, compat) = row(&c, r);
+        anthropic::body(&m, &compat, &ctx(), &opts(Some(e)), true)
+    };
+    // Adaptive Claude on Vertex rawPredict: the `thinking` block without `output_config.effort` at every
+    // level (omp #5614); the same model on Anthropic carries the level.
+    for e in [Low, Medium, High, Max] {
+        let b = vertex("google-vertex/claude-opus-4-6@default", e);
+        assert_eq!(b["thinking"], json!({"type": "adaptive"}), "{e:?}");
+        assert!(b.get("output_config").is_none(), "{e:?}");
+        assert_eq!(b["anthropic_version"], "vertex-2023-10-16");
+    }
+    assert_eq!(
+        body(&c, "anthropic/claude-opus-4-6", Some(High))["output_config"],
+        json!({"effort": "high"})
+    );
+    let b = vertex("google-vertex/claude-opus-4-7@default", Xhigh);
+    assert_eq!(
+        b["thinking"],
+        json!({"type": "adaptive", "display": "summarized"})
+    );
+    assert!(b.get("output_config").is_none());
+    // Budget-effort Opus 4.5 keeps its budget, without the level.
+    let b = vertex("google-vertex/claude-opus-4-5@20251101", High);
+    assert_eq!(b["thinking"]["type"], "enabled");
+    assert!(b.get("output_config").is_none());
+}
+
+#[test]
 fn anthropic_budget_leaves_room_for_an_answer() {
     let c = catalog();
     let (mut m, compat) = row(&c, "anthropic/claude-haiku-4-5");
