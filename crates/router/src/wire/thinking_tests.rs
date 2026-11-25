@@ -263,6 +263,31 @@ fn completions_dialects() {
     let b = body(&c, "nvidia/qwen/qwen3.5-122b-a10b", Some(Medium));
     assert_eq!(b["chat_template_kwargs"], json!({"enable_thinking": true}));
     assert!(b.get("enable_thinking").is_none());
+    // Qwen 3.8 templates also take the level as `reasoning_effort`: in the template kwargs on NIM/vLLM.
+    let b = body(&c, "yolo-auto/qwen3.8-27b", Some(Medium));
+    assert_eq!(
+        b["chat_template_kwargs"],
+        json!({"enable_thinking": true, "reasoning_effort": "medium"})
+    );
+    assert!(b.get("reasoning_effort").is_none() && b.get("enable_thinking").is_none());
+    // It always reasons: off runs at its lowest level.
+    assert_eq!(
+        body(&c, "yolo-auto/qwen3.8-27b", Some(Off))["chat_template_kwargs"],
+        json!({"enable_thinking": true, "reasoning_effort": "minimal"})
+    );
+    // Alibaba's Qwen 3.8 switches dialect while thinking: the level plus `enable_thinking` (omp
+    // `whenThinking`); off is the plain switch.
+    let b = body(&c, "alibaba-token-plan/qwen3.8-max", Some(Medium));
+    assert_eq!(b["reasoning_effort"], "medium");
+    assert_eq!(b["enable_thinking"], true);
+    assert!(b.get("chat_template_kwargs").is_none());
+    let b = body(&c, "alibaba-token-plan/qwen3.8-max", Some(Off));
+    assert_eq!(b["enable_thinking"], false);
+    assert!(b.get("reasoning_effort").is_none());
+    // The same overlay turns DeepSeek's thinking on next to the level.
+    let b = body(&c, "deepseek/deepseek-v4-flash", Some(High));
+    assert_eq!(b["thinking"], json!({"type": "enabled"}));
+    assert_eq!(b["reasoning_effort"], "high");
     // OpenRouter: the reasoning object.
     let b = body(&c, "openrouter/xiaomi/mimo-v2-flash", Some(Xhigh));
     assert_eq!(b["reasoning"], json!({"effort": "high"}));

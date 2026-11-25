@@ -183,23 +183,38 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     if let (Some(t), false) = (opts.temperature, compat.no_sampling) {
         body.insert("temperature".into(), json!(t));
     }
-    // omp `applyChatCompletionsReasoningParams` for an enabled effort, per host dialect.
-    // ponytail: Qwen templates that also take `reasoning_effort` (omp `qwenTemplateReasoningEffort`) and
-    // Z.AI `thinking.keep` are not carried by the catalog dump, so those hosts get the plain switch.
+    // omp `applyChatCompletionsReasoningParams` for an enabled effort, per host dialect, under the
+    // host's thinking-on overlay (`when_thinking`), whose extra fields go in last.
+    // ponytail: Z.AI `thinking.keep` is not carried by the catalog dump, so those hosts get the plain
+    // switch.
     if let Some(plan) = plan.as_ref().filter(|p| p.is_off()) {
         off_fields(&mut body, compat, plan);
     } else if let Some(plan) = &plan {
         let effort = plan.wire(compat);
-        match compat.thinking_format.as_deref() {
+        let when = compat.when_thinking.as_ref();
+        let format = when
+            .and_then(|w| w.thinking_format.as_deref())
+            .or(compat.thinking_format.as_deref());
+        match format {
+            // Qwen 3.8+ templates steer the depth with `reasoning_effort`, read from the top level by newer
+            // llama.cpp builds and from the template kwargs by older ones.
             Some("qwen") => {
                 body.insert("enable_thinking".into(), json!(true));
+                if compat.qwen_template_effort {
+                    body.insert("reasoning_effort".into(), json!(effort));
+                    body.insert(
+                        "chat_template_kwargs".into(),
+                        json!({"reasoning_effort": effort}),
+                    );
+                }
             }
             // NVIDIA NIM and vLLM read the switch from the chat template only (NIM rejects unknown fields).
             Some("qwen-chat-template") => {
-                body.insert(
-                    "chat_template_kwargs".into(),
-                    json!({"enable_thinking": true}),
-                );
+                let mut kwargs = json!({"enable_thinking": true});
+                if compat.qwen_template_effort {
+                    kwargs["reasoning_effort"] = json!(effort);
+                }
+                body.insert("chat_template_kwargs".into(), kwargs);
             }
             Some("kimi") => {
                 body.insert(
@@ -223,6 +238,9 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
                 body.insert("reasoning_effort".into(), json!(effort));
             }
             _ => {}
+        }
+        if let Some(extra) = when.and_then(|w| w.extra_body.as_ref()) {
+            body.extend(extra.clone());
         }
     }
     if let (true, Some(session)) = (

@@ -65,6 +65,13 @@ pub struct Compat {
     /// Chat Completions host accepts `strict` on function tools.
     #[serde(default)]
     pub strict_tools: bool,
+    /// Qwen 3.8+ chat template: the level also goes as `reasoning_effort` next to the thinking switch
+    /// (pi-catalog `compat.qwenTemplateReasoningEffort`).
+    #[serde(default)]
+    pub qwen_template_effort: bool,
+    /// Chat Completions compat overlay while thinking is on (pi-catalog `compat.whenThinking`).
+    #[serde(default)]
+    pub when_thinking: Option<WhenThinking>,
     /// Reasoning effort ladder and its wire values (pi-catalog `thinking`). None: `thinking::fallback`.
     #[serde(default)]
     pub thinking: Option<Thinking>,
@@ -96,6 +103,18 @@ pub struct Compat {
     /// Chat model that can carry a Responses `image_generation` call for a hosted image model (Codex).
     #[serde(default)]
     pub hosted_image: bool,
+}
+
+/// What changes on a Chat Completions host while thinking is on: another reasoning switch, and fields
+/// merged into the body last (omp `applyOpenAIExtraBody`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct WhenThinking {
+    #[serde(default)]
+    pub thinking_format: Option<String>,
+    #[serde(default)]
+    pub reasoning_disable_mode: Option<String>,
+    #[serde(default)]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
