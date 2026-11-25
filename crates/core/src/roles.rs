@@ -235,17 +235,25 @@ mod tests {
     fn stored_efforts_read_back() {
         // Tables saved when only low, medium and high existed, and the levels added later.
         let roles = decode(Some(
-            r#"{"default":{"effort":"high"},"smol":{"model":"a/b","effort":"low"},"slow":{"effort":"medium"},"x":{"effort":"xhigh"}}"#,
+            r#"{"default":{"effort":"high"},"smol":{"model":"a/b","effort":"low"},"slow":{"effort":"medium"},"x":{"effort":"xhigh"},"y":{"effort":"off"}}"#,
         ));
         let effort = |n: &str| roles[n].effort;
         assert_eq!(effort("default"), Some(Effort::High));
         assert_eq!(effort("smol"), Some(Effort::Low));
         assert_eq!(effort("slow"), Some(Effort::Medium));
         assert_eq!(effort("x"), Some(Effort::Xhigh));
+        // `off` (thinking turned off) is kept apart from an unset effort.
+        assert_eq!(effort("y"), Some(Effort::Off));
         let json = serde_json::to_string(&roles).unwrap();
         assert!(json.contains(r#""effort":"xhigh""#), "{json}");
+        assert!(json.contains(r#""y":{"effort":"off"}"#), "{json}");
+        assert_eq!(decode(Some(&json)), roles);
+        assert_eq!(
+            background_opts(500, Some(Effort::Off)).max_tokens,
+            Some(500)
+        );
         // `tasks.effort` text.
-        for s in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        for s in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
             assert_eq!(parse_effort(s).map(effort_name), Some(s));
         }
         assert_eq!(parse_effort("auto"), None);
