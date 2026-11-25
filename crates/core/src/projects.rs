@@ -1382,7 +1382,7 @@ pub(crate) mod tests {
 
     #[test]
     fn git_init_commits_everything_and_a_worktree_can_be_made() {
-        let (core, tmp, home) = core_at_home();
+        let (core, _tmp, home) = core_at_home();
         let dir = home.join("notes");
         std::fs::create_dir_all(dir.join("node_modules/x")).unwrap();
         std::fs::write(dir.join("node_modules/x/i.js"), "x").unwrap();
@@ -1419,21 +1419,33 @@ pub(crate) mod tests {
         );
         assert_eq!(git(&dir, &["status", "--porcelain"]).unwrap(), "");
 
-        // A task worktree can branch off it.
-        let wt = tmp.path().join("wt");
-        git(
-            &dir,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "harness/task-1",
-                &wt.to_string_lossy(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(std::fs::read_to_string(wt.join("todo.md")).unwrap(), "- a");
+        // A task in the project gets its worktree, with the committed files in it.
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'test/m', 0)",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let thread = crate::thread::create(&core, "task", Some(1)).unwrap();
+        let task = core
+            .db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO tasks(bot_id, thread_id, project_id, title, model, status, created_at, updated_at)
+                     VALUES (1, ?1, ?2, 't', 'test/m', 'working', 1, 1)",
+                    rusqlite::params![thread, p.id],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap();
+        let ready = crate::worktree::ensure(&core, task).unwrap().unwrap();
+        assert!(ready.created && !ready.path.starts_with(&dir), "{ready:?}");
+        assert_eq!(
+            std::fs::read_to_string(ready.path.join("todo.md")).unwrap(),
+            "- a"
+        );
         // Registering again finds the repository it is now.
         let again = create(&core, &dir.to_string_lossy(), None, None).unwrap();
         assert!(again.existed && !again.initialized);
