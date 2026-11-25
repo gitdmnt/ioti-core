@@ -99,7 +99,7 @@ pub struct LoopParams {
 /// Appends every message to the thread (`thread::append_message`), emits `CoreEvent::Stream`,
 /// and records stats (`stats::record_request`, `stats::record_tool`). `ctx.messages` is kept in sync.
 ///
-/// Resumable: if `ctx.messages` ends with tool calls that have no results (crash mid-step), those run first.
+/// Resumable: tool calls left without results by a crash get an "interrupted" error result (not re-run), then the model continues.
 /// While running, `journal` holds a row for the thread; it is removed when `run` returns.
 /// Returns `ToolUse` when `max_steps` ran out, `Aborted` on cancel (also when a tool cancels `tool_cx.cancel`).
 pub async fn run(
@@ -139,10 +139,23 @@ async fn run_steps(
     let mut opts = p.opts.clone();
     opts.cancel.get_or_insert_with(|| cancel.clone());
 
-    let pending = unanswered_calls(&ctx.messages);
-    if !pending.is_empty() {
-        write_journal(core, thread_id, 0, p)?;
-        execute_calls(core, thread_id, ctx, p, pending, None).await?;
+    // Calls cut off by a crash or restart are answered with an error, never re-run: they may have had side
+    // effects, and a call that restarts the app itself (e.g. `bun run reload rust`) would loop forever.
+    for (id, name, _) in unanswered_calls(&ctx.messages) {
+        let msg = Message::ToolResult {
+            tool_call_id: id,
+            tool_name: name,
+            content: vec![Content::Text {
+                text: "Interrupted: the app stopped or restarted while this call ran, so its outcome is unknown. \
+                       It was not re-run. Check the current state before retrying; if this call restarts the app, \
+                       the restart has already happened."
+                    .into(),
+            }],
+            is_error: true,
+            timestamp: now_ms(),
+        };
+        thread::append_message(core, thread_id, &msg)?;
+        ctx.messages.push(msg);
     }
 
     let mut last = StopReason::Stop;
@@ -851,13 +864,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resumes_unanswered_tool_calls() {
+    async fn interrupted_tool_calls_are_answered_not_rerun() {
         let (core, _llm, dir) = testutil::core(vec![ScriptedLlm::text("resumed")], 200_000);
-        std::fs::write(dir.path().join("a.txt"), "abc").unwrap();
+        // `write` would create the file if it were re-run.
         let thread_id = thread::create(&core, "worker", None, None).unwrap();
         let p = params(&core, thread_id, dir.path().to_path_buf());
         let call = Message::Assistant {
-            content: ScriptedLlm::tool_call("c9", "read", json!({"path": "a.txt"})),
+            content: ScriptedLlm::tool_call(
+                "c9",
+                "write",
+                json!({"path": "a.txt", "content": "x"}),
+            ),
             provider: "test".into(),
             model: "m".into(),
             api: "x".into(),
@@ -875,9 +892,9 @@ mod tests {
             run(&core, thread_id, &mut ctx, &p).await.unwrap(),
             StopReason::Stop
         );
-        assert!(
-            matches!(&ctx.messages[2], Message::ToolResult { tool_call_id, .. } if tool_call_id == "c9")
-        );
+        assert!(matches!(&ctx.messages[2],
+            Message::ToolResult { tool_call_id, is_error: true, .. } if tool_call_id == "c9"));
+        assert!(!dir.path().join("a.txt").exists());
         assert_eq!(thread::visible_text(&ctx.messages[3]), "resumed");
     }
 }
