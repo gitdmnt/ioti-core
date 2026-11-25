@@ -1,11 +1,70 @@
 //! OWNER: RouterAuth. API keys (env + stored) and subscription OAuth credentials with refresh.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+mod anthropic;
+mod codex;
+mod copilot;
+mod env;
+mod google;
+pub(crate) mod oauth;
+mod xai;
 
-use crate::Model;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-pub struct AuthStore {}
+use anyhow::{Context as _, Result, anyhow, bail};
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+use crate::{Content, Context, Message, Model, StreamOptions};
+
+pub(crate) use anthropic::user_agent as anthropic_user_agent;
+pub(crate) use codex::{account_id as codex_account_id, user_agent as codex_user_agent};
+pub(crate) use copilot::cli_user_agent as copilot_user_agent;
+pub(crate) use google::gemini_cli_headers;
+pub(crate) use oauth::Net;
+
+/// Refresh OAuth access tokens expiring within this window.
+const REFRESH_SKEW_MS: i64 = 60_000;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct OAuthProviderInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Shown before starting the login when set.
+    pub warning: Option<&'static str>,
+}
+
+/// Subscription logins supported by `AuthStore::login`. `id` equals the catalog provider id.
+pub const OAUTH_PROVIDERS: &[OAuthProviderInfo] = &[
+    OAuthProviderInfo { id: "anthropic", name: "Claude Pro/Max", warning: None },
+    OAuthProviderInfo { id: "openai-codex", name: "ChatGPT Plus/Pro (Codex)", warning: None },
+    OAuthProviderInfo { id: "github-copilot", name: "GitHub Copilot", warning: None },
+    OAuthProviderInfo { id: "google-gemini-cli", name: "Gemini CLI (Cloud Code Assist)", warning: None },
+    OAuthProviderInfo {
+        id: "google-antigravity",
+        name: "Google Antigravity",
+        warning: Some(
+            "Google's Antigravity terms do not allow third-party sign-in and Google has suspended accounts that used it. Prefer a Gemini API key or Gemini CLI.",
+        ),
+    },
+    OAuthProviderInfo { id: "xai-oauth", name: "xAI Grok (SuperGrok / X Premium+)", warning: None },
+];
+
+fn display_name(provider: &str) -> &str {
+    OAUTH_PROVIDERS.iter().find(|p| p.id == provider).map_or(provider, |p| p.name)
+}
+
+/// Host UI for interactive logins (bridged to the webview by the app).
+pub trait LoginUi: Send + Sync {
+    /// Open the authorization page in the user's browser.
+    fn open_url(&self, url: &str);
+    /// Show a device-flow user code and the page where it is entered.
+    fn show_device_code(&self, code: &str, url: &str);
+    /// Ask for text (pasted redirect URL / code, Copilot enterprise host). `Err` = cancelled.
+    /// The future may be dropped early when the browser callback wins; the UI should close the prompt then.
+    fn prompt<'a>(&'a self, message: &'a str) -> BoxFuture<'a, Result<String>>;
+}
 
 /// What RouterCore needs to authenticate one request.
 #[derive(Clone, Debug, Default)]
@@ -17,17 +76,360 @@ pub struct ResolvedAuth {
     /// Extra headers required by the credential (e.g. Claude OAuth beta, Codex account id, Copilot editor headers).
     pub headers: BTreeMap<String, String>,
     /// Endpoint override required by the credential (e.g. Copilot enterprise host, Codex backend).
+    /// Replaces `Model::base_url`; the wire path (`/responses`, `/chat/completions`, `/v1/messages`) is appended as usual.
     pub base_url: Option<String>,
+    /// Google Cloud project for cloudcode-pa (`google-gemini-cli`, `google-antigravity`).
+    pub project_id: Option<String>,
+    /// Claude Pro/Max OAuth: must be sent as its own first system block, before the caller's system blocks.
+    pub system_prefix: Option<String>,
+    /// Claude Pro/Max OAuth: prepend to every tool name on the wire (definitions and history) and strip from returned tool calls.
+    pub tool_prefix: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSource {
+    Oauth,
+    ApiKey,
+    Env,
+}
+
+/// One configured credential, without secrets.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CredentialStatus {
+    pub provider: String,
+    pub source: CredentialSource,
+    /// Set for `Env`.
+    pub env_var: Option<String>,
+    pub email: Option<String>,
+    /// OAuth access-token expiry, unix ms (refreshed automatically).
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct OAuthCred {
+    pub access: String,
+    pub refresh: String,
+    /// unix ms
+    pub expires: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// GitHub Enterprise domain (Copilot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enterprise_url: Option<String>,
+    /// Plan-specific API endpoint (Copilot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_endpoint: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    api_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    oauth: BTreeMap<String, OAuthCred>,
+}
+
+type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+pub struct AuthStore {
+    path: Option<PathBuf>,
+    stored: Mutex<Stored>,
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) net: Net,
+    env: EnvFn,
 }
 
 impl AuthStore {
     /// Credentials file inside the app data dir (0600).
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
-        todo!("RouterAuth: {path:?}")
+    pub fn open(path: &Path) -> Result<Self> {
+        let stored = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("credentials file {} is corrupt; fix or delete it", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Ok(Self::new(Some(path.to_path_buf()), stored))
+    }
+
+    /// Unpersisted store for tests; reads the process environment like `open`.
+    pub fn in_memory() -> Self {
+        Self::new(None, Stored::default())
+    }
+
+    fn new(path: Option<PathBuf>, stored: Stored) -> Self {
+        Self {
+            path,
+            stored: Mutex::new(stored),
+            refresh_locks: Mutex::default(),
+            net: Net::new(),
+            env: Arc::new(|k| std::env::var(k).ok()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_env(mut self, vars: &[(&str, &str)]) -> Self {
+        let vars: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        self.env = Arc::new(move |k| vars.get(k).cloned());
+        self
+    }
+
+    pub fn set_api_key(&self, provider: &str, key: &str) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            bail!("API key for {provider} is empty");
+        }
+        self.update(|s| {
+            s.api_keys.insert(provider.to_string(), key.to_string());
+        })
+    }
+
+    /// Drops the stored API key and OAuth login of `provider`. Env vars are untouched.
+    pub fn remove(&self, provider: &str) -> Result<()> {
+        self.update(|s| {
+            s.api_keys.remove(provider);
+            s.oauth.remove(provider);
+        })
+    }
+
+    pub fn status(&self) -> Vec<CredentialStatus> {
+        let mut out = Vec::new();
+        {
+            let s = self.stored.lock().unwrap();
+            for (provider, c) in &s.oauth {
+                out.push(CredentialStatus {
+                    provider: provider.clone(),
+                    source: CredentialSource::Oauth,
+                    env_var: None,
+                    email: c.email.clone(),
+                    expires_at: Some(c.expires),
+                });
+            }
+            for provider in s.api_keys.keys() {
+                out.push(CredentialStatus {
+                    provider: provider.clone(),
+                    source: CredentialSource::ApiKey,
+                    env_var: None,
+                    email: None,
+                    expires_at: None,
+                });
+            }
+        }
+        for provider in env::providers() {
+            if let Some((var, _)) = env::lookup(provider, &*self.env) {
+                out.push(CredentialStatus {
+                    provider: provider.to_string(),
+                    source: CredentialSource::Env,
+                    env_var: Some(var.to_string()),
+                    email: None,
+                    expires_at: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// Interactive subscription login for one of `OAUTH_PROVIDERS`; replaces any previous login.
+    pub async fn login(&self, provider: &str, ui: &dyn LoginUi) -> Result<()> {
+        let net = &self.net;
+        let cred = match provider {
+            "anthropic" => anthropic::login(net, ui).await,
+            "openai-codex" => codex::login(net, ui).await,
+            "github-copilot" => copilot::login(net, ui).await,
+            "google-gemini-cli" | "google-antigravity" => {
+                let env_project = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+                    .iter()
+                    .find_map(|k| (self.env)(k).filter(|v| !v.is_empty()));
+                google::login(net, provider, ui, env_project).await
+            }
+            "xai-oauth" => xai::login(net, ui).await,
+            _ => bail!("{provider} has no subscription login; add an API key instead"),
+        }
+        .map_err(|e| anyhow!("{} login failed: {e:#}", display_name(provider)))?;
+        self.update(|s| {
+            s.oauth.insert(provider.to_string(), cred);
+        })
     }
 
     /// Refreshes expired OAuth tokens. Errors name the provider and the fix (e.g. "log in to Claude again").
-    pub async fn resolve(&self, model: &Model) -> anyhow::Result<ResolvedAuth> {
-        todo!("RouterAuth: {model:?}")
+    pub async fn resolve(&self, model: &Model) -> Result<ResolvedAuth> {
+        let p = model.provider.as_str();
+        if let Some(cred) = self.oauth_fresh(p).await? {
+            return Ok(from_oauth(p, &cred, model));
+        }
+        let stored = self.stored.lock().unwrap().api_keys.get(p).cloned();
+        if let Some(key) = stored {
+            return Ok(from_key(p, key, model));
+        }
+        if let Some((_, key)) = env::lookup(p, &*self.env) {
+            return Ok(from_key(p, key, model));
+        }
+        if is_local(&model.base_url) {
+            return Ok(ResolvedAuth::default());
+        }
+        let vars = env::vars(p);
+        let mut fix = Vec::new();
+        if OAUTH_PROVIDERS.iter().any(|o| o.id == p) {
+            fix.push(format!("log in to {} in Settings", display_name(p)));
+        }
+        fix.push(format!("add an API key for {p} in Settings"));
+        if !vars.is_empty() {
+            fix.push(format!("set {}", vars.join(" or ")));
+        }
+        bail!("no credentials for provider {p}: {}", fix.join(", or "))
+    }
+
+    /// Fresh OAuth credential for `provider`, refreshing (single-flight) when it expires within 60 s.
+    pub(crate) async fn oauth_fresh(&self, provider: &str) -> Result<Option<OAuthCred>> {
+        let Some(cred) = self.oauth_cred(provider) else { return Ok(None) };
+        if !expiring(&cred) {
+            return Ok(Some(cred));
+        }
+        let lock = self.refresh_locks.lock().unwrap().entry(provider.to_string()).or_default().clone();
+        let _guard = lock.lock().await;
+        // Another caller may have refreshed (or logged out) while we waited.
+        let Some(cred) = self.oauth_cred(provider) else { return Ok(None) };
+        if !expiring(&cred) {
+            return Ok(Some(cred));
+        }
+        let net = &self.net;
+        let refreshed = match provider {
+            "anthropic" => anthropic::refresh(net, &cred).await,
+            "openai-codex" => codex::refresh(net, &cred).await,
+            "github-copilot" => Ok(copilot::refresh(&cred)),
+            "google-gemini-cli" | "google-antigravity" => google::refresh(net, provider, &cred).await,
+            "xai-oauth" => xai::refresh(net, &cred).await,
+            _ => Err(anyhow!("unknown OAuth provider")),
+        }
+        .map_err(|e| {
+            anyhow!(
+                "{} ({provider}): token refresh failed: {e:#}. Log in to {} again in Settings.",
+                display_name(provider),
+                display_name(provider)
+            )
+        })?;
+        self.update(|s| {
+            s.oauth.insert(provider.to_string(), refreshed.clone());
+        })?;
+        Ok(Some(refreshed))
+    }
+
+    pub(crate) fn oauth_cred(&self, provider: &str) -> Option<OAuthCred> {
+        self.stored.lock().unwrap().oauth.get(provider).cloned()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Stored)) -> Result<()> {
+        let mut s = self.stored.lock().unwrap();
+        f(&mut s);
+        let Some(path) = &self.path else { return Ok(()) };
+        let bytes = serde_json::to_vec_pretty(&*s)?;
+        write_private(path, &bytes).with_context(|| format!("saving credentials to {}", path.display()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_oauth(&self, provider: &str, cred: OAuthCred) {
+        self.update(|s| {
+            s.oauth.insert(provider.to_string(), cred);
+        })
+        .unwrap();
     }
 }
+
+fn expiring(c: &OAuthCred) -> bool {
+    c.expires <= oauth::now_ms() + REFRESH_SKEW_MS
+}
+
+/// Atomic replace with mode 0600.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn is_local(base_url: &str) -> bool {
+    url::Url::parse(base_url).ok().and_then(|u| u.host_str().map(str::to_owned)).is_some_and(|h| {
+        h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1" || h == "0.0.0.0" || h.ends_with(".local")
+    })
+}
+
+fn from_oauth(provider: &str, cred: &OAuthCred, model: &Model) -> ResolvedAuth {
+    match provider {
+        "anthropic" => anthropic::resolved(&cred.access),
+        "openai-codex" => codex::resolved(&cred.access, cred.account_id.as_deref()),
+        "github-copilot" => copilot::resolved(&cred.access, cred.enterprise_url.as_deref(), cred.api_endpoint.as_deref()),
+        "google-gemini-cli" | "google-antigravity" => google::resolved(provider, &cred.access, cred.project_id.clone(), model),
+        _ => ResolvedAuth { bearer: Some(cred.access.clone()), ..Default::default() },
+    }
+}
+
+/// A stored or env key; subscription tokens pasted as keys get the same shaping as OAuth logins.
+fn from_key(provider: &str, key: String, model: &Model) -> ResolvedAuth {
+    match provider {
+        "anthropic" if key.contains("sk-ant-oat") => anthropic::resolved(&key),
+        "openai-codex" => codex::resolved(&key, None),
+        "github-copilot" => copilot::resolved(&key, None, None),
+        "google-gemini-cli" | "google-antigravity" => google::resolved(provider, &key, None, model),
+        "xai-oauth" => ResolvedAuth { bearer: Some(key), ..Default::default() },
+        _ => ResolvedAuth { api_key: Some(key), ..Default::default() },
+    }
+}
+
+/// Headers that depend on the request itself (merge over `ResolvedAuth::headers`):
+/// Copilot initiator/vision flags and Codex session affinity.
+pub fn request_headers(model: &Model, ctx: &Context, opts: &StreamOptions) -> BTreeMap<String, String> {
+    let mut h = BTreeMap::new();
+    match model.provider.as_str() {
+        "github-copilot" => {
+            let initiator = match ctx.messages.last() {
+                Some(Message::User { .. }) | None => "user",
+                _ => "agent",
+            };
+            h.insert("X-Initiator".into(), initiator.into());
+            h.insert("X-Interaction-Type".into(), format!("conversation-{initiator}"));
+            let has_image = ctx.messages.iter().any(|m| match m {
+                Message::User { content, .. } | Message::ToolResult { content, .. } => {
+                    content.iter().any(|c| matches!(c, Content::Image { .. }))
+                }
+                Message::Assistant { .. } => false,
+            });
+            if has_image {
+                h.insert("Copilot-Vision-Request".into(), "true".into());
+            }
+        }
+        "openai-codex" => {
+            if let Some(id) = &opts.session_id {
+                h.insert("session_id".into(), id.clone());
+                h.insert("conversation_id".into(), id.clone());
+            }
+        }
+        _ => {}
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(crate) mod testutil;
