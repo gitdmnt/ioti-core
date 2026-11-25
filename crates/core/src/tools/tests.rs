@@ -30,45 +30,209 @@ fn text(out: &ToolOutput) -> String {
         .collect()
 }
 
-#[tokio::test]
-async fn edit_requires_unique_match() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("f.txt"), "a = 1\nb = 1\n").unwrap();
-    let cx = cx(dir.path());
-    let edit = tool("edit");
+/// The `[PATH#TAG]` header of a `read`/`write`/`edit` reply.
+fn header(out: &ToolOutput) -> String {
+    let text = text(out);
+    assert!(!out.is_error, "{text}");
+    text.lines().next().unwrap().to_owned()
+}
 
-    let out = edit
-        .call(
-            json!({"path": "f.txt", "old_string": "= 1", "new_string": "= 2"}),
-            &cx,
-        )
-        .await;
-    assert!(out.is_error);
+async fn call(name: &str, args: serde_json::Value, cx: &ToolCx) -> ToolOutput {
+    tool(name).call(args, cx).await
+}
+
+#[tokio::test]
+async fn read_then_edit_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f.txt"), "a = 1\nb = 1\nc = 1\n").unwrap();
+    let cx = cx(dir.path());
+
+    let out = call("read", json!({"path": "f.txt"}), &cx).await;
+    let head = header(&out);
+    assert_eq!(text(&out), format!("{head}\n1:a = 1\n2:b = 1\n3:c = 1"));
     assert!(
-        text(&out).contains("occurs 2 times")
-            && text(&out).contains("Include more surrounding lines"),
+        head.starts_with("[f.txt#") && head.len() == "[f.txt#1A2B]".len(),
+        "{head}"
+    );
+
+    let out = call(
+        "edit",
+        json!({"input": format!("{head}\nPUT 2.=2:\n+b = 2\n")}),
+        &cx,
+    )
+    .await;
+    let next = header(&out);
+    assert_eq!(text(&out), format!("{next}\n1:a = 1\n2:b = 2\n3:c = 1"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+        "a = 1\nb = 2\nc = 1\n"
+    );
+
+    // The old header is stale for the line that changed; the reply says how to go on.
+    let out = call(
+        "edit",
+        json!({"input": format!("{head}\nPUT 2.=2:\n+b = 3\n")}),
+        &cx,
+    )
+    .await;
+    assert!(
+        out.is_error && text(&out).contains("file changed between read and edit"),
         "{}",
         text(&out)
     );
+    let out = call(
+        "edit",
+        json!({"input": format!("{next}\nPUT 2.=2:\n+b = 3\n")}),
+        &cx,
+    )
+    .await;
+    assert!(!out.is_error, "{}", text(&out));
 
-    let out = edit
-        .call(
-            json!({"path": "f.txt", "old_string": "zzz", "new_string": "y"}),
-            &cx,
-        )
-        .await;
-    assert!(out.is_error && text(&out).contains("Re-read the file"));
+    // The former string-replace arguments are answered with the schema.
+    let out = call(
+        "edit",
+        json!({"path": "f.txt", "old_string": "a", "new_string": "b"}),
+        &cx,
+    )
+    .await;
+    assert!(
+        out.is_error && text(&out).contains("missing field `input`"),
+        "{}",
+        text(&out)
+    );
+}
 
-    let out = edit
-        .call(
-            json!({"path": "f.txt", "old_string": "b = 1", "new_string": "b = 2"}),
-            &cx,
-        )
-        .await;
+#[tokio::test]
+async fn write_tags_the_file_for_follow_up_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let cx = cx(dir.path());
+    let out = call(
+        "write",
+        json!({"path": "new/n.txt", "content": "one\r\ntwo\r\n"}),
+        &cx,
+    )
+    .await;
+    let head = header(&out);
+    assert_eq!(
+        text(&out),
+        format!("{head}\nSuccessfully wrote 10 bytes to new/n.txt")
+    );
+    // No read needed: the model wrote every line. CRLF is kept.
+    let out = call(
+        "edit",
+        json!({"input": format!("{head}\nPUT >2:\n+three\n")}),
+        &cx,
+    )
+    .await;
     assert!(!out.is_error, "{}", text(&out));
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("f.txt")).unwrap(),
-        "a = 1\nb = 2\n"
+        std::fs::read_to_string(dir.path().join("new/n.txt")).unwrap(),
+        "one\r\ntwo\r\nthree\r\n"
+    );
+    // `edit` does not create files.
+    let out = call(
+        "edit",
+        json!({"input": "[nope.txt#1A2B]\nPUT >$:\n+x\n"}),
+        &cx,
+    )
+    .await;
+    assert!(
+        out.is_error && text(&out).contains("Use the write tool to create new files"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[tokio::test]
+async fn partial_reads_guard_the_lines_they_did_not_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let body: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(dir.path().join("f.txt"), body).unwrap();
+    let cx = cx(dir.path());
+
+    // A single range shows one line before and three after.
+    let out = call("read", json!({"path": "f.txt:10-11"}), &cx).await;
+    let head = header(&out);
+    assert_eq!(
+        text(&out),
+        format!(
+            "{head}\n9:line 9\n10:line 10\n11:line 11\n12:line 12\n13:line 13\n14:line 14\n\n\
+             [26 more lines in file. Use f.txt:15 to continue]"
+        )
+    );
+    let out = call(
+        "edit",
+        json!({"input": format!("{head}\nPUT 30.=30:\n+LINE 30\n")}),
+        &cx,
+    )
+    .await;
+    assert!(
+        out.is_error
+            && text(&out).contains("never displayed")
+            && text(&out).contains("  30:line 30"),
+        "{}",
+        text(&out)
+    );
+    let out = call(
+        "edit",
+        json!({"input": format!("{head}\nPUT 10.=10:\n+LINE 10\n")}),
+        &cx,
+    )
+    .await;
+    assert!(!out.is_error, "{}", text(&out));
+}
+
+#[tokio::test]
+async fn threads_do_not_share_seen_lines_or_registers() {
+    let dir = tempfile::tempdir().unwrap();
+    let body: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(dir.path().join("f.txt"), body).unwrap();
+    // Thread ids far from the other tests': the stores are process-wide.
+    let main = ToolCx {
+        thread_id: 9_001,
+        ..cx(dir.path())
+    };
+    let task = ToolCx {
+        thread_id: 9_002,
+        ..cx(dir.path())
+    };
+    let head = header(&call("read", json!({"path": "f.txt:1-3"}), &main).await);
+    // The task reads the whole file: same tag, but its seen lines are its own.
+    assert_eq!(
+        header(&call("read", json!({"path": "f.txt"}), &task).await),
+        head
+    );
+    let out = call("edit", json!({"input": format!("{head}\nCUT 30\n")}), &main).await;
+    assert!(
+        out.is_error && text(&out).contains("never displayed"),
+        "{}",
+        text(&out)
+    );
+    let out = call(
+        "edit",
+        json!({"input": format!("{head}\nCUT 30 @r\n")}),
+        &task,
+    )
+    .await;
+    let next = header(&out);
+    // The register cut in the task is unknown to the main thread.
+    let out = call(
+        "edit",
+        json!({"input": format!("{next}\nPUT <1 @r\n")}),
+        &main,
+    )
+    .await;
+    assert!(text(&out).contains("`@r` was empty"), "{}", text(&out));
+    let out = call(
+        "edit",
+        json!({"input": format!("{next}\nPUT <1 @r\n")}),
+        &task,
+    )
+    .await;
+    assert!(
+        !out.is_error && text(&out).contains("1:line 30"),
+        "{}",
+        text(&out)
     );
 }
 
@@ -103,18 +267,189 @@ async fn paths_are_confined_to_cwd() {
 }
 
 #[tokio::test]
-async fn read_pages_with_line_numbers() {
+async fn read_selectors() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("f.txt"), "one\ntwo\nthree\n").unwrap();
-    let out = tool("read")
-        .call(
-            json!({"path": "f.txt", "offset": 2, "limit": 1}),
-            &cx(dir.path()),
-        )
-        .await;
+    std::fs::write(
+        dir.path().join("f.txt"),
+        "one\ntwo\nthree\nfour\nfive\nsix\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("a:1.txt"), "colon\n").unwrap();
+    let cx = cx(dir.path());
+    let rows = |out: &ToolOutput| {
+        let text = text(out);
+        assert!(!out.is_error, "{text}");
+        text.split_once('\n')
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or_default()
+    };
+
+    let out = call("read", json!({"path": "f.txt:5"}), &cx).await;
+    assert_eq!(rows(&out), "4:four\n5:five\n6:six");
+    let out = call("read", json!({"path": "f.txt:-2"}), &cx).await;
+    assert_eq!(rows(&out), "5:five\n6:six");
+    let out = call("read", json!({"path": "f.txt:1+2"}), &cx).await;
+    assert_eq!(
+        rows(&out),
+        "1:one\n2:two\n3:three\n4:four\n5:five\n\n[1 more lines in file. Use f.txt:6 to continue]"
+    );
+    let out = call("read", json!({"path": "f.txt:1,5-6"}), &cx).await;
+    assert_eq!(rows(&out), "1:one\n…\n5:five\n6:six");
+    // :raw is the text alone, exactly the lines asked for.
+    let out = call("read", json!({"path": "f.txt:2-3:raw"}), &cx).await;
+    assert_eq!(text(&out), "two\nthree");
+    let out = call("read", json!({"path": "f.txt:raw:2"}), &cx).await;
+    assert_eq!(text(&out), "two");
+    // offset/limit still work for a model that sends them.
+    let out = call(
+        "read",
+        json!({"path": "f.txt", "offset": 2, "limit": 1}),
+        &cx,
+    )
+    .await;
+    assert!(
+        rows(&out).starts_with("1:one\n2:two\n3:three"),
+        "{}",
+        text(&out)
+    );
+    // A file name with a colon is read as written.
+    let out = call("read", json!({"path": "a:1.txt"}), &cx).await;
+    assert_eq!(rows(&out), "1:colon");
+
+    let out = call("read", json!({"path": "f.txt:9"}), &cx).await;
+    assert!(out.is_error);
     assert_eq!(
         text(&out),
-        "2\ttwo\n[Showing lines 2-2 of 3. Call read with offset=3 to continue.]"
+        "Line 9 is beyond end of file (6 lines total). Use :1 to read from the start, or :6 to read the last line."
+    );
+    let out = call("read", json!({"path": "f.txt:0"}), &cx).await;
+    assert!(
+        out.is_error && text(&out).contains("lines are 1-indexed"),
+        "{}",
+        text(&out)
+    );
+    let out = call("read", json!({"path": "f.txt:2,9-12"}), &cx).await;
+    assert_eq!(
+        rows(&out),
+        "2:two\n\n[Range 9-12 is beyond end of file (6 lines total); skipped]"
+    );
+
+    std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+    let out = call("read", json!({"path": "empty.txt"}), &cx).await;
+    assert_eq!(rows(&out), "[Empty file]");
+}
+
+#[tokio::test]
+async fn read_pages_stay_under_the_spill_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let body: String = (1..=3000).map(|i| format!("line number {i}\n")).collect();
+    std::fs::write(dir.path().join("big.txt"), body).unwrap();
+    let cx = cx(dir.path());
+    let out = call("read", json!({"path": "big.txt"}), &cx).await;
+    let page = text(&out);
+    assert!(page.len() < 12 * 1024, "{}", page.len());
+    let notice = page.lines().last().unwrap();
+    let shown: usize = page.lines().filter(|l| l.contains(":line number ")).count();
+    assert_eq!(
+        notice,
+        format!(
+            "[Showing lines 1-{shown} of 3000. Use big.txt:{} to continue]",
+            shown + 1
+        )
+    );
+    // The notice's selector continues exactly where the page stopped.
+    let out = call(
+        "read",
+        json!({"path": format!("big.txt:{}", shown + 1)}),
+        &cx,
+    )
+    .await;
+    let next = text(&out);
+    assert!(
+        next.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with(&format!("{shown}:line number {shown}")),
+        "one line of leading context: {}",
+        &next[..80]
+    );
+    // Lines beyond the page were not shown, so they are guarded.
+    let out = call(
+        "edit",
+        json!({"input": format!("{}\nCUT 2990\n", header(&call("read", json!({"path": "big.txt"}), &cx).await))}),
+        &cx,
+    )
+    .await;
+    assert!(
+        out.is_error && text(&out).contains("never displayed"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[tokio::test]
+async fn read_cuts_wide_lines_and_refuses_edits_until_a_raw_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let wide = "w".repeat(600);
+    std::fs::write(dir.path().join("min.js"), format!("short\n{wide}\n")).unwrap();
+    let cx = cx(dir.path());
+    let out = call("read", json!({"path": "min.js"}), &cx).await;
+    let head = header(&out);
+    assert_eq!(
+        text(&out),
+        format!("{head}\n1:short\n2:{}…", "w".repeat(512))
+    );
+    let patch = json!({"input": format!("{head}\nPUT 2.=2:\n+narrow\n")});
+    let out = call("edit", patch.clone(), &cx).await;
+    assert!(
+        out.is_error && text(&out).contains("Read `min.js:2:raw` for their full content"),
+        "{}",
+        text(&out)
+    );
+    let out = call("read", json!({"path": "min.js:2:raw"}), &cx).await;
+    assert_eq!(text(&out), wide);
+    let out = call("edit", patch, &cx).await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("min.js")).unwrap(),
+        "short\nnarrow\n"
+    );
+}
+
+#[tokio::test]
+async fn read_shows_crlf_bom_and_non_utf8_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("win.txt"), "\u{feff}one\r\ntwo\r\n").unwrap();
+    std::fs::write(
+        dir.path().join("sjis.txt"),
+        [0x82, 0xa0, b'\n', b'a', b'\n'],
+    )
+    .unwrap();
+    let cx = cx(dir.path());
+    let out = call("read", json!({"path": "win.txt"}), &cx).await;
+    let head = header(&out);
+    assert_eq!(text(&out), format!("{head}\n1:one\n2:two"));
+    let out = call(
+        "edit",
+        json!({"input": format!("{head}\nPUT 1.=1:\n+ONE\n")}),
+        &cx,
+    )
+    .await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(
+        std::fs::read(dir.path().join("win.txt")).unwrap(),
+        "\u{feff}ONE\r\ntwo\r\n".as_bytes()
+    );
+
+    // No tag for a file `edit` would refuse.
+    let out = call("read", json!({"path": "sjis.txt"}), &cx).await;
+    let shown = text(&out);
+    assert!(
+        !out.is_error
+            && shown.starts_with(
+                "1:\u{fffd}\u{fffd}\n2:a\n\n[Not valid UTF-8 (first invalid byte at 0)"
+            ),
+        "{shown}"
     );
 }
 
@@ -188,9 +523,9 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
     let mine_file = mine.join("c1.txt").display().to_string();
 
     let out = tool("read")
-        .call(json!({"path": mine_file, "offset": 2}), &cx)
+        .call(json!({"path": format!("{mine_file}:2:raw")}), &cx)
         .await;
-    assert_eq!(text(&out), "2\tbeta\n");
+    assert_eq!(text(&out), "beta");
     let out = tool("grep")
         .call(json!({"pattern": "alp", "path": mine_file}), &cx)
         .await;
@@ -209,7 +544,7 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
         ("write", json!({"path": mine_file, "content": "x"})),
         (
             "edit",
-            json!({"path": mine_file, "old_string": "alpha", "new_string": "x"}),
+            json!({"input": format!("[{mine_file}#1A2B]\nPUT 1.=1:\n+x\n")}),
         ),
         (
             "glob",

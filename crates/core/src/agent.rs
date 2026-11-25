@@ -431,7 +431,7 @@ fn spill(
     let mut kept = vec![Content::Text {
         text: format!(
             "{}\n\n[Output truncated: {} bytes total, first {cut} shown. Full output saved to {}. \
-             Page through it with `read` (offset/limit) or search it with `grep` (path = that file) instead of re-running.]",
+             Page through it with `read` (line selector, e.g. `<that file>:1-200`) or search it with `grep` (path = that file) instead of re-running.]",
             &text[..cut],
             text.len(),
             path.display()
@@ -830,16 +830,12 @@ mod tests {
         let spilled = dir.path().join("tool-outputs/1/c1.txt");
         let path = spilled.display().to_string();
         let llm = Arc::new(ScriptedLlm::new([
-            ScriptedLlm::tool_call("c1", "read", json!({"path": "big.txt"})),
-            ScriptedLlm::tool_call(
-                "c2",
-                "read",
-                json!({"path": path, "offset": 1500, "limit": 1}),
-            ),
+            ScriptedLlm::tool_call("c1", "bash", json!({"command": "cat big.txt"})),
+            ScriptedLlm::tool_call("c2", "read", json!({"path": format!("{path}:1500:raw")})),
             ScriptedLlm::tool_call(
                 "c3",
                 "grep",
-                json!({"pattern": "\tline 1999$", "path": path}),
+                json!({"pattern": "^line 1999$", "path": path}),
             ),
             ScriptedLlm::text("ok"),
         ]));
@@ -856,14 +852,15 @@ mod tests {
         );
         assert!(text.len() < 5 * 1024);
         assert!(std::fs::read_to_string(&spilled).unwrap().len() > 12 * 1024);
-        // The spilled file holds the first read's numbered output (2000 lines + footer).
-        assert!(
-            thread::visible_text(&ctx.messages[4]).starts_with("1500\t1500\tline 1500\n"),
+        // `read` pages by itself and never spills; the spilled file holds the whole bash output.
+        assert_eq!(
+            thread::visible_text(&ctx.messages[4]),
+            "line 1500",
             "{:?}",
             ctx.messages[4]
         );
         assert!(
-            thread::visible_text(&ctx.messages[6]).ends_with(":1999: 1999\tline 1999"),
+            thread::visible_text(&ctx.messages[6]).ends_with(":1999: line 1999"),
             "{:?}",
             ctx.messages[6]
         );

@@ -1,6 +1,7 @@
 //! OWNER: CoreBots. Built-in tools (fs, shell, search, web, memory, tasks).
 
 mod fs;
+mod hashline;
 pub mod image;
 mod memory;
 mod reports;
