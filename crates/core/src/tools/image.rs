@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use router::{ImageRequest, ImageResult, Message, StopReason, ToolDef};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -125,7 +126,7 @@ impl ImageGenerate {
             cancel: Some(cx.cancel.clone()),
         };
         let result = self.core.llm.generate_image(&model, &req).await;
-        self.record(&model, &result);
+        self.record(&model, &result, cx.thread_id);
         let out = result.map_err(|e| {
             ToolOutput::error(format!("Image generation with {model_ref_} failed: {e:#}"))
         })?;
@@ -151,8 +152,10 @@ impl ImageGenerate {
         Ok(ToolOutput::text(text))
     }
 
-    /// One stats row per call: provider, model, tokens, cost and errors (never the prompt).
-    fn record(&self, model: &router::Model, result: &anyhow::Result<ImageResult>) {
+    /// One stats row per call: provider, model, tokens, cost and errors (never the prompt). A call from a
+    /// task counts for the task's project. The row has no thread, so it never becomes the previous
+    /// request that the thread's next one is compared with for cache breaks.
+    fn record(&self, model: &router::Model, result: &anyhow::Result<ImageResult>, thread_id: i64) {
         let (usage, metrics, stop_reason) = match result {
             Ok(out) => (out.usage, out.metrics.clone(), StopReason::Stop),
             Err(_) => (Default::default(), Default::default(), StopReason::Error),
@@ -167,10 +170,23 @@ impl ImageGenerate {
             error: None,
             timestamp: crate::now_ms(),
         };
+        let project_id = self
+            .core
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT project_id FROM tasks WHERE thread_id = ?1",
+                    [thread_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
+            })
+            .unwrap_or_default();
         let attribution = Attribution {
             thread_kind: "image".into(),
             bot_id: Some(self.bot_id),
-            ..Default::default()
+            project_id,
         };
         let r = stats::record_request(
             &self.core,
