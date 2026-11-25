@@ -12,11 +12,14 @@ use crate::{
 /// What `ScriptedLlm::generate_image` returns for every image: PNG magic plus a marker.
 pub const SCRIPTED_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nscripted";
 
-/// Test double: each `stream` call pops the next scripted assistant content and records the context it saw.
+/// Test double: each `stream` call pops the next scripted assistant content and records the context (and
+/// options) it saw.
 #[derive(Default)]
 pub struct ScriptedLlm {
     turns: Mutex<VecDeque<Vec<Content>>>,
     pub seen: Mutex<Vec<Context>>,
+    /// The options of each `stream` call, parallel to `seen`.
+    pub seen_opts: Mutex<Vec<StreamOptions>>,
     /// Prompts of `generate_image` calls.
     pub image_prompts: Mutex<Vec<String>>,
 }
@@ -26,6 +29,7 @@ impl ScriptedLlm {
         Self {
             turns: Mutex::new(turns.into_iter().collect()),
             seen: Mutex::default(),
+            seen_opts: Mutex::default(),
             image_prompts: Mutex::default(),
         }
     }
@@ -44,8 +48,9 @@ impl ScriptedLlm {
 }
 
 impl Llm for ScriptedLlm {
-    fn stream(&self, model: &Model, ctx: &Context, _opts: &StreamOptions) -> EventStream {
+    fn stream(&self, model: &Model, ctx: &Context, opts: &StreamOptions) -> EventStream {
         self.seen.lock().unwrap().push(ctx.clone());
+        self.seen_opts.lock().unwrap().push(opts.clone());
         let content = self
             .turns
             .lock()

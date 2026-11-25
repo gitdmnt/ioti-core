@@ -734,8 +734,11 @@ async fn run_turn(
     .then_some(turn);
     // A compaction ends the epoch: the next turn must wait for it (and the consolidation after it) so it
     // renders the new prefix from the updated memory. Otherwise the memory work runs in the background.
-    let compact = (compaction::estimate(&ctx) > compaction::threshold(&model))
-        .then_some(Compact { ctx, attribution });
+    let compact = (compaction::estimate(&ctx) > compaction::threshold(&model)).then_some(Compact {
+        ctx,
+        opts: params.opts,
+        attribution,
+    });
     let wait = compact.is_some();
     let work = maintain(core.clone(), h.clone(), bot.clone(), model, update, compact);
     if wait {
@@ -749,8 +752,10 @@ async fn run_turn(
     Ok(())
 }
 
+/// The turn's context and its request options: the summary request extends the turn's last request.
 struct Compact {
     ctx: Context,
+    opts: StreamOptions,
     attribution: Attribution,
 }
 
@@ -768,17 +773,24 @@ async fn maintain(
     let _serial = h.maint.lock().await;
     if let Some(turn) = turn {
         // Own prompts (no shared cache), so they run on the cheap role (model and effort). Compaction below
-        // stays on the turn's model: it reuses the warm prefix cache.
+        // stays on the turn's model and request options: it reuses the warm conversation cache.
         let (smol, effort) = roles::model_for(&core, &bot, roles::SMOL, &model);
         if let Err(e) = memory::update_pass(&core, bot.id, &smol, effort, &turn).await {
             tracing::warn!("bot {} memory update failed: {e:#}", bot.id);
         }
         crate::invalidate::check_logged(&core, bot.id, &smol, effort, &turn).await;
     }
-    let Some(Compact { ctx, attribution }) = compact else {
+    let Some(Compact {
+        ctx,
+        opts,
+        attribution,
+    }) = compact
+    else {
         return;
     };
-    if let Err(e) = compaction::compact(&core, bot.thread_id, &model, &ctx, &attribution).await {
+    if let Err(e) =
+        compaction::compact(&core, bot.thread_id, &model, &ctx, &opts, &attribution).await
+    {
         return tracing::warn!("bot {} compaction failed: {e:#}", bot.id);
     }
     if let Err(e) = run_consolidation(&core, &h, bot.id).await {

@@ -974,7 +974,15 @@ async fn run_turn(
         tracing::warn!("task {id} worktree clean-up: {e:#}");
     }
     if let Some((ctx, p)) = ran {
-        compaction::maybe_compact(core, task.thread_id, &p.model, &ctx, &p.attribution).await?;
+        compaction::maybe_compact(
+            core,
+            task.thread_id,
+            &p.model,
+            &ctx,
+            &p.opts,
+            &p.attribution,
+        )
+        .await?;
     }
     Ok(())
 }

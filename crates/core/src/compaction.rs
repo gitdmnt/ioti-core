@@ -1,7 +1,10 @@
 //! OWNER: CoreBots. Summarize-and-rollover when the live context grows past the threshold.
 //!
 //! Runs right after a turn, while the provider cache for (prefix + history) is still warm: the summary
-//! request reuses the exact same system blocks, tools and history and only appends an instruction.
+//! request is the turn's last request plus its reply and one instruction. It reuses the exact same system
+//! blocks, tools and history, and the turn's request options (message cache mark, effort, session id), so
+//! it reads the whole conversation from the cache: Anthropic misses the message cache without the mark or
+//! when the thinking setting differs, and Codex only hits on the same `prompt_cache_key` (design-skills 9.2).
 
 use router::{Content, Context, Message, Model, StreamOptions};
 
@@ -47,27 +50,31 @@ pub fn estimate(ctx: &Context) -> u64 {
 }
 
 /// Compacts when `ctx` (the context of the turn that just ended) is over the threshold. Returns whether it did.
+/// `opts` are the options the turn's requests were sent with.
 pub async fn maybe_compact(
     core: &Core,
     thread_id: i64,
     model: &Model,
     ctx: &Context,
+    opts: &StreamOptions,
     attribution: &Attribution,
 ) -> anyhow::Result<bool> {
     if estimate(ctx) <= threshold(model) {
         return Ok(false);
     }
-    compact(core, thread_id, model, ctx, attribution).await?;
+    compact(core, thread_id, model, ctx, opts, attribution).await?;
     Ok(true)
 }
 
 /// Summarizes `ctx` with its own frozen prefix, writes a `summary` event at a new epoch, re-appends the
 /// last few user-facing messages and drops the prefix snapshot (the next request re-renders memory).
+/// `opts` are the turn's request options; only the output cap differs, which no provider keys its cache on.
 pub async fn compact(
     core: &Core,
     thread_id: i64,
     model: &Model,
     ctx: &Context,
+    opts: &StreamOptions,
     attribution: &Attribution,
 ) -> anyhow::Result<()> {
     let mut req = ctx.clone();
@@ -79,8 +86,7 @@ pub async fn compact(
     });
     let opts = StreamOptions {
         max_tokens: Some(8_000),
-        session_id: Some(format!("thread-{thread_id}")),
-        ..Default::default()
+        ..opts.clone()
     };
     let attribution = Attribution {
         thread_kind: "compaction".into(),
@@ -240,6 +246,7 @@ mod tests {
             bot.thread_id,
             &testutil::model(200_000),
             &ctx,
+            &StreamOptions::default(),
             &attribution,
         )
         .await
@@ -282,6 +289,54 @@ mod tests {
         );
     }
 
+    /// The summary request is the turn's last request plus its reply and the instruction, sent with the
+    /// turn's options, so it reads the whole conversation from the provider cache (design-skills 9.2 (6)).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn summary_request_extends_the_turns_last_request() {
+        let (core, llm, _dir) =
+            testutil::core((0..10).map(|_| ScriptedLlm::text(NOOP)).collect(), 1_000);
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                model_roles: serde_json::from_value(
+                    serde_json::json!({"default": {"effort": "high"}}),
+                )
+                .unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Over the threshold (600 tokens of a 1,000-token window), so the turn ends in a compaction.
+        bots::send_user_message(&core, bot.id, "word ".repeat(1_000)).unwrap();
+        eventually(|| llm.seen.lock().unwrap().iter().any(is_summary_request)).await;
+
+        let seen = llm.seen.lock().unwrap().clone();
+        let seen_opts = llm.seen_opts.lock().unwrap().clone();
+        let turn = seen.iter().position(|c| !c.tools.is_empty()).unwrap();
+        let summary = seen.iter().position(is_summary_request).unwrap();
+        let (turn_req, summary_req) = (&seen[turn], &seen[summary]);
+        assert_eq!(summary_req.system, turn_req.system);
+        assert_eq!(summary_req.tools, turn_req.tools);
+        let n = turn_req.messages.len();
+        assert_eq!(&summary_req.messages[..n], &turn_req.messages[..]);
+        assert_eq!(summary_req.messages.len(), n + 2);
+        assert_eq!(thread::visible_text(&summary_req.messages[n]), NOOP); // the turn's reply
+        let (turn_opts, summary_opts) = (&seen_opts[turn], &seen_opts[summary]);
+        assert_eq!(turn_opts.reasoning, Some(router::Effort::High));
+        assert_eq!(summary_opts.reasoning, turn_opts.reasoning);
+        assert_eq!(summary_opts.message_cache, Some(CacheTtl::Short));
+        assert_eq!(summary_opts.message_cache, turn_opts.message_cache);
+        assert_eq!(
+            summary_opts.session_id.as_deref(),
+            Some(format!("thread-{}", bot.thread_id).as_str())
+        );
+        assert_eq!(summary_opts.session_id, turn_opts.session_id);
+        assert_eq!(summary_opts.temperature, turn_opts.temperature);
+        assert_eq!(summary_opts.max_tokens, Some(8_000));
+    }
+
     #[tokio::test]
     async fn maybe_compact_respects_threshold() {
         let (core, _llm, _dir) = testutil::core(vec![ScriptedLlm::text("short summary")], 1_000);
@@ -291,14 +346,22 @@ mod tests {
             timestamp: 0,
         };
         let model = testutil::model(1_000);
+        let opts = StreamOptions::default();
         let small = Context {
             messages: vec![user("hi")],
             ..Default::default()
         };
         assert!(
-            !maybe_compact(&core, thread_id, &model, &small, &Attribution::default())
-                .await
-                .unwrap()
+            !maybe_compact(
+                &core,
+                thread_id,
+                &model,
+                &small,
+                &opts,
+                &Attribution::default()
+            )
+            .await
+            .unwrap()
         );
         let big = Context {
             messages: vec![user(&"word ".repeat(1_000))],
@@ -308,9 +371,16 @@ mod tests {
             thread::append_message(&core, thread_id, m).unwrap();
         }
         assert!(
-            maybe_compact(&core, thread_id, &model, &big, &Attribution::default())
-                .await
-                .unwrap()
+            maybe_compact(
+                &core,
+                thread_id,
+                &model,
+                &big,
+                &opts,
+                &Attribution::default()
+            )
+            .await
+            .unwrap()
         );
         let (summary, live) = thread::load_live(&core, thread_id).unwrap();
         assert_eq!(summary.as_deref(), Some("short summary"));
