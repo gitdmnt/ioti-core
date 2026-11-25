@@ -122,6 +122,44 @@ impl Tool for Bash {
     }
 }
 
+/// `bash` of a task that works in a git worktree: refuses a command that names the project's main checkout,
+/// where other tasks and the user work (design-projects 5.3). A plain text match: it stops the usual mistake
+/// (`cd <absolute repo path>` copied from the instruction), not a determined one.
+pub struct WorktreeBash {
+    pub main: std::path::PathBuf,
+    pub worktree: std::path::PathBuf,
+}
+
+/// `command` contains `path` as a whole path (not as the start of a longer name).
+fn names_path(command: &str, path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    !path.is_empty()
+        && command.match_indices(path).any(|(i, _)| {
+            let next = command[i + path.len()..].chars().next();
+            !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+}
+
+impl Tool for WorktreeBash {
+    fn def(&self) -> ToolDef {
+        Bash.def()
+    }
+
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        let main = self.main.to_string_lossy();
+        let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+        if names_path(command, &main) {
+            let out = ToolOutput::error(format!(
+                "Not run: the command names the main checkout {main}. This task works in its worktree {} \
+                 (the working directory), which has the same files. Use relative paths.",
+                self.worktree.display()
+            ));
+            return Box::pin(async move { out });
+        }
+        Box::pin(async move { Bash.call(args, cx).await })
+    }
+}
+
 /// Kills the command's process group (bash and everything it spawned).
 fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
@@ -134,4 +172,32 @@ fn kill_group(pid: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_path;
+
+    #[test]
+    fn names_path_matches_whole_paths_only() {
+        let main = "/Users/u/programs/repo";
+        for hit in [
+            "cd /Users/u/programs/repo && cargo test",
+            "cat /Users/u/programs/repo/src/lib.rs",
+            "git -C \"/Users/u/programs/repo\" status",
+            "ls /Users/u/programs/repo",
+        ] {
+            assert!(names_path(hit, main), "{hit}");
+            assert!(names_path(hit, "/Users/u/programs/repo/"), "{hit}");
+        }
+        for miss in [
+            "cargo test",
+            "ls /Users/u/programs/repo-other",
+            "ls /Users/u/programs/repo2/src",
+            "cat /Users/u/programs/repo.bak",
+            "cd /Users/u/Library/Caches/app/wt/1/2",
+        ] {
+            assert!(!names_path(miss, main), "{miss}");
+        }
+    }
 }

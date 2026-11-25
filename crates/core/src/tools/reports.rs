@@ -52,6 +52,7 @@ fn report_schema() -> Value {
             "checks": strings("Checks run and their results, e.g. `cargo test --workspace: 412 passed`. Name the ones you skipped."),
             "risks": strings("Risks, unverified points, known gaps."),
             "decisions": decisions_schema("Every decision only the user can make that is still open, including ones you asked earlier and got no answer to. Empty when there is none."),
+            "hold_merge": { "type": "boolean", "description": "Only for a task in a git worktree: true keeps the harness from integrating this turn's commits into the default branch (say why in `outcome`). Default false." },
         },
         "required": ["outcome", "decisions"]
     })

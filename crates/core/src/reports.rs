@@ -51,6 +51,9 @@ pub struct Body {
     pub risks: Vec<String>,
     #[serde(default)]
     pub decisions: Vec<Decision>,
+    /// `task_report` only: the harness must not integrate the turn's commits (design-projects 5.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_merge: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -146,6 +149,7 @@ pub fn validate(b: &Body) -> anyhow::Result<Body> {
         checks: clean(&b.checks),
         risks: clean(&b.risks),
         decisions,
+        hold_merge: b.hold_merge,
     })
 }
 
@@ -508,6 +512,12 @@ fn close(
     );
     anyhow::ensure!(n == 1, "queue entry #{id} is already {}", e.status);
     changed(core, &e);
+    // The task's last open entry may have been what kept its worktree.
+    if let Some(task_id) = e.task_id
+        && let Err(err) = crate::worktree::settle(core, task_id)
+    {
+        tracing::warn!("task {task_id} worktree clean-up: {err:#}");
+    }
     forms::close_for_entry(core, e.id, e.bot_id)?;
     Ok(e)
 }

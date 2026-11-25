@@ -6,7 +6,7 @@ pub mod image;
 mod memory;
 mod reports;
 mod search;
-mod shell;
+pub(crate) mod shell;
 mod tasks;
 mod web_fetch;
 mod web_search;

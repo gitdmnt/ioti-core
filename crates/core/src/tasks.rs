@@ -11,6 +11,11 @@
 //! A turn refused by a usage limit stays `thinking` with `limit_wait` set until the window resets (`limits.rs`).
 //! It gives its concurrency slot back while it waits and takes one again before the request (`queued` while all
 //! slots are in use). `max_concurrent_tasks` applies when saved (`apply_concurrency`).
+//!
+//! A task with a project works in its own git worktree (`worktree.rs`): made when its first turn starts,
+//! and after the report step the harness rebases its branch and fast-forwards the default branch to it
+//! (`integrate_turn`), before the handover. A rebase conflict sends the task back into another turn, at most
+//! `MERGE_RETRIES` times. The line about the integration is added to the handover.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,6 +32,7 @@ use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::slots::{Slots, TurnSlot};
 use crate::{
     Core, CoreEvent, bots, compaction, now_ms, prefix, projects, reports, roles, thread, tools,
+    worktree,
 };
 
 const MAX_STEPS: usize = 200;
@@ -35,6 +41,8 @@ const DEFAULT_CONCURRENCY: usize = 4;
 const REPORT_CHARS: usize = 4_000;
 /// How often the report step asks for `task_report` before the turn's final message is passed on as it is.
 const REPORT_REMINDERS: usize = 2;
+/// How often a turn is sent back to its task because the integration failed (rebase conflict, `pre_merge`).
+const MERGE_RETRIES: usize = 2;
 /// First line of the report step's input; `hydrate` skips the replies to it when it looks for the result.
 const REPORT_STEP: &str = "<system-input>\n[report step]";
 const ACTIVE: &str = "('queued','thinking','working')";
@@ -63,6 +71,18 @@ pub struct Task {
     pub activity: Option<String>,
     /// The turn waits for a usage limit to reset and then resumes by itself (`limits.rs`); active tasks only.
     pub limit_wait: Option<crate::limits::LimitWait>,
+    /// worktree | none (works in the project's main checkout and does not change it).
+    pub isolation: String,
+    /// The task's git worktree; None before the first turn and after the clean-up.
+    pub worktree: Option<String>,
+    /// `harness/task-<id>`, while it exists.
+    pub branch: Option<String>,
+    /// Commit of the base the branch sits on.
+    pub base_sha: Option<String>,
+    /// none|pending|merged|held|conflict|hook_failed|blocked|pr_open|stacked|pr_closed
+    pub merge_state: String,
+    /// local|pr for this task only; None = the project's.
+    pub integrate: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub finished_at: Option<i64>,
@@ -81,7 +101,7 @@ pub struct TaskInput {
     pub project_id: Option<i64>,
 }
 
-const SELECT: &str = "SELECT id, bot_id, thread_id, project_id, title, model, status, note, percent, created_at, updated_at, finished_at, role, effort FROM tasks";
+const SELECT: &str = "SELECT id, bot_id, thread_id, project_id, title, model, status, note, percent, created_at, updated_at, finished_at, role, effort, isolation, worktree, branch, base_sha, merge_state, integrate FROM tasks";
 
 fn row(r: &Row) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -100,6 +120,12 @@ fn row(r: &Row) -> rusqlite::Result<Task> {
         result: None,
         activity: None,
         limit_wait: None,
+        isolation: r.get(14)?,
+        worktree: r.get(15)?,
+        branch: r.get(16)?,
+        base_sha: r.get(17)?,
+        merge_state: r.get(18)?,
+        integrate: r.get(19)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
         finished_at: r.get(11)?,
@@ -287,6 +313,12 @@ pub fn cancel(core: &Arc<Core>, id: i64) -> anyhow::Result<()> {
 
 /// App start: resumes tasks interrupted by the last shutdown; active tasks with nothing to resume fail.
 pub fn start(core: Arc<Core>) {
+    let swept = core.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = worktree::sweep(&swept) {
+            tracing::warn!("worktree sweep: {e:#}");
+        }
+    });
     let tasks = match list(&core, None, false) {
         Ok(t) => t,
         Err(e) => return tracing::error!("tasks runtime: {e:#}"),
@@ -573,17 +605,64 @@ async fn run_turn(
         ))
     };
 
-    let (result, ran) = match prepare(core, &task, &cancel) {
+    // The worktree is made here, not at creation: a task that waited in the queue starts from the newest base.
+    let ready = {
+        let core = core.clone();
+        tokio::task::spawn_blocking(move || worktree::ensure(&core, id)).await?
+    };
+    let prepared = match ready {
+        Ok(ready) => {
+            if let Some(ready) = &ready {
+                started_in(core, &task, ready).await;
+            }
+            // Read again: `ensure` wrote the worktree.
+            get(core, id).and_then(|task| prepare(core, &task, &cancel))
+        }
+        Err(e) => Err(e.context("worktree")),
+    };
+    let mut merge = None;
+    let (result, ran) = match prepared {
         Ok((mut ctx, mut params, needs_model)) => {
             params.slot = Some(slot.clone());
+            // ponytail: a turn that had already ended when the app restarted (`!needs_model`) is not
+            // integrated (its `hold_merge` is gone with the filed report); the next turn's end does it.
             let result = if needs_model {
                 set_turn_status(core, h, &cancel, "thinking", None)?;
                 let watcher = watch_status(core, h, task.thread_id, &cancel);
-                *h.filed.lock().unwrap() = None;
-                let r = agent::run(core, task.thread_id, &mut ctx, &params).await;
-                if matches!(r, Ok(StopReason::Stop | StopReason::Length)) {
+                let mut sent_back = 0;
+                let r = loop {
+                    *h.filed.lock().unwrap() = None;
+                    let r = agent::run(core, task.thread_id, &mut ctx, &params).await;
+                    if !matches!(r, Ok(StopReason::Stop | StopReason::Length)) {
+                        break r;
+                    }
                     report_step(core, h, &task, &mut ctx, &params).await;
-                }
+                    if cancel.is_cancelled() {
+                        break r;
+                    }
+                    let hold = h
+                        .filed
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|b| b.hold_merge);
+                    match integrate_turn(core, id, hold, sent_back).await {
+                        Merge::Done(line) => {
+                            merge = line;
+                            break r;
+                        }
+                        Merge::Back(text) => {
+                            sent_back += 1;
+                            let msg = user(format!("<system-input>\n{text}\n</system-input>"));
+                            if let Err(e) =
+                                thread::append_input(core, task.thread_id, &msg, "system")
+                            {
+                                break Err(e);
+                            }
+                            ctx.messages.push(msg);
+                        }
+                    }
+                };
                 watcher.abort();
                 let _ = watcher.await;
                 r
@@ -617,9 +696,17 @@ async fn run_turn(
         }
         set_status(core, id, h.bot_id, status)?;
     }
+    if status == "failed"
+        && let Err(e) = worktree::mark_pending(core, id)
+    {
+        tracing::warn!("task {id} merge state: {e:#}");
+    }
     if ran.is_some() || result.is_err() {
         let filed = h.filed.lock().unwrap().take();
-        report(core, id, h.human.load(Ordering::SeqCst), filed)?;
+        report(core, id, h.human.load(Ordering::SeqCst), filed, merge)?;
+    }
+    if let Err(e) = worktree::settle(core, id).and_then(|_| worktree::sweep_stale(core)) {
+        tracing::warn!("task {id} worktree clean-up: {e:#}");
     }
     if let Some((ctx, p)) = ran {
         compaction::maybe_compact(core, task.thread_id, &p.model, &ctx, &p.attribution).await?;
@@ -638,14 +725,33 @@ fn prepare(
         .catalog
         .get(&task.model)
         .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", task.model))?;
-    let cwd = match task.project_id {
-        Some(pid) => PathBuf::from(projects::get(core, pid)?.path),
-        None => core.data_dir.join("bots").join(task.bot_id.to_string()),
+    let project = task
+        .project_id
+        .map(|pid| projects::get(core, pid))
+        .transpose()?;
+    let cwd = match (&project, &task.worktree) {
+        (Some(_), Some(tree)) if task.isolation == "worktree" => PathBuf::from(tree),
+        (Some(p), _) if task.isolation == "worktree" => {
+            anyhow::bail!("task {} has no worktree in project {}", task.id, p.name)
+        }
+        (Some(p), _) => PathBuf::from(&p.path),
+        (None, _) => core.data_dir.join("bots").join(task.bot_id.to_string()),
     };
     std::fs::create_dir_all(&cwd)?;
     let prefix = prefix::for_task(core, &bot, task, &cwd)?;
     let (_, messages) = thread::load_live(core, task.thread_id)?;
-    let tools = task_tools(core, &bot, task.id);
+    let mut tools = task_tools(core, &bot, task.id);
+    if let (Some(p), Some(_)) = (&project, &task.worktree) {
+        // The task's `bash` refuses commands that name the main checkout (design 5.3).
+        let bash: Arc<dyn Tool> = Arc::new(tools::shell::WorktreeBash {
+            main: PathBuf::from(&p.path),
+            worktree: cwd.clone(),
+        });
+        let name = bash.def().name;
+        for t in tools.iter_mut().filter(|t| t.def().name == name) {
+            *t = bash.clone();
+        }
+    }
     let needs_model = bots::needs_model(&messages);
     let ctx = Context {
         system: prefix.blocks,
@@ -796,14 +902,117 @@ async fn report_step(
     }
 }
 
+/// What a new worktree could not carry over goes into the progress note; the output of a failed
+/// `post_create` hook goes into the thread, ahead of the turn.
+async fn started_in(core: &Arc<Core>, task: &Task, ready: &worktree::Ready) {
+    if !ready.created {
+        return;
+    }
+    if !ready.notes.is_empty()
+        && let Err(e) = progress(core, task.id, &ready.notes.join("; "), None)
+    {
+        tracing::warn!("task {} note: {e:#}", task.id);
+    }
+    if let Some(output) = worktree::post_create(core, task.id, &ready.path).await {
+        let msg = user(format!(
+            "<system-input>\n[post_create] A hook failed after your worktree was made:\n{output}\n</system-input>"
+        ));
+        if let Err(e) = thread::append_input(core, task.thread_id, &msg, "system") {
+            tracing::warn!("task {} post_create: {e:#}", task.id);
+        }
+    }
+}
+
+enum Merge {
+    /// The integration is over for this turn; the line (if any) goes into the handover.
+    Done(Option<String>),
+    /// The task gets this as system input and another turn.
+    Back(String),
+}
+
+/// Integrates the turn's commits (`worktree::integrate`) and words the result. `sent_back` = how often this
+/// turn has gone back to the task already.
+async fn integrate_turn(core: &Arc<Core>, id: i64, hold: bool, sent_back: usize) -> Merge {
+    use worktree::Outcome;
+    let r = match worktree::integrate(core, id, hold).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return Merge::Done(None),
+        Err(e) => return Merge::Done(Some(format!("Not merged: {e:#}."))),
+    };
+    let (branch, default) = (&r.branch, &r.default_branch);
+    let kept = format!("Branch `{branch}` and its worktree are kept");
+    let give_up = |state: &str| {
+        if let Err(e) = worktree::give_up(core, id, state) {
+            tracing::warn!("task {id} merge state: {e:#}");
+        }
+    };
+    let mut line = match r.outcome {
+        Outcome::None => String::new(),
+        Outcome::Held => format!(
+            "Not merged: the sub-agent held the merge (`hold_merge`). Branch `{branch}` has the commits."
+        ),
+        Outcome::Merged { range, note } => {
+            let mut s = format!("Merged into `{default}`: {range}.");
+            if let Some(note) = note {
+                s.push_str(&format!(
+                    " A post_merge hook failed (the merge stays):\n{note}"
+                ));
+            }
+            s
+        }
+        Outcome::Conflict { files } if sent_back < MERGE_RETRIES => {
+            return Merge::Back(format!(
+                "[merge] `{default}` has moved, and rebasing your branch onto it conflicts in: {}. Run \
+                 `git rebase {default}`, resolve the conflicts, run your checks again, then end your turn.",
+                files.join(", ")
+            ));
+        }
+        Outcome::Conflict { files } => {
+            give_up("conflict");
+            format!(
+                "Not merged: rebasing onto `{default}` still conflicts after {MERGE_RETRIES} retries ({}). {kept}.",
+                files.join(", ")
+            )
+        }
+        Outcome::HookFailed { name, output } if sent_back < MERGE_RETRIES => {
+            return Merge::Back(format!(
+                "[merge] The pre_merge hook `{name}` failed:\n{output}\nFix it, commit, then end your turn."
+            ));
+        }
+        Outcome::HookFailed { name, output } => {
+            give_up("hook_failed");
+            format!(
+                "Not merged: the pre_merge hook `{name}` still fails after {MERGE_RETRIES} retries. {kept}.\n{output}"
+            )
+        }
+        Outcome::Blocked(reason) => format!(
+            "Not merged (blocked): {reason}. Branch `{branch}` is kept; the end of the task's next turn tries again."
+        ),
+        Outcome::Stacked => format!(
+            "Not merged yet: branch `{branch}` is stacked on a task that waits for its pull request."
+        ),
+    };
+    if r.dirty {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(
+            "Uncommitted changes are left in the task's worktree (only commits are merged).",
+        );
+    }
+    Merge::Done((!line.is_empty()).then_some(line))
+}
+
 /// Passes the ended turn on. A filed report with decisions goes into the report queue: the owner bot gets
 /// nothing and no turn starts. Otherwise the owner bot gets `Task #id "title" status` plus the structured report
-/// (or, when none was filed, the truncated final message) as system input.
+/// (or, when none was filed, the truncated final message) as system input. `merge` is the harness's line about
+/// the integration of the turn's commits.
 fn report(
     core: &Arc<Core>,
     id: i64,
     human: bool,
     filed: Option<reports::Body>,
+    merge: Option<String>,
 ) -> anyhow::Result<()> {
     let t = get(core, id)?;
     let mut text = format!("Task #{} \"{}\" {}", t.id, t.title, t.status);
@@ -819,6 +1028,9 @@ fn report(
                     body.outcome
                 );
             }
+            if let Some(merge) = &merge {
+                body.outcome = format!("{}\n(harness) {merge}", body.outcome);
+            }
             reports::enqueue(core, id, "report", &body, &result)?;
             return Ok(());
         }
@@ -833,6 +1045,9 @@ fn report(
             ));
         }
         None => text.push_str(&format!(".\nResult:\n{result}")),
+    }
+    if let Some(merge) = merge {
+        text.push_str(&format!("\n{merge}"));
     }
     bots::enqueue_system_input(core, t.bot_id, text)
 }
@@ -1480,5 +1695,278 @@ mod tests {
             Some("resumed")
         );
         assert!(status_is(&core, stale, "failed"));
+    }
+
+    /// A project on a temp repository and a task in it.
+    fn project_task(core: &Arc<Core>, bot: &Bot) -> (tempfile::TempDir, Task) {
+        let repo = crate::worktree::tests::temp_repo();
+        let project = projects::create(core, repo.path().to_str().unwrap(), None, None)
+            .unwrap()
+            .project;
+        let input = TaskInput {
+            title: "Edit".into(),
+            instruction: "edit the readme".into(),
+            project_id: Some(project.id),
+            ..Default::default()
+        };
+        (repo, create(core, bot.id, &input).unwrap())
+    }
+
+    fn bash(id: &str, command: &str) -> Vec<Content> {
+        ScriptedLlm::tool_call(id, "bash", json!({ "command": command }))
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        worktree::git(dir, args).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conflict_sends_the_task_back_and_then_merges() {
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                // Commits, then waits until the test has moved `main` under it.
+                bash(
+                    "c1",
+                    "echo task > README.md && git commit -qam task && while [ ! -f ../go ]; do sleep 0.05; done",
+                ),
+                ScriptedLlm::text("Edited"),
+                filed("edited the readme"),
+                ScriptedLlm::text("Reported."),
+                // Sent back with the conflict: resolves it and reports again.
+                bash(
+                    "c2",
+                    "git rebase main; echo both > README.md && git add -A && GIT_EDITOR=true git rebase --continue",
+                ),
+                ScriptedLlm::text("Resolved"),
+                filed("resolved the conflict"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let (repo, t) = project_task(&core, &bot);
+        let main = repo.path();
+        let branch = worktree::branch_name(t.id);
+        eventually(|| {
+            worktree::git(main, &["rev-list", "--count", &format!("main..{branch}")])
+                .is_ok_and(|n| n == "1")
+        })
+        .await;
+        let tree = PathBuf::from(get(&core, t.id).unwrap().worktree.unwrap());
+        crate::worktree::tests::sh(main, "echo main > README.md && git commit -qam main");
+        std::fs::write(tree.parent().unwrap().join("go"), "").unwrap();
+
+        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        let texts: Vec<String> = thread::load_live(&core, t.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .map(thread::visible_text)
+            .collect();
+        let back = texts
+            .iter()
+            .find(|t| t.contains("[merge]"))
+            .expect("no conflict input");
+        assert!(
+            back.starts_with("<system-input>\n[merge] `main` has moved")
+                && back.contains("conflicts in: README.md. Run `git rebase main`"),
+            "{back}"
+        );
+        // One handover, after the second try, with the range the harness merged.
+        let report = &bot_inputs(&core, &bot)[0];
+        let tip = git(main, &["rev-parse", "--short=7", "main"]);
+        assert!(
+            report.contains("outcome: resolved the conflict")
+                && report.contains("\nMerged into `main`: ")
+                && report.contains(&format!("..{tip}.")),
+            "{report}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(main.join("README.md")).unwrap(),
+            "both\n"
+        );
+        assert_eq!(
+            git(main, &["log", "--format=%s", "main"]),
+            "task\nmain\ninit"
+        );
+        // Done, merged, nothing open: the worktree and the branch are gone.
+        eventually(|| get(&core, t.id).unwrap().worktree.is_none()).await;
+        let t = get(&core, t.id).unwrap();
+        assert_eq!(
+            (t.status.as_str(), t.merge_state.as_str(), t.branch),
+            ("done", "merged", None)
+        );
+        assert!(!tree.exists());
+        eventually(|| llm.seen.lock().unwrap().len() == 10).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conflict_left_unresolved_ends_as_conflict() {
+        let mut script = vec![bash(
+            "c1",
+            "echo task > README.md && git commit -qam task && while [ ! -f ../go ]; do sleep 0.05; done",
+        )];
+        // The first turn and both retries end without resolving anything.
+        for n in 0..=MERGE_RETRIES {
+            script.extend([
+                ScriptedLlm::text(&format!("Try {n}")),
+                filed("gave up"),
+                ScriptedLlm::text("Reported."),
+            ]);
+        }
+        script.extend([ScriptedLlm::text("Relayed"), ScriptedLlm::text(NOOP)]);
+        let (core, _llm, _dir) = testutil::core(script, 200_000);
+        let bot = new_bot(&core);
+        let (repo, t) = project_task(&core, &bot);
+        let main = repo.path();
+        let branch = worktree::branch_name(t.id);
+        eventually(|| {
+            worktree::git(main, &["rev-list", "--count", &format!("main..{branch}")])
+                .is_ok_and(|n| n == "1")
+        })
+        .await;
+        let tree = PathBuf::from(get(&core, t.id).unwrap().worktree.unwrap());
+        crate::worktree::tests::sh(main, "echo main > README.md && git commit -qam main");
+        std::fs::write(tree.parent().unwrap().join("go"), "").unwrap();
+
+        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        let report = &bot_inputs(&core, &bot)[0];
+        assert!(
+            report.contains(
+                "Not merged: rebasing onto `main` still conflicts after 2 retries (README.md)."
+            ) && report.contains(&format!("Branch `{branch}` and its worktree are kept")),
+            "{report}"
+        );
+        let t = get(&core, t.id).unwrap();
+        assert_eq!(
+            (t.status.as_str(), t.merge_state.as_str()),
+            ("done", "conflict")
+        );
+        assert!(tree.exists());
+        assert_eq!(git(main, &["log", "--format=%s", "main"]), "main\ninit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hold_merge_and_the_main_checkout_guard() {
+        let repo = crate::worktree::tests::temp_repo();
+        let main = repo.path().canonicalize().unwrap();
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                bash(
+                    "c1",
+                    "echo x > a.txt && git add -A && git commit -qm a && pwd",
+                ),
+                bash("c2", &format!("cat {}/README.md", main.display())),
+                ScriptedLlm::text("Done"),
+                ScriptedLlm::tool_call(
+                    "report",
+                    "task_report",
+                    json!({"outcome": "experiment, do not merge", "decisions": [], "hold_merge": true}),
+                ),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let project = projects::create(&core, main.to_str().unwrap(), None, None)
+            .unwrap()
+            .project;
+        let input = TaskInput {
+            title: "Try".into(),
+            instruction: "try it".into(),
+            project_id: Some(project.id),
+            ..Default::default()
+        };
+        let t = create(&core, bot.id, &input).unwrap();
+        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        let branch = worktree::branch_name(t.id);
+        let report = &bot_inputs(&core, &bot)[0];
+        assert!(
+            report.contains(&format!(
+                "Not merged: the sub-agent held the merge (`hold_merge`). Branch `{branch}` has the commits."
+            )),
+            "{report}"
+        );
+        let t = get(&core, t.id).unwrap();
+        assert_eq!(
+            (t.merge_state.as_str(), t.branch.as_deref()),
+            ("held", Some(branch.as_str()))
+        );
+        assert!(!main.join("a.txt").exists());
+        assert_eq!(git(&main, &["log", "--format=%s", &branch]), "a\ninit");
+        // Held: the worktree stays for the next turn.
+        let tree = t.worktree.unwrap();
+        assert!(std::path::Path::new(&tree).join("a.txt").exists());
+
+        let seen = llm.seen.lock().unwrap();
+        // The prompt names the worktree, the branch and the rules.
+        let system: String = seen[0].system.iter().map(|b| b.text.clone()).collect();
+        assert!(
+            system.contains(&format!("Your working directory is {tree}."))
+                && system.contains(&format!(
+                    "a git worktree of project {}, on branch `{branch}`, cut from `main` at ",
+                    project.name
+                ))
+                && system.contains(&format!(
+                    "Do not touch the main checkout {}",
+                    main.display()
+                ))
+                && system.contains("fast-forwards `main` to it")
+                && system.contains("`hold_merge`"),
+            "{system}"
+        );
+        // `bash` ran in the worktree and refused the command that names the main checkout.
+        let results = serde_json::to_string(&seen[2].messages).unwrap();
+        assert!(results.contains(&format!("{tree}\\n")), "{results}");
+        assert!(
+            results.contains(&format!(
+                "Not run: the command names the main checkout {}",
+                main.display()
+            )),
+            "{results}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_without_isolation_reads_the_main_checkout() {
+        let (core, llm, _dir) = testutil::core(noops(6), 200_000);
+        let bot = new_bot(&core);
+        let repo = crate::worktree::tests::temp_repo();
+        let project = projects::create(&core, repo.path().to_str().unwrap(), None, None)
+            .unwrap()
+            .project;
+        // ponytail: `task_create` has no `worktree: false` yet (T1), so the row is written here and resumed.
+        let thread_id = thread::create(&core, "task", Some(bot.id)).unwrap();
+        thread::append_message(&core, thread_id, &user("read it".into())).unwrap();
+        let id = core
+            .db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO tasks(bot_id, thread_id, project_id, isolation, title, model, status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'none', 'Read', 'test/m', 'queued', 1, 1)",
+                    params![bot.id, thread_id, project.id],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap();
+        start(core.clone());
+        let t = get(&core, id).unwrap();
+        eventually(|| status_is(&core, t.id, "done")).await;
+        let t = get(&core, t.id).unwrap();
+        assert_eq!(
+            (t.worktree, t.branch, t.merge_state.as_str()),
+            (None, None, "none")
+        );
+        let seen = llm.seen.lock().unwrap();
+        let system: String = seen[0].system.iter().map(|b| b.text.clone()).collect();
+        assert!(
+            system.contains(&format!("Your working directory is {}.", project.path))
+                && system.contains("do not change files in it"),
+            "{system}"
+        );
     }
 }

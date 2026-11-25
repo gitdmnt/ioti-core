@@ -12,8 +12,10 @@ use crate::Core;
 use crate::bots::Bot;
 use crate::memory;
 use crate::persona;
+use crate::projects::{self, Project};
 use crate::tasks::Task;
 use crate::thread;
+use crate::worktree;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefix {
@@ -214,6 +216,10 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
             task.title,
             cwd.display()
         );
+        if let Some(pid) = task.project_id {
+            s.push_str("\n\n");
+            s.push_str(&project_rules(core, task, &projects::get(core, pid)?));
+        }
         if !bot.role_prompt.trim().is_empty() {
             s.push_str(&format!("\n\n# {name}'s role (context)\n\n"));
             s.push_str(bot.role_prompt.trim());
@@ -229,6 +235,56 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
             ),
         ])
     })
+}
+
+/// What a task in a project must know about its checkout (design-projects 5.2 and 5.3).
+fn project_rules(core: &Core, task: &Task, p: &Project) -> String {
+    let (name, main, default) = (&p.name, &p.path, &p.default_branch);
+    let Some(branch) = task.branch.as_deref().filter(|_| task.worktree.is_some()) else {
+        return format!(
+            "# Project {name}\n\n\
+             Your working directory is the main checkout of project {name}. Other tasks and the user share it: \
+             read it, do not change files in it."
+        );
+    };
+    let sha: String = task
+        .base_sha
+        .iter()
+        .flat_map(|s| s.chars().take(7))
+        .collect();
+    let how = if task.integrate.as_deref().unwrap_or(&p.integrate) == "pr" {
+        format!("pushes it and opens a pull request against `{default}`")
+    } else {
+        format!("fast-forwards `{default}` to it")
+    };
+    let mut s = format!(
+        "# Project {name}\n\n\
+         Your working directory is a git worktree of project {name}, on branch `{branch}`, cut from `{default}` at {sha}.\n\
+         - Commit your work to this branch. Do not switch branches and do not push.\n\
+         - Do not touch the main checkout {main}: other tasks and the user work there. Use relative paths; \
+         `bash` refuses commands that name it.\n\
+         - When your turn ends, the harness rebases this branch onto `{default}` and {how}. To keep a turn's \
+         commits from being integrated, set `hold_merge` to true in `task_report` and say why in the outcome."
+    );
+    let hooks = worktree::pre_merge_hooks(core, p.id);
+    if !hooks.is_empty() {
+        s.push_str(
+            "\n- Before it integrates, the harness runs these pre_merge hooks in the worktree. A failure comes \
+             back to you with the output and nothing is integrated, so run them yourself before you end:",
+        );
+        for (name, command) in hooks {
+            s.push_str(&format!("\n  - {name}: `{command}`"));
+        }
+    }
+    let carried = worktree::carry_paths(p);
+    if !carried.is_empty() {
+        s.push_str(&format!(
+            "\n- Build artifacts ({}) are copy-on-write clones of the main checkout's: the first build only \
+             rebuilds what belongs to this repository.",
+            carried.join(", ")
+        ));
+    }
+    s
 }
 
 fn render_bot_memory(core: &Core, bot_id: i64, query: &str) -> anyhow::Result<String> {
