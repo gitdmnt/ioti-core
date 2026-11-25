@@ -81,6 +81,8 @@ impl Db {
 
 /// Columns added after a table first shipped (`CREATE TABLE IF NOT EXISTS` leaves existing tables as they are).
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    // Sidebar order; 0 = not yet assigned (set to the id, the former order, right after the migration).
+    ("bots", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
     ("bots", "tools_tasks_only", "INTEGER NOT NULL DEFAULT 0"),
     ("events", "origin", "TEXT"),
     ("routines", "last_result", "TEXT"),
@@ -308,6 +310,7 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
         }
     }
+    conn.execute_batch("UPDATE bots SET sort_order = id WHERE sort_order = 0")?;
     crate::roles::migrate_legacy(conn)?;
     crate::reports::migrate_m12(conn)?;
     m16_drop_issues(conn)?;

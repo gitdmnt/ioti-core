@@ -131,7 +131,7 @@ pub fn create(core: &Core, input: &BotInput) -> anyhow::Result<Bot> {
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         tx.execute(
-            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, tools_tasks_only, model_roles, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, tools_tasks_only, model_roles, created_at, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM bots))",
             params![input.name.trim(), input.title, input.avatar, input.role_prompt, model, tools, input.tools_tasks_only, model_roles, now_ms()],
         )?;
         let id = tx.last_insert_rowid();
@@ -153,8 +153,35 @@ pub fn get(core: &Core, id: i64) -> anyhow::Result<Bot> {
 
 pub fn list(core: &Core) -> anyhow::Result<Vec<Bot>> {
     core.db.with(|c| {
-        let mut stmt = c.prepare(&format!("{SELECT} ORDER BY b.id"))?;
+        let mut stmt = c.prepare(&format!("{SELECT} ORDER BY b.sort_order, b.id"))?;
         Ok(stmt.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Stores the sidebar order: `ids` is the full list of bot ids in the new order. Bots missing from `ids`
+/// (created meanwhile) keep their relative order after the listed ones.
+pub fn reorder(core: &Core, ids: &[i64]) -> anyhow::Result<()> {
+    core.db.with(|c| {
+        let tx = c.transaction()?;
+        let mut rest: Vec<i64> = tx
+            .prepare("SELECT id FROM bots ORDER BY sort_order, id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut order: Vec<i64> = Vec::new();
+        for id in ids {
+            if let Some(i) = rest.iter().position(|r| r == id) {
+                order.push(rest.remove(i));
+            }
+        }
+        order.extend(rest);
+        for (i, id) in order.iter().enumerate() {
+            tx.execute(
+                "UPDATE bots SET sort_order = ?1 WHERE id = ?2",
+                params![i as i64 + 1, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     })
 }
 
@@ -916,6 +943,21 @@ mod tests {
 
     fn live(core: &Core, bot: &Bot) -> Vec<Message> {
         thread::load_live(core, bot.thread_id).unwrap().1
+    }
+
+    #[test]
+    fn reorder_persists_and_new_bots_go_last() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let ids: Vec<i64> = (0..3).map(|_| new_bot(&core).id).collect();
+        let names = |core: &Core| list(core).unwrap().iter().map(|b| b.id).collect::<Vec<_>>();
+        assert_eq!(names(&core), ids);
+        reorder(&core, &[ids[2], ids[0], ids[1]]).unwrap();
+        assert_eq!(names(&core), vec![ids[2], ids[0], ids[1]]);
+        let new = new_bot(&core).id;
+        assert_eq!(names(&core), vec![ids[2], ids[0], ids[1], new]);
+        // Partial lists keep the rest after the listed ones.
+        reorder(&core, &[ids[1]]).unwrap();
+        assert_eq!(names(&core), vec![ids[1], ids[2], ids[0], new]);
     }
 
     #[test]
