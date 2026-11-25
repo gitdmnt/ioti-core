@@ -1,7 +1,7 @@
 //! OWNER: CoreBots. Bot roster CRUD and the per-bot turn runtime.
 //!
 //! Each bot has one eternal `bot` thread and one queue task. User messages cancel the running turn and run
-//! next; other inputs (routines, worker reports) wait and are batched into one turn.
+//! next; other inputs (routines, task reports) wait and are batched into one turn.
 //!
 //! Status: `thinking` while a request streams, `working` while tools run, `waiting` while input is queued
 //! behind an interrupt or the current turn, `blocked` on error, `done` briefly after a turn that replied, then `idle`.
@@ -378,7 +378,7 @@ pub fn send_user_message(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow:
     h.send(Input::User(text))
 }
 
-/// Queues a non-user input (routine prompt, worker report). Pending inputs are batched into one turn.
+/// Queues a non-user input (routine prompt, task report). Pending inputs are batched into one turn.
 pub fn enqueue_system_input(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<()> {
     enqueue(core, bot_id, text, None)
 }
@@ -867,7 +867,6 @@ async fn notify_long_task(
         title: Msg::BotFinished { name: &bot.name }.text(lang),
         body,
         link: Some(format!("harness://bot/{}", bot.id)),
-        issue_id: None,
         bot_id: Some(bot.id),
     };
     if let Err(e) = crate::notify::send(core, n).await {
@@ -885,7 +884,6 @@ fn user(text: String) -> Message {
 #[cfg(test)]
 mod tests {
     use router::ScriptedLlm;
-    use serde_json::json;
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
@@ -1209,88 +1207,6 @@ mod tests {
         assert_eq!(
             statuses(&mut events),
             vec!["thinking", "waiting", "thinking", "done", "idle"]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn worker_reports_to_lead_bot_and_project_log() {
-        use crate::issues::{self, IssueInput};
-        use crate::memory::{self, Scope};
-        use crate::projects::{
-            self,
-            tests::{core_with, temp_repo, test_project},
-        };
-
-        let llm = Arc::new(ScriptedLlm::new([
-            ScriptedLlm::tool_call(
-                "c1",
-                "write",
-                json!({"path": "hello.txt", "content": "hello\n"}),
-            ),
-            ScriptedLlm::tool_call("c2", "finish", json!({"summary": "Added hello.txt"})),
-            ScriptedLlm::tool_call("r1", "approve", json!({"notes": "LGTM"})),
-            ScriptedLlm::text("Noted: hello.txt is ready for review."), // lead bot turn
-            ScriptedLlm::text(NOOP),                                    // its memory pass
-        ]));
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = temp_repo();
-        let core = core_with(llm.clone(), tmp.path());
-        let bot = new_bot(&core);
-        let project = projects::update(
-            &core,
-            &projects::Project {
-                bot_id: Some(bot.id),
-                ..test_project(&core, repo.path())
-            },
-        )
-        .unwrap();
-        let issue = issues::create(
-            &core,
-            &IssueInput {
-                project_id: project.id,
-                title: "Add hello".into(),
-                body: "Create hello.txt".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        issues::queue(&core, issue.id).unwrap();
-        assert!(issues::transition(&core, issue.id, Some("queued"), "running").unwrap());
-
-        crate::worker::run_issue(core.clone(), issue.id)
-            .await
-            .unwrap();
-        assert_eq!(issues::get(&core, issue.id).unwrap().state, "review");
-
-        let log = memory::list(&core, Scope::Project(project.id), Some("indexed")).unwrap();
-        assert_eq!(log.len(), 1);
-        assert!(
-            log[0].text.contains(&format!("Issue #{}", issue.id))
-                && log[0].text.contains("ready for review"),
-            "{}",
-            log[0].text
-        );
-
-        eventually(|| live(&core, &bot).len() == 2).await;
-        let msgs = live(&core, &bot);
-        let report = thread::visible_text(&msgs[0]);
-        assert!(
-            report.starts_with("<system-input>")
-                && report.contains("Add hello")
-                && report.contains("ready for review"),
-            "{report}"
-        );
-        assert_eq!(
-            thread::visible_text(&msgs[1]),
-            "Noted: hello.txt is ready for review."
-        );
-        // The lead bot's prompt carries the project memory.
-        eventually(|| llm.seen.lock().unwrap().len() == 5).await;
-        let seen = llm.seen.lock().unwrap();
-        let system: String = seen[3].system.iter().map(|b| b.text.as_str()).collect();
-        assert!(
-            system.contains("Project memory: p") && system.contains("ready for review"),
-            "{system}"
         );
     }
 

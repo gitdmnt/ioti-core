@@ -1,5 +1,5 @@
 //! OWNER: CoreBots. M10 P3: an LLM judges the free-text `invalidate_note` of memories against the latest
-//! turn and recently finished tasks and issues. A memory whose condition came true is marked stale
+//! turn and recently finished tasks. A memory whose condition came true is marked stale
 //! (needs review) or demoted to `search`. Nothing is deleted.
 //!
 //! Cheap by design: one call per bot per `memory_invalidate_interval` minutes (default 60, 0 = off),
@@ -17,7 +17,7 @@ pub const INTERVAL_KEY: &str = "memory_invalidate_interval";
 const DEFAULT_INTERVAL_MIN: i64 = 60;
 /// Memories judged per call.
 pub const BATCH: usize = 20;
-/// How far back finished tasks and issues are listed on the first check.
+/// How far back finished tasks are listed on the first check.
 const FIRST_LOOKBACK_MS: i64 = 7 * 86_400_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -86,7 +86,7 @@ pub fn candidates(core: &Core, bot_id: i64, limit: usize) -> anyhow::Result<Vec<
     ids.into_iter().map(|id| memory::get(core, id)).collect()
 }
 
-/// Tasks of the bot and issues of its led projects that finished at or after `since`.
+/// Tasks of the bot that finished at or after `since`.
 fn recent_events(core: &Core, bot_id: i64, since: i64) -> anyhow::Result<String> {
     core.db.with(|c| {
         let mut out = String::new();
@@ -102,23 +102,6 @@ fn recent_events(core: &Core, bot_id: i64, since: i64) -> anyhow::Result<String>
         })? {
             let (id, title, status) = r?;
             out.push_str(&format!("- task #{id} \"{title}\": {status}\n"));
-        }
-        let mut st = c.prepare(
-            "SELECT i.id, i.title, i.state, p.name FROM issues i JOIN projects p ON p.id = i.project_id
-             WHERE p.bot_id = ?1 AND i.finished_at >= ?2 ORDER BY i.finished_at LIMIT 50",
-        )?;
-        for r in st.query_map(params![bot_id, since], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })? {
-            let (id, title, state, project) = r?;
-            out.push_str(&format!(
-                "- issue #{id} \"{title}\" ({project}): {state}\n"
-            ));
         }
         Ok(out)
     })
@@ -178,7 +161,7 @@ pub async fn check(
         ));
     }
     let events = recent_events(core, bot_id, last.unwrap_or(now - FIRST_LOOKBACK_MS))?;
-    prompt.push_str("\n# Recently finished tasks and issues\n\n");
+    prompt.push_str("\n# Recently finished tasks\n\n");
     prompt.push_str(if events.is_empty() {
         "(none)\n"
     } else {

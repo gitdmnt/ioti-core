@@ -3,7 +3,6 @@
 //! Settings (JSON values in `settings`):
 //! - `discord_webhook_url`: string
 //! - `notify_routes`: `{ "<kind>": ["os", "discord"] }`; kinds missing from the map use the defaults
-//! - `escalate_after_min`: number (default 15)
 //! - `quota_low_threshold`: used fraction 0..1 (default 0.9)
 //! - budgets: see `stats::budgets`
 
@@ -33,12 +32,11 @@ pub(crate) async fn send_once(core: &Core, n: Notification, key: String) -> anyh
     deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await
 }
 
-/// Recomputes the needs_input + review issues, queued reports and open answer forms count and emits CoreEvent::Badge.
+/// Recomputes the queued reports and open answer forms count and emits CoreEvent::Badge.
 pub fn refresh_badge(core: &Core) -> anyhow::Result<()> {
     let count: i64 = core.db.with(|c| {
         Ok(c.query_row(
-            "SELECT (SELECT COUNT(*) FROM issues WHERE state IN ('needs_input', 'review'))
-                  + (SELECT COUNT(*) FROM task_reports WHERE status = 'queued')
+            "SELECT (SELECT COUNT(*) FROM task_reports WHERE status = 'queued')
                   + (SELECT COUNT(*) FROM user_forms WHERE status = 'open')",
             [],
             |r| r.get(0),
@@ -58,7 +56,6 @@ pub async fn test_send(core: &Core, channel: &str) -> anyhow::Result<()> {
         title: Msg::TestTitle.text(lang),
         body: Msg::TestBody.text(lang),
         link: None,
-        issue_id: None,
         bot_id: None,
     };
     let ch = match channel {
@@ -80,7 +77,7 @@ pub async fn test_send(core: &Core, channel: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Escalation, budget and quota alert loop.
+/// Budget and quota alert loop.
 pub fn start(core: Arc<Core>) {
     tokio::spawn(async move {
         if let Err(e) = refresh_badge(&core) {
@@ -98,13 +95,12 @@ pub fn start(core: Arc<Core>) {
 
 /// One pass of the background checks; each alert fires once per period (keyed in notification_log).
 pub async fn tick(core: &Core) -> anyhow::Result<()> {
-    escalate(core).await?;
     let lang = i18n::lang(core);
     for b in crate::stats::budgets(core)?
         .into_iter()
         .filter(|b| b.exceeded)
     {
-        let scope = BudgetScope::from_stats(&b.scope, b.project_id);
+        let scope = BudgetScope::from_stats(&b.scope);
         let n = Notification {
             kind: NotificationKind::BudgetExceeded,
             title: Msg::BudgetExceeded(scope).text(lang),
@@ -114,15 +110,10 @@ pub async fn tick(core: &Core) -> anyhow::Result<()> {
             }
             .text(lang),
             link: Some("harness://stats".into()),
-            issue_id: None,
             bot_id: None,
         };
-        let key = format!(
-            "budget:{}:{}:{}",
-            b.scope,
-            b.project_id.unwrap_or(0),
-            b.period_start
-        );
+        // The `0` was the project id of the removed per-project budgets; kept so keys of sent alerts still match.
+        let key = format!("budget:{}:0:{}", b.scope, b.period_start);
         let channels = routes(core, n.kind)?;
         deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await?;
     }
@@ -179,7 +170,6 @@ pub(crate) fn quota_alert(
         title,
         body,
         link: Some("harness://stats".into()),
-        issue_id: None,
         bot_id: None,
     };
     Some((n, format!("{tag}:{}:{}:{period}", q.provider, q.window)))
@@ -204,7 +194,6 @@ pub(crate) async fn limit_wait(core: &Core, w: &crate::limits::LimitWait) -> any
         }
         .text(lang),
         link: Some("harness://stats".into()),
-        issue_id: None,
         bot_id: None,
     };
     // Unknown reset: once per hour of waiting start, like quota_alert's hourly periods.
@@ -217,46 +206,6 @@ pub(crate) async fn limit_wait(core: &Core, w: &crate::limits::LimitWait) -> any
     };
     let channels = routes(core, n.kind)?;
     deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await
-}
-
-/// needs_input unanswered longer than `escalate_after_min` -> Discord once per needs_input entry.
-async fn escalate(core: &Core) -> anyhow::Result<()> {
-    if webhook_url(core)?.is_none() {
-        return Ok(());
-    }
-    let after_ms = core.db.setting::<i64>("escalate_after_min")?.unwrap_or(15) * 60_000;
-    let cutoff = now_ms() - after_ms;
-    let stale: Vec<(i64, String, i64)> = core.db.with(|c| {
-        let mut st = c.prepare(
-            "SELECT i.id, i.title, (SELECT MAX(t.ts) FROM issue_transitions t WHERE t.issue_id = i.id AND t.to_state = 'needs_input') AS since
-             FROM issues i WHERE i.state = 'needs_input' AND since IS NOT NULL AND since <= ?1",
-        )?;
-        let rows = st.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    })?;
-    let lang = i18n::lang(core);
-    for (id, title, since) in stale {
-        let n = Notification {
-            kind: NotificationKind::NeedsInput,
-            title: Msg::StillWaiting { id, title: &title }.text(lang),
-            body: Msg::NeedsInputFor {
-                minutes: (now_ms() - since) / 60_000,
-            }
-            .text(lang),
-            link: Some(format!("harness://issue/{id}")),
-            issue_id: Some(id),
-            bot_id: None,
-        };
-        deliver(
-            core,
-            &n,
-            kind_str(n.kind),
-            &[Channel::Discord],
-            Some(format!("escalate:{id}:{since}")),
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,10 +225,7 @@ impl Channel {
 
 fn kind_str(kind: NotificationKind) -> &'static str {
     match kind {
-        NotificationKind::IssueDone => "issue_done",
-        NotificationKind::IssueFailed => "issue_failed",
         NotificationKind::NeedsInput => "needs_input",
-        NotificationKind::ReviewReady => "review_ready",
         NotificationKind::BudgetExceeded => "budget_exceeded",
         NotificationKind::QuotaLow => "quota_low",
         NotificationKind::QuotaExhausted => "quota_exhausted",
@@ -317,14 +263,7 @@ fn routes(core: &Core, kind: NotificationKind) -> anyhow::Result<Vec<Channel>> {
             let mut v = vec![Channel::Os];
             if matches!(
                 kind,
-                IssueDone
-                    | IssueFailed
-                    | NeedsInput
-                    | ReviewReady
-                    | BudgetExceeded
-                    | QuotaLow
-                    | QuotaExhausted
-                    | DiskLow
+                NeedsInput | BudgetExceeded | QuotaLow | QuotaExhausted | DiskLow
             ) {
                 v.push(Channel::Discord);
             }
@@ -356,8 +295,8 @@ async fn deliver(
             None if kind == "test" => None,
             None => tx
                 .query_row(
-                    "SELECT 1 FROM notification_log WHERE kind = ?1 AND issue_id IS ?2 AND bot_id IS ?3 AND ts > ?4 LIMIT 1",
-                    rusqlite::params![kind, n.issue_id, n.bot_id, ts - DEDUPE_WINDOW_MS],
+                    "SELECT 1 FROM notification_log WHERE kind = ?1 AND bot_id IS ?2 AND ts > ?3 LIMIT 1",
+                    rusqlite::params![kind, n.bot_id, ts - DEDUPE_WINDOW_MS],
                     |r| r.get(0),
                 )
                 .optional()?,
@@ -368,8 +307,8 @@ async fn deliver(
         let mut ids = Vec::new();
         for ch in channels {
             tx.execute(
-                "INSERT INTO notification_log (ts, kind, channel, issue_id, bot_id, ok, attempts, dedupe_key) VALUES (?1,?2,?3,?4,?5,0,0,?6)",
-                rusqlite::params![ts, kind, ch.as_str(), n.issue_id, n.bot_id, key],
+                "INSERT INTO notification_log (ts, kind, channel, bot_id, ok, attempts, dedupe_key) VALUES (?1,?2,?3,?4,0,0,?5)",
+                rusqlite::params![ts, kind, ch.as_str(), n.bot_id, key],
             )?;
             ids.push((*ch, tx.last_insert_rowid()));
         }
@@ -414,44 +353,13 @@ async fn deliver(
 fn embed(core: &Core, n: &Notification) -> anyhow::Result<serde_json::Value> {
     use NotificationKind::*;
     let color = match n.kind {
-        IssueDone | LongTaskDone | RoutineResult => 0x2ecc71,
-        IssueFailed | BudgetExceeded | QuotaExhausted => 0xe74c3c,
-        NeedsInput | ReviewReady | QuotaLow | DiskLow => 0xf1c40f,
+        LongTaskDone | RoutineResult => 0x2ecc71,
+        BudgetExceeded | QuotaExhausted => 0xe74c3c,
+        NeedsInput | QuotaLow | DiskLow => 0xf1c40f,
     };
     // ponytail: the embed labels follow the language at delivery, the title and body the one at creation.
     let lang = i18n::lang(core);
     let mut fields = Vec::new();
-    if let Some(issue) = n.issue_id {
-        let (cost, started, finished): (f64, Option<i64>, Option<i64>) = core.db.with(|c| {
-            let cost = c.query_row(
-                "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE issue_id = ?1",
-                [issue],
-                |r| r.get(0),
-            )?;
-            let times = c
-                .query_row(
-                    "SELECT started_at, finished_at FROM issues WHERE id = ?1",
-                    [issue],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .unwrap_or((None, None));
-            Ok((cost, times.0, times.1))
-        })?;
-        fields.push(serde_json::json!({
-            "name": Msg::DiscordCost.text(lang),
-            "value": format!("${cost:.2}"),
-            "inline": true,
-        }));
-        if let (Some(s), Some(f)) = (started, finished) {
-            let secs = ((f - s).max(0) / 1000) as u64;
-            fields.push(serde_json::json!({
-                "name": Msg::DiscordDuration.text(lang),
-                "value": i18n::duration(lang, secs),
-                "inline": true,
-            }));
-        }
-    }
     if let Some(link) = &n.link {
         // Discord only links http(s) URLs, so the deep link is shown as text.
         fields.push(serde_json::json!({"name": Msg::DiscordOpen.text(lang), "value": link}));
@@ -541,14 +449,13 @@ mod tests {
         .unwrap()
     }
 
-    fn note(kind: NotificationKind, issue_id: Option<i64>) -> Notification {
+    fn note(kind: NotificationKind, bot_id: Option<i64>) -> Notification {
         Notification {
             kind,
-            title: "Issue #1 done".into(),
+            title: "Task #1 done".into(),
             body: "3 files changed".into(),
-            link: Some("harness://issue/1".into()),
-            issue_id,
-            bot_id: None,
+            link: Some("harness://task/1".into()),
+            bot_id,
         }
     }
 
@@ -611,16 +518,12 @@ mod tests {
     fn routing_defaults() {
         let core = core();
         assert_eq!(
-            routes(&core, NotificationKind::IssueDone).unwrap(),
+            routes(&core, NotificationKind::NeedsInput).unwrap(),
             vec![Channel::Os]
         );
         core.db
             .set_setting("discord_webhook_url", &"http://x")
             .unwrap();
-        assert_eq!(
-            routes(&core, NotificationKind::IssueDone).unwrap(),
-            vec![Channel::Os, Channel::Discord]
-        );
         assert_eq!(
             routes(&core, NotificationKind::QuotaLow).unwrap(),
             vec![Channel::Os, Channel::Discord]
@@ -630,17 +533,13 @@ mod tests {
             vec![Channel::Os]
         );
         let custom: HashMap<&str, Vec<&str>> =
-            [("routine_result", vec!["discord"]), ("issue_done", vec![])].into();
+            [("routine_result", vec!["discord"]), ("disk_low", vec![])].into();
         core.db.set_setting("notify_routes", &custom).unwrap();
         assert_eq!(
             routes(&core, NotificationKind::RoutineResult).unwrap(),
             vec![Channel::Discord]
         );
-        assert!(
-            routes(&core, NotificationKind::IssueDone)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(routes(&core, NotificationKind::DiskLow).unwrap().is_empty());
         assert_eq!(
             routes(&core, NotificationKind::NeedsInput).unwrap(),
             vec![Channel::Os, Channel::Discord]
@@ -648,19 +547,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dedupes_same_kind_and_issue() {
+    async fn dedupes_same_kind_and_bot() {
         let core = core();
         let mut rx = core.events.subscribe();
-        send(&core, note(NotificationKind::IssueDone, Some(1)))
+        send(&core, note(NotificationKind::LongTaskDone, Some(1)))
             .await
             .unwrap();
-        send(&core, note(NotificationKind::IssueDone, Some(1)))
+        send(&core, note(NotificationKind::LongTaskDone, Some(1)))
             .await
             .unwrap();
-        send(&core, note(NotificationKind::IssueDone, Some(2)))
+        send(&core, note(NotificationKind::LongTaskDone, Some(2)))
             .await
             .unwrap();
-        send(&core, note(NotificationKind::IssueFailed, Some(1)))
+        send(&core, note(NotificationKind::RoutineResult, Some(1)))
             .await
             .unwrap();
         let mut n = 0;
@@ -685,7 +584,7 @@ mod tests {
         .await;
         core.db.set_setting("discord_webhook_url", &url).unwrap();
         let started = Instant::now();
-        send(&core, note(NotificationKind::IssueDone, Some(7)))
+        send(&core, note(NotificationKind::NeedsInput, Some(7)))
             .await
             .unwrap();
         assert!(
@@ -695,24 +594,19 @@ mod tests {
         let bodies = server.await.unwrap();
         assert_eq!(bodies.len(), 2);
         let e = &bodies[1]["embeds"][0];
-        assert_eq!(e["title"], "Issue #1 done");
+        assert_eq!(e["title"], "Task #1 done");
         assert_eq!(e["description"], "3 files changed");
         let fields = e["fields"].as_array().unwrap();
         assert!(
             fields
                 .iter()
-                .any(|f| f["name"] == "Cost" && f["value"] == "$0.00")
-        );
-        assert!(
-            fields
-                .iter()
-                .any(|f| f["name"] == "Open" && f["value"] == "harness://issue/1")
+                .any(|f| f["name"] == "Open" && f["value"] == "harness://task/1")
         );
         assert_eq!(
             log_rows(&core),
             vec![
-                ("issue_done".into(), "os".into(), true, 1),
-                ("issue_done".into(), "discord".into(), true, 2)
+                ("needs_input".into(), "os".into(), true, 1),
+                ("needs_input".into(), "discord".into(), true, 2)
             ]
         );
     }
@@ -738,30 +632,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn badge_counts_waiting_issues() {
+    async fn budget_fires_once() {
         let core = core();
-        core.db
-            .with(|c| {
-                c.execute_batch(
-                    "INSERT INTO projects (id, name, path, created_at) VALUES (1, 'p', '/tmp/p', 0);
-                     INSERT INTO issues (project_id, title, state, created_at) VALUES
-                       (1, 'a', 'needs_input', 0), (1, 'b', 'review', 0), (1, 'c', 'running', 0), (1, 'd', 'done', 0);",
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let mut rx = core.events.subscribe();
-        refresh_badge(&core).unwrap();
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            CoreEvent::Badge { count: 2 }
-        ));
-    }
-
-    #[tokio::test]
-    async fn escalation_and_budget_fire_once() {
-        let core = core();
-        let (url, server) = mock_webhook(vec![(204, ""), (204, "")]).await;
+        let (url, server) = mock_webhook(vec![(204, "")]).await;
         core.db.set_setting("discord_webhook_url", &url).unwrap();
         core.db.set_setting("budget_daily_usd", &1.0).unwrap();
         core.db
@@ -770,12 +643,8 @@ mod tests {
                 &HashMap::from([("budget_exceeded", vec!["discord"])]),
             )
             .unwrap();
-        let old = now_ms() - 20 * 60_000;
         core.db
             .with(|c| {
-                c.execute_batch("INSERT INTO projects (id, name, path, created_at) VALUES (1, 'p', '/tmp/p', 0);")?;
-                c.execute("INSERT INTO issues (id, project_id, title, state, created_at) VALUES (5, 1, 'x', 'needs_input', 0)", [])?;
-                c.execute("INSERT INTO issue_transitions (ts, issue_id, project_id, from_state, to_state) VALUES (?1, 5, 1, 'running', 'needs_input')", [old])?;
                 c.execute(
                     "INSERT INTO requests (ts, thread_kind, provider, model, api, stop_reason, duration_ms, input_tokens, output_tokens,
                        cache_read_tokens, cache_write_tokens, cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total,
@@ -788,20 +657,14 @@ mod tests {
         tick(&core).await.unwrap();
         tick(&core).await.unwrap();
         let bodies = server.await.unwrap();
-        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies.len(), 1);
         assert!(
             bodies[0]["embeds"][0]["title"]
                 .as_str()
                 .unwrap()
-                .starts_with("Still waiting")
-        );
-        assert!(
-            bodies[1]["embeds"][0]["title"]
-                .as_str()
-                .unwrap()
                 .starts_with("Budget exceeded")
         );
-        assert_eq!(log_rows(&core).len(), 2);
+        assert_eq!(log_rows(&core).len(), 1);
     }
 
     #[tokio::test]

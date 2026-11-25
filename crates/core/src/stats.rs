@@ -91,12 +91,12 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
             }
         }
         tx.execute(
-            "INSERT INTO requests (ts, thread_id, epoch, thread_kind, bot_id, project_id, issue_id, provider, model, api,
+            "INSERT INTO requests (ts, thread_id, epoch, thread_kind, bot_id, project_id, provider, model, api,
                 stop_reason, error_kind, http_status, retries, duration_ms, ttft_ms,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                 cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache,
                 context_window, sections, prefix_hashes, cache_break, cache_miss_cost)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
             rusqlite::params![
                 ts,
                 r.thread_id,
@@ -104,7 +104,6 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
                 r.attribution.thread_kind,
                 r.attribution.bot_id,
                 r.attribution.project_id,
-                r.attribution.issue_id,
                 r.model.provider,
                 r.model.id,
                 r.model.api,
@@ -209,7 +208,6 @@ fn error_kind(stop: StopReason, http_status: Option<u16>) -> Option<&'static str
 pub struct ToolRecord<'a> {
     pub request_id: Option<i64>,
     pub thread_id: i64,
-    pub issue_id: Option<i64>,
     pub tool: &'a str,
     pub duration_ms: u64,
     pub is_error: bool,
@@ -221,13 +219,12 @@ pub struct ToolRecord<'a> {
 pub fn record_tool(core: &Core, r: &ToolRecord) -> anyhow::Result<()> {
     core.db.with(|c| {
         c.execute(
-            "INSERT INTO tool_calls (ts, request_id, thread_id, issue_id, tool, duration_ms, is_error, args_chars, result_chars, truncated)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO tool_calls (ts, request_id, thread_id, tool, duration_ms, is_error, args_chars, result_chars, truncated)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             rusqlite::params![
                 now_ms(),
                 r.request_id,
                 r.thread_id,
-                r.issue_id,
                 r.tool,
                 r.duration_ms as i64,
                 r.is_error,
@@ -253,23 +250,6 @@ pub fn record_memory_op(
         c.execute(
             "INSERT INTO memory_ops (ts, bot_id, op, layer, n) VALUES (?1,?2,?3,?4,?5)",
             rusqlite::params![now_ms(), bot_id, op, layer, n],
-        )?;
-        Ok(())
-    })
-}
-
-/// Called by CoreIssues on every issue state change (feeds success rate, time-to-done, interventions).
-pub fn record_issue_transition(
-    core: &Core,
-    issue_id: i64,
-    project_id: i64,
-    from: Option<&str>,
-    to: &str,
-) -> anyhow::Result<()> {
-    core.db.with(|c| {
-        c.execute(
-            "INSERT INTO issue_transitions (ts, issue_id, project_id, from_state, to_state) VALUES (?1,?2,?3,?4,?5)",
-            rusqlite::params![now_ms(), issue_id, project_id, from, to],
         )?;
         Ok(())
     })
@@ -638,123 +618,6 @@ pub fn tools(core: &Core, f: &Filter) -> anyhow::Result<Vec<ToolStats>> {
     }
     out.sort_by_key(|t| std::cmp::Reverse(t.calls));
     Ok(out)
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct IssueStats {
-    /// Issues that reached done or failed in range.
-    pub finished: i64,
-    pub done: i64,
-    pub failed: i64,
-    pub success_rate: f64,
-    /// created -> done, done issues only.
-    pub avg_time_to_done_ms: Option<f64>,
-    /// Average request cost over finished issues.
-    pub cost_per_issue: f64,
-    /// Total cost of finished issues (failed included) divided by done ones.
-    pub cost_per_merged_issue: Option<f64>,
-    pub avg_attempts: Option<f64>,
-    /// Transitions into needs_input in range (human interventions).
-    pub needs_input: i64,
-    /// review -> anything but done.
-    pub review_rejections: i64,
-}
-
-/// Issue outcomes. Uses `from`/`to` (on finished_at / transition ts) and `project_id` only.
-pub fn issues(core: &Core, f: &Filter) -> anyhow::Result<IssueStats> {
-    let scope = Filter {
-        from: f.from,
-        to: f.to,
-        project_id: f.project_id,
-        ..Default::default()
-    };
-    let (wi, pi) = scope.clause("i.finished_at", "i.");
-    let sql = format!(
-        "SELECT COUNT(*), COALESCE(SUM(i.state = 'done'), 0), COALESCE(SUM(i.state = 'failed'), 0),
-                AVG(CASE WHEN i.state = 'done' THEN i.finished_at - i.created_at END),
-                COALESCE(AVG(COALESCE(c.cost, 0)), 0), COALESCE(SUM(COALESCE(c.cost, 0)), 0), AVG(i.attempts)
-         FROM issues i LEFT JOIN (SELECT issue_id, SUM(cost_total) AS cost FROM requests WHERE issue_id IS NOT NULL GROUP BY issue_id) c
-           ON c.issue_id = i.id
-         WHERE i.state IN ('done', 'failed') AND {wi}"
-    );
-    let mut s = query(core, &sql, pi, |r| {
-        let done: i64 = r.get(1)?;
-        let total_cost: f64 = r.get(5)?;
-        Ok(IssueStats {
-            finished: r.get(0)?,
-            done,
-            failed: r.get(2)?,
-            avg_time_to_done_ms: r.get(3)?,
-            cost_per_issue: r.get(4)?,
-            cost_per_merged_issue: (done > 0).then(|| total_cost / done as f64),
-            avg_attempts: r.get(6)?,
-            ..Default::default()
-        })
-    })?
-    .remove(0);
-    s.success_rate = ratio(s.done as f64, s.finished as f64);
-    let (wt, pt) = scope.clause("t.ts", "t.");
-    let sql = format!(
-        "SELECT COALESCE(SUM(t.to_state = 'needs_input'), 0),
-                COALESCE(SUM(t.from_state = 'review' AND t.to_state NOT IN ('done', 'review')), 0)
-         FROM issue_transitions t WHERE {wt}"
-    );
-    (s.needs_input, s.review_rejections) =
-        query(core, &sql, pt, |r| Ok((r.get(0)?, r.get(1)?)))?.remove(0);
-    Ok(s)
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct LeaderboardRow {
-    /// Issue label, or "*" for all issues.
-    pub label: String,
-    /// `provider/id` that spent the most on the issue.
-    pub model: String,
-    pub issues: i64,
-    pub done: i64,
-    pub success_rate: f64,
-    pub avg_cost: f64,
-    /// started -> finished, done issues only.
-    pub avg_duration_ms: Option<f64>,
-}
-
-/// Model leaderboard on finished issues, per label. Uses `from`/`to` (finished_at) and `project_id`.
-pub fn leaderboard(core: &Core, f: &Filter) -> anyhow::Result<Vec<LeaderboardRow>> {
-    let scope = Filter {
-        from: f.from,
-        to: f.to,
-        project_id: f.project_id,
-        ..Default::default()
-    };
-    let (w, p) = scope.clause("i.finished_at", "i.");
-    // SQLite returns the bare column `m` from the row holding MAX(c).
-    let sql = format!(
-        "WITH im AS (SELECT issue_id, provider || '/' || model AS m, SUM(cost_total) AS c
-                     FROM requests WHERE issue_id IS NOT NULL GROUP BY issue_id, m),
-              best AS (SELECT issue_id, m, MAX(c) FROM im GROUP BY issue_id),
-              cost AS (SELECT issue_id, SUM(c) AS c FROM im GROUP BY issue_id),
-              fin AS (SELECT i.id, i.labels, i.state, i.finished_at - COALESCE(i.started_at, i.created_at) AS dur
-                      FROM issues i WHERE i.state IN ('done', 'failed') AND {w}),
-              lab AS (SELECT '*' AS label, id FROM fin
-                      UNION ALL SELECT j.value, fin.id FROM fin, json_each(fin.labels) j)
-         SELECT lab.label, best.m, COUNT(*), SUM(fin.state = 'done'), AVG(cost.c),
-                AVG(CASE WHEN fin.state = 'done' THEN fin.dur END)
-         FROM lab JOIN fin ON fin.id = lab.id JOIN best ON best.issue_id = fin.id JOIN cost ON cost.issue_id = fin.id
-         GROUP BY lab.label, best.m ORDER BY lab.label, SUM(fin.state = 'done') * 1.0 / COUNT(*) DESC, AVG(cost.c)"
-    );
-    query(core, &sql, p, |r| {
-        let issues: i64 = r.get(2)?;
-        let done: i64 = r.get(3)?;
-        Ok(LeaderboardRow {
-            label: r.get(0)?,
-            model: r.get(1)?,
-            issues,
-            done,
-            success_rate: ratio(done as f64, issues as f64),
-            avg_cost: r.get(4)?,
-            avg_duration_ms: r.get(5)?,
-        })
-    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1163,18 +1026,16 @@ pub fn usage_limits(core: &Core) -> anyhow::Result<UsageLimits> {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BudgetStatus {
-    /// daily | monthly | project
+    /// daily | monthly
     pub scope: String,
-    pub project_id: Option<i64>,
-    /// Local midnight / first of month; 0 for project (lifetime) budgets.
+    /// Local midnight / first of month.
     pub period_start: i64,
     pub limit_usd: f64,
     pub spent_usd: f64,
     pub exceeded: bool,
 }
 
-/// Budgets from settings `budget_daily_usd` / `budget_monthly_usd` (numbers, local calendar periods)
-/// and per-project lifetime `projects.budget_usd`.
+/// Budgets from settings `budget_daily_usd` / `budget_monthly_usd` (numbers, local calendar periods).
 pub fn budgets(core: &Core) -> anyhow::Result<Vec<BudgetStatus>> {
     use chrono::{Datelike, Local, TimeZone};
     let today = Local::now().date_naive();
@@ -1204,7 +1065,6 @@ pub fn budgets(core: &Core) -> anyhow::Result<Vec<BudgetStatus>> {
             })?;
             out.push(BudgetStatus {
                 scope: scope.into(),
-                project_id: None,
                 period_start: start,
                 limit_usd: limit,
                 spent_usd: spent,
@@ -1212,25 +1072,6 @@ pub fn budgets(core: &Core) -> anyhow::Result<Vec<BudgetStatus>> {
             });
         }
     }
-    let projects = query(
-        core,
-        "SELECT p.id, p.budget_usd, COALESCE((SELECT SUM(cost_total) FROM requests WHERE project_id = p.id), 0)
-         FROM projects p WHERE p.budget_usd IS NOT NULL ORDER BY p.id",
-        Vec::new(),
-        |r| {
-            let limit: f64 = r.get(1)?;
-            let spent: f64 = r.get(2)?;
-            Ok(BudgetStatus {
-                scope: "project".into(),
-                project_id: r.get(0)?,
-                period_start: 0,
-                limit_usd: limit,
-                spent_usd: spent,
-                exceeded: spent >= limit,
-            })
-        },
-    )?;
-    out.extend(projects);
     Ok(out)
 }
 
@@ -1315,7 +1156,6 @@ pub struct RequestRow {
     pub thread_kind: String,
     pub bot_id: Option<i64>,
     pub project_id: Option<i64>,
-    pub issue_id: Option<i64>,
     pub provider: String,
     pub model: String,
     pub api: String,
@@ -1342,15 +1182,15 @@ pub struct RequestRow {
     pub cache_miss_cost: f64,
 }
 
-const REQUEST_COLS: &str = "r.id, r.ts, r.thread_id, r.epoch, r.thread_kind, r.bot_id, r.project_id, r.issue_id, r.provider, r.model, r.api,
+const REQUEST_COLS: &str = "r.id, r.ts, r.thread_id, r.epoch, r.thread_kind, r.bot_id, r.project_id, r.provider, r.model, r.api,
     r.stop_reason, r.error_kind, r.http_status, r.retries, r.duration_ms, r.ttft_ms,
     r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens,
     r.cost_input, r.cost_output, r.cost_cache_read, r.cost_cache_write, r.cost_total, r.cost_no_cache,
     r.context_window, r.sections, r.prefix_hashes, r.cache_break, r.cache_miss_cost";
 
 fn request_row(r: &rusqlite::Row) -> rusqlite::Result<RequestRow> {
-    let sections: String = r.get(28)?;
-    let hashes: String = r.get(29)?;
+    let sections: String = r.get(27)?;
+    let hashes: String = r.get(28)?;
     Ok(RequestRow {
         id: r.get(0)?,
         ts: r.get(1)?,
@@ -1359,31 +1199,30 @@ fn request_row(r: &rusqlite::Row) -> rusqlite::Result<RequestRow> {
         thread_kind: r.get(4)?,
         bot_id: r.get(5)?,
         project_id: r.get(6)?,
-        issue_id: r.get(7)?,
-        provider: r.get(8)?,
-        model: r.get(9)?,
-        api: r.get(10)?,
-        stop_reason: r.get(11)?,
-        error_kind: r.get(12)?,
-        http_status: r.get(13)?,
-        retries: r.get(14)?,
-        duration_ms: r.get(15)?,
-        ttft_ms: r.get(16)?,
-        input_tokens: r.get(17)?,
-        output_tokens: r.get(18)?,
-        cache_read_tokens: r.get(19)?,
-        cache_write_tokens: r.get(20)?,
-        cost_input: r.get(21)?,
-        cost_output: r.get(22)?,
-        cost_cache_read: r.get(23)?,
-        cost_cache_write: r.get(24)?,
-        cost_total: r.get(25)?,
-        cost_no_cache: r.get(26)?,
-        context_window: r.get(27)?,
+        provider: r.get(7)?,
+        model: r.get(8)?,
+        api: r.get(9)?,
+        stop_reason: r.get(10)?,
+        error_kind: r.get(11)?,
+        http_status: r.get(12)?,
+        retries: r.get(13)?,
+        duration_ms: r.get(14)?,
+        ttft_ms: r.get(15)?,
+        input_tokens: r.get(16)?,
+        output_tokens: r.get(17)?,
+        cache_read_tokens: r.get(18)?,
+        cache_write_tokens: r.get(19)?,
+        cost_input: r.get(20)?,
+        cost_output: r.get(21)?,
+        cost_cache_read: r.get(22)?,
+        cost_cache_write: r.get(23)?,
+        cost_total: r.get(24)?,
+        cost_no_cache: r.get(25)?,
+        context_window: r.get(26)?,
         sections: serde_json::from_str(&sections).unwrap_or_default(),
         prefix_hashes: serde_json::from_str(&hashes).unwrap_or_default(),
-        cache_break: r.get(30)?,
-        cache_miss_cost: r.get(31)?,
+        cache_break: r.get(29)?,
+        cache_miss_cost: r.get(30)?,
     })
 }
 
@@ -1687,7 +1526,6 @@ fn otlp_payload(
                     ("harness.epoch", json!(r.epoch)),
                     ("harness.bot_id", json!(r.bot_id)),
                     ("harness.project_id", json!(r.project_id)),
-                    ("harness.issue_id", json!(r.issue_id)),
                     ("harness.retries", json!(r.retries)),
                     ("harness.context_window", json!(r.context_window)),
                     ("harness.cost_no_cache", json!(r.cost_no_cache)),
@@ -1821,7 +1659,6 @@ mod tests {
             thread_kind: "bot".into(),
             bot_id: Some(1),
             project_id: None,
-            issue_id: None,
         };
         let sections = BTreeMap::from([
             ("system".to_string(), 1000u64),
@@ -1967,7 +1804,6 @@ mod tests {
             &ToolRecord {
                 request_id: Some(1),
                 thread_id: 1,
-                issue_id: None,
                 tool: "read",
                 duration_ms: 10,
                 is_error: false,
@@ -1982,7 +1818,6 @@ mod tests {
             &ToolRecord {
                 request_id: Some(1),
                 thread_id: 1,
-                issue_id: None,
                 tool: "read",
                 duration_ms: 30,
                 is_error: true,
@@ -2069,65 +1904,6 @@ mod tests {
                 .count(),
             3
         );
-    }
-
-    #[test]
-    fn issue_metrics_and_leaderboard() {
-        let core = core();
-        core.db
-            .with(|c| {
-                c.execute_batch(
-                    "INSERT INTO projects (id, name, path, created_at) VALUES (1, 'p', '/tmp/p', 0);
-                     INSERT INTO issues (id, project_id, title, labels, state, attempts, created_at, started_at, finished_at) VALUES
-                       (1, 1, 'a', '[\"bug\"]', 'done',   1, 0,    100,  1100),
-                       (2, 1, 'b', '[\"bug\"]', 'failed', 3, 0,    100,  5000),
-                       (3, 1, 'c', '[]',        'done',   2, 1000, 1500, 4000),
-                       (4, 1, 'd', '[]',        'running',1, 0,    100,  NULL);
-                     INSERT INTO issue_transitions (ts, issue_id, project_id, from_state, to_state) VALUES
-                       (10, 1, 1, 'running', 'needs_input'), (20, 1, 1, 'needs_input', 'running'),
-                       (30, 1, 1, 'running', 'review'), (40, 1, 1, 'review', 'queued'),
-                       (50, 1, 1, 'review', 'done');",
-                )?;
-                for (issue, model, cost) in [(1, "claude", 1.0), (2, "claude", 2.0), (3, "gpt", 0.5), (3, "claude", 0.1)] {
-                    c.execute(
-                        "INSERT INTO requests (ts, thread_kind, project_id, issue_id, provider, model, api, stop_reason, duration_ms,
-                           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output, cost_cache_read,
-                           cost_cache_write, cost_total, cost_no_cache, context_window)
-                         VALUES (0, 'worker', 1, ?1, 'x', ?2, 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?3, ?3, 1)",
-                        rusqlite::params![issue, model, cost],
-                    )?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        let s = issues(&core, &Filter::default()).unwrap();
-        assert_eq!((s.finished, s.done, s.failed), (3, 2, 1));
-        assert!((s.success_rate - 2.0 / 3.0).abs() < 1e-9);
-        assert_eq!(s.avg_time_to_done_ms, Some((1100.0 + 3000.0) / 2.0));
-        assert!((s.cost_per_issue - 3.6 / 3.0).abs() < 1e-9);
-        assert!((s.cost_per_merged_issue.unwrap() - 1.8).abs() < 1e-9);
-        assert_eq!(s.avg_attempts, Some(2.0));
-        assert_eq!((s.needs_input, s.review_rejections), (1, 1));
-
-        let board = leaderboard(&core, &Filter::default()).unwrap();
-        let row = |label: &str, model: &str| {
-            board
-                .iter()
-                .find(|r| r.label == label && r.model == model)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(
-            (row("*", "x/claude").issues, row("*", "x/claude").done),
-            (2, 1)
-        );
-        assert_eq!(
-            (row("*", "x/gpt").issues, row("*", "x/gpt").success_rate),
-            (1, 1.0)
-        );
-        assert!((row("*", "x/gpt").avg_cost - 0.6).abs() < 1e-9);
-        assert_eq!(row("bug", "x/claude").issues, 2);
-        assert_eq!(board.len(), 3);
     }
 
     #[test]
@@ -2444,7 +2220,6 @@ mod tests {
             let rec = ToolRecord {
                 request_id: Some(first),
                 thread_id: 7,
-                issue_id: None,
                 tool,
                 duration_ms: 40,
                 is_error,
@@ -2550,7 +2325,6 @@ mod tests {
         let rec = ToolRecord {
             request_id: Some(first),
             thread_id: 7,
-            issue_id: None,
             tool: "grep",
             duration_ms: 1,
             is_error: false,

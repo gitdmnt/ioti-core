@@ -285,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn maybe_compact_respects_threshold() {
         let (core, _llm, _dir) = testutil::core(vec![ScriptedLlm::text("short summary")], 1_000);
-        let thread_id = thread::create(&core, "worker", None, None).unwrap();
+        let thread_id = thread::create(&core, "task", None).unwrap();
         let user = |t: &str| Message::User {
             content: vec![Content::Text { text: t.into() }],
             timestamp: 0,

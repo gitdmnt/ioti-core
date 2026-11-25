@@ -256,11 +256,11 @@ fn write_schema() -> Value {
             "expires_at": { "type": "string", "description": "Same as expires_in, as YYYY-MM-DD or RFC 3339." },
             "triggers": {
                 "type": "array",
-                "description": "Machine-checked invalidation: when the target emits the event, `expire` moves this memory to `search` and `review` marks it as needing review. Events: task done|failed|ended, issue closed|merged|done, memory changed|removed.",
+                "description": "Machine-checked invalidation: when the target emits the event, `expire` moves this memory to `search` and `review` marks it as needing review. Events: task done|failed|ended, memory changed|removed.",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "target": { "type": "string", "description": "task:<id>, issue:<id> or memory:<id>" },
+                        "target": { "type": "string", "description": "task:<id> or memory:<id>" },
                         "event": { "type": "string" },
                         "action": { "type": "string", "enum": memory::TRIGGER_ACTIONS }
                     },

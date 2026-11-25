@@ -111,22 +111,17 @@ pub fn wait(lang: Lang, ms: i64) -> String {
 
 /// Which budget ran out.
 #[derive(Clone, Copy, Debug)]
-pub enum BudgetScope<'a> {
+pub enum BudgetScope {
     Daily,
     Monthly,
-    /// A project budget seen from the stats budgets (only the id is known).
-    ProjectId(i64),
-    /// A project budget seen from the scheduler (the name is known).
-    Project(&'a str),
 }
 
-impl BudgetScope<'_> {
-    /// `stats::BudgetStatus::scope`: `daily` | `monthly`; anything else is a project.
-    pub fn from_stats(scope: &str, project_id: Option<i64>) -> Self {
-        match (scope, project_id) {
-            ("daily", _) => Self::Daily,
-            ("monthly", _) => Self::Monthly,
-            (_, id) => Self::ProjectId(id.unwrap_or_default()),
+impl BudgetScope {
+    /// `stats::BudgetStatus::scope`: `daily` | `monthly`.
+    pub fn from_stats(scope: &str) -> Self {
+        match scope {
+            "daily" => Self::Daily,
+            _ => Self::Monthly,
         }
     }
 }
@@ -137,7 +132,7 @@ pub enum Msg<'a> {
     // notify.rs
     TestTitle,
     TestBody,
-    BudgetExceeded(BudgetScope<'a>),
+    BudgetExceeded(BudgetScope),
     /// Body of the stats budget alert.
     BudgetSpent {
         spent: f64,
@@ -171,15 +166,6 @@ pub enum Msg<'a> {
         gb: f64,
         limit_gb: f64,
     },
-    StillWaiting {
-        id: i64,
-        title: &'a str,
-    },
-    NeedsInputFor {
-        minutes: i64,
-    },
-    DiscordCost,
-    DiscordDuration,
     DiscordOpen,
     // bots.rs
     BotFinished {
@@ -188,40 +174,6 @@ pub enum Msg<'a> {
     /// `12s · $0.0123`
     BotFinishedMeta {
         secs: u64,
-        cost: f64,
-    },
-    // worker.rs
-    IssueQuestion {
-        id: i64,
-        title: &'a str,
-    },
-    IssueReviewReady {
-        id: i64,
-        title: &'a str,
-    },
-    /// `Cost $1.20 · 3m 4s · 2 files changed`
-    IssueReviewMeta {
-        cost: f64,
-        duration: &'a str,
-        files: usize,
-    },
-    IssueFailed {
-        id: i64,
-        title: &'a str,
-    },
-    /// `Cost $1.20 · 3 attempts`
-    IssueFailedMeta {
-        cost: f64,
-        attempts: i64,
-    },
-    // issues.rs
-    IssueMerged {
-        id: i64,
-        title: &'a str,
-    },
-    IssueMergedBody {
-        branch: &'a str,
-        into: &'a str,
         cost: f64,
     },
     // routines.rs
@@ -238,11 +190,6 @@ pub enum Msg<'a> {
     RoutineStillRunning,
     BotFallbackName {
         id: i64,
-    },
-    // scheduler.rs
-    ProjectHeldBody {
-        spent: f64,
-        limit: f64,
     },
     // reports.rs
     ReportQueue,
@@ -276,12 +223,8 @@ impl Msg<'_> {
             BudgetExceeded(scope) => match (lang, scope) {
                 (Ja, BudgetScope::Daily) => "1日の予算を超えました".into(),
                 (Ja, BudgetScope::Monthly) => "1か月の予算を超えました".into(),
-                (Ja, BudgetScope::ProjectId(id)) => format!("プロジェクト {id} の予算を超えました"),
-                (Ja, BudgetScope::Project(name)) => format!("{name} の予算を超えました"),
                 (En, BudgetScope::Daily) => "Budget exceeded: daily".into(),
                 (En, BudgetScope::Monthly) => "Budget exceeded: monthly".into(),
-                (En, BudgetScope::ProjectId(id)) => format!("Budget exceeded: project {id}"),
-                (En, BudgetScope::Project(name)) => format!("Budget exceeded: {name}"),
             },
             BudgetSpent { spent, limit } => match lang {
                 Ja => format!("使用額 ${spent:.2} / ${limit:.2}"),
@@ -323,22 +266,6 @@ impl Msg<'_> {
                 }
                 (En, None) => format!("Reset time unknown: retrying every {retry}"),
             },
-            StillWaiting { id, title } => match lang {
-                Ja => format!("回答を待っています: #{id} {title}"),
-                En => format!("Still waiting for you: #{id} {title}"),
-            },
-            NeedsInputFor { minutes } => match lang {
-                Ja => format!("入力待ちが {minutes} 分続いています"),
-                En => format!("Needs input for {minutes} min"),
-            },
-            DiscordCost => match lang {
-                Ja => "費用".into(),
-                En => "Cost".into(),
-            },
-            DiscordDuration => match lang {
-                Ja => "所要時間".into(),
-                En => "Duration".into(),
-            },
             DiscordOpen => match lang {
                 Ja => "開く".into(),
                 En => "Open".into(),
@@ -350,41 +277,6 @@ impl Msg<'_> {
             BotFinishedMeta { secs, cost } => match lang {
                 Ja => format!("{}{sep}${cost:.4}", duration(lang, secs)),
                 En => format!("{secs}s{sep}${cost:.4}"),
-            },
-            IssueQuestion { id, title } => match lang {
-                Ja => format!("質問 #{id}: {title}"),
-                En => format!("Question on #{id}: {title}"),
-            },
-            IssueReviewReady { id, title } => match lang {
-                Ja => format!("レビュー待ち #{id}: {title}"),
-                En => format!("Review ready #{id}: {title}"),
-            },
-            IssueReviewMeta {
-                cost,
-                duration,
-                files,
-            } => match lang {
-                Ja => format!("費用 ${cost:.2}{sep}{duration}{sep}{files} ファイルを変更"),
-                En => format!(
-                    "Cost ${cost:.2}{sep}{duration}{sep}{files} file{} changed",
-                    if files == 1 { "" } else { "s" }
-                ),
-            },
-            IssueFailed { id, title } => match lang {
-                Ja => format!("失敗 #{id}: {title}"),
-                En => format!("Failed #{id}: {title}"),
-            },
-            IssueFailedMeta { cost, attempts } => match lang {
-                Ja => format!("費用 ${cost:.2}{sep}試行 {attempts} 回"),
-                En => format!("Cost ${cost:.2}{sep}{attempts} attempts"),
-            },
-            IssueMerged { id, title } => match lang {
-                Ja => format!("マージ済み #{id}: {title}"),
-                En => format!("Merged #{id}: {title}"),
-            },
-            IssueMergedBody { branch, into, cost } => match lang {
-                Ja => format!("{branch} を {into} にマージしました。費用 ${cost:.2}。"),
-                En => format!("{branch} merged into {into}. Cost ${cost:.2}."),
             },
             RoutineTitle { bot, id } => match lang {
                 Ja => format!("{bot}: ルーティン #{id}"),
@@ -409,14 +301,6 @@ impl Msg<'_> {
             BotFallbackName { id } => match lang {
                 Ja => format!("ボット {id}"),
                 En => format!("Bot {id}"),
-            },
-            ProjectHeldBody { spent, limit } => match lang {
-                Ja => format!(
-                    "使用額 ${spent:.2} / ${limit:.2}。予算を上げるまで、順番待ちの issue を止めています。"
-                ),
-                En => format!(
-                    "Spent ${spent:.2} of ${limit:.2}. Queued issues are on hold until the budget is raised."
-                ),
             },
             ReportQueue => match lang {
                 Ja => "報告のキュー".into(),
@@ -458,12 +342,7 @@ mod tests {
 
     fn all() -> Vec<Msg<'static>> {
         use Msg::*;
-        let scopes = [
-            BudgetScope::Daily,
-            BudgetScope::Monthly,
-            BudgetScope::ProjectId(3),
-            BudgetScope::Project("web"),
-        ];
+        let scopes = [BudgetScope::Daily, BudgetScope::Monthly];
         let mut v: Vec<Msg<'static>> = scopes.into_iter().map(BudgetExceeded).collect();
         v.extend([
             TestTitle,
@@ -502,33 +381,11 @@ mod tests {
                 gb: 21.5,
                 limit_gb: 20.0,
             },
-            StillWaiting { id: 1, title: "t" },
-            NeedsInputFor { minutes: 20 },
-            DiscordCost,
-            DiscordDuration,
             DiscordOpen,
             BotFinished { name: "Ann" },
             BotFinishedMeta {
                 secs: 75,
                 cost: 0.1,
-            },
-            IssueQuestion { id: 1, title: "t" },
-            IssueReviewReady { id: 1, title: "t" },
-            IssueReviewMeta {
-                cost: 1.0,
-                duration: "3m 4s",
-                files: 2,
-            },
-            IssueFailed { id: 1, title: "t" },
-            IssueFailedMeta {
-                cost: 1.0,
-                attempts: 3,
-            },
-            IssueMerged { id: 1, title: "t" },
-            IssueMergedBody {
-                branch: "b",
-                into: "main",
-                cost: 1.0,
             },
             RoutineTitle { bot: "Ann", id: 2 },
             RoutineCouldNotStart { error: "boom" },
@@ -536,10 +393,6 @@ mod tests {
             RoutineEndedEarly,
             RoutineStillRunning,
             BotFallbackName { id: 4 },
-            ProjectHeldBody {
-                spent: 1.0,
-                limit: 2.0,
-            },
             ReportQueue,
             ReportDecisions { n: 2 },
             AnswerForm,

@@ -155,8 +155,7 @@ pub(crate) fn clear(core: &Core, thread_id: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Drops waits whose turn is gone (no journal row: the thread is not resumed at start), e.g. an issue attempt
-/// that the scheduler requeued onto a new thread.
+/// Drops waits whose turn is gone (no journal row: the thread is not resumed at start).
 pub fn prune(core: &Core) -> anyhow::Result<()> {
     core.db.with(|c| {
         c.execute(

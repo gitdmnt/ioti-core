@@ -197,7 +197,6 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
         .text(lang),
         body,
         link: Some(format!("harness://bot/{}", r.bot_id)),
-        issue_id: None,
         bot_id: Some(r.bot_id),
     };
     if let Err(e) = notify::send(&core, n).await {

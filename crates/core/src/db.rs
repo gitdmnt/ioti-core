@@ -6,7 +6,7 @@ use rusqlite::Connection;
 const SCHEMA: &[&str] = &[
     include_str!("../schema/00_core.sql"),
     include_str!("../schema/10_bots.sql"),
-    include_str!("../schema/20_issues.sql"),
+    include_str!("../schema/20_projects.sql"),
     include_str!("../schema/30_stats.sql"),
     include_str!("../schema/40_forget.sql"),
 ];
@@ -27,6 +27,7 @@ impl Db {
     }
 
     fn init(conn: Connection) -> anyhow::Result<Self> {
+        m16_set_aside(&conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // Forget is a hard delete: freed pages must not keep plaintext.
         conn.pragma_update(None, "secure_delete", true)?;
@@ -37,6 +38,7 @@ impl Db {
         for sql in SCHEMA {
             tx.execute_batch(sql)?;
         }
+        m16_copy(&tx)?;
         migrate(&tx)?;
         if memories_v1 {
             memories_v2_copy(&tx)?;
@@ -91,7 +93,121 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("bots", "model_roles", "TEXT"),
     ("tasks", "started_at", "INTEGER"),
     ("quota_snapshots", "limited", "INTEGER NOT NULL DEFAULT 0"),
+    // M16: tasks work in a project worktree and are integrated into its default branch.
+    ("tasks", "isolation", "TEXT NOT NULL DEFAULT 'worktree'"),
+    ("tasks", "worktree", "TEXT"),
+    ("tasks", "branch", "TEXT"),
+    ("tasks", "base_sha", "TEXT"),
+    ("tasks", "base_ref", "TEXT"),
+    ("tasks", "merge_state", "TEXT NOT NULL DEFAULT 'none'"),
+    ("tasks", "merged_sha", "TEXT"),
+    ("tasks", "integrate", "TEXT"),
+    ("tasks", "pr_number", "INTEGER"),
+    ("tasks", "pr_url", "TEXT"),
+    ("tasks", "github_issue", "INTEGER"),
+    ("tasks", "hold", "INTEGER NOT NULL DEFAULT 0"),
 ];
+
+/// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.
+const REMOVED_SETTINGS: &[&str] = &[
+    "max_concurrent_issues",
+    "github_sync_interval_secs",
+    "fallback_models",
+    "escalate_after_min",
+];
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+        [table, column],
+        |r| r.get(0),
+    )
+}
+
+fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |r| r.get(0),
+    )
+}
+
+/// M16 (issues removed, projects slimmed): `projects` loses the worker columns and `threads` loses `issue_id`.
+/// A column that is part of a foreign key cannot be dropped, so the old tables are set aside as `*_m15` and
+/// the schema creates the new ones; `m16_copy` then moves the rows over.
+///
+/// Runs before the migration transaction because it needs foreign keys off: with them on, a rename
+/// rewrites the `REFERENCES` of every child table (tasks, events, memories, ...) to follow the old table.
+/// Each rename is atomic, and `m16_copy` keys on the `*_m15` tables, so a crash in between is finished by
+/// the next start.
+fn m16_set_aside(conn: &Connection) -> anyhow::Result<()> {
+    let projects =
+        has_column(conn, "projects", "worker_model")? && !has_table(conn, "projects_m15")?;
+    let threads = has_column(conn, "threads", "issue_id")? && !has_table(conn, "threads_m15")?;
+    if !projects && !threads {
+        return Ok(());
+    }
+    conn.pragma_update(None, "foreign_keys", false)?;
+    conn.pragma_update(None, "legacy_alter_table", true)?;
+    let renamed = (|| -> rusqlite::Result<()> {
+        if projects {
+            conn.execute_batch("ALTER TABLE projects RENAME TO projects_m15")?;
+        }
+        if threads {
+            conn.execute_batch("ALTER TABLE threads RENAME TO threads_m15")?;
+        }
+        Ok(())
+    })();
+    conn.pragma_update(None, "legacy_alter_table", false)?;
+    Ok(renamed?)
+}
+
+/// Moves the rows of the tables `m16_set_aside` renamed into the new ones (ids kept) and drops the old ones.
+/// Nothing references `*_m15`, so the drops cascade nowhere.
+fn m16_copy(conn: &Connection) -> anyhow::Result<()> {
+    if has_table(conn, "projects_m15")? {
+        // The shipped app never had a project; rows are carried over as far as the new shape allows
+        // (name and path are unique now, so a duplicate is dropped).
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO projects(id, name, path, default_branch, bot_id, created_at)
+               SELECT id, name, path, default_branch, bot_id, created_at FROM projects_m15 ORDER BY id;
+             DROP TABLE projects_m15;",
+        )?;
+    }
+    if has_table(conn, "threads_m15")? {
+        conn.execute_batch(
+            "INSERT INTO threads(id, kind, bot_id, epoch, created_at)
+               SELECT id, kind, bot_id, epoch, created_at FROM threads_m15 ORDER BY id;
+             DROP TABLE threads_m15;",
+        )?;
+    }
+    Ok(())
+}
+
+/// M16: drops what only issues used. Runs after `m16_copy` (no table references `issues` by then).
+fn m16_drop_issues(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS issue_comments;
+         DROP TABLE IF EXISTS issue_deps;
+         DROP TABLE IF EXISTS issues;
+         DROP TABLE IF EXISTS issue_transitions;
+         DROP INDEX IF EXISTS idx_requests_issue;",
+    )?;
+    for table in ["requests", "tool_calls", "notification_log"] {
+        if has_column(conn, table, "issue_id")? {
+            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN issue_id"))?;
+        }
+    }
+    // A memory that waited for an issue can no longer be invalidated by it: mark it for review instead.
+    conn.execute_batch(
+        "UPDATE memories SET stale = 1 WHERE id IN (SELECT memory_id FROM memory_triggers WHERE target_kind = 'issue');
+         DELETE FROM memory_triggers WHERE target_kind = 'issue';",
+    )?;
+    for key in REMOVED_SETTINGS {
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    }
+    Ok(())
+}
 
 /// Drops tables of unreleased drafts of the reports feature (a `questions` table, and `reports` with a `body`
 /// column) so the schema creates the current ones. They only ever held development data.
@@ -186,17 +302,13 @@ fn memories_v2_copy(conn: &Connection) -> anyhow::Result<()> {
 
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
     for (table, column, decl) in ADDED_COLUMNS {
-        let exists: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
-            [table, column],
-            |r| r.get(0),
-        )?;
-        if !exists {
+        if !has_column(conn, table, column)? {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
         }
     }
     crate::roles::migrate_legacy(conn)?;
     crate::reports::migrate_m12(conn)?;
+    m16_drop_issues(conn)?;
     Ok(())
 }
 
@@ -207,6 +319,237 @@ mod tests {
     #[test]
     fn schema_applies() {
         super::Db::open_in_memory().unwrap();
+    }
+
+    /// A database as the app before M16 left it, with rows in every table the migration touches.
+    fn m15_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("testdata/schema_m15.sql"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'p/m', 0);
+             INSERT INTO projects(id, name, path, default_branch, test_cmd, bot_id, worker_model, budget_usd, concurrency, created_at)
+               VALUES (3, 'web', '/repo/web', 'trunk', 'cargo test', 1, 'p/m', 5.0, 2, 7),
+                      (4, 'web', '/repo/other', 'main', NULL, NULL, NULL, NULL, 1, 8);
+             INSERT INTO issues(id, project_id, title, created_at) VALUES (9, 3, 'old issue', 0);
+             INSERT INTO issue_deps(issue_id, depends_on) VALUES (9, 9);
+             INSERT INTO issue_comments(issue_id, author, body, created_at) VALUES (9, 'user', 'c', 0);
+             INSERT INTO issue_transitions(ts, issue_id, project_id, to_state) VALUES (1, 9, 3, 'queued');
+             INSERT INTO threads(id, kind, bot_id, issue_id, epoch, created_at)
+               VALUES (1, 'bot', 1, NULL, 2, 5), (2, 'task', 1, NULL, 0, 6), (3, 'worker', NULL, 9, 0, 7);
+             INSERT INTO tasks(id, bot_id, thread_id, project_id, title, model, status, created_at, updated_at)
+               VALUES (1, 1, 2, 3, 't', 'p/m', 'done', 0, 0);
+             INSERT INTO events(thread_id, epoch, kind, body, created_at) VALUES (1, 2, 'message', '{}', 0), (2, 0, 'message', '{}', 0);
+             INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes) VALUES (1, 2, '[]', '{}');
+             INSERT INTO memories(id, bot_id, project_id, visibility, text, created_at, updated_at)
+               VALUES (1, 1, NULL, 'pinned', 'waits for the issue', 0, 0), (2, NULL, 3, 'pinned', 'project note', 0, 0),
+                      (3, 1, NULL, 'pinned', 'waits for the task', 0, 0);
+             INSERT INTO memory_triggers(memory_id, target_kind, target_id, event, action)
+               VALUES (1, 'issue', 9, 'done', 'expire'), (3, 'task', 1, 'done', 'expire');
+             INSERT INTO requests(ts, thread_id, thread_kind, bot_id, project_id, issue_id, provider, model, api, stop_reason,
+                 duration_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                 cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
+               VALUES (1, 3, 'worker', NULL, 3, 9, 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 1);
+             INSERT INTO tool_calls(ts, thread_id, issue_id, tool, duration_ms, is_error, args_chars, result_chars) VALUES (1, 3, 9, 'bash', 1, 0, 1, 1);
+             INSERT INTO notification_log(ts, kind, channel, issue_id, bot_id, ok) VALUES (1, 'issue_done', 'os', 9, NULL, 1);
+             INSERT INTO settings(key, value) VALUES ('max_concurrent_issues', '2'), ('github_sync_interval_secs', '300'),
+               ('fallback_models', '[]'), ('escalate_after_min', '15'), ('max_concurrent_tasks', '4');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn m16_removes_issues_and_keeps_everything_else() {
+        let db = super::Db::init(m15_db()).unwrap();
+        db.with(|c| {
+            let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+            for gone in [
+                "issues",
+                "issue_deps",
+                "issue_comments",
+                "issue_transitions",
+                "projects_m15",
+                "threads_m15",
+            ] {
+                assert!(!super::has_table(c, gone)?, "{gone} is dropped");
+            }
+            for (table, column) in [
+                ("threads", "issue_id"),
+                ("requests", "issue_id"),
+                ("tool_calls", "issue_id"),
+                ("notification_log", "issue_id"),
+                ("projects", "worker_model"),
+                ("projects", "budget_usd"),
+            ] {
+                assert!(!super::has_column(c, table, column)?, "{table}.{column}");
+            }
+            // No table was left pointing at a renamed one.
+            assert_eq!(
+                n("SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%!_m15%' ESCAPE '!'"),
+                0
+            );
+            assert_eq!(n("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+
+            // Projects keep their id (tasks and memories point at it); the duplicate name is dropped.
+            let p: (i64, String, String, String, String, Option<i64>, i64) = c.query_row(
+                "SELECT id, name, path, default_branch, integrate, bot_id, created_at FROM projects",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )?;
+            assert_eq!(
+                p,
+                (
+                    3,
+                    "web".into(),
+                    "/repo/web".into(),
+                    "trunk".into(),
+                    "local".into(),
+                    Some(1),
+                    7
+                )
+            );
+            // Threads keep id, epoch and their children, the worker thread included.
+            assert_eq!(
+                n("SELECT COUNT(*) FROM threads t JOIN events e ON e.thread_id = t.id WHERE t.id = 1 AND t.epoch = 2 AND t.created_at = 5"),
+                1
+            );
+            assert_eq!(n("SELECT COUNT(*) FROM threads"), 3);
+            assert_eq!(n("SELECT COUNT(*) FROM events"), 2);
+            assert_eq!(n("SELECT COUNT(*) FROM prefix_snapshots"), 1);
+            assert_eq!(
+                n("SELECT COUNT(*) FROM tasks WHERE project_id = 3 AND thread_id = 2 AND isolation = 'worktree'
+                     AND merge_state = 'none' AND hold = 0 AND worktree IS NULL AND base_ref IS NULL"),
+                1
+            );
+            assert_eq!(n("SELECT COUNT(*) FROM memories WHERE project_id = 3"), 1);
+            // The memory that waited for an issue is marked for review; the task trigger stays.
+            assert_eq!(n("SELECT stale FROM memories WHERE id = 1"), 1);
+            assert_eq!(n("SELECT stale FROM memories WHERE id = 3"), 0);
+            assert_eq!(
+                n("SELECT COUNT(*) FROM memory_triggers WHERE target_kind = 'task'"),
+                n("SELECT COUNT(*) FROM memory_triggers")
+            );
+            // Stats rows stay, without the issue column.
+            assert_eq!(n("SELECT COUNT(*) FROM requests WHERE project_id = 3"), 1);
+            assert_eq!(n("SELECT COUNT(*) FROM tool_calls"), 1);
+            assert_eq!(n("SELECT COUNT(*) FROM notification_log"), 1);
+            let keys: Vec<String> = c
+                .prepare("SELECT key FROM settings ORDER BY key")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(keys, ["max_concurrent_tasks"]);
+
+            // Foreign keys are enforced against the new tables.
+            c.execute("INSERT INTO task_deps(task_id, depends_on) VALUES (1, 1)", [])?;
+            assert!(
+                c.execute(
+                    "INSERT INTO events(thread_id, epoch, kind, body, created_at) VALUES (99, 0, 'message', '{}', 0)",
+                    []
+                )
+                .is_err()
+            );
+            c.execute("DELETE FROM threads WHERE id = 2", [])?;
+            assert_eq!(n("SELECT COUNT(*) FROM tasks"), 0, "cascade from the new threads table");
+            c.execute("DELETE FROM projects WHERE id = 3", [])?;
+            assert_eq!(n("SELECT COUNT(*) FROM memories WHERE project_id IS NOT NULL"), 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn m16_finishes_after_a_crash_between_rename_and_copy() {
+        let conn = m15_db();
+        super::m16_set_aside(&conn).unwrap();
+        assert!(super::has_table(&conn, "threads_m15").unwrap());
+        // The next start: nothing to set aside, the copy still runs.
+        let db = super::Db::init(conn).unwrap();
+        db.with(|c| {
+            let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+            assert_eq!(n("SELECT COUNT(*) FROM threads"), 3);
+            assert_eq!(n("SELECT COUNT(*) FROM projects"), 1);
+            assert_eq!(n("SELECT COUNT(*) FROM events"), 2);
+            assert!(!super::has_table(c, "threads_m15")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_runs_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness.db");
+        m15_db()
+            .execute("VACUUM INTO ?1", [path.to_string_lossy()])
+            .unwrap();
+        super::Db::open(&path).unwrap();
+        let db = super::Db::open(&path).unwrap();
+        db.with(|c| {
+            assert_eq!(
+                c.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get::<_, i64>(0))?,
+                3
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Migrates a copy of a real database: `HARNESS_DB_COPY=/tmp/copy.db cargo test --workspace -- --ignored real_copy`.
+    /// Make the copy with `sqlite3 'file:<data dir>/harness.db?mode=ro' "VACUUM INTO '/tmp/copy.db'"`.
+    #[test]
+    #[ignore]
+    fn migrates_a_real_copy() {
+        let path = std::env::var("HARNESS_DB_COPY").expect("HARNESS_DB_COPY");
+        let count = |c: &Connection, table: &str| -> i64 {
+            c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        const KEPT: [&str; 9] = [
+            "bots",
+            "threads",
+            "events",
+            "tasks",
+            "task_reports",
+            "memories",
+            "prefix_snapshots",
+            "requests",
+            "tool_calls",
+        ];
+        let before: Vec<i64> = {
+            let c = Connection::open(&path).unwrap();
+            KEPT.iter().map(|t| count(&c, t)).collect()
+        };
+        for _ in 0..2 {
+            let db = super::Db::open(std::path::Path::new(&path)).unwrap();
+            db.with(|c| {
+                let after: Vec<i64> = KEPT.iter().map(|t| count(c, t)).collect();
+                assert_eq!(before, after, "{KEPT:?}");
+                assert!(
+                    !super::has_table(c, "issues")?
+                        && !super::has_column(c, "threads", "issue_id")?
+                );
+                let broken: i64 =
+                    c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                        r.get(0)
+                    })?;
+                assert_eq!(broken, 0);
+                let check: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+                assert_eq!(check, "ok");
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 
     #[test]

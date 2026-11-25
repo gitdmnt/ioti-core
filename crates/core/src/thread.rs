@@ -11,7 +11,7 @@ pub struct EventRow {
     pub id: i64,
     pub epoch: i64,
     pub created_at: i64,
-    /// Who sent a user-role message: human|bot (orchestrator → task)|system (routines, reports, workers).
+    /// Who sent a user-role message: human|bot (orchestrator → task)|system (routines, reports).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     #[serde(flatten)]
@@ -25,17 +25,12 @@ pub enum EventItem {
     Summary { text: String },
 }
 
-/// kind: bot|worker|forget|review
-pub fn create(
-    core: &Core,
-    kind: &str,
-    bot_id: Option<i64>,
-    issue_id: Option<i64>,
-) -> anyhow::Result<i64> {
+/// kind: bot|task|forget
+pub fn create(core: &Core, kind: &str, bot_id: Option<i64>) -> anyhow::Result<i64> {
     core.db.with(|c| {
         c.execute(
-            "INSERT INTO threads(kind, bot_id, issue_id, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![kind, bot_id, issue_id, now_ms()],
+            "INSERT INTO threads(kind, bot_id, created_at) VALUES (?1, ?2, ?3)",
+            params![kind, bot_id, now_ms()],
         )?;
         Ok(c.last_insert_rowid())
     })
@@ -310,7 +305,7 @@ mod tests {
     #[test]
     fn events_carry_stored_or_inferred_origin() {
         let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
-        let t = super::create(&core, "bot", None, None).unwrap();
+        let t = super::create(&core, "bot", None).unwrap();
         super::append_input(&core, t, &user("hi"), "human").unwrap();
         super::append_message(&core, t, &user("<system-input>\nTask #1\n</system-input>")).unwrap();
         super::append_message(&core, t, &user("legacy")).unwrap();

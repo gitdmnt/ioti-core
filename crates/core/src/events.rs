@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// `Stream` is by far the most frequent variant; boxing its event would allocate once per streamed delta.
+#[allow(clippy::large_enum_variant)]
 pub enum CoreEvent {
     /// Live model output for a thread.
     Stream {
@@ -36,14 +38,9 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
-    IssueChanged {
-        issue_id: i64,
-        project_id: i64,
-        state: String,
-    },
     /// Show as an OS notification (src-tauri suppresses it while the window is focused).
     Notification(Notification),
-    /// Dock badge: items waiting on the user (needs_input + review issues, queued reports, open answer forms).
+    /// Dock badge: items waiting on the user (queued reports, open answer forms).
     Badge {
         count: u32,
     },
@@ -66,10 +63,7 @@ pub enum CoreEvent {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationKind {
-    IssueDone,
-    IssueFailed,
     NeedsInput,
-    ReviewReady,
     BudgetExceeded,
     QuotaLow,
     /// A subscription window refuses requests until it resets.
@@ -86,8 +80,7 @@ pub struct Notification {
     pub title: String,
     /// 1-3 lines: result summary, cost, duration, changed files.
     pub body: String,
-    /// Deep link, e.g. `harness://issue/12`.
+    /// Deep link, e.g. `harness://task/12`.
     pub link: Option<String>,
-    pub issue_id: Option<i64>,
     pub bot_id: Option<i64>,
 }

@@ -5,8 +5,6 @@
 //! - `task`: `tasks.started_at` (fallback: first request on the task thread) to `finished_at`, or now while active.
 //! - `main`: requests on a bot's own thread (`thread_kind = 'bot'`), merged into sessions while the gap between
 //!   calls stays under [`SESSION_GAP_MS`]. A call spans `ts - duration_ms` to `ts` (`ts` is written at the end).
-//! - `worker`: the `running` segments of an issue from `issue_transitions` (fallback: `issues.started_at` to
-//!   `finished_at`), on the project's lead bot lane.
 
 use std::collections::BTreeMap;
 
@@ -22,14 +20,13 @@ const LOOKBACK_MS: i64 = 6 * 3_600_000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Interval {
-    /// task | main | worker
+    /// task | main
     pub kind: String,
     pub bot_id: Option<i64>,
     pub bot_name: Option<String>,
     pub project_id: Option<i64>,
     pub project_name: Option<String>,
     pub task_id: Option<i64>,
-    pub issue_id: Option<i64>,
     pub title: String,
     /// Clipped to the queried range (unix ms).
     pub start: i64,
@@ -37,7 +34,7 @@ pub struct Interval {
     /// Unclipped.
     pub span_start: i64,
     pub span_end: i64,
-    /// Task status or issue state; "" for main sessions.
+    /// Task status; "" for main sessions.
     pub status: String,
     /// True while the interval runs up to now.
     pub running: bool,
@@ -103,24 +100,6 @@ pub fn task_span(
     Some((start, end.max(start), running))
 }
 
-/// `running` segments (start, end, open) from an issue's transitions in ts order. The open one runs to `now`.
-pub fn running_segments(transitions: &[(i64, String)], now: i64) -> Vec<(i64, i64, bool)> {
-    let mut out = Vec::new();
-    let mut open: Option<i64> = None;
-    for (ts, to) in transitions {
-        if let Some(s) = open.take() {
-            out.push((s, *ts, false));
-        }
-        if to == "running" {
-            open = Some(*ts);
-        }
-    }
-    if let Some(s) = open {
-        out.push((s, now.max(s), true));
-    }
-    out
-}
-
 /// Sets `start`/`end` to the span clipped to `[from, to)`; None when it lies outside.
 /// A zero-length interval at `from` is kept.
 pub fn clip(mut iv: Interval, from: i64, to: i64) -> Option<Interval> {
@@ -144,7 +123,6 @@ fn calendar_at(core: &Core, from: i64, to: i64, now: i64) -> anyhow::Result<Vec<
     core.db.with(|c| {
         out.extend(tasks(c, from, to, now)?);
         out.extend(main_sessions(c, from, to)?);
-        out.extend(workers(c, from, to, now)?);
         Ok(())
     })?;
     let mut out: Vec<Interval> = out
@@ -250,79 +228,6 @@ fn main_sessions(c: &rusqlite::Connection, from: i64, to: i64) -> anyhow::Result
     Ok(out)
 }
 
-fn workers(
-    c: &rusqlite::Connection,
-    from: i64,
-    to: i64,
-    now: i64,
-) -> anyhow::Result<Vec<Interval>> {
-    let mut st = c.prepare(
-        "SELECT i.id, i.project_id, p.name, p.bot_id, b.name, i.title, i.state, i.model, i.started_at, i.finished_at
-         FROM issues i JOIN projects p ON p.id = i.project_id LEFT JOIN bots b ON b.id = p.bot_id
-         WHERE i.started_at IS NOT NULL AND i.started_at < ?1 AND (i.finished_at IS NULL OR i.finished_at >= ?2
-           OR EXISTS (SELECT 1 FROM issue_transitions t WHERE t.issue_id = i.id AND t.ts >= ?2))",
-    )?;
-    let issues = st
-        .query_map(params![to, from], |r| {
-            Ok((
-                Interval {
-                    kind: "worker".into(),
-                    issue_id: Some(r.get(0)?),
-                    project_id: Some(r.get(1)?),
-                    project_name: Some(r.get(2)?),
-                    bot_id: r.get(3)?,
-                    bot_name: r.get(4)?,
-                    title: r.get(5)?,
-                    status: r.get(6)?,
-                    model: r.get(7)?,
-                    ..Default::default()
-                },
-                r.get::<_, i64>(8)?,
-                r.get::<_, Option<i64>>(9)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut trans =
-        c.prepare("SELECT ts, to_state FROM issue_transitions WHERE issue_id = ?1 ORDER BY ts")?;
-    let mut usage = c.prepare(
-        "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_total), 0)
-         FROM requests WHERE issue_id = ?1 AND ts >= ?2 AND ts <= ?3",
-    )?;
-    let mut out = Vec::new();
-    for (base, started, finished) in issues {
-        let id = base.issue_id.unwrap_or_default();
-        let t = trans
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<(i64, String)>, _>>()?;
-        let mut segs = running_segments(&t, now);
-        if t.is_empty() {
-            // ponytail: issues without transitions only have started_at/finished_at (one span for all attempts).
-            match finished {
-                Some(f) => segs.push((started, f.max(started), false)),
-                None if base.status == "running" => segs.push((started, now.max(started), true)),
-                None => {}
-            }
-        }
-        for (s, e, running) in segs {
-            let (requests, input_tokens, output_tokens, cost) = usage
-                .query_row(params![id, s, e], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?;
-            out.push(Interval {
-                span_start: s,
-                span_end: e,
-                running,
-                requests,
-                input_tokens,
-                output_tokens,
-                cost,
-                ..base.clone()
-            });
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -386,32 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn running_segments_from_transitions() {
-        let t = |v: &[(i64, &str)]| {
-            v.iter()
-                .map(|(ts, s)| (*ts, s.to_string()))
-                .collect::<Vec<_>>()
-        };
-        let segs = running_segments(
-            &t(&[
-                (1, "queued"),
-                (2, "running"),
-                (5, "needs_input"),
-                (7, "queued"),
-                (8, "running"),
-                (9, "review"),
-            ]),
-            100,
-        );
-        assert_eq!(segs, vec![(2, 5, false), (8, 9, false)]);
-        assert_eq!(
-            running_segments(&t(&[(1, "queued"), (3, "running")]), 100),
-            vec![(3, 100, true)]
-        );
-        assert!(running_segments(&t(&[(1, "open")]), 100).is_empty());
-    }
-
-    #[test]
     fn clips_to_the_range() {
         let iv = |s, e| Interval {
             span_start: s,
@@ -443,7 +322,7 @@ mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'Ada', 'p/m', 0);
-                     INSERT INTO projects(id, name, path, bot_id, created_at) VALUES (1, 'proj', '/tmp', 1, 0);
+                     INSERT INTO projects(id, name, path, default_branch, bot_id, created_at) VALUES (1, 'proj', '/tmp', 'main', 1, 0);
                      INSERT INTO threads(id, kind, bot_id, created_at) VALUES (10, 'task', 1, 0), (11, 'bot', 1, 0), (12, 'task', 1, 0);
                      INSERT INTO tasks(id, bot_id, thread_id, project_id, title, model, status, created_at, updated_at, finished_at, started_at)
                        VALUES (1, 1, 10, 1, 'build it', 'p/m', 'done', 1000, 5000, 5000, 1100),
@@ -456,9 +335,7 @@ mod tests {
                               (2600, 11, 'bot', 1, 'p', 'm', 'x', 'stop', 100, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0, 0),
                               (900000, 11, 'bot', 1, 'p', 'm', 'x', 'stop', 100, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0, 0),
                               (1500, 10, 'task', 1, 'p', 'm', 'x', 'stop', 300, 7, 1, 0, 0, 0, 0, 0, 0, 0.2, 0, 0);
-                     INSERT INTO issues(id, project_id, title, state, created_at, started_at) VALUES (1, 1, 'fix bug', 'running', 0, 3000);
-                     INSERT INTO issue_transitions(ts, issue_id, project_id, from_state, to_state)
-                       VALUES (2900, 1, 1, 'open', 'queued'), (3000, 1, 1, 'queued', 'running');",
+                    ",
                 )?;
                 Ok(())
             })
@@ -473,7 +350,6 @@ mod tests {
             vec![
                 ("task", 1100, 5000),
                 ("main", 1500, 2600),
-                ("worker", 3000, 8000),
                 ("task", 6100, 8000)
             ]
         );
@@ -492,7 +368,6 @@ mod tests {
             "two bot calls 100 ms apart form one session"
         );
         assert!(ivs[2].running && ivs[2].bot_name.as_deref() == Some("Ada"));
-        assert!(ivs[3].running);
         // Range clipping keeps the real span.
         let ivs = calendar_at(&core, 2000, 4000, 8000).unwrap();
         let t = ivs.iter().find(|i| i.task_id == Some(1)).unwrap();

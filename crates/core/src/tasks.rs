@@ -674,7 +674,6 @@ fn prepare(
             thread_kind: "task".into(),
             bot_id: Some(task.bot_id),
             project_id: task.project_id,
-            ..Default::default()
         },
         slot: None,
     };
@@ -1094,7 +1093,7 @@ mod tests {
         core.db.set_setting("max_concurrent_tasks", &1).unwrap();
         let bot = new_bot(&core);
         // Simulate a shutdown while the turn waited for a usage limit.
-        let thread_id = thread::create(&core, "task", Some(bot.id), None).unwrap();
+        let thread_id = thread::create(&core, "task", Some(bot.id)).unwrap();
         thread::append_message(&core, thread_id, &user("go".into())).unwrap();
         let until = now_ms() + 500;
         let id = core
@@ -1448,7 +1447,7 @@ mod tests {
         let bot = new_bot(&core);
         // Simulate a shutdown: one task with an unanswered instruction, one `working` with nothing to resume.
         let insert = |status: &str, msgs: &[Message]| {
-            let thread_id = thread::create(&core, "task", Some(bot.id), None).unwrap();
+            let thread_id = thread::create(&core, "task", Some(bot.id)).unwrap();
             for m in msgs {
                 thread::append_message(&core, thread_id, m).unwrap();
             }

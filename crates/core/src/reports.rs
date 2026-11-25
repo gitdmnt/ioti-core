@@ -399,7 +399,6 @@ fn notify_new(core: &Arc<Core>, e: &Entry) {
         }
         .text(lang),
         link: Some(format!("harness://bot/{}", e.bot_id)),
-        issue_id: None,
         bot_id: Some(e.bot_id),
     };
     // Discord may retry for a while; the writing turn must not wait for it.

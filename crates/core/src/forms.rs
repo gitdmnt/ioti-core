@@ -214,7 +214,6 @@ fn notify_new(core: &Arc<Core>, f: &Form) {
         }
         .text(lang),
         link: Some(format!("harness://bot/{}", f.bot_id)),
-        issue_id: None,
         bot_id: Some(f.bot_id),
     };
     // Discord may retry for a while; the asking turn must not wait for it.

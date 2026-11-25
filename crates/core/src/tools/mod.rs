@@ -49,7 +49,7 @@ pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dy
     all
 }
 
-/// read, grep, glob, web_search, web_fetch (reviewers, inspection-only agents).
+/// read, grep, glob, web_search, web_fetch (inspection-only agents).
 pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(fs::Read),

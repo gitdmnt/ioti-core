@@ -21,9 +21,8 @@ const CONSOLIDATE_AT: f64 = 0.8;
 const TITLE_CHARS: usize = 80;
 
 /// Trigger events per target kind.
-pub const TRIGGER_EVENTS: [(&str, &[&str]); 3] = [
+pub const TRIGGER_EVENTS: [(&str, &[&str]); 2] = [
     ("task", &["done", "failed", "ended"]),
-    ("issue", &["closed", "merged", "done"]),
     ("memory", &["changed", "removed"]),
 ];
 pub const TRIGGER_ACTIONS: [&str; 2] = ["expire", "review"];
@@ -63,7 +62,7 @@ pub struct Memory {
     /// One line for the index; "" = derived from `text` (see `Memory::index_title`).
     pub title: String,
     pub text: String,
-    /// user|self|update|worker|task|consolidation|migration, optionally `kind:ref` (e.g. `worker:issue:3`).
+    /// user|self|update|task|consolidation|migration, optionally `kind:ref` (e.g. `task:7`).
     pub source: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -131,7 +130,7 @@ fn check_visibility(v: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A structured trigger as written by a caller: `target` is `task:<id>`, `issue:<id>` or `memory:<id>`.
+/// A structured trigger as written by a caller: `target` is `task:<id>` or `memory:<id>`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TriggerSpec {
     pub target: String,
@@ -162,12 +161,12 @@ fn resolve_trigger(c: &Connection, t: &TriggerSpec) -> anyhow::Result<(String, i
         })
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "trigger target `{}` must look like task:7, issue:3 or memory:12",
+                "trigger target `{}` must look like task:7 or memory:12",
                 t.target
             )
         })?;
     let Some((_, events)) = TRIGGER_EVENTS.iter().find(|(k, _)| *k == kind) else {
-        anyhow::bail!("trigger target kind `{kind}` must be task, issue or memory");
+        anyhow::bail!("trigger target kind `{kind}` must be task or memory");
     };
     anyhow::ensure!(
         events.contains(&t.event.as_str()),
@@ -182,7 +181,6 @@ fn resolve_trigger(c: &Connection, t: &TriggerSpec) -> anyhow::Result<(String, i
     );
     let table = match kind {
         "task" => "tasks",
-        "issue" => "issues",
         _ => "memories",
     };
     let exists = c
@@ -831,7 +829,7 @@ fn sum(items: &[Memory], line: fn(&Memory) -> String) -> usize {
 }
 
 /// Bot scope: the sections of `render_bot` with an empty query. Project scope: the lead bot's view of
-/// the project (`project`, as a fully shown project) and the worker prompt (`pinned` and `index`).
+/// the project (`project`, as a fully shown project) and a one-scope prompt (`pinned` and `index`).
 pub fn usage(core: &Core, scope: Scope) -> anyhow::Result<Usage> {
     let b = budget(core);
     match scope {
@@ -974,13 +972,12 @@ fn project_wanted(core: &Core, bot_id: i64) -> anyhow::Result<usize> {
     Ok(n)
 }
 
-/// Led projects, most recently active first (issue activity or memory updates).
+/// Led projects, most recently active first (task activity or memory updates).
 fn projects_by_activity(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(i64, String)>> {
     core.db.with(|c| {
         let mut stmt = c.prepare(
             "SELECT p.id, p.name FROM projects p WHERE p.bot_id = ?1 ORDER BY MAX(
-               COALESCE((SELECT MAX(MAX(i.created_at, COALESCE(i.started_at, 0), COALESCE(i.finished_at, 0)))
-                         FROM issues i WHERE i.project_id = p.id), 0),
+               COALESCE((SELECT MAX(t.updated_at) FROM tasks t WHERE t.project_id = p.id), 0),
                COALESCE((SELECT MAX(m.updated_at) FROM memories m WHERE m.project_id = p.id), 0)
              ) DESC, p.id",
         )?;
@@ -1026,7 +1023,7 @@ fn render_projects(core: &Core, bot_id: i64, b: &Budget, budget: usize) -> anyho
     Ok(out)
 }
 
-/// One scope's pinned bodies plus the index of the rest (worker prompts), within the pinned and index budgets.
+/// One scope's pinned bodies plus the index of the rest (sub-agent prompts), within the pinned and index budgets.
 pub fn render_for_prompt(core: &Core, scope: Scope) -> anyhow::Result<String> {
     demote_expired(core)?;
     let b = budget(core);

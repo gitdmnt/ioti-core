@@ -23,12 +23,9 @@ pub mod thread;
 pub mod tools;
 pub mod web;
 
-// CoreIssues
-pub mod github;
-pub mod issues;
+// CoreProjects
 pub mod projects;
-pub mod scheduler;
-pub mod worker;
+pub mod worktree;
 
 // Forget
 pub mod forget;
@@ -56,7 +53,7 @@ pub struct Core {
     /// Credentials for web search/fetch services and hosted-search models.
     pub auth: Arc<AuthStore>,
     pub events: broadcast::Sender<CoreEvent>,
-    /// Worktrees, large tool outputs, etc. live under here.
+    /// The database, bot workspaces, large tool outputs, etc. live under here.
     pub data_dir: PathBuf,
 }
 
@@ -68,6 +65,8 @@ impl Core {
         auth: Arc<AuthStore>,
     ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
+        // Worktrees of the removed issue workers (M3). Task worktrees live under `worktree_root`.
+        let _ = std::fs::remove_dir_all(data_dir.join("worktrees"));
         let db = Db::open(&data_dir.join("harness.db"))?;
         let core = Self::with_db(db, data_dir, llm, catalog, auth);
         tools::init_x_search(&web::WebEnv::new(&core, None));

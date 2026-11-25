@@ -119,7 +119,7 @@ pub fn for_bot(bot: &Bot, role: &str) -> anyhow::Result<Resolved> {
     resolve_in(&bot.model_roles, role, &bot.model)
 }
 
-/// Effort of the bot's `default` role: its own turns (and its projects' workers) use it.
+/// Effort of the bot's `default` role: its own turns use it.
 pub fn default_effort(bot: &Bot) -> Option<Effort> {
     bot.model_roles.get(DEFAULT).and_then(|s| s.effort)
 }

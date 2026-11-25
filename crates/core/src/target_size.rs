@@ -117,7 +117,6 @@ async fn check_targets(core: &Core, targets: Vec<Watched>) -> anyhow::Result<Vec
                 }
                 .text(lang),
                 link: None,
-                issue_id: None,
                 bot_id: None,
             };
             notify::send_once(core, n, key).await?;

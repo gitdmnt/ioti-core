@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. The shared agent loop used by bots, issue workers, reviewers, compaction and the forget agent.
+//! OWNER: CoreBots. The shared agent loop used by bots, sub-agent tasks, compaction and the forget agent.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ const SPILL_HEAD: usize = 4 * 1024;
 #[derive(Clone, Debug)]
 pub struct ToolCx {
     pub thread_id: i64,
-    /// Working directory for file/shell tools (an issue worktree, or the data dir).
+    /// Working directory for file/shell tools (a bot workspace, a project repo, or the data dir).
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
     /// This thread's spilled tool outputs, readable by `read`/`grep` besides `cwd`.
@@ -80,11 +80,10 @@ pub fn tool_defs(tools: &[Arc<dyn Tool>]) -> Vec<ToolDef> {
 /// Stats attribution for every request the loop makes.
 #[derive(Clone, Debug, Default)]
 pub struct Attribution {
-    /// bot|worker|forget|review|compaction|memory|image
+    /// bot|task|forget|compaction|memory|image
     pub thread_kind: String,
     pub bot_id: Option<i64>,
     pub project_id: Option<i64>,
-    pub issue_id: Option<i64>,
 }
 
 pub struct LoopParams {
@@ -417,7 +416,6 @@ async fn execute_calls(
         let rec = stats::ToolRecord {
             request_id,
             thread_id,
-            issue_id: p.attribution.issue_id,
             tool: &name,
             duration_ms,
             is_error: out.is_error,
@@ -502,7 +500,6 @@ fn write_journal(core: &Core, thread_id: i64, step: usize, p: &LoopParams) -> an
         "thread_kind": a.thread_kind,
         "bot_id": a.bot_id,
         "project_id": a.project_id,
-        "issue_id": a.issue_id,
     })
     .to_string();
     core.db.with(|c| {
@@ -826,7 +823,7 @@ mod tests {
                 web: None,
             },
             attribution: Attribution {
-                thread_kind: "worker".into(),
+                thread_kind: "task".into(),
                 ..Default::default()
             },
             slot: None,
@@ -841,7 +838,7 @@ mod tests {
     }
 
     async fn run_one(core: &Core, cwd: PathBuf, prompt: &str) -> (i64, StopReason, Context) {
-        let thread_id = thread::create(core, "worker", None, None).unwrap();
+        let thread_id = thread::create(core, "task", None).unwrap();
         let msg = user(prompt);
         thread::append_message(core, thread_id, &msg).unwrap();
         let p = params(core, thread_id, cwd);
@@ -980,7 +977,7 @@ mod tests {
     async fn interrupted_tool_calls_are_answered_not_rerun() {
         let (core, _llm, dir) = testutil::core(vec![ScriptedLlm::text("resumed")], 200_000);
         // `write` would create the file if it were re-run.
-        let thread_id = thread::create(&core, "worker", None, None).unwrap();
+        let thread_id = thread::create(&core, "task", None).unwrap();
         let p = params(&core, thread_id, dir.path().to_path_buf());
         let call = Message::Assistant {
             content: ScriptedLlm::tool_call(
@@ -1074,7 +1071,7 @@ mod tests {
     #[tokio::test]
     async fn a_wait_left_by_the_last_run_is_served_first() {
         let (core, llm, dir) = testutil::core(vec![ScriptedLlm::text("hi")], 200_000);
-        let thread_id = thread::create(&core, "worker", None, None).unwrap();
+        let thread_id = thread::create(&core, "task", None).unwrap();
         let until = now_ms() + 300;
         core.db
             .with(|c| {
@@ -1106,7 +1103,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_while_waiting_ends_the_wait() {
         let (core, _llm, dir) = testutil::core_limited(vec![], 1, Some(now_ms() + 3_600_000));
-        let thread_id = thread::create(&core, "worker", None, None).unwrap();
+        let thread_id = thread::create(&core, "task", None).unwrap();
         let msg = user("hello");
         thread::append_message(&core, thread_id, &msg).unwrap();
         let p = params(&core, thread_id, dir.path().to_path_buf());

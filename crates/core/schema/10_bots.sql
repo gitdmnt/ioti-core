@@ -15,13 +15,11 @@ CREATE TABLE IF NOT EXISTS bots (
   created_at INTEGER NOT NULL
 );
 
--- kind: 'bot' (the bot's eternal thread, one per bot), 'task' (one per sub-agent task, bot_id = owner),
--- 'worker' (one per issue attempt), 'forget', 'review'
+-- kind: 'bot' (the bot's eternal thread, one per bot), 'task' (one per sub-agent task, bot_id = owner), 'forget'
 CREATE TABLE IF NOT EXISTS threads (
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL,
   bot_id INTEGER REFERENCES bots(id) ON DELETE CASCADE,
-  issue_id INTEGER REFERENCES issues(id) ON DELETE CASCADE,
   epoch INTEGER NOT NULL DEFAULT 0,   -- compaction epoch; frozen prefix is keyed by it
   created_at INTEGER NOT NULL
 );
@@ -32,20 +30,40 @@ CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY,
   bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
   thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-  project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL, -- cwd = project repo; NULL = bot workspace
+  project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL, -- where the task works; NULL = bot workspace
   title TEXT NOT NULL,
   model TEXT NOT NULL,                  -- provider/id
   role TEXT,                            -- model role named at creation (roles.rs); NULL = before roles
   effort TEXT,                          -- low|medium|high; NULL = no reasoning request
-  status TEXT NOT NULL DEFAULT 'queued', -- queued|thinking|working|done|failed|cancelled
+  status TEXT NOT NULL DEFAULT 'queued', -- waiting|queued|thinking|working|done|failed|cancelled
   note TEXT NOT NULL DEFAULT '',        -- latest progress note from the sub-agent (task_progress)
   percent INTEGER,                      -- 0-100 when the sub-agent reports one
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   finished_at INTEGER,
-  started_at INTEGER                    -- first thinking/working; NULL = never ran or before this column (calendar.rs falls back)
+  started_at INTEGER,                   -- first thinking/working; NULL = never ran or before this column (calendar.rs falls back)
+  isolation TEXT NOT NULL DEFAULT 'worktree', -- worktree | none (reads the project checkout as it is)
+  worktree TEXT,                        -- absolute path of the task's worktree; NULL = not made yet or cleaned up
+  branch TEXT,                          -- harness/task-<id>; stays after cleanup while it has commits not integrated
+  base_sha TEXT,                        -- base commit of the last rebase (the next one is `rebase --onto <tip> <base_sha>`)
+  base_ref TEXT,                        -- branch to rebase onto; NULL = the project default (local: default branch, pr: <remote>/<default>)
+  -- none (nothing to integrate) | pending | merged | held | conflict | hook_failed | blocked | pr_open | stacked | pr_closed
+  merge_state TEXT NOT NULL DEFAULT 'none',
+  merged_sha TEXT,                      -- tip of the default branch after the last integration
+  integrate TEXT,                       -- local | pr for this task only; NULL = the project's
+  pr_number INTEGER,
+  pr_url TEXT,
+  github_issue INTEGER,                 -- GitHub issue number linked to the task
+  hold INTEGER NOT NULL DEFAULT 0       -- 1 = does not start until `task_start`
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, id);
+
+-- `task_id` starts after `depends_on` is done and integrated. Set at creation only, so there are no cycles.
+CREATE TABLE IF NOT EXISTS task_deps (
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  depends_on INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  PRIMARY KEY (task_id, depends_on)
+);
 
 -- The report queue (reports.rs): reports of sub-agent tasks that carry decisions for the user, taken one at a time by
 -- the bot's main thread. kind: report (end of a turn, `task_report`) | ask (while working, `ask`).
@@ -93,7 +111,7 @@ CREATE TABLE IF NOT EXISTS events (
   kind TEXT NOT NULL,
   body TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  origin TEXT -- user-role messages: human | bot (orchestrator → task) | system (routines, reports, workers); NULL = infer
+  origin TEXT -- user-role messages: human | bot (orchestrator → task) | system (routines, reports); NULL = infer
 );
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(thread_id, id);
 -- rowid = events.id; text = plain text extracted from body. Inserts are maintained by thread.rs (extraction needs Rust);
@@ -114,7 +132,7 @@ CREATE TABLE IF NOT EXISTS prefix_snapshots (
 -- visibility: pinned (full text in the prompt) | indexed (title + id in the prompt, body via search/get) | search (not in the prompt)
 -- scope: bot memories have bot_id; project memories have project_id
 -- Memories are permanent; expires_at (explicit only) demotes to `search` when reached, it never deletes.
--- source: user|self|update|worker|task|consolidation, optionally with a ref (`task:7`, `worker:issue:3`)
+-- source: user|self|update|task|consolidation, optionally with a ref (`task:7`)
 -- title: one line for the index ('' = derived from text); invalidate_note: free text for a later LLM check
 -- stale: 1 = a `review` trigger fired (or the LLM judged invalidate_note true); the memory needs a review
 -- invalidate_checked_at: last time an LLM judged invalidate_note (M10 P3, oldest first, rate limited)
@@ -150,12 +168,12 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF text, title, invalidate
 END;
 
 -- Machine-checked invalidation: when (target_kind, target_id) emits `event`, apply `action` to the memory once.
--- target_kind task: done|failed|ended; issue: closed|merged|done; memory: changed|removed.
+-- target_kind task: done|failed|ended; memory: changed|removed. ponytail: databases made before M16 keep 'issue' in the CHECK (no row uses it).
 -- action expire: visibility = search; review: stale = 1. The trigger row is deleted when it fires.
 CREATE TABLE IF NOT EXISTS memory_triggers (
   id INTEGER PRIMARY KEY,
   memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  target_kind TEXT NOT NULL CHECK (target_kind IN ('task','issue','memory')),
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('task','memory')),
   target_id INTEGER NOT NULL,
   event TEXT NOT NULL,
   action TEXT NOT NULL CHECK (action IN ('expire','review'))

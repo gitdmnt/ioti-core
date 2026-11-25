@@ -4,10 +4,9 @@ CREATE TABLE IF NOT EXISTS requests (
   ts INTEGER NOT NULL,
   thread_id INTEGER,
   epoch INTEGER,                      -- threads.epoch at request time
-  thread_kind TEXT NOT NULL,          -- bot|worker|forget|review|compaction|memory
+  thread_kind TEXT NOT NULL,          -- bot|task|forget|compaction|memory|image
   bot_id INTEGER,
   project_id INTEGER,
-  issue_id INTEGER,
   provider TEXT NOT NULL,
   model TEXT NOT NULL,
   api TEXT NOT NULL,
@@ -34,7 +33,6 @@ CREATE TABLE IF NOT EXISTS requests (
   cache_miss_cost REAL NOT NULL DEFAULT 0 -- $ lost because tokens cached by the previous request on this thread were not read
 );
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
-CREATE INDEX IF NOT EXISTS idx_requests_issue ON requests(issue_id);
 CREATE INDEX IF NOT EXISTS idx_requests_thread ON requests(thread_id, id);
 
 CREATE TABLE IF NOT EXISTS tool_calls (
@@ -42,7 +40,6 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   ts INTEGER NOT NULL,
   request_id INTEGER REFERENCES requests(id) ON DELETE SET NULL,
   thread_id INTEGER,
-  issue_id INTEGER,
   tool TEXT NOT NULL,
   duration_ms INTEGER NOT NULL,
   is_error INTEGER NOT NULL,
@@ -88,7 +85,6 @@ CREATE TABLE IF NOT EXISTS notification_log (
   ts INTEGER NOT NULL,
   kind TEXT NOT NULL,
   channel TEXT NOT NULL,              -- os|discord
-  issue_id INTEGER,
   bot_id INTEGER,
   ok INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 1,
@@ -97,13 +93,3 @@ CREATE TABLE IF NOT EXISTS notification_log (
 );
 CREATE INDEX IF NOT EXISTS idx_notification_log_ts ON notification_log(ts);
 CREATE INDEX IF NOT EXISTS idx_notification_log_key ON notification_log(dedupe_key);
-
--- Every issue state change (CoreIssues calls stats::record_issue_transition).
-CREATE TABLE IF NOT EXISTS issue_transitions (
-  ts INTEGER NOT NULL,
-  issue_id INTEGER NOT NULL,
-  project_id INTEGER NOT NULL,
-  from_state TEXT,
-  to_state TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_issue_transitions_issue ON issue_transitions(issue_id, ts);
