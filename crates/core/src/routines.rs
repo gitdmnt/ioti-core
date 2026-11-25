@@ -9,6 +9,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+use crate::i18n::{self, Msg};
 use crate::{Core, Notification, NotificationKind, bots, notify, now_ms};
 
 /// How long a routine waits for the bot's turn before reporting a timeout.
@@ -172,20 +173,28 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
     let (tx, rx) = oneshot::channel();
     let text = format!("Routine #{} (`{}`):\n{}", r.id, r.cron, r.prompt);
     let body = match bots::enqueue(&core, r.bot_id, text, Some(tx)) {
-        Err(e) => format!("Could not start: {e:#}"),
-        Ok(()) => match tokio::time::timeout(RESULT_TIMEOUT, rx).await {
-            Ok(Ok(answer)) if !answer.trim().is_empty() => summarize(&answer),
-            Ok(Ok(_)) => "Finished without a text reply.".into(),
-            Ok(Err(_)) => "The turn ended before replying (interrupted or failed).".into(),
-            Err(_) => "Still running after 30 minutes.".into(),
-        },
+        Err(e) => Err(format!("{e:#}")),
+        Ok(()) => Ok(tokio::time::timeout(RESULT_TIMEOUT, rx).await),
+    };
+    // The language is read after the wait, so a change during a long turn applies.
+    let lang = i18n::lang(&core);
+    let body = match body {
+        Err(error) => Msg::RoutineCouldNotStart { error: &error }.text(lang),
+        Ok(Ok(Ok(answer))) if !answer.trim().is_empty() => summarize(&answer),
+        Ok(Ok(Ok(_))) => Msg::RoutineNoText.text(lang),
+        Ok(Ok(Err(_))) => Msg::RoutineEndedEarly.text(lang),
+        Ok(Err(_)) => Msg::RoutineStillRunning.text(lang),
     };
     let name = bots::get(&core, r.bot_id)
         .map(|b| b.name)
-        .unwrap_or_else(|_| format!("Bot {}", r.bot_id));
+        .unwrap_or_else(|_| Msg::BotFallbackName { id: r.bot_id }.text(lang));
     let n = Notification {
         kind: NotificationKind::RoutineResult,
-        title: format!("{name}: routine #{}", r.id),
+        title: Msg::RoutineTitle {
+            bot: &name,
+            id: r.id,
+        }
+        .text(lang),
         body,
         link: Some(format!("harness://bot/{}", r.bot_id)),
         issue_id: None,

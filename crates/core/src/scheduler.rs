@@ -8,6 +8,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::i18n::{BudgetScope, Msg};
 use crate::{
     Core, CoreEvent, Notification, NotificationKind, github, issues, notify, projects, worker,
 };
@@ -148,15 +149,17 @@ async fn budget_gate(core: &Core, p: &projects::Project, held: bool) -> anyhow::
     })?;
     if held {
         let spent = projects::spent_usd(core, p.id)?;
+        let lang = crate::i18n::lang(core);
         notify::send(
             core,
             Notification {
                 kind: NotificationKind::BudgetExceeded,
-                title: format!("Budget exceeded: {}", p.name),
-                body: format!(
-                    "Spent ${spent:.2} of ${:.2}. Queued issues are on hold until the budget is raised.",
-                    p.budget_usd.unwrap_or_default()
-                ),
+                title: Msg::BudgetExceeded(BudgetScope::Project(&p.name)).text(lang),
+                body: Msg::ProjectHeldBody {
+                    spent,
+                    limit: p.budget_usd.unwrap_or_default(),
+                }
+                .text(lang),
                 link: None,
                 issue_id: None,
                 bot_id: p.bot_id,

@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
+use crate::i18n::Msg;
 use crate::memory;
 use crate::{
     Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, now_ms, prefix,
@@ -837,11 +838,19 @@ async fn notify_long_task(
             )?)
         })
         .unwrap_or(0.0);
+    let lang = crate::i18n::lang(core);
     let mut body = answer.lines().take(3).collect::<Vec<_>>().join("\n");
-    body.push_str(&format!("\n{}s · ${cost:.4}", elapsed.as_secs()));
+    body.push('\n');
+    body.push_str(
+        &Msg::BotFinishedMeta {
+            secs: elapsed.as_secs(),
+            cost,
+        }
+        .text(lang),
+    );
     let n = Notification {
         kind: NotificationKind::LongTaskDone,
-        title: format!("{} finished", bot.name),
+        title: Msg::BotFinished { name: &bot.name }.text(lang),
         body,
         link: Some(format!("harness://bot/{}", bot.id)),
         issue_id: None,

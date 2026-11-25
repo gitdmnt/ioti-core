@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx, ToolOutput};
+use crate::i18n::{self, Msg};
 use crate::issues::{self, Issue};
 use crate::memory::{self, Scope};
 use crate::projects::{self, Project};
@@ -493,7 +494,8 @@ pub async fn run_issue(core: Arc<Core>, issue_id: i64) -> anyhow::Result<()> {
     let issue = issues::get(&core, issue_id)?;
     let project = projects::get(&core, issue.project_id)?;
     let link = Some(format!("harness://issue/{issue_id}"));
-    let duration = fmt_duration(started.elapsed());
+    let lang = i18n::lang(&core);
+    let duration = i18n::duration(lang, started.elapsed().as_secs());
 
     match result {
         _ if cancel.is_cancelled() || issue.state == "cancelled" => {
@@ -507,7 +509,11 @@ pub async fn run_issue(core: Arc<Core>, issue_id: i64) -> anyhow::Result<()> {
                 send(
                     &core,
                     NotificationKind::NeedsInput,
-                    format!("Question on #{issue_id}: {}", issue.title),
+                    Msg::IssueQuestion {
+                        id: issue_id,
+                        title: &issue.title,
+                    }
+                    .text(lang),
                     head(&question, 500).into(),
                     link,
                     &issue,
@@ -532,15 +538,23 @@ pub async fn run_issue(core: Arc<Core>, issue_id: i64) -> anyhow::Result<()> {
             github::mirror_comment(&core, issue_id, &comment).await;
             if issues::transition(&core, issue_id, Some("running"), "review")? {
                 let body = format!(
-                    "{}\nCost ${cost:.2} · {duration} · {} file{} changed",
+                    "{}\n{}",
                     summary.lines().take(3).collect::<Vec<_>>().join("\n"),
-                    files.len(),
-                    if files.len() == 1 { "" } else { "s" }
+                    Msg::IssueReviewMeta {
+                        cost,
+                        duration: &duration,
+                        files: files.len(),
+                    }
+                    .text(lang)
                 );
                 send(
                     &core,
                     NotificationKind::ReviewReady,
-                    format!("Review ready #{issue_id}: {}", issue.title),
+                    Msg::IssueReviewReady {
+                        id: issue_id,
+                        title: &issue.title,
+                    }
+                    .text(lang),
                     body,
                     link,
                     &issue,
@@ -581,14 +595,22 @@ pub async fn run_issue(core: Arc<Core>, issue_id: i64) -> anyhow::Result<()> {
                 issues::transition(&core, issue_id, Some("running"), "queued")?;
             } else if issues::transition(&core, issue_id, Some("running"), "failed")? {
                 let body = format!(
-                    "{}\nCost ${cost:.2} · {} attempts",
+                    "{}\n{}",
                     head(&reason, 400),
-                    issue.attempts
+                    Msg::IssueFailedMeta {
+                        cost,
+                        attempts: issue.attempts,
+                    }
+                    .text(lang)
                 );
                 send(
                     &core,
                     NotificationKind::IssueFailed,
-                    format!("Failed #{issue_id}: {}", issue.title),
+                    Msg::IssueFailed {
+                        id: issue_id,
+                        title: &issue.title,
+                    }
+                    .text(lang),
                     body,
                     link,
                     &issue,
@@ -652,17 +674,6 @@ fn report(core: &Arc<Core>, project: &Project, issue: &Issue, what: &str) {
         && let Err(e) = bots::enqueue_system_input(core, bot_id, text)
     {
         tracing::warn!("lead bot report: {e:#}");
-    }
-}
-
-fn fmt_duration(d: Duration) -> String {
-    let s = d.as_secs();
-    if s >= 3600 {
-        format!("{}h {}m", s / 3600, s % 3600 / 60)
-    } else if s >= 60 {
-        format!("{}m {}s", s / 60, s % 60)
-    } else {
-        format!("{s}s")
     }
 }
 

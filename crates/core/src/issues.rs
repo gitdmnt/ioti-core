@@ -7,6 +7,7 @@ use anyhow::{Context as _, bail};
 use rusqlite::{OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Msg;
 use crate::{
     Core, CoreEvent, Notification, NotificationKind, notify, now_ms, projects, stats, thread,
     worker,
@@ -508,15 +509,22 @@ pub async fn approve(core: &Core, issue_id: i64) -> anyhow::Result<()> {
         let _ = worker::git(repo, &["branch", "-d", &branch]);
     }
     transition(core, issue_id, Some("review"), "done")?;
+    let lang = crate::i18n::lang(core);
     notify::send(
         core,
         Notification {
             kind: NotificationKind::IssueDone,
-            title: format!("Merged #{issue_id}: {}", issue.title),
-            body: format!(
-                "{} merged into {}. Cost ${:.2}.",
-                branch, project.default_branch, issue.cost_usd
-            ),
+            title: Msg::IssueMerged {
+                id: issue_id,
+                title: &issue.title,
+            }
+            .text(lang),
+            body: Msg::IssueMergedBody {
+                branch: &branch,
+                into: &project.default_branch,
+                cost: issue.cost_usd,
+            }
+            .text(lang),
             link: Some(format!("harness://issue/{issue_id}")),
             issue_id: Some(issue_id),
             bot_id: project.bot_id,
