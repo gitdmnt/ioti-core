@@ -1641,6 +1641,21 @@ mod tests {
             &Patch::text(&format!("pinned fact number 0 {}", "y".repeat(90))),
         )
         .unwrap();
+        // Fixed timestamps: the ranking falls back to `updated_at`, and writes within the same
+        // millisecond would otherwise tie and fall through to the id.
+        core.db
+            .with(|c| {
+                c.execute(
+                    "UPDATE memories SET updated_at = 1000 WHERE id != ?1",
+                    [items[0]],
+                )?;
+                c.execute(
+                    "UPDATE memories SET updated_at = 2000 WHERE id = ?1",
+                    [items[0]],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         touch(&core, &[items[3], items[4]]).unwrap();
         let text = render_bot(&core, a, "", &b).unwrap();
         let (pinned_part, index_part) = text.split_once("# Memory index").unwrap();
