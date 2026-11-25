@@ -720,12 +720,7 @@ fn git_init(init: &Init, made: &mut Made) -> anyhow::Result<()> {
         .iter()
         .all(|k| git(dir, &["config", k]).is_ok_and(|v| !v.is_empty()));
     if !named {
-        args.extend([
-            "-c",
-            "user.name=my-harness",
-            "-c",
-            "user.email=harness@localhost",
-        ]);
+        args.extend(["-c", "user.name=IOTI", "-c", "user.email=harness@localhost"]);
     }
     // A signing prompt or a commit hook must not stop the first commit (the hooks would be the user's
     // global ones; the repository has none yet).

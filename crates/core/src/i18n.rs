@@ -222,8 +222,8 @@ impl Msg<'_> {
         let sep = sep(lang);
         match *self {
             TestTitle => match lang {
-                Ja => "my-harness のテスト通知".into(),
-                En => "my-harness test notification".into(),
+                Ja => "IOTI のテスト通知".into(),
+                En => "IOTI test notification".into(),
             },
             TestBody => match lang {
                 Ja => "この通知が見えていれば、通知は届いています。".into(),
@@ -348,8 +348,8 @@ impl Msg<'_> {
                 ),
             },
             TrayShow => match lang {
-                Ja => "my-harness を表示".into(),
-                En => "Show my-harness".into(),
+                Ja => "IOTI を表示".into(),
+                En => "Show IOTI".into(),
             },
             TrayQuit => match lang {
                 Ja => "終了".into(),
