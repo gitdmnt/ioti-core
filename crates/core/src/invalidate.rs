@@ -5,7 +5,7 @@
 //! Cheap by design: one call per bot per `memory_invalidate_interval` minutes (default 60, 0 = off),
 //! at most `BATCH` memories per call, least recently checked first.
 
-use router::{Context, Message, Model, StreamOptions, SystemBlock};
+use router::{Context, Message, Model, SystemBlock};
 use rusqlite::params;
 use serde::Deserialize;
 
@@ -138,6 +138,7 @@ pub async fn check(
     core: &Core,
     bot_id: i64,
     model: &Model,
+    effort: Option<router::Effort>,
     turn: &[Message],
     force: bool,
 ) -> anyhow::Result<Report> {
@@ -197,10 +198,7 @@ pub async fn check(
         }],
         tools: vec![],
     };
-    let opts = StreamOptions {
-        max_tokens: Some(500),
-        ..Default::default()
-    };
+    let opts = crate::roles::background_opts(500, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
         bot_id: Some(bot_id),
@@ -255,8 +253,14 @@ pub async fn check(
 }
 
 /// `check` after an update pass, logging instead of failing.
-pub async fn check_logged(core: &Core, bot_id: i64, model: &Model, turn: &[Message]) {
-    match check(core, bot_id, model, turn, false).await {
+pub async fn check_logged(
+    core: &Core,
+    bot_id: i64,
+    model: &Model,
+    effort: Option<router::Effort>,
+    turn: &[Message],
+) {
+    match check(core, bot_id, model, effort, turn, false).await {
         Ok(r) if r.staled + r.demoted > 0 => {
             tracing::info!("bot {bot_id} invalidate_note check: {r:?}")
         }
@@ -339,7 +343,7 @@ mod tests {
 
         let model = testutil::model(200_000);
         let t = turn("The login page shipped, and I'm back from Kyoto");
-        let r = check(&core, b, &model, &t, false).await.unwrap();
+        let r = check(&core, b, &model, None, &t, false).await.unwrap();
         assert_eq!(
             r,
             Report {
@@ -361,20 +365,24 @@ mod tests {
         assert_eq!(memory::get(&core, foreign).unwrap().visibility, "pinned");
 
         // Within the interval: no call.
-        let r = check(&core, b, &model, &turn("again"), false)
+        let r = check(&core, b, &model, None, &turn("again"), false)
             .await
             .unwrap();
         assert_eq!(r, Report::default());
         assert_eq!(llm.seen.lock().unwrap().len(), 1);
 
         // Forced: only the unflagged one is left.
-        let r = check(&core, b, &model, &turn("again"), true).await.unwrap();
+        let r = check(&core, b, &model, None, &turn("again"), true)
+            .await
+            .unwrap();
         assert_eq!(r.checked, 1);
 
         // Off.
         core.db.set_setting(INTERVAL_KEY, &0).unwrap();
         noted(&core, b, "pinned", "New", "x");
-        let r = check(&core, b, &model, &turn("x"), false).await.unwrap();
+        let r = check(&core, b, &model, None, &turn("x"), false)
+            .await
+            .unwrap();
         assert_eq!(r, Report::default());
         assert_eq!(llm.seen.lock().unwrap().len(), 2);
     }
@@ -389,7 +397,7 @@ mod tests {
             &NewMemory::new("pinned", "No note", "user"),
         )
         .unwrap();
-        let r = check(&core, b, &testutil::model(200_000), &turn("hi"), true)
+        let r = check(&core, b, &testutil::model(200_000), None, &turn("hi"), true)
             .await
             .unwrap();
         assert_eq!(r, Report::default());

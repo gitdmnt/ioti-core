@@ -369,6 +369,7 @@ fn last_error(ctx: &Context) -> String {
 // ---------- model ----------
 
 /// Attempt 1 (and resumed runs) use the primary model; attempt N>=2 uses `fallback_models[N-2]` if set.
+/// The primary model is the project's `worker_model`, else the lead bot's model (its `default` role).
 fn pick_model(core: &Core, project: &Project, attempt: i64) -> anyhow::Result<String> {
     if attempt >= 2 {
         let fallbacks: Vec<String> = core.db.setting("fallback_models")?.unwrap_or_default();
@@ -407,6 +408,8 @@ struct Run {
     project: Project,
     issue: Issue,
     model: Model,
+    /// The lead bot's `default` role effort (workers act for the lead bot); None without a lead bot.
+    effort: Option<router::Effort>,
     wt: PathBuf,
     branch: String,
     cancel: CancellationToken,
@@ -430,6 +433,7 @@ impl Run {
             opts: StreamOptions {
                 session_id: Some(format!("issue-{}-{kind}", self.issue.id)),
                 cancel: Some(cancel.clone()),
+                reasoning: self.effort,
                 ..Default::default()
             },
             max_steps,
@@ -790,8 +794,15 @@ async fn attempt(
         }
     };
 
+    let effort = match project.bot_id {
+        Some(b) => crate::bots::get(core, b)
+            .ok()
+            .and_then(|b| crate::roles::default_effort(&b)),
+        None => None,
+    };
     let run = Run {
         core: core.clone(),
+        effort,
         attribution: Attribution {
             thread_kind: "worker".into(),
             bot_id: project.bot_id,

@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS bots (
   model TEXT NOT NULL,                -- provider/id
   tools TEXT NOT NULL DEFAULT '[]',   -- JSON coding tool names; [] = all of tools::names()
   tools_tasks_only INTEGER NOT NULL DEFAULT 0, -- 1 = `tools` apply to sub-agent tasks only, not the bot's own thread
+  model_roles TEXT,                   -- JSON role → {model, effort} (roles.rs); `default` has no model (= `model`); NULL = before per-bot roles
   memory_consolidate_pending INTEGER NOT NULL DEFAULT 0, -- 1 = pinned memory passed 80% of its budget (M10 P2 consolidates)
   status TEXT NOT NULL DEFAULT 'idle', -- idle|thinking|working|waiting|blocked|done
   created_at INTEGER NOT NULL

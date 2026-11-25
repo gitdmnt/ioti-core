@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use router::{Context, Message, Model, StreamOptions, SystemBlock};
+use router::{Context, Message, Model, SystemBlock};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, Attribution};
@@ -47,16 +47,20 @@ pub struct Report {
     pub log_id: i64,
 }
 
-/// Model for the pass: setting `memory_model` ("provider/id"), else the `smol` role (which falls back to
-/// `default`, then the bot's model). ponytail: the role's effort is not passed.
-pub fn model(core: &Core, bot_id: i64) -> anyhow::Result<Model> {
+/// Model and effort for the pass: the bot's `smol` role (which falls back to its `default` role). The
+/// setting `memory_model` ("provider/id") overrides the model only.
+pub fn model(core: &Core, bot_id: i64) -> anyhow::Result<(Model, Option<router::Effort>)> {
+    let bot = crate::bots::get(core, bot_id)?;
+    let smol = crate::roles::for_bot(&bot, crate::roles::SMOL)?;
     let model_ref = match core.db.setting::<String>("memory_model")? {
         Some(m) if !m.trim().is_empty() => m,
-        _ => crate::roles::resolve(core, "smol", &crate::bots::get(core, bot_id)?.model)?.model,
+        _ => smol.model,
     };
-    core.catalog
+    let model = core
+        .catalog
         .get(&model_ref)
-        .ok_or_else(|| anyhow::anyhow!("unknown model `{model_ref}` (setting memory_model)"))
+        .ok_or_else(|| anyhow::anyhow!("unknown model `{model_ref}` (setting memory_model)"))?;
+    Ok((model, smol.effort))
 }
 
 /// Estimated pinned tokens of a scope and its budget cap (bot: `pinned`, project: `project`).
@@ -275,7 +279,7 @@ fn target_visibility(current: &str, target: Option<String>, down: bool) -> anyho
 
 /// Runs one pass now. Not serialized: the runtime calls it through the bot queue (`bots::consolidate`).
 pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
-    let model = model(core, bot_id)?;
+    let (model, effort) = model(core, bot_id)?;
     let now = now_ms();
     let mut shown: HashMap<i64, Memory> = HashMap::new();
     let mut clipped = HashSet::new();
@@ -334,7 +338,7 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     let ops = if shown.is_empty() {
         Vec::new()
     } else {
-        ask(core, bot_id, &model, prompt).await?
+        ask(core, bot_id, &model, effort, prompt).await?
     };
     let mut report = Report::default();
     let mut log = Vec::new();
@@ -372,7 +376,13 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     Ok(report)
 }
 
-async fn ask(core: &Core, bot_id: i64, model: &Model, prompt: String) -> anyhow::Result<Vec<Op>> {
+async fn ask(
+    core: &Core,
+    bot_id: i64,
+    model: &Model,
+    effort: Option<router::Effort>,
+    prompt: String,
+) -> anyhow::Result<Vec<Op>> {
     let ctx = Context {
         system: vec![SystemBlock {
             text: PROMPT.into(),
@@ -384,10 +394,7 @@ async fn ask(core: &Core, bot_id: i64, model: &Model, prompt: String) -> anyhow:
         }],
         tools: vec![],
     };
-    let opts = StreamOptions {
-        max_tokens: Some(8_000),
-        ..Default::default()
-    };
+    let opts = crate::roles::background_opts(8_000, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
         bot_id: Some(bot_id),
@@ -674,12 +681,31 @@ mod tests {
     async fn model_setting_overrides_the_bot_model() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let b = bot(&core);
-        assert_eq!(model(&core, b.id).unwrap().id, "m");
+        assert_eq!(model(&core, b.id).unwrap().0.id, "m");
         core.db
             .set_setting("memory_model", &serde_json::json!("nope/x"))
             .unwrap();
         let e = model(&core, b.id).unwrap_err().to_string();
         assert!(e.contains("nope/x") && e.contains("memory_model"), "{e}");
+        // The smol role's effort applies even when memory_model overrides the model.
+        let input = BotInput {
+            name: "Ann".into(),
+            model: "test/m".into(),
+            model_roles: serde_json::from_value(
+                serde_json::json!({"smol": {"model": "nope/y", "effort": "low"}}),
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        bots::update(&core, b.id, &input).unwrap();
+        core.db
+            .set_setting("memory_model", &serde_json::json!("test/m"))
+            .unwrap();
+        let (m, effort) = model(&core, b.id).unwrap();
+        assert_eq!((m.id.as_str(), effort), ("m", Some(router::Effort::Low)));
+        let opts = crate::roles::background_opts(500, effort);
+        assert_eq!(opts.max_tokens, Some(500 + 4_096));
+        assert_eq!(opts.reasoning, Some(router::Effort::Low));
     }
 
     #[tokio::test]

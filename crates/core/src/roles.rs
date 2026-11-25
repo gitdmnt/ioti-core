@@ -1,24 +1,29 @@
-//! OWNER: CoreBots. Model roles: a global table (setting `model_roles`) that maps a role name to a model
-//! and a reasoning effort, so the orchestrator names a role (`task_create`) instead of a model.
+//! OWNER: CoreBots. Model roles: each bot's table (`bots.model_roles`, JSON) that maps a role name to a
+//! model and a reasoning effort, so the orchestrator names a role (`task_create`) instead of a model.
 //!
 //! Built-in roles: `default`, `slow` (strong and deep), `smol` (cheap and fast), `image` (M8, unused so
-//! far). Users may add more. Each field falls back on its own: an unset role (or field) uses `default`,
-//! and an unset `default` model uses the caller's fallback (the bot's model).
+//! far). Users may add more. The `default` role's model IS the bot's `model` (never stored in the table,
+//! so it is set once); its effort is stored here and applies to the bot's own turns too. Each field falls
+//! back on its own: role, then `default`, then the bot's model (effort: no reasoning request).
 
 use std::collections::BTreeMap;
 
 use router::Effort;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::Core;
+use crate::bots::Bot;
 
-pub const KEY: &str = "model_roles";
+/// The global setting roles lived in before they became per bot; migrated into every bot at startup.
+pub const LEGACY_KEY: &str = "model_roles";
 pub const DEFAULT: &str = "default";
-pub const BUILTIN: [&str; 4] = [DEFAULT, "slow", "smol", "image"];
+pub const SMOL: &str = "smol";
+pub const BUILTIN: [&str; 4] = [DEFAULT, "slow", SMOL, "image"];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoleSpec {
-    /// `provider/id`; None = fall back.
+    /// `provider/id`; None = fall back. Always None for `default` (that is the bot's model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// None = fall back (and, at the end of the chain, no reasoning request).
@@ -35,15 +40,46 @@ pub struct Resolved {
     pub effort: Option<Effort>,
 }
 
-/// The configured table (empty when unset or unreadable).
-pub fn load(core: &Core) -> Roles {
-    core.db
-        .setting::<Roles>(KEY)
-        .unwrap_or_else(|e| {
-            tracing::warn!("setting {KEY} is invalid: {e:#}");
-            None
-        })
-        .unwrap_or_default()
+/// Decodes the `bots.model_roles` column (NULL or unreadable = empty).
+pub fn decode(json: Option<&str>) -> Roles {
+    json.and_then(|s| {
+        serde_json::from_str(s)
+            .inspect_err(|e| tracing::warn!("bots.model_roles is invalid: {e}"))
+            .ok()
+    })
+    .unwrap_or_default()
+}
+
+/// Validates a table from the bot editor: trimmed non-empty names, `provider/id` models. A `default`
+/// model is moved into the returned bot model (it is the same field); empty built-in entries are dropped.
+pub fn normalize(roles: &Roles, bot_model: &str) -> anyhow::Result<(Roles, String)> {
+    let mut out = Roles::new();
+    let mut model = bot_model.to_string();
+    for (name, spec) in roles {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "role name is empty");
+        let mut spec = spec.clone();
+        spec.model = spec
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        if let Some(m) = &spec.model {
+            anyhow::ensure!(
+                m.contains('/'),
+                "role `{name}`: model must be `provider/id`, got `{m}`"
+            );
+        }
+        if name == DEFAULT
+            && let Some(m) = spec.model.take()
+        {
+            model = m;
+        }
+        if BUILTIN.contains(&name) && spec == RoleSpec::default() {
+            continue;
+        }
+        out.insert(name.to_string(), spec);
+    }
+    Ok((out, model))
 }
 
 /// Built-in names first, then configured custom ones.
@@ -59,7 +95,7 @@ pub fn names(roles: &Roles) -> Vec<String> {
 }
 
 /// Resolves `role` against `roles`; errors only for an unknown custom name.
-pub fn resolve_in(roles: &Roles, role: &str, fallback_model: &str) -> anyhow::Result<Resolved> {
+pub fn resolve_in(roles: &Roles, role: &str, bot_model: &str) -> anyhow::Result<Resolved> {
     let spec = roles.get(role);
     anyhow::ensure!(
         spec.is_some() || BUILTIN.contains(&role),
@@ -71,39 +107,108 @@ pub fn resolve_in(roles: &Roles, role: &str, fallback_model: &str) -> anyhow::Re
         model: spec
             .and_then(|s| s.model.clone())
             .or_else(|| def.and_then(|s| s.model.clone()))
-            .unwrap_or_else(|| fallback_model.to_string()),
+            .unwrap_or_else(|| bot_model.to_string()),
         effort: spec
             .and_then(|s| s.effort)
             .or_else(|| def.and_then(|s| s.effort)),
     })
 }
 
-pub fn resolve(core: &Core, role: &str, fallback_model: &str) -> anyhow::Result<Resolved> {
-    resolve_in(&load(core), role, fallback_model)
+/// `role` of `bot`.
+pub fn for_bot(bot: &Bot, role: &str) -> anyhow::Result<Resolved> {
+    resolve_in(&bot.model_roles, role, &bot.model)
 }
 
-/// Model and effort for an internal background call: the role's if its model is in the catalog, else
-/// `fallback` with no effort.
+/// Effort of the bot's `default` role: its own turns (and its projects' workers) use it.
+pub fn default_effort(bot: &Bot) -> Option<Effort> {
+    bot.model_roles.get(DEFAULT).and_then(|s| s.effort)
+}
+
+/// Model and effort for one of the bot's internal background calls: the role's if its model is in the
+/// catalog, else `fallback` with no effort.
 pub fn model_for(
     core: &Core,
+    bot: &Bot,
     role: &str,
     fallback: &router::Model,
 ) -> (router::Model, Option<Effort>) {
-    let fallback_ref = router::model_ref(fallback);
-    resolve(core, role, &fallback_ref)
+    for_bot(bot, role)
         .ok()
         .and_then(|r| Some((core.catalog.get(&r.model)?, r.effort)))
         .unwrap_or_else(|| (fallback.clone(), None))
 }
 
+/// Options for a background call (own prompt, no shared cache) that answers in up to `answer` tokens.
+/// With an effort the thinking allowance is added on top, so an Anthropic thinking budget (at least 1,024
+/// and below `max_tokens`) never eats the answer.
+pub fn background_opts(answer: u32, effort: Option<Effort>) -> router::StreamOptions {
+    let thinking = match effort {
+        None => 0,
+        Some(Effort::Low) => 4_096,
+        Some(Effort::Medium) => 10_240,
+        Some(Effort::High) => 24_576,
+    };
+    router::StreamOptions {
+        max_tokens: Some(answer + thinking),
+        reasoning: effort,
+        ..Default::default()
+    }
+}
+
+/// One-time move of the global setting into every bot that has no table yet (`model_roles IS NULL`),
+/// then the setting is deleted. The global `default` model is not copied: the bot's own model is its
+/// default role. Roles that inherited the global default model get it written in, so they keep resolving
+/// to the same model.
+pub(crate) fn migrate_legacy(conn: &Connection) -> anyhow::Result<()> {
+    let Some(json) = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [LEGACY_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut global: Roles = serde_json::from_str(&json).unwrap_or_else(|e| {
+        tracing::warn!("setting {LEGACY_KEY} is invalid, dropped: {e}");
+        Roles::new()
+    });
+    let global_default = global.get_mut(DEFAULT).and_then(|d| d.model.take());
+    let bots: Vec<(i64, String)> = {
+        let mut st = conn.prepare("SELECT id, model FROM bots WHERE model_roles IS NULL")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (id, bot_model) in bots {
+        let mut roles = global.clone();
+        if let Some(gm) = global_default.as_ref().filter(|gm| **gm != bot_model) {
+            for b in &BUILTIN[1..] {
+                roles.entry(b.to_string()).or_default();
+            }
+            for (name, spec) in roles.iter_mut() {
+                if name != DEFAULT && spec.model.is_none() {
+                    spec.model = Some(gm.clone());
+                }
+            }
+        }
+        conn.execute(
+            "UPDATE bots SET model_roles = ?2 WHERE id = ?1",
+            rusqlite::params![id, serde_json::to_string(&roles)?],
+        )?;
+    }
+    conn.execute("DELETE FROM settings WHERE key = ?1", [LEGACY_KEY])?;
+    Ok(())
+}
+
 /// The roles for the `task_create` description, e.g. `smol (openai/gpt-5-mini, low)`. `image` is left
 /// out (not a chat role).
-pub fn describe(roles: &Roles) -> String {
+pub fn describe(roles: &Roles, bot_model: &str) -> String {
     names(roles)
         .iter()
         .filter(|n| n.as_str() != "image")
         .map(|n| {
-            let r = resolve_in(roles, n, "your model").expect("listed names resolve");
+            let r = resolve_in(roles, n, bot_model).expect("listed names resolve");
             let effort = r.effort.map_or("default effort", effort_name);
             format!("{n} ({}, {effort})", r.model)
         })
@@ -151,7 +256,13 @@ mod tests {
         roles.insert(DEFAULT.into(), spec(Some("a/def"), Some(Effort::Medium)));
         roles.insert("smol".into(), spec(Some("a/mini"), None));
         roles.insert("deep".into(), spec(None, Some(Effort::High)));
-        let got = |n| resolve_in(&roles, n, "a/bot").unwrap();
+        roles.insert("slow".into(), spec(Some("  "), None));
+        // The default model moves into the bot's model; empty built-ins are dropped.
+        let (roles, bot_model) = normalize(&roles, "a/bot").unwrap();
+        assert_eq!(bot_model, "a/def");
+        assert_eq!(roles[DEFAULT], spec(None, Some(Effort::Medium)));
+        assert!(!roles.contains_key("slow"));
+        let got = |n| resolve_in(&roles, n, &bot_model).unwrap();
         let want = |m: &str, effort| Resolved {
             model: m.into(),
             effort,
@@ -163,8 +274,53 @@ mod tests {
             names(&roles),
             ["default", "slow", "smol", "image", "deep"].map(String::from)
         );
-        let d = describe(&roles);
+        let d = describe(&roles, &bot_model);
         assert!(d.contains("smol (a/mini, medium)"), "{d}");
         assert!(!d.contains("image"), "{d}");
+
+        let bad = |name: &str, model: &str| {
+            let t = Roles::from([(name.to_string(), spec(Some(model), None))]);
+            normalize(&t, "a/bot").is_err()
+        };
+        assert!(bad(" ", "a/m"));
+        assert!(bad("x", "nomodel"));
+    }
+
+    #[test]
+    fn migrates_the_global_setting_into_each_bot() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                r#"INSERT INTO bots(name, model, created_at) VALUES ('same', 'a/opus', 0), ('other', 'a/sonnet', 0);
+                   INSERT INTO settings(key, value) VALUES ('model_roles',
+                     '{"default":{"model":"a/opus","effort":"medium"},"slow":{"effort":"low"},"smol":{"model":"a/mini"}}');"#,
+            )?;
+            migrate_legacy(c)?;
+            // Idempotent once the setting is gone.
+            migrate_legacy(c)?;
+            let rows: Vec<(String, String)> = c
+                .prepare("SELECT name, model_roles FROM bots ORDER BY id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let roles = |i: usize| decode(Some(&rows[i].1));
+            let same = roles(0);
+            assert_eq!(same[DEFAULT], spec(None, Some(Effort::Medium)));
+            assert_eq!(resolve_in(&same, "slow", "a/opus").unwrap().model, "a/opus");
+            assert!(!same.contains_key("image"));
+            // A bot on another model keeps the global default model for roles that inherited it.
+            let other = roles(1);
+            assert_eq!(other["slow"], spec(Some("a/opus"), Some(Effort::Low)));
+            assert_eq!(other["smol"], spec(Some("a/mini"), None));
+            assert_eq!(other["image"], spec(Some("a/opus"), None));
+            assert_eq!(resolve_in(&other, DEFAULT, "a/sonnet").unwrap().model, "a/sonnet");
+            let left: i64 = c.query_row(
+                "SELECT COUNT(*) FROM settings WHERE key = 'model_roles'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+        .unwrap();
     }
 }

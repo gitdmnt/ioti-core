@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use router::{Context, Message, Model, StreamOptions, SystemBlock};
+use router::{Context, Message, Model, SystemBlock};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -1184,6 +1184,7 @@ pub async fn update_pass(
     core: &Core,
     bot_id: i64,
     model: &Model,
+    effort: Option<router::Effort>,
     turn: &[Message],
 ) -> anyhow::Result<UpdateReport> {
     let scope = Scope::Bot(bot_id);
@@ -1238,10 +1239,7 @@ pub async fn update_pass(
         }],
         tools: vec![],
     };
-    let opts = StreamOptions {
-        max_tokens: Some(2_000),
-        ..Default::default()
-    };
+    let opts = crate::roles::background_opts(2_000, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
         bot_id: Some(bot_id),
@@ -1704,7 +1702,7 @@ mod tests {
             content: vec![router::Content::Text { text: "hi".into() }],
             timestamp: 0,
         }];
-        let report = update_pass(&core, b, &testutil::model(200_000), &turn)
+        let report = update_pass(&core, b, &testutil::model(200_000), None, &turn)
             .await
             .unwrap();
         assert_eq!(

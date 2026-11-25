@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use crate::tasks::{self, Task, TaskInput};
-use crate::{Core, roles};
+use crate::{Core, bots, roles};
 
 pub const NAMES: [&str; 5] = [
     "task_cancel",
@@ -178,12 +178,14 @@ impl Tool for Orchestrate {
         ToolDef {
             name: self.name.into(),
             description: match self.name {
-                // Roles change rarely, so listing them here keeps the tool block cacheable.
+                // The bot's roles change only when the bot is edited, so the tool block stays cacheable.
                 "task_create" => format!(
                     "{} Roles (name (model, effort)): {}. Pick `smol` for simple or mechanical work, \
                      `slow` for hard reasoning or design; otherwise omit.",
                     self.description(),
-                    roles::describe(&roles::load(&self.core))
+                    bots::get(&self.core, self.bot_id)
+                        .map(|b| roles::describe(&b.model_roles, &b.model))
+                        .unwrap_or_else(|e| format!("unavailable ({e:#})"))
                 ),
                 _ => self.description().into(),
             },

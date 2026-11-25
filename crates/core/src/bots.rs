@@ -47,6 +47,9 @@ pub struct Bot {
     /// When set, the bot's own thread is a pure orchestrator (memory and task tools only, the M9 default
     /// design) and `tools` apply to its tasks only.
     pub tools_tasks_only: bool,
+    /// Model roles (`roles.rs`). `model` is the `default` role's model; the table holds its effort and the
+    /// other roles.
+    pub model_roles: roles::Roles,
     /// idle|thinking|working|waiting|blocked|done
     pub status: String,
     pub thread_id: i64,
@@ -67,9 +70,12 @@ pub struct BotInput {
     pub tools: Vec<String>,
     #[serde(default)]
     pub tools_tasks_only: bool,
+    /// A `default` model here replaces `model` (same field).
+    #[serde(default)]
+    pub model_roles: roles::Roles,
 }
 
-const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only
+const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only, b.model_roles
      FROM bots b JOIN threads t ON t.bot_id = b.id AND t.kind = 'bot'";
 
 fn row(r: &Row) -> rusqlite::Result<Bot> {
@@ -88,30 +94,36 @@ fn row(r: &Row) -> rusqlite::Result<Bot> {
         thread_id: r.get(8)?,
         created_at: r.get(9)?,
         tools_tasks_only: r.get(10)?,
+        model_roles: roles::decode(r.get::<_, Option<String>>(11)?.as_deref()),
     })
 }
 
-fn validate(input: &BotInput) -> anyhow::Result<String> {
+/// Columns derived from the input: (tools JSON, model, model_roles JSON).
+fn validate(input: &BotInput) -> anyhow::Result<(String, String, String)> {
     anyhow::ensure!(!input.name.trim().is_empty(), "bot name is empty");
+    let (model_roles, model) = roles::normalize(&input.model_roles, input.model.trim())?;
     anyhow::ensure!(
-        input.model.contains('/'),
-        "model must be `provider/id`, got `{}`",
-        input.model
+        model.contains('/'),
+        "model must be `provider/id`, got `{model}`"
     );
     let known = tools::names();
     if let Some(bad) = input.tools.iter().find(|t| !known.contains(t)) {
         anyhow::bail!("unknown tool `{bad}`; valid: {}", known.join(", "));
     }
-    Ok(serde_json::to_string(&input.tools)?)
+    Ok((
+        serde_json::to_string(&input.tools)?,
+        model,
+        serde_json::to_string(&model_roles)?,
+    ))
 }
 
 pub fn create(core: &Core, input: &BotInput) -> anyhow::Result<Bot> {
-    let tools = validate(input)?;
+    let (tools, model, model_roles) = validate(input)?;
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         tx.execute(
-            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, tools_tasks_only, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![input.name.trim(), input.title, input.avatar, input.role_prompt, input.model, tools, input.tools_tasks_only, now_ms()],
+            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, tools_tasks_only, model_roles, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![input.name.trim(), input.title, input.avatar, input.role_prompt, model, tools, input.tools_tasks_only, model_roles, now_ms()],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO threads(kind, bot_id, created_at) VALUES ('bot', ?1, ?2)", params![id, now_ms()])?;
@@ -137,13 +149,14 @@ pub fn list(core: &Core) -> anyhow::Result<Vec<Bot>> {
     })
 }
 
-/// Role prompt changes take effect at the next compaction epoch (the prefix is frozen); tools at the next turn.
+/// Role prompt changes take effect at the next compaction epoch (the prefix is frozen); tools and model
+/// roles at the next turn (roles change the `task_create` description, so an edit costs one tool cache miss).
 pub fn update(core: &Core, id: i64, input: &BotInput) -> anyhow::Result<Bot> {
-    let tools = validate(input)?;
+    let (tools, model, model_roles) = validate(input)?;
     let n = core.db.with(|c| {
         Ok(c.execute(
-            "UPDATE bots SET name = ?1, title = ?2, avatar = ?3, role_prompt = ?4, model = ?5, tools = ?6, tools_tasks_only = ?7 WHERE id = ?8",
-            params![input.name.trim(), input.title, input.avatar, input.role_prompt, input.model, tools, input.tools_tasks_only, id],
+            "UPDATE bots SET name = ?1, title = ?2, avatar = ?3, role_prompt = ?4, model = ?5, tools = ?6, tools_tasks_only = ?7, model_roles = ?8 WHERE id = ?9",
+            params![input.name.trim(), input.title, input.avatar, input.role_prompt, model, tools, input.tools_tasks_only, model_roles, id],
         )?)
     })?;
     anyhow::ensure!(n == 1, "bot {id} does not exist");
@@ -400,8 +413,12 @@ pub async fn prewarm(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<()> {
             timestamp: now_ms(),
         });
     }
+    // ponytail: no reasoning on the 1-token warm-up (an Anthropic thinking budget must stay below
+    // max_tokens). On Anthropic the thinking setting keys the message cache, so with an effort set this
+    // warms the system and tools blocks only.
     let opts = StreamOptions {
         max_tokens: Some(1),
+        reasoning: None,
         ..turn_opts(&bot)
     };
     let attribution = Attribution {
@@ -492,6 +509,8 @@ fn turn_opts(bot: &Bot) -> StreamOptions {
     StreamOptions {
         session_id: Some(format!("thread-{}", bot.thread_id)),
         message_cache: Some(router::CacheTtl::Short),
+        // The bot's own turns run as its `default` role: `bot.model` plus the role's effort.
+        reasoning: roles::default_effort(bot),
         ..Default::default()
     }
 }
@@ -725,14 +744,13 @@ async fn maintain(
 ) {
     let _serial = h.maint.lock().await;
     if let Some(turn) = turn {
-        // Own prompts (no shared cache), so they run on the cheap role. Compaction below stays on the turn's
-        // model: it reuses the warm prefix cache.
-        // ponytail: the smol role's effort is not passed (update_pass and invalidate send no reasoning).
-        let (smol, _) = roles::model_for(&core, "smol", &model);
-        if let Err(e) = memory::update_pass(&core, bot.id, &smol, &turn).await {
+        // Own prompts (no shared cache), so they run on the cheap role (model and effort). Compaction below
+        // stays on the turn's model: it reuses the warm prefix cache.
+        let (smol, effort) = roles::model_for(&core, &bot, roles::SMOL, &model);
+        if let Err(e) = memory::update_pass(&core, bot.id, &smol, effort, &turn).await {
             tracing::warn!("bot {} memory update failed: {e:#}", bot.id);
         }
-        crate::invalidate::check_logged(&core, bot.id, &smol, &turn).await;
+        crate::invalidate::check_logged(&core, bot.id, &smol, effort, &turn).await;
     }
     let Some(Compact { ctx, attribution }) = compact else {
         return;
@@ -857,6 +875,52 @@ mod tests {
 
     fn live(core: &Core, bot: &Bot) -> Vec<Message> {
         thread::load_live(core, bot.thread_id).unwrap().1
+    }
+
+    #[test]
+    fn model_roles_are_per_bot() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let plain = new_bot(&core);
+        let input = BotInput {
+            name: "Bo".into(),
+            model: "test/m".into(),
+            model_roles: serde_json::from_value(serde_json::json!({
+                "default": {"model": "test/other", "effort": "high"},
+                "smol": {"model": "test/m", "effort": "low"},
+                "scribe": {}
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let bot = create(&core, &input).unwrap();
+        // The default role's model is the bot's model, stored once.
+        assert_eq!(bot.model, "test/other");
+        assert_eq!(bot.model_roles[roles::DEFAULT].model, None);
+        assert_eq!(turn_opts(&bot).reasoning, Some(router::Effort::High));
+        assert_eq!(turn_opts(&plain).reasoning, None);
+        assert_eq!(roles::for_bot(&bot, roles::SMOL).unwrap().model, "test/m");
+        assert_eq!(
+            roles::for_bot(&bot, "scribe").unwrap(),
+            roles::Resolved {
+                model: "test/other".into(),
+                effort: Some(router::Effort::High)
+            }
+        );
+        assert!(roles::for_bot(&plain, "scribe").is_err());
+        let def = |b: &Bot| {
+            let tools = bot_tools(&core, b);
+            let t = tools
+                .iter()
+                .find(|t| t.def().name == "task_create")
+                .unwrap();
+            t.def().description
+        };
+        assert!(
+            def(&bot).contains("scribe (test/other, high)"),
+            "{}",
+            def(&bot)
+        );
+        assert!(!def(&plain).contains("scribe"));
     }
 
     #[test]

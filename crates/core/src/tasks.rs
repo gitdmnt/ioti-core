@@ -147,7 +147,7 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         .map(str::trim)
         .filter(|r| !r.is_empty())
         .unwrap_or(roles::DEFAULT);
-    let resolved = roles::resolve(core, role, &bot.model)?;
+    let resolved = roles::for_bot(&bot, role)?;
     let model = input.model.clone().unwrap_or(resolved.model);
     let effort = resolved.effort.map(roles::effort_name);
     anyhow::ensure!(
@@ -753,12 +753,20 @@ mod tests {
             (t.role.as_deref(), t.model.as_str(), t.effort),
             (Some("default"), "test/m", None)
         );
-        core.db
-            .set_setting(
-                roles::KEY,
-                &json!({"default": {"effort": "high"}, "fast": {"model": "test/m", "effort": "low"}}),
-            )
-            .unwrap();
+        bots::update(
+            &core,
+            bot.id,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                model_roles: serde_json::from_value(
+                    json!({"default": {"effort": "high"}, "fast": {"model": "test/m", "effort": "low"}}),
+                )
+                .unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let t = make(Some("slow"), None).unwrap();
         assert_eq!(
             (t.role.as_deref(), t.effort.as_deref()),

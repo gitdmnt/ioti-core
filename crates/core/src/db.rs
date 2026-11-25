@@ -87,6 +87,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("memories", "invalidate_checked_at", "INTEGER"),
     ("tasks", "role", "TEXT"),
     ("tasks", "effort", "TEXT"),
+    ("bots", "model_roles", "TEXT"),
 ];
 
 /// M10: `memories.layer` became `visibility` plus new columns, and the FTS index gained `title` and
@@ -175,6 +176,7 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
         }
     }
+    crate::roles::migrate_legacy(conn)?;
     Ok(())
 }
 
