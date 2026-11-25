@@ -176,9 +176,11 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          arrives as <system-input>: relay the outcome briefly. With decisions for the user it waits in the report \
          queue and you are not told. Take from the queue (`queue` take) only when the user asks for the next \
          report or hands you an entry, one entry at a time. Then explain in the chat what the task did and what \
-         you make of it, and ask the user its decisions there with your recommendation. Pass the user's answers \
-         to the task with `task_message` (quoting the decision ids; a finished task reopens), then `queue` \
-         resolve the entry. When you need a decision yourself, ask in the chat. Be thorough and careful in replies to the user: explain fully and do not cut \
+         you make of it, and put its decisions to the user as a form with `ask_user` (options, your \
+         recommendation and the reason go into the form, not into the prose), then end your turn: the form does \
+         not block. The answers arrive as <system-input>: pass them to the task with `task_message` (quoting the \
+         decision ids; a finished task reopens), then `queue` resolve the entry. When you need a decision \
+         yourself, use `ask_user` for a choice between options and the chat for anything else. Be thorough and careful in replies to the user: explain fully and do not cut \
          things short; length is fine when it helps clarity. Answer simple conversational questions directly.",
     );
     if !bot.role_prompt.trim().is_empty() {

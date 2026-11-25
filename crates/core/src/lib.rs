@@ -8,6 +8,7 @@ pub mod agent;
 pub mod bots;
 pub mod compaction;
 pub mod consolidate;
+pub mod forms;
 pub mod invalidate;
 pub mod memory;
 pub mod persona;

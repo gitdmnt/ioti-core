@@ -30,6 +30,12 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
+    /// An answer form (`forms.rs`) was shown, answered or dismissed.
+    FormChanged {
+        form_id: i64,
+        bot_id: i64,
+        status: String,
+    },
     IssueChanged {
         issue_id: i64,
         project_id: i64,
@@ -37,7 +43,7 @@ pub enum CoreEvent {
     },
     /// Show as an OS notification (src-tauri suppresses it while the window is focused).
     Notification(Notification),
-    /// Dock badge: items waiting on the user (needs_input + review issues, queued reports).
+    /// Dock badge: items waiting on the user (needs_input + review issues, queued reports, open answer forms).
     Badge {
         count: u32,
     },

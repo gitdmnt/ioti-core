@@ -1,5 +1,5 @@
 -- OWNER: CoreBots. Content-bearing tables (forget scope): threads/events/events_fts, prefix_snapshots, memories/memories_fts,
--- tasks (title, note), task_reports (body, raw, note).
+-- tasks (title, note), task_reports (body, raw, note), user_forms (title, questions, answers).
 CREATE TABLE IF NOT EXISTS bots (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -68,6 +68,22 @@ CREATE TABLE IF NOT EXISTS task_reports (
 );
 CREATE INDEX IF NOT EXISTS idx_task_reports_bot ON task_reports(bot_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_task_reports_task ON task_reports(task_id, status);
+
+-- Answer forms (forms.rs): decisions a bot puts to the user with `ask_user`. open → answered | dismissed.
+-- Content-bearing columns (forget scope): title, questions, answers.
+CREATE TABLE IF NOT EXISTS user_forms (
+  id INTEGER PRIMARY KEY,
+  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  entry_id INTEGER REFERENCES task_reports(id) ON DELETE SET NULL, -- the queue entry the questions come from
+  task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','dismissed')),
+  title TEXT NOT NULL DEFAULT '',
+  questions TEXT NOT NULL DEFAULT '[]', -- JSON [{id, question, options, recommended, reason, multi}]
+  answers TEXT NOT NULL DEFAULT '[]',   -- JSON [{id, selected, other}]
+  created_at INTEGER NOT NULL,
+  closed_at INTEGER                     -- answered or dismissed
+);
+CREATE INDEX IF NOT EXISTS idx_user_forms_bot ON user_forms(bot_id, status, id);
 
 -- Append-only transcript. kind: 'message' (body = router::Message JSON) | 'summary' (body = {"text": ...}, starts an epoch)
 CREATE TABLE IF NOT EXISTS events (

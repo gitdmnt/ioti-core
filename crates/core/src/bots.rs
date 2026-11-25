@@ -1038,7 +1038,8 @@ mod tests {
             .collect()
     }
 
-    const ORCHESTRATION: [&str; 9] = [
+    const ORCHESTRATION: [&str; 10] = [
+        "ask_user",
         "memory_get",
         "memory_search",
         "memory_write",

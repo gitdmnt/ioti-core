@@ -234,6 +234,11 @@ pub enum Msg<'a> {
     ReportDecisions {
         n: usize,
     },
+    // forms.rs
+    AnswerForm,
+    FormQuestions {
+        n: usize,
+    },
     // src-tauri shell.rs
     TrayShow,
     TrayQuit,
@@ -387,6 +392,17 @@ impl Msg<'_> {
                     if n == 1 { "" } else { "s" }
                 ),
             },
+            AnswerForm => match lang {
+                Ja => "回答フォーム".into(),
+                En => "answer form".into(),
+            },
+            FormQuestions { n } => match lang {
+                Ja => format!("回答フォームで質問 {n} 件が待っています。"),
+                En => format!(
+                    "{n} question{} waiting in an answer form.",
+                    if n == 1 { "" } else { "s" }
+                ),
+            },
             TrayShow => match lang {
                 Ja => "my-harness を表示".into(),
                 En => "Show my-harness".into(),
@@ -475,6 +491,8 @@ mod tests {
             },
             ReportQueue,
             ReportDecisions { n: 2 },
+            AnswerForm,
+            FormQuestions { n: 2 },
             TrayShow,
             TrayQuit,
         ]);

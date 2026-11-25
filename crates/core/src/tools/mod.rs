@@ -79,7 +79,7 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
 }
 
 /// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator),
-/// and queue (the report queue).
+/// queue (the report queue) and ask_user (answer forms).
 pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     let mut all: Vec<Arc<dyn Tool>> = tasks::NAMES
         .into_iter()
@@ -92,6 +92,10 @@ pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
         })
         .collect();
     all.push(Arc::new(reports::Queue {
+        core: core.clone(),
+        bot_id,
+    }));
+    all.push(Arc::new(reports::AskUser {
         core: core.clone(),
         bot_id,
     }));

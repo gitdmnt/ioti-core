@@ -8,7 +8,7 @@
 //!
 //! `queued` → `taken` (handed to the bot's main thread) → `resolved`; `dismissed` closes without handling.
 //! Queuing never starts a bot turn. An entry is taken by the bot's `queue` tool or by the user (Tasks tab),
-//! one at a time; the bot then explains it in the chat, asks the user, passes the answer to the task with
+//! one at a time; the bot then explains it in the chat, asks the user with a form (`forms.rs`), passes the answer to the task with
 //! `task_message` and resolves the entry. A task has at most one queued entry: a later report replaces it,
 //! a later `ask` adds its decisions. A new report also resolves the task's taken entries (superseded).
 
@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Msg};
-use crate::{Core, CoreEvent, Notification, NotificationKind, bots, notify, now_ms, tasks};
+use crate::{Core, CoreEvent, Notification, NotificationKind, bots, forms, notify, now_ms, tasks};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Decision {
@@ -228,16 +228,18 @@ pub fn render(e: &Entry) -> String {
     }
     if let Some(t) = e.task_id {
         out.push_str(&format!(
-            "\nFull final message: task_get {{\"id\": {t}}}. Explain this to the user in the chat and ask the \
-             decisions. Pass the answers to the task with task_message {{\"id\": {t}, ...}} (quote the decision \
-             ids), then call queue {{\"action\": \"resolve\", \"id\": {}}}.",
-            e.id
+            "\nFull final message: task_get {{\"id\": {t}}}. Explain this to the user in the chat, then put the \
+             decisions to the user as a form with ask_user {{\"entry_id\": {id}, ...}} and end your turn. When the \
+             answers arrive, pass them to the task with task_message {{\"id\": {t}, ...}} (quote the decision \
+             ids), then call queue {{\"action\": \"resolve\", \"id\": {id}}}.",
+            id = e.id
         ));
     } else {
         out.push_str(&format!(
-            "\nExplain this to the user in the chat and ask the decisions, then call queue {{\"action\": \
-             \"resolve\", \"id\": {}}}.",
-            e.id
+            "\nExplain this to the user in the chat, then put the decisions to the user as a form with ask_user \
+             {{\"entry_id\": {id}, ...}} and end your turn. When the answers arrive, act on them and call queue \
+             {{\"action\": \"resolve\", \"id\": {id}}}.",
+            id = e.id
         ));
     }
     out
@@ -466,6 +468,7 @@ fn close(
     );
     anyhow::ensure!(n == 1, "queue entry #{id} is already {}", e.status);
     changed(core, &e);
+    forms::close_for_entry(core, e.id, e.bot_id)?;
     Ok(e)
 }
 

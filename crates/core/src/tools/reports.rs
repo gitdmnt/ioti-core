@@ -1,6 +1,6 @@
 //! The report queue's tools. Sub-agent tasks: `task_report` (the structured report of a turn, asked for by
 //! the report step in `tasks.rs`) and `ask` (decisions needed while the work goes on). The bot: `queue`
-//! (list, take, resolve, dismiss).
+//! (list, take, resolve, dismiss) and `ask_user` (a form for the user's decisions, `forms.rs`).
 
 use std::sync::Arc;
 
@@ -11,12 +11,14 @@ use serde_json::{Value, json};
 
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
+use crate::forms::{self, Question};
 use crate::reports::{self, Body, Decision};
 use crate::{Core, tasks};
 
 pub const REPORT: &str = "task_report";
 pub const ASK: &str = "ask";
 pub const QUEUE: &str = "queue";
+pub const ASK_USER: &str = "ask_user";
 
 fn decisions_schema(description: &str) -> Value {
     json!({
@@ -233,8 +235,8 @@ impl Tool for Queue {
                           there without starting a turn. `list` shows queued and taken entries. `take` returns one \
                           entry in full (the oldest queued, or `id`) and marks it taken; take one at a time, and \
                           only when the user asks for the next one or hands one over. Then explain it in the chat, \
-                          ask the user its decisions, pass the answers to the task with `task_message`, and \
-                          `resolve` the entry. `dismiss` closes an entry that is moot."
+                          put its decisions to the user with `ask_user`, pass the answers to the task with \
+                          `task_message` when they arrive, and `resolve` the entry. `dismiss` closes an entry that is moot."
                 .into(),
             parameters: queue_schema(),
         }
@@ -245,6 +247,94 @@ impl Tool for Queue {
             match self.run(args) {
                 Ok(text) => ToolOutput::text(text),
                 Err(e) => e,
+            }
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct AskUserArgs {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    entry_id: Option<i64>,
+    #[serde(default)]
+    task_id: Option<i64>,
+    questions: Vec<Question>,
+}
+
+fn ask_user_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string", "description": "A short heading: what is being decided." },
+            "entry_id": { "type": "integer", "description": "The report queue entry the questions come from, when there is one." },
+            "task_id": { "type": "integer", "description": "The task the answers are for, when there is no queue entry." },
+            "questions": {
+                "type": "array",
+                "description": "The questions, at least one. Keep forms short: a few questions, 2 to 5 options each.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Short key, unique here; quoted back with the answer. For a queue entry use its decision ids." },
+                        "question": { "type": "string" },
+                        "options": { "type": "array", "items": { "type": "string" }, "description": "The choices; omit for a free-text answer." },
+                        "recommended": { "type": "string", "description": "The option you recommend." },
+                        "reason": { "type": "string", "description": "What the decision affects and why you recommend that option." },
+                        "multi": { "type": "boolean", "description": "Several options may be chosen. Default false." }
+                    },
+                    "required": ["id", "question"]
+                }
+            }
+        },
+        "required": ["questions"]
+    })
+}
+
+/// `ask_user`: the bot puts decisions to the user as a form (`forms.rs`). Never blocks.
+pub struct AskUser {
+    pub core: Arc<Core>,
+    pub bot_id: i64,
+}
+
+impl Tool for AskUser {
+    fn def(&self) -> ToolDef {
+        ToolDef {
+            name: ASK_USER.into(),
+            description: "Puts decisions to the user as a form: one question per decision, each with options, your \
+                          recommendation and the reason. Ask only for materially different tradeoffs the user must \
+                          decide. Use it after you explained a report queue entry in the chat (pass `entry_id`); \
+                          the chat text carries the explanation, the form carries the questions, so do not repeat \
+                          the options in prose. Every question automatically gets an \"Other\" free-text field: \
+                          NEVER add your own \"Other\" option. It does not block: the tool returns at once, so end \
+                          your turn. The user's answers arrive later as <system-input>. A new form for the same \
+                          queue entry replaces the open one."
+                .into(),
+            parameters: ask_user_schema(),
+        }
+    }
+
+    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let a: AskUserArgs = match parse(ASK_USER, args, &ask_user_schema()) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            match forms::create(
+                &self.core,
+                self.bot_id,
+                &a.title,
+                a.entry_id,
+                a.task_id,
+                &a.questions,
+            ) {
+                Ok(f) => ToolOutput::text(format!(
+                    "Form #{} is shown to the user ({} question(s)). It does not block: end your turn now; the \
+                     answers arrive later as <system-input>.",
+                    f.id,
+                    f.questions.len()
+                )),
+                Err(e) => ToolOutput::error(format!("{ASK_USER} failed: {e:#}")),
             }
         })
     }

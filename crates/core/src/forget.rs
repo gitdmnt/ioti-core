@@ -38,6 +38,7 @@ const READ_TOOLS: &[&str] = &[
     "search_issues",
     "search_tasks",
     "search_reports",
+    "search_forms",
     "search_memories",
 ];
 const PROPOSE_TOOLS: &[&str] = &[
@@ -45,6 +46,7 @@ const PROPOSE_TOOLS: &[&str] = &[
     "delete_issue_comment",
     "delete_memory",
     "delete_report",
+    "delete_form",
     "delete_tool_output_file",
     "rewrite_event",
     "rewrite_issue_field",
@@ -55,7 +57,7 @@ const VERIFY_TOOLS: &[&str] = &["report_residual"];
 
 const SEARCH_PROMPT: &str = "You are the forget agent. The user wants something permanently erased from an assistant's \
 memories and history. Find every place the target appears or is implied: memories, conversation events, issues and \
-their comments, sub-agent task titles and notes, the report queue (task reports with their decisions), and tool \
+their comments, sub-agent task titles and notes, the report queue (task reports with their decisions), answer forms (questions put to the user and the answers), and tool \
 output files referenced by events. search_memories and search_events take SQLite FTS5 \
 queries; try names, synonyms, related terms and prefixes (word*). Read candidates before proposing. Delete items that \
 are entirely about the target; rewrite items that mix the target with other useful information so the target is gone \
@@ -66,7 +68,7 @@ one-line summary that does not repeat the forgotten content.";
 
 const VERIFY_PROMPT: &str = "You verify that a forget operation succeeded. Search thoroughly for anything that still \
 contains or implies the target: memories, conversation events, issues and comments, task titles and notes, the report \
-queue, and referenced tool output files. \
+queue, answer forms, and referenced tool output files. \
 search_memories and search_events take SQLite FTS5 queries; try names, synonyms, related terms and prefixes (word*). \
 Call report_residual once for every remaining item. Never repeat the forgotten content. When done, reply DONE.";
 
@@ -315,6 +317,14 @@ pub fn preview(core: &Core, job_id: i64) -> anyhow::Result<Vec<PreviewItem>> {
                     report_text(c, *id)?,
                     None,
                 )),
+                PlanItem::DeleteForm { id, reason } => out.push(it(
+                    "delete_form",
+                    "form",
+                    *id,
+                    reason,
+                    form_text(c, *id)?,
+                    None,
+                )),
                 PlanItem::DeleteEvent { .. }
                 | PlanItem::RewriteEvent { .. }
                 | PlanItem::DeleteToolOutputFile { .. } => {}
@@ -547,6 +557,11 @@ enum PlanItem {
         id: i64,
         reason: String,
     },
+    /// The whole answer form with its questions and answers.
+    DeleteForm {
+        id: i64,
+        reason: String,
+    },
 }
 
 impl PlanItem {
@@ -561,6 +576,7 @@ impl PlanItem {
             Self::DeleteIssueComment { id, .. } => format!("comment:{id}"),
             Self::RewriteTaskField { id, field, .. } => format!("task:{id}:{field}"),
             Self::DeleteReport { id, .. } => format!("report:{id}"),
+            Self::DeleteForm { id, .. } => format!("form:{id}"),
             Self::DeleteToolOutputFile { path, .. } => format!("file:{path}"),
         }
     }
@@ -853,6 +869,25 @@ fn task_column(field: &str) -> anyhow::Result<&'static str> {
     })
 }
 
+/// Every text column of an answer form, for search results and the preview.
+fn form_text(c: &Connection, id: i64) -> anyhow::Result<String> {
+    let row: Option<(String, String, String)> = c
+        .query_row(
+            "SELECT title, questions, answers FROM user_forms WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((title, questions, answers)) = row else {
+        return Ok(String::new());
+    };
+    Ok(format!(
+        "  title: {title}\n  questions: {}\n  answers: {}",
+        clip(&questions, 2000),
+        clip(&answers, 2000)
+    ))
+}
+
 /// Every text column of a report queue entry, for search results and the preview.
 fn report_text(c: &Connection, id: i64) -> anyhow::Result<String> {
     let row: Option<(String, String, String)> = c
@@ -1006,6 +1041,10 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
                 // Queue entries are not in any prefix, so no thread is reset.
                 rewritten_other +=
                     tx.execute("DELETE FROM task_reports WHERE id = ?1", [id])? as i64;
+            }
+            PlanItem::DeleteForm { id, .. } => {
+                // Forms are not in any prefix, so no thread is reset.
+                rewritten_other += tx.execute("DELETE FROM user_forms WHERE id = ?1", [id])? as i64;
             }
             PlanItem::DeleteEvent { .. }
             | PlanItem::RewriteEvent { .. }
@@ -1396,6 +1435,21 @@ impl Sx {
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 Ok(if out.is_empty() { "no matches".into() } else { out.join("\n") })
             }
+            "search_forms" => {
+                let mut st = c.prepare(&format!(
+                    "SELECT r.id FROM user_forms r WHERE {REPORT_SCOPE} AND \
+                     (instr(lower(r.title), lower(?2)) OR instr(lower(r.questions), lower(?2)) OR instr(lower(r.answers), lower(?2))) \
+                     ORDER BY r.id LIMIT 20"
+                ))?;
+                let ids = st
+                    .query_map(params![b, arg_str(&args, "query")?], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let out = ids
+                    .into_iter()
+                    .map(|id| Ok(format!("form {id}\n{}", form_text(c, id)?)))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(if out.is_empty() { "no matches".into() } else { out.join("\n") })
+            }
             "read_tool_output" => {
                 let path = safe_rel(arg_str(&args, "path")?)?;
                 self.check_file(c, path)?;
@@ -1409,8 +1463,8 @@ impl Sx {
             }
             "report_residual" => {
                 let res: Residual = serde_json::from_value(args)?;
-                if !["memory", "event", "issue", "issue_comment", "task", "report", "tool_output"].contains(&res.kind.as_str()) {
-                    bail!("kind must be memory, event, issue, issue_comment, task, report or tool_output");
+                if !["memory", "event", "issue", "issue_comment", "task", "report", "form", "tool_output"].contains(&res.kind.as_str()) {
+                    bail!("kind must be memory, event, issue, issue_comment, task, report, form or tool_output");
                 }
                 update_plan(c, self.job_id, "verifying", |p| {
                     if !p.residuals.contains(&res) {
@@ -1458,6 +1512,10 @@ impl Sx {
                     PlanItem::DeleteReport { id, .. } => {
                         let ok = c.query_row(&format!("SELECT 1 FROM task_reports r WHERE r.id = ?2 AND {REPORT_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
                         ok.ok_or_else(|| anyhow!("report {id} not found"))?;
+                    }
+                    PlanItem::DeleteForm { id, .. } => {
+                        let ok = c.query_row(&format!("SELECT 1 FROM user_forms r WHERE r.id = ?2 AND {REPORT_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
+                        ok.ok_or_else(|| anyhow!("form {id} not found"))?;
                     }
                     PlanItem::DeleteToolOutputFile { path, .. } => {
                         self.check_file(c, safe_rel(path)?)?;
@@ -1591,6 +1649,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "query": query }),
             &["query"],
         ),
+        "search_forms" => (
+            "Case-insensitive substring search over answer forms (decisions a bot put to the user): the title, the questions with their options and reasons, and the user's answers (stored as JSON).",
+            json!({ "query": query }),
+            &["query"],
+        ),
         "read_tool_output" => (
             "Read a tool output file referenced by an event in scope (16000 chars per call).",
             json!({ "path": path, "offset": { "type": "integer", "description": "Char offset" } }),
@@ -1631,6 +1694,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "id": id("Report"), "reason": reason }),
             &["id", "reason"],
         ),
+        "delete_form" => (
+            "Propose deleting an answer form with its questions and answers.",
+            json!({ "id": id("Form"), "reason": reason }),
+            &["id", "reason"],
+        ),
         "delete_issue_comment" => (
             "Propose deleting an issue comment.",
             json!({ "id": id("Comment"), "reason": reason }),
@@ -1642,9 +1710,9 @@ fn tool_def(name: &str) -> ToolDef {
             &["path", "reason"],
         ),
         "report_residual" => (
-            "Report one item that still contains or implies the target. Give id (memory, event, issue, issue_comment, task, report) or path (tool_output).",
+            "Report one item that still contains or implies the target. Give id (memory, event, issue, issue_comment, task, report, form) or path (tool_output).",
             json!({
-                "kind": { "type": "string", "enum": ["memory", "event", "issue", "issue_comment", "task", "report", "tool_output"] },
+                "kind": { "type": "string", "enum": ["memory", "event", "issue", "issue_comment", "task", "report", "form", "tool_output"] },
                 "id": { "type": "integer" },
                 "path": { "type": "string" }
             }),
@@ -2256,6 +2324,71 @@ mod tests {
             0
         );
         assert_eq!(get(&core, job).unwrap().state, "done");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_answer_forms() {
+        let core = core(vec![
+            ScriptedLlm::tool_call("r1", "search_forms", json!({ "query": "zebra" })),
+            ScriptedLlm::tool_call(
+                "r2",
+                "delete_form",
+                json!({ "id": 1, "reason": "about the target" }),
+            ),
+            // Form 2 belongs to bot 2: out of scope, rejected.
+            ScriptedLlm::tool_call(
+                "r3",
+                "delete_form",
+                json!({ "id": 2, "reason": "out of scope" }),
+            ),
+            ScriptedLlm::text("proposed"),
+            ScriptedLlm::text("DONE"),
+        ]);
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
+                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0), (2, 'bot', 2, 0);
+                     INSERT INTO user_forms(id, bot_id, title, questions, answers, created_at)
+                       VALUES (1, 1, 'Animals', '[{\"question\":\"horse?\"}]', '[{\"id\":\"1\",\"other\":\"the zebra\"}]', 0),
+                              (2, 2, 'Zebra', '[]', '[]', 0);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Form 1 has "the zebra" only in the answers.
+        let sx = Sx {
+            core: core.clone(),
+            job_id: 0,
+            bot_id: Some(1),
+        };
+        let found = sx
+            .handle("search_forms", json!({ "query": "THE ZEBRA" }))
+            .unwrap();
+        assert!(
+            found.starts_with("form 1\n") && !found.contains("form 2"),
+            "{found}"
+        );
+        let mut rx = core.events.subscribe();
+        let job = start(core.clone(), Some(1), "zebra".into()).unwrap();
+        assert_eq!(
+            wait_state(&mut rx, job, &["ready", "failed"]).await,
+            "ready"
+        );
+        let items = preview(&core, job).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].op.as_str(), items[0].id),
+            ("delete_form", Some(1))
+        );
+        assert!(
+            items[0].before.contains("title: Animals"),
+            "{}",
+            items[0].before
+        );
+        apply(core.clone(), job).await.unwrap();
+        assert_eq!(count(&core, "SELECT count(*) FROM user_forms"), 1);
+        assert!(core.db.with(|c| form_text(c, 2)).unwrap().contains("Zebra"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
