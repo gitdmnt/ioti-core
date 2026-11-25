@@ -123,10 +123,11 @@ fn anthropic_budget_leaves_room_for_an_answer() {
     let b = anthropic::body(&m, &compat, &ctx(), &opts(Some(Xhigh)), false);
     assert_eq!(b["max_tokens"], 20_000);
     assert_eq!(b["thinking"]["budget_tokens"], 16_000);
-    // No room at all: thinking is left off.
+    // No room at all: sent as thinking-off, as omp does.
     m.max_tokens = 4_500;
     let b = anthropic::body(&m, &compat, &ctx(), &opts(Some(Low)), false);
-    assert!(b.get("thinking").is_none());
+    assert_eq!(b["thinking"], json!({"type": "disabled"}));
+    assert_eq!(b["temperature"], 0.5);
 }
 
 #[test]

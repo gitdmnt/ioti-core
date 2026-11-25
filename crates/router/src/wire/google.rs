@@ -43,6 +43,7 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         .map(u64::from)
         .unwrap_or_else(|| super::default_max_tokens(model));
     let (max, thinking) = match Plan::new(model, compat, opts) {
+        Some(plan) if plan.is_off() => (base_max, thinking::google_off(&plan.thinking, true)),
         Some(plan) => thinking_config(model, &plan, base_max),
         None => (base_max, None),
     };
@@ -81,7 +82,7 @@ fn thinking_config(model: &Model, plan: &Plan, base_max: u64) -> (u64, Option<Va
     if requested > 0 && max <= requested as u64 {
         budget = max as i64 - thinking::MIN_OUTPUT_TOKENS as i64;
         if budget <= 0 {
-            return (base_max, None);
+            return (base_max, thinking::google_off(&plan.thinking, true));
         }
     }
     let config = json!({"includeThoughts": true, "thinkingBudget": budget});

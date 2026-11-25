@@ -28,6 +28,8 @@ fn ladder(efforts: &[Effort]) -> Compat {
             effort_budgets: BTreeMap::new(),
             effort_routing: BTreeMap::new(),
             supports_display: None,
+            requires_effort: false,
+            suppress_when_off: false,
         }),
         ..Default::default()
     }
@@ -46,7 +48,9 @@ fn effort_names_round_trip_and_old_values_read() {
     assert_eq!(old, [Low, Medium, High]);
     assert_eq!(serde_json::to_string(&Xhigh).unwrap(), r#""xhigh""#);
     assert!(Effort::parse("auto").is_none());
-    assert!(Minimal < Low && High < Xhigh && Xhigh < Max);
+    assert!(Off < Minimal && Minimal < Low && High < Xhigh && Xhigh < Max);
+    assert_eq!(Effort::parse("off"), Some(Off));
+    assert_eq!(serde_json::from_str::<Effort>(r#""off""#).unwrap(), Off);
 }
 
 #[test]
@@ -78,10 +82,35 @@ fn clamp_follows_effort_map_to_an_unchanged_served_level() {
 }
 
 #[test]
+fn off_passes_unless_the_model_always_reasons() {
+    let m = model("openai-completions", true);
+    let mut c = ladder(&[Low, Medium, High]);
+    assert_eq!(clamp(&m, &c, Off), Some(Off));
+    assert_eq!(efforts(&m, &c), [Off, Low, Medium, High]);
+    // Mandatory reasoning: off runs at the lowest level and is not offered.
+    c.thinking.as_mut().unwrap().requires_effort = true;
+    assert_eq!(clamp(&m, &c, Off), Some(Low));
+    assert_eq!(efforts(&m, &c), [Low, Medium, High]);
+    // ... or at the level routed to the model's default id (omp `defaultSupportedEffort`).
+    let t = c.thinking.as_mut().unwrap();
+    t.effort_routing.insert(Low, "m-low".into());
+    t.effort_routing.insert(Medium, "m".into());
+    c.request_model_id = Some("m".into());
+    assert_eq!(clamp(&m, &c, Off), Some(Medium));
+    // An explicit off on the wire keeps it.
+    c.thinking.as_mut().unwrap().suppress_when_off = true;
+    assert_eq!(clamp(&m, &c, Off), Some(Off));
+    assert_eq!(efforts(&m, &c)[0], Off);
+    // No reasoning, no plan; no dial, nothing to pick.
+    assert_eq!(clamp(&model("openai-completions", false), &c, Off), None);
+    assert!(efforts(&m, &ladder(&[])).is_empty());
+}
+
+#[test]
 fn custom_models_get_the_old_three_levels() {
     let c = Compat::default();
     let m = model("openai-completions", true);
-    assert_eq!(efforts(&m, &c), [Low, Medium, High]);
+    assert_eq!(efforts(&m, &c), [Off, Low, Medium, High]);
     assert_eq!(clamp(&m, &c, Max), Some(High));
     assert_eq!(clamp(&m, &c, Minimal), Some(Low));
     assert!(efforts(&model("openai-completions", false), &c).is_empty());
@@ -98,12 +127,26 @@ fn bundled_rows_carry_their_ladder() {
     let catalog = Catalog::load(&dir.path().join("custom.json")).unwrap();
     let get = |r: &str| catalog.get(r).unwrap_or_else(|| panic!("{r} in catalog"));
     let opus = get("anthropic/claude-opus-4-7");
-    assert_eq!(catalog.efforts(&opus), [Low, Medium, High, Xhigh, Max]);
+    assert_eq!(catalog.efforts(&opus), [Off, Low, Medium, High, Xhigh, Max]);
     let t = catalog.compat(&opus).thinking.unwrap();
     assert_eq!(t.mode, ThinkingMode::AnthropicAdaptive);
     assert_eq!(t.supports_display, Some(true));
     let haiku = get("anthropic/claude-haiku-4-5");
-    assert_eq!(catalog.efforts(&haiku), [Minimal, Low, Medium, High, Xhigh]);
+    assert_eq!(
+        catalog.efforts(&haiku),
+        [Off, Minimal, Low, Medium, High, Xhigh]
+    );
+    // Gemini 3 Pro always reasons: no `off`. Antigravity's sends an explicit off instead.
+    let pro = catalog.compat(&get("google/gemini-3-pro-preview"));
+    assert!(pro.thinking.as_ref().unwrap().requires_effort);
+    assert_eq!(
+        catalog.efforts(&get("google/gemini-3-pro-preview")),
+        [Low, High]
+    );
+    assert_eq!(
+        catalog.efforts(&get("google-antigravity/gemini-3-pro")),
+        [Off, Low, High]
+    );
     // Reasoning without an effort dial: nothing to pick.
     assert!(catalog.efforts(&get("xai/grok-4")).is_empty());
     let flash = catalog
@@ -125,5 +168,5 @@ fn bundled_rows_carry_their_ladder() {
     let mut custom = haiku.clone();
     custom.provider = "local".into();
     catalog.save_custom(custom.clone()).unwrap();
-    assert_eq!(catalog.efforts(&custom), [Low, Medium, High]);
+    assert_eq!(catalog.efforts(&custom), [Off, Low, Medium, High]);
 }

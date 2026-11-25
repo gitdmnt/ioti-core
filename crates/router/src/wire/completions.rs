@@ -186,7 +186,9 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     // omp `applyChatCompletionsReasoningParams` for an enabled effort, per host dialect.
     // ponytail: Qwen templates that also take `reasoning_effort` (omp `qwenTemplateReasoningEffort`) and
     // Z.AI `thinking.keep` are not carried by the catalog dump, so those hosts get the plain switch.
-    if let Some(plan) = &plan {
+    if let Some(plan) = plan.as_ref().filter(|p| p.is_off()) {
+        off_fields(&mut body, compat, plan);
+    } else if let Some(plan) = &plan {
         let effort = plan.wire(compat);
         match compat.thinking_format.as_deref() {
             Some("qwen") => {
@@ -230,6 +232,30 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         body.insert("prompt_cache_key".into(), json!(session));
     }
     Value::Object(body)
+}
+
+/// omp `applyChatCompletionsCompatPolicy` with reasoning disabled by the caller: the host's off switch
+/// (`compat.reasoning_disable_mode`), or the lowest level where the host has none. No mode: nothing.
+fn off_fields(body: &mut Map<String, Value>, compat: &Compat, plan: &Plan) {
+    let (key, value) = match compat.reasoning_disable_mode.as_deref() {
+        Some("lowest-effort") if compat.no_reasoning_effort => return,
+        Some("lowest-effort" | "none-effort") => match plan.off_effort(compat) {
+            Some(effort) => ("reasoning_effort", json!(effort)),
+            None => return,
+        },
+        Some("zai-thinking-disabled") => ("thinking", json!({"type": "disabled"})),
+        Some("qwen-enable-thinking-false") => ("enable_thinking", json!(false)),
+        Some("qwen-template-false") => ("chat_template_kwargs", json!({"enable_thinking": false})),
+        Some("chat-template-thinking-false") => {
+            ("chat_template_kwargs", json!({"thinking": false}))
+        }
+        Some("openrouter-enabled-false" | "cline-enabled-false") => {
+            ("reasoning", json!({"enabled": false}))
+        }
+        Some("venice-disable-thinking") => ("venice_parameters", json!({"disable_thinking": true})),
+        _ => return,
+    };
+    body.insert(key.into(), value);
 }
 
 fn assistant(model: &Model, compat: &Compat, content: &[Content]) -> Option<Value> {

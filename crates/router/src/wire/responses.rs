@@ -144,12 +144,29 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         body.insert("temperature".into(), json!(t));
     }
     if model.reasoning {
-        let mut reasoning = json!({"summary": "auto"});
-        // Models without an effort dial (xAI Grok 4) take no `effort`.
-        if let Some(plan) = &plan {
-            reasoning["effort"] = json!(plan.wire(compat));
+        let reasoning = match &plan {
+            // omp `applyResponsesCompatPolicy` with reasoning disabled: OpenRouter's switch, else the
+            // lowest level or `none` without a summary (Codex keeps it), else no `reasoning` at all.
+            Some(plan) if plan.is_off() => {
+                match (
+                    compat.reasoning_disable_mode.as_deref(),
+                    plan.off_effort(compat),
+                ) {
+                    (Some("openrouter-enabled-false"), _) => Some(json!({"enabled": false})),
+                    (_, Some(effort)) if codex => {
+                        Some(json!({"effort": effort, "summary": "auto"}))
+                    }
+                    (_, Some(effort)) => Some(json!({"effort": effort})),
+                    _ => None,
+                }
+            }
+            Some(plan) => Some(json!({"summary": "auto", "effort": plan.wire(compat)})),
+            // Models without an effort dial (xAI Grok 4) take no `effort`.
+            None => Some(json!({"summary": "auto"})),
+        };
+        if let Some(reasoning) = reasoning {
+            body.insert("reasoning".into(), reasoning);
         }
-        body.insert("reasoning".into(), reasoning);
         body.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
     if let Some(session) = &opts.session_id {

@@ -103,18 +103,27 @@ pub(super) fn body(
         block["cache_control"] = cache_control(ttl);
     }
 
-    let plan = Plan::new(model, compat, opts);
+    let mut plan = Plan::new(model, compat, opts);
     let base_max = opts
         .max_tokens
         .map(u64::from)
         .unwrap_or_else(|| default_max_tokens(model));
-    let thinking = plan
+    let mut thinking = plan
         .as_ref()
+        .filter(|p| !p.is_off())
         .and_then(|p| thinking_fields(model, p, base_max));
+    // Off, or a level with no room left for an answer, which omp sends as thinking-off too.
+    if let (None, Some(p)) = (&thinking, &plan) {
+        let off = p.off();
+        thinking = Some(off_fields(compat, &off, base_max, vertex));
+        plan = Some(off);
+    }
     let mut body = Map::new();
     if !vertex {
-        let plan = plan.as_ref().filter(|_| thinking.is_some());
-        body.insert("model".into(), json!(wire_model_id(model, compat, plan)));
+        body.insert(
+            "model".into(),
+            json!(wire_model_id(model, compat, plan.as_ref())),
+        );
     }
     let max_tokens = thinking.as_ref().map_or(base_max, |t| t.max_tokens);
     body.insert("max_tokens".into(), json!(max_tokens));
@@ -143,19 +152,17 @@ pub(super) fn body(
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
     }
-    match thinking {
-        Some(t) => {
-            body.insert("thinking".into(), t.thinking);
-            if let Some(effort) = t.effort {
-                body.insert("output_config".into(), json!({"effort": effort}));
-            }
-        }
-        // Sampling parameters are rejected while thinking.
-        None => {
-            if let (Some(t), false) = (opts.temperature, compat.no_sampling) {
-                body.insert("temperature".into(), json!(t));
-            }
-        }
+    let (thinking, effort) = thinking.map_or((None, None), |t| (t.thinking, t.effort));
+    // Sampling parameters are rejected while thinking (omp: only without `thinking` or with `disabled`).
+    let sampling = thinking.as_ref().is_none_or(|t| t["type"] == "disabled");
+    if let Some(t) = thinking {
+        body.insert("thinking".into(), t);
+    }
+    if let Some(effort) = effort {
+        body.insert("output_config".into(), json!({"effort": effort}));
+    }
+    if let (Some(t), false, true) = (opts.temperature, compat.no_sampling, sampling) {
+        body.insert("temperature".into(), json!(t));
     }
     if vertex {
         body.insert("anthropic_version".into(), json!(VERTEX_ANTHROPIC_VERSION));
@@ -167,9 +174,44 @@ pub(super) fn body(
 /// The thinking part of a request: `thinking`, optional `output_config.effort`, and `max_tokens` with the
 /// thinking headroom on top.
 struct ThinkingFields {
-    thinking: Value,
+    thinking: Option<Value>,
     effort: Option<String>,
     max_tokens: u64,
+}
+
+/// Thinking-off (omp anthropic-messages with `thinkingEnabled: false`): the host's `disabledThinking`
+/// override, else `between_tools` where `disabled` is rejected (Sonnet 5.5), else, on adaptive-only Claude
+/// (Opus 4.6+, Sonnet 4.6+), no `thinking` and the lowest effort, since adaptive thinking cannot be
+/// switched off; everything else takes `disabled`. Vertex rawPredict cannot take `output_config.effort`.
+fn off_fields(compat: &Compat, plan: &Plan, base_max: u64, vertex: bool) -> ThinkingFields {
+    let between = || {
+        (
+            Some(json!({"type": "between_tools"})),
+            compat.between_tools_effort.clone(),
+        )
+    };
+    let adaptive_only =
+        plan.thinking.mode == ThinkingMode::AnthropicAdaptive && !plan.thinking.adaptive_tag_only();
+    let (thinking, effort) = match compat.disabled_thinking.as_deref() {
+        Some("between-tools") => between(),
+        Some("omit") => (None, None),
+        Some("adaptive") => {
+            let mut t = json!({"type": "adaptive"});
+            if plan.thinking.supports_display == Some(true) {
+                t["display"] = json!("summarized");
+            }
+            (Some(t), None)
+        }
+        Some(_) => (Some(json!({"type": "disabled"})), None),
+        None if compat.between_tools => between(),
+        None if adaptive_only => (None, (!vertex).then(|| "low".to_string())),
+        None => (Some(json!({"type": "disabled"})), None),
+    };
+    ThinkingFields {
+        thinking,
+        effort,
+        max_tokens: base_max,
+    }
 }
 
 /// omp `mapOptionsForApi` (anthropic-messages) plus `ensureMaxTokensForThinking`. Adaptive thinking sends
@@ -186,7 +228,7 @@ fn thinking_fields(model: &Model, plan: &Plan, base_max: u64) -> Option<Thinking
             thinking["display"] = json!("summarized");
         }
         return Some(ThinkingFields {
-            thinking,
+            thinking: Some(thinking),
             effort: plan.anthropic_effort(),
             max_tokens,
         });
@@ -216,7 +258,7 @@ fn thinking_fields(model: &Model, plan: &Plan, base_max: u64) -> Option<Thinking
         None
     };
     Some(ThinkingFields {
-        thinking,
+        thinking: Some(thinking),
         effort,
         max_tokens,
     })

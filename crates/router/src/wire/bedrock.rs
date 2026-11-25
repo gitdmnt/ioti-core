@@ -137,8 +137,11 @@ fn options(run: &Run, compat: &Compat, opts: &StreamOptions, auth: &ResolvedAuth
         .map(u64::from)
         .unwrap_or_else(|| super::default_max_tokens(model));
     let (max, effort) = match Plan::new(model, compat, opts) {
-        Some(plan) => reasoning(model, compat, &plan, base_max),
-        None => (base_max, None),
+        Some(plan) if !plan.is_off() => reasoning(model, compat, &plan, base_max),
+        // ponytail: thinking-off sends no reasoning field, as omp does for every Bedrock row except
+        // Claude Haiku 5.5 (`disabled_thinking`), where omp sends `thinking: disabled` through
+        // additionalModelRequestFields, which genai cannot write.
+        _ => (base_max, None),
     };
     if !compat.omit_max_tokens {
         o = o.with_max_tokens(max as u32);

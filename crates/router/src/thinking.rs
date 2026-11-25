@@ -45,19 +45,47 @@ pub struct Thinking {
     /// Level -> thinking budget in tokens (Gemini budget models, Antigravity).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_budgets: BTreeMap<Effort, i64>,
-    /// Level -> upstream model id for collapsed effort-tier variants (`gemini-3-pro-high`, ...).
+    /// Level -> upstream model id for collapsed effort-tier variants (`gemini-3-pro-high`, ...). The
+    /// `off` key is the id a thinking-off request goes to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_routing: BTreeMap<Effort, String>,
     /// Anthropic `thinking.display`: true = adaptive thinking accepts it, false = never send it, unset =
     /// budget thinking sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_display: Option<bool>,
+    /// Reasoning is mandatory upstream (omp `requiresEffort`): `off` runs at the default level instead,
+    /// unless `suppress_when_off` gives an explicit off on the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_effort: bool,
+    /// `off` must be sent explicitly (Gemini `thinkingLevel: MINIMAL` or `thinkingBudget: 0`), since the
+    /// upstream applies its own default when the config is absent (omp `suppressWhenOff`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_when_off: bool,
+}
+
+impl Thinking {
+    /// Whether `off` reaches the wire as off rather than as the lowest level.
+    pub fn can_turn_off(&self) -> bool {
+        !self.requires_effort || self.suppress_when_off
+    }
+
+    /// Every level maps to the bare `adaptive` tag (MiniMax): thinking is driven by the tag alone, not
+    /// by `output_config.effort` (omp `usesAdaptiveThinkingTagOnly`).
+    pub fn adaptive_tag_only(&self) -> bool {
+        self.mode == ThinkingMode::AnthropicAdaptive
+            && !self.efforts.is_empty()
+            && self
+                .efforts
+                .iter()
+                .all(|e| self.effort_map.get(e).is_some_and(|w| w == "adaptive"))
+    }
 }
 
 /// Anthropic budget per level (omp `ANTHROPIC_THINKING`); also the thinking headroom added on top of
 /// `max_tokens` for adaptive thinking.
 pub fn anthropic_budget(e: Effort) -> u64 {
     match e {
+        Effort::Off => 0,
         Effort::Minimal => 1_024,
         Effort::Low => 4_096,
         Effort::Medium => 8_192,
@@ -69,6 +97,7 @@ pub fn anthropic_budget(e: Effort) -> u64 {
 /// Gemini budget per level when the catalog has none (omp `GOOGLE_THINKING_BUDGETS`).
 pub fn google_budget(e: Effort) -> u64 {
     match e {
+        Effort::Off => 0,
         Effort::Minimal => 1_024,
         Effort::Low => 4_096,
         Effort::Medium => 8_192,
@@ -81,6 +110,7 @@ pub fn google_budget(e: Effort) -> u64 {
 /// Bedrock Claude budget per level (omp `BEDROCK_CLAUDE_THINKING`).
 pub fn bedrock_budget(e: Effort) -> u64 {
     match e {
+        Effort::Off => 0,
         Effort::Minimal => 1_024,
         Effort::Low => 2_048,
         Effort::Medium => 8_192,
@@ -120,6 +150,8 @@ fn fallback(model: &Model) -> Thinking {
         effort_budgets: BTreeMap::new(),
         effort_routing: BTreeMap::new(),
         supports_display: None,
+        requires_effort: false,
+        suppress_when_off: false,
     }
 }
 
@@ -131,19 +163,36 @@ pub fn thinking(model: &Model, compat: &Compat) -> Option<Thinking> {
     Some(compat.thinking.clone().unwrap_or_else(|| fallback(model)))
 }
 
-/// Levels the model serves (empty when it does not reason or has no effort dial).
+/// Levels the model serves (empty when it does not reason or has no effort dial), with `off` first when
+/// the model can stop thinking. Models that always reason (`requires_effort`) do not list `off`.
+// ponytail: a model without an effort dial lists nothing, not even `off`, though a few hosts (Cline,
+// OpenRouter switches) could take an explicit off there.
 pub fn efforts(model: &Model, compat: &Compat) -> Vec<Effort> {
-    thinking(model, compat).map_or_else(Vec::new, |t| t.efforts)
+    let Some(t) = thinking(model, compat) else {
+        return Vec::new();
+    };
+    if t.efforts.is_empty() || !t.can_turn_off() {
+        return t.efforts;
+    }
+    std::iter::once(Effort::Off).chain(t.efforts).collect()
 }
 
 /// omp `clampThinkingLevelForModel`: a served level is kept; an unserved one follows `effort_map` to a
 /// served level that reaches the wire unchanged, else steps down to the nearest lower served level, else
-/// takes the lowest one. None when the model does not reason or serves no level.
+/// takes the lowest one. `off` stays `off`, except on a model that always reasons, where it becomes the
+/// model's default level (omp `normalizeMandatoryReasoningOptions`). None when the model does not reason
+/// or (for a level) serves none.
 pub fn clamp(model: &Model, compat: &Compat, requested: Effort) -> Option<Effort> {
-    clamp_in(&thinking(model, compat)?, requested)
+    clamp_in(&thinking(model, compat)?, compat, requested)
 }
 
-fn clamp_in(t: &Thinking, requested: Effort) -> Option<Effort> {
+fn clamp_in(t: &Thinking, compat: &Compat, requested: Effort) -> Option<Effort> {
+    if requested == Effort::Off {
+        return match t.can_turn_off() {
+            true => Some(Effort::Off),
+            false => Some(default_supported(t, compat).unwrap_or(Effort::Off)),
+        };
+    }
     let levels = &t.efforts;
     if levels.contains(&requested) {
         return Some(requested);
@@ -164,7 +213,18 @@ fn clamp_in(t: &Thinking, requested: Effort) -> Option<Effort> {
         .or_else(|| levels.first().copied())
 }
 
-/// The effort a request runs at, resolved against the model: the wire layer's single entry point.
+/// omp `defaultSupportedEffort`: the level routed to the model's default request id, else the lowest.
+fn default_supported(t: &Thinking, compat: &Compat) -> Option<Effort> {
+    let default_id = compat.request_model_id.as_deref();
+    t.efforts
+        .iter()
+        .copied()
+        .find(|e| default_id.is_some() && t.effort_routing.get(e).map(String::as_str) == default_id)
+        .or_else(|| t.efforts.first().copied())
+}
+
+/// The effort a request runs at, resolved against the model: the wire layer's single entry point. An
+/// `Off` effort means: send the API's explicit thinking-off (`Plan::is_off`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Plan {
     pub effort: Effort,
@@ -176,8 +236,31 @@ impl Plan {
     pub fn new(model: &Model, compat: &Compat, opts: &StreamOptions) -> Option<Plan> {
         let requested = opts.reasoning?;
         let thinking = thinking(model, compat)?;
-        let effort = clamp_in(&thinking, requested)?;
+        let effort = clamp_in(&thinking, compat, requested)?;
         Some(Plan { effort, thinking })
+    }
+
+    /// Thinking is to be turned off explicitly.
+    pub fn is_off(&self) -> bool {
+        self.effort == Effort::Off
+    }
+
+    /// The same request with thinking turned off: for a level that leaves no room for an answer, which
+    /// omp sends as thinking-off too.
+    pub fn off(&self) -> Plan {
+        Plan {
+            effort: Effort::Off,
+            thinking: self.thinking.clone(),
+        }
+    }
+
+    /// The level a thinking-off request runs at when the API has no off switch: the lowest served level,
+    /// mapped like any other (omp `lowest-effort` disable mode). None without a ladder.
+    pub fn lowest(&self) -> Option<Plan> {
+        Some(Plan {
+            effort: *self.thinking.efforts.first()?,
+            thinking: self.thinking.clone(),
+        })
     }
 
     /// OpenAI-style wire value (`reasoning_effort`, `reasoning.effort`): the host's override map, then the
@@ -189,6 +272,16 @@ impl Plan {
             .or_else(|| self.thinking.effort_map.get(&self.effort))
             .cloned()
             .unwrap_or_else(|| self.effort.as_str().to_string())
+    }
+
+    /// OpenAI-style effort a thinking-off request sends instead of a switch (omp `lowest-effort` and
+    /// `none-effort` disable modes): the lowest level's wire value, or `none`.
+    pub fn off_effort(&self, compat: &Compat) -> Option<String> {
+        match compat.reasoning_disable_mode.as_deref()? {
+            "lowest-effort" => self.lowest().map(|p| p.wire(compat)),
+            "none-effort" => Some("none".into()),
+            _ => None,
+        }
     }
 
     /// Anthropic `output_config.effort`. The API has no `minimal` (sent as `low`); a model mapped to
@@ -211,6 +304,8 @@ impl Plan {
     /// lowercase value the Gemini API documents.
     pub fn google_level(&self) -> &'static str {
         match self.effort {
+            // The explicit off of `suppress_when_off` models.
+            Effort::Off => "MINIMAL",
             Effort::Minimal => {
                 let r = &self.thinking.effort_routing;
                 match (r.get(&Effort::Minimal), r.get(&Effort::Low)) {
@@ -236,6 +331,23 @@ impl Plan {
             .effort_routing
             .get(&self.effort)
             .map(String::as_str)
+    }
+}
+
+/// Gemini `thinkingConfig` for thinking-off (omp `resolveGoogleThinkingOff`, the Gemini CLI `suppress`):
+/// budget models take `thinkingBudget: 0`, level models `thinkingLevel: MINIMAL` only when the upstream
+/// would otherwise apply its own default (`suppress_when_off`); otherwise nothing. `explicit_budget`: the
+/// API takes the budget zero without `suppress_when_off` (the Gemini API does, the Gemini CLI does not).
+pub(crate) fn google_off(t: &Thinking, explicit_budget: bool) -> Option<serde_json::Value> {
+    use serde_json::json;
+    match t.mode {
+        ThinkingMode::Budget if (explicit_budget && !t.requires_effort) || t.suppress_when_off => {
+            Some(json!({"includeThoughts": false, "thinkingBudget": 0}))
+        }
+        ThinkingMode::GoogleLevel if t.suppress_when_off => {
+            Some(json!({"includeThoughts": false, "thinkingLevel": "MINIMAL"}))
+        }
+        _ => None,
     }
 }
 

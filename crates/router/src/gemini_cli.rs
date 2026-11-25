@@ -747,8 +747,8 @@ pub(crate) fn build_request(
                 .min(CLAUDE_MAX_OUTPUT),
         );
     }
-    let plan = Plan::new(model, compat, opts);
-    let thinking = plan.as_ref().and_then(|plan| {
+    let mut plan = Plan::new(model, compat, opts);
+    let mut thinking = plan.as_ref().filter(|p| !p.is_off()).and_then(|plan| {
         let (max, thinking) = thinking_config(model, plan, max_tokens)?;
         max_tokens = Some(match (antigravity && claude, max) {
             (true, m) => m.min(CLAUDE_MAX_OUTPUT),
@@ -756,6 +756,12 @@ pub(crate) fn build_request(
         });
         Some(thinking)
     });
+    // Off, or a budget that leaves no answer: omp's thinking-off path, routed to the `off` id.
+    if let (None, Some(p)) = (&thinking, &plan) {
+        let off = p.off();
+        thinking = thinking::google_off(&off.thinking, false);
+        plan = Some(off);
+    }
     if let Some(m) = max_tokens {
         gen_config.insert("maxOutputTokens".into(), json!(m));
     }
@@ -772,7 +778,7 @@ pub(crate) fn build_request(
     }
     // Levels routed to their own upstream id (`gemini-3-pro-high`, `claude-sonnet-4-5-thinking`, ...).
     let wire_model = match &plan {
-        Some(p) if gen_config.contains_key("thinkingConfig") => {
+        Some(p) if p.is_off() || gen_config.contains_key("thinkingConfig") => {
             p.routed_model().unwrap_or(&model.id)
         }
         _ => &model.id,

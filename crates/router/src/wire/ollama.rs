@@ -88,6 +88,7 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     body.insert("stream".into(), json!(true));
     if model.reasoning {
         let think = match &plan {
+            Some(plan) if plan.is_off() => json!(false),
             Some(plan) => think_level(model, plan),
             // No effort: thinking off. An effort on a model without a dial: just on.
             None => json!(opts.reasoning.is_some()),

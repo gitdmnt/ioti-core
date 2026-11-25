@@ -70,6 +70,22 @@ pub struct Compat {
     /// Host override of OpenAI-style effort wire values (pi-catalog `compat.reasoningEffortMap`).
     #[serde(default)]
     pub reasoning_effort_map: BTreeMap<Effort, String>,
+    /// How a Chat Completions or Responses host turns thinking off (pi-catalog
+    /// `compat.reasoningDisableMode`): `lowest-effort`, `none-effort`, `zai-thinking-disabled`,
+    /// `qwen-enable-thinking-false`, `qwen-template-false`, `chat-template-thinking-false`,
+    /// `openrouter-enabled-false`, `cline-enabled-false`, `venice-disable-thinking`. None: nothing is sent.
+    #[serde(default)]
+    pub reasoning_disable_mode: Option<String>,
+    /// Anthropic and Bedrock thinking-off override (pi-catalog `compat.disabledThinking`): `disabled`,
+    /// `adaptive`, `omit` or `between-tools`.
+    #[serde(default)]
+    pub disabled_thinking: Option<String>,
+    /// Anthropic model whose lowest thinking setting is `between_tools` (Sonnet 5.5 rejects `disabled`).
+    #[serde(default)]
+    pub between_tools: bool,
+    /// `output_config.effort` sent with `between_tools`, when the route pins one.
+    #[serde(default)]
+    pub between_tools_effort: Option<String>,
     /// Hosted web search backend the model grounds through: "anthropic", "gemini", "codex", "openai", "xai", "openrouter".
     #[serde(default)]
     pub web_search: Option<String>,

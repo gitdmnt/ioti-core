@@ -197,10 +197,12 @@ pub struct Context {
 
 /// Reasoning effort, least to most intensive (omp's ladder). Stored as its lowercase name, so the
 /// older `low`, `medium` and `high` values read unchanged. A model may serve only some levels; the
-/// router clamps a request to them (`thinking::clamp`).
+/// router clamps a request to them (`thinking::clamp`). `Off` asks the provider to turn thinking off
+/// (omp's `off`), unlike an unset effort, which sends nothing.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
+    Off,
     Minimal,
     Low,
     Medium,
@@ -210,7 +212,8 @@ pub enum Effort {
 }
 
 impl Effort {
-    pub const ALL: [Effort; 6] = [
+    pub const ALL: [Effort; 7] = [
+        Effort::Off,
         Effort::Minimal,
         Effort::Low,
         Effort::Medium,
@@ -221,6 +224,7 @@ impl Effort {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Effort::Off => "off",
             Effort::Minimal => "minimal",
             Effort::Low => "low",
             Effort::Medium => "medium",
