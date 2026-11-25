@@ -19,7 +19,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
-use crate::{Core, CoreEvent, bots, compaction, now_ms, prefix, projects, thread, tools};
+use crate::{Core, CoreEvent, bots, compaction, now_ms, prefix, projects, roles, thread, tools};
 
 const MAX_STEPS: usize = 200;
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -35,6 +35,10 @@ pub struct Task {
     pub project_id: Option<i64>,
     pub title: String,
     pub model: String,
+    /// Model role named at creation (`roles.rs`); None for tasks from before roles.
+    pub role: Option<String>,
+    /// low|medium|high; None = no reasoning request.
+    pub effort: Option<String>,
     /// queued|thinking|working|done|failed|cancelled
     pub status: String,
     pub note: String,
@@ -56,11 +60,14 @@ pub struct TaskInput {
     pub instruction: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// Model role (`roles.rs`): sets model and effort. An explicit `model` overrides the role's model.
+    #[serde(default)]
+    pub role: Option<String>,
     #[serde(default)]
     pub project_id: Option<i64>,
 }
 
-const SELECT: &str = "SELECT id, bot_id, thread_id, project_id, title, model, status, note, percent, created_at, updated_at, finished_at FROM tasks";
+const SELECT: &str = "SELECT id, bot_id, thread_id, project_id, title, model, status, note, percent, created_at, updated_at, finished_at, role, effort FROM tasks";
 
 fn row(r: &Row) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -70,6 +77,8 @@ fn row(r: &Row) -> rusqlite::Result<Task> {
         project_id: r.get(3)?,
         title: r.get(4)?,
         model: r.get(5)?,
+        role: r.get(12)?,
+        effort: r.get(13)?,
         status: r.get(6)?,
         note: r.get(7)?,
         percent: r.get(8)?,
@@ -132,7 +141,15 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         !input.instruction.trim().is_empty(),
         "task instruction is empty"
     );
-    let model = input.model.clone().unwrap_or(bot.model);
+    let role = input
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(roles::DEFAULT);
+    let resolved = roles::resolve(core, role, &bot.model)?;
+    let model = input.model.clone().unwrap_or(resolved.model);
+    let effort = resolved.effort.map(roles::effort_name);
     anyhow::ensure!(
         core.catalog.get(&model).is_some(),
         "unknown model `{model}`"
@@ -149,8 +166,8 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         )?;
         let thread_id = tx.last_insert_rowid();
         tx.execute(
-            "INSERT INTO tasks(bot_id, thread_id, project_id, title, model, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![bot_id, thread_id, input.project_id, title, model, now],
+            "INSERT INTO tasks(bot_id, thread_id, project_id, title, model, role, effort, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![bot_id, thread_id, input.project_id, title, model, role, effort, now],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -550,6 +567,7 @@ fn prepare(
         opts: StreamOptions {
             session_id: Some(format!("thread-{}", task.thread_id)),
             message_cache: Some(router::CacheTtl::Short),
+            reasoning: task.effort.as_deref().and_then(roles::parse_effort),
             ..Default::default()
         },
         max_steps: MAX_STEPS,
@@ -713,6 +731,45 @@ mod tests {
             .filter(|m| matches!(m, Message::User { .. }))
             .map(thread::visible_text)
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn role_sets_model_and_effort() {
+        let (core, _llm, _dir) =
+            testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let bot = new_bot(&core);
+        let make = |role: Option<&str>, model: Option<&str>| {
+            let input = TaskInput {
+                title: "t".into(),
+                instruction: "i".into(),
+                role: role.map(Into::into),
+                model: model.map(Into::into),
+                ..Default::default()
+            };
+            create(&core, bot.id, &input)
+        };
+        let t = make(None, None).unwrap();
+        assert_eq!(
+            (t.role.as_deref(), t.model.as_str(), t.effort),
+            (Some("default"), "test/m", None)
+        );
+        core.db
+            .set_setting(
+                roles::KEY,
+                &json!({"default": {"effort": "high"}, "fast": {"model": "test/m", "effort": "low"}}),
+            )
+            .unwrap();
+        let t = make(Some("slow"), None).unwrap();
+        assert_eq!(
+            (t.role.as_deref(), t.effort.as_deref()),
+            (Some("slow"), Some("high"))
+        );
+        let t = make(Some("fast"), None).unwrap();
+        assert_eq!(t.effort.as_deref(), Some("low"));
+        let (_, params, _) = prepare(&core, &t, &CancellationToken::new()).unwrap();
+        assert_eq!(params.opts.reasoning, Some(router::Effort::Low));
+        assert!(make(Some("nope"), None).is_err());
+        assert!(make(Some("fast"), Some("test/missing")).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

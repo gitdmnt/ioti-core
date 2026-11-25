@@ -12,6 +12,7 @@ pub mod consolidate;
 pub mod invalidate;
 pub mod memory;
 pub mod prefix;
+pub mod roles;
 pub mod routines;
 pub mod tasks;
 pub mod thread;

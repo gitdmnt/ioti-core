@@ -9,9 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::parse;
-use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use crate::tasks::{self, Task, TaskInput};
+use crate::{Core, roles};
 
 pub const NAMES: [&str; 5] = [
     "task_cancel",
@@ -62,7 +62,8 @@ impl Orchestrate {
                 "properties": {
                     "title": { "type": "string", "description": "Short title shown to the user." },
                     "instruction": { "type": "string", "description": "Self-contained instruction: goal, context, constraints, what to report back." },
-                    "model": { "type": "string", "description": "`provider/id`. Default: your own model." },
+                    "role": { "type": "string", "description": "Model role (see the tool description); sets model and reasoning effort. Default: `default`." },
+                    "model": { "type": "string", "description": "`provider/id`; overrides the role's model. Rarely needed." },
                     "project_id": { "type": "integer", "description": "Work in this project's repository. Default: your workspace." }
                 },
                 "required": ["title", "instruction"]
@@ -119,8 +120,13 @@ impl Orchestrate {
                 let input: TaskInput = parse(self.name, args, &schema)?;
                 let t = tasks::create(&self.core, self.bot_id, &input).map_err(fail)?;
                 Ok(format!(
-                    "Created task #{} \"{}\" ({}, model {}). Its report arrives as <system-input>.",
-                    t.id, t.title, t.status, t.model
+                    "Created task #{} \"{}\" ({}, role {}, model {}, effort {}). Its report arrives as <system-input>.",
+                    t.id,
+                    t.title,
+                    t.status,
+                    t.role.as_deref().unwrap_or("-"),
+                    t.model,
+                    t.effort.as_deref().unwrap_or("default")
                 ))
             }
             "task_list" => {
@@ -171,7 +177,16 @@ impl Tool for Orchestrate {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name.into(),
-            description: self.description().into(),
+            description: match self.name {
+                // Roles change rarely, so listing them here keeps the tool block cacheable.
+                "task_create" => format!(
+                    "{} Roles (name (model, effort)): {}. Pick `smol` for simple or mechanical work, \
+                     `slow` for hard reasoning or design; otherwise omit.",
+                    self.description(),
+                    roles::describe(&roles::load(&self.core))
+                ),
+                _ => self.description().into(),
+            },
             parameters: self.schema(),
         }
     }

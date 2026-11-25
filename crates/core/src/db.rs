@@ -85,6 +85,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER NOT NULL DEFAULT 0",
     ),
     ("memories", "invalidate_checked_at", "INTEGER"),
+    ("tasks", "role", "TEXT"),
+    ("tasks", "effort", "TEXT"),
 ];
 
 /// M10: `memories.layer` became `visibility` plus new columns, and the FTS index gained `title` and

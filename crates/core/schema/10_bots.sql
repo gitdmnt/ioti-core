@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL, -- cwd = project repo; NULL = bot workspace
   title TEXT NOT NULL,
   model TEXT NOT NULL,                  -- provider/id
+  role TEXT,                            -- model role named at creation (roles.rs); NULL = before roles
+  effort TEXT,                          -- low|medium|high; NULL = no reasoning request
   status TEXT NOT NULL DEFAULT 'queued', -- queued|thinking|working|done|failed|cancelled
   note TEXT NOT NULL DEFAULT '',        -- latest progress note from the sub-agent (task_progress)
   percent INTEGER,                      -- 0-100 when the sub-agent reports one
