@@ -201,6 +201,15 @@ pub enum Msg<'a> {
     FormQuestions {
         n: usize,
     },
+    // projects.rs
+    ProjectRegistered {
+        name: &'a str,
+    },
+    /// Body: where, and whether `git init` made the repository.
+    ProjectRegisteredAt {
+        path: &'a str,
+        initialized: bool,
+    },
     // src-tauri shell.rs
     TrayShow,
     TrayQuit,
@@ -324,6 +333,20 @@ impl Msg<'_> {
                     if n == 1 { "" } else { "s" }
                 ),
             },
+            ProjectRegistered { name } => match lang {
+                Ja => format!("project {name} を登録しました"),
+                En => format!("Registered project {name}"),
+            },
+            ProjectRegisteredAt { path, initialized } => match (lang, initialized) {
+                (Ja, false) => format!("{path} で登録しました。"),
+                (Ja, true) => format!(
+                    "{path} で登録しました。git のリポジトリではなかったので、git init して最初の commit を作りました。"
+                ),
+                (En, false) => format!("Registered at {path}."),
+                (En, true) => format!(
+                    "Registered at {path}. It was not a git repository, so git init ran and made a first commit."
+                ),
+            },
             TrayShow => match lang {
                 Ja => "my-harness を表示".into(),
                 En => "Show my-harness".into(),
@@ -397,6 +420,15 @@ mod tests {
             ReportDecisions { n: 2 },
             AnswerForm,
             FormQuestions { n: 2 },
+            ProjectRegistered { name: "p" },
+            ProjectRegisteredAt {
+                path: "/Users/u/p",
+                initialized: false,
+            },
+            ProjectRegisteredAt {
+                path: "/Users/u/p",
+                initialized: true,
+            },
             TrayShow,
             TrayQuit,
         ]);

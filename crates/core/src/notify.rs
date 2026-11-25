@@ -208,6 +208,36 @@ pub(crate) async fn limit_wait(core: &Core, w: &crate::limits::LimitWait) -> any
     deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await
 }
 
+/// A bot registered `p` (design 4.1): one line saying which project at which path, and whether `git init`
+/// ran. Keyed by the project, so two registrations within the dedupe window both arrive.
+pub(crate) async fn project_registered(
+    core: &Core,
+    p: &crate::projects::Project,
+    initialized: bool,
+    bot_id: i64,
+) {
+    let lang = i18n::lang(core);
+    let n = Notification {
+        kind: NotificationKind::ProjectRegistered,
+        title: Msg::ProjectRegistered { name: &p.name }.text(lang),
+        body: Msg::ProjectRegisteredAt {
+            path: &p.path,
+            initialized,
+        }
+        .text(lang),
+        link: Some(format!("harness://bot/{bot_id}")),
+        bot_id: Some(bot_id),
+    };
+    let key = format!("project:{}:{}", p.id, p.created_at);
+    let sent = match routes(core, n.kind) {
+        Ok(channels) => deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = sent {
+        tracing::warn!("project notification: {e:#}");
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
     Os,
@@ -232,6 +262,7 @@ fn kind_str(kind: NotificationKind) -> &'static str {
         NotificationKind::RoutineResult => "routine_result",
         NotificationKind::LongTaskDone => "long_task_done",
         NotificationKind::DiskLow => "disk_low",
+        NotificationKind::ProjectRegistered => "project_registered",
     }
 }
 
@@ -353,7 +384,7 @@ async fn deliver(
 fn embed(core: &Core, n: &Notification) -> anyhow::Result<serde_json::Value> {
     use NotificationKind::*;
     let color = match n.kind {
-        LongTaskDone | RoutineResult => 0x2ecc71,
+        LongTaskDone | RoutineResult | ProjectRegistered => 0x2ecc71,
         BudgetExceeded | QuotaExhausted => 0xe74c3c,
         NeedsInput | QuotaLow | DiskLow => 0xf1c40f,
     };

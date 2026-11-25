@@ -49,15 +49,23 @@ pub struct ProjectRow {
 }
 
 /// What `check` found at a path, without registering it.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Check {
     /// `ok`: registers as it is. `init`: registers after `git init`. `refused`: see `reason`.
     pub status: String,
     pub reason: Option<String>,
-    /// The path that would be registered (the git toplevel).
+    /// The path that would be registered (the git toplevel, or the directory `git init` runs in).
     pub path: Option<String>,
     /// The name it would get.
     pub name: Option<String>,
+    /// `init` only: the files and bytes the first commit would hold (ignored names left out).
+    #[serde(default)]
+    pub files: Option<u64>,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    /// `init` only: the directory does not exist yet and is made first.
+    #[serde(default)]
+    pub create_dir: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -65,6 +73,9 @@ pub struct Created {
     pub project: Project,
     /// True when the directory was not a repository and `git init` ran.
     pub initialized: bool,
+    /// True when the repository was registered before; `project` is that row, unchanged.
+    #[serde(default)]
+    pub existed: bool,
 }
 
 /// Fields `update` changes; `None` leaves the field as it is.
@@ -193,27 +204,351 @@ pub fn github_repo_of(url: &str) -> Option<String> {
         .then(|| format!("{owner}/{name}"))
 }
 
-/// Looks at `path` and resolves the repository to register. The error says why it cannot be one.
-/// ponytail: the location rules (under the home, not a dot directory or `Library`) and `git init` for a
-/// directory that is no repository (design 4.1 items 2 and 3, 4.3) are not here yet; such a path is refused.
-fn inspect(path: &str) -> anyhow::Result<Found> {
+/// Directories right under the home that hold things rather than one project (design 4.3): `git init` refuses
+/// them, but not their subdirectories. Compared ignoring case, like the file system.
+pub const STORAGE_DIRS: [&str; 8] = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Public",
+    "Applications",
+];
+/// Names `git init` neither counts nor commits: they go into the new `.gitignore` when present.
+pub const IGNORED: [&str; 9] = [
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".DS_Store",
+];
+const MB: u64 = 1024 * 1024;
+/// `git init` refuses a directory with more files than this, ignored names left out.
+pub const INIT_MAX_FILES: u64 = 5_000;
+/// Or with more bytes than this in total.
+pub const INIT_MAX_BYTES: u64 = 200 * MB;
+/// Or with one file larger than this.
+pub const INIT_MAX_FILE_BYTES: u64 = 50 * MB;
+/// How deep `git init` looks for repositories inside the directory.
+const NESTED_GIT_DEPTH: usize = 4;
+/// Nested repositories named in a refusal.
+const NESTED_SHOWN: usize = 5;
+/// Said with every refusal of `git init`.
+const INIT_YOURSELF: &str = "If it should still be a project, run `git init` and make a first commit there yourself, then register it (a repository only needs the location rules)";
+
+/// What registering a path does.
+enum Plan {
+    /// A git repository: register its toplevel.
+    Repo(Found),
+    /// Not in any repository: `git init` there first.
+    Init(Init),
+}
+
+struct Init {
+    dir: PathBuf,
+    /// The directory does not exist and is made (one level).
+    create_dir: bool,
+    files: u64,
+    bytes: u64,
+    /// `.gitignore` lines for the ignored names present (`name/` for a directory).
+    ignore: Vec<String>,
+}
+
+/// The user's home, canonical. Registration stays under it (design 4.1).
+#[cfg(not(test))]
+fn home(_core: &Core) -> anyhow::Result<Option<PathBuf>> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .context("HOME is not set, so the home directory is unknown")?;
+    Ok(Some(PathBuf::from(home).canonicalize()?))
+}
+
+/// Tests put their home at `<data_dir>/home`.
+/// ponytail: a test that makes no such directory skips the location rules, so temp repos (under a `.tmp`
+/// name) still register.
+#[cfg(test)]
+fn home(core: &Core) -> anyhow::Result<Option<PathBuf>> {
+    Ok(core.data_dir.join("home").canonicalize().ok())
+}
+
+/// `~` and `~/x` against the home.
+fn expand(path: &str, home: Option<&Path>) -> PathBuf {
+    match (home, path.strip_prefix('~')) {
+        (Some(home), Some("")) => home.to_path_buf(),
+        (Some(home), Some(rest)) if rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+fn is_named(name: &std::ffi::OsStr, wanted: &str) -> bool {
+    name.to_string_lossy().eq_ignore_ascii_case(wanted)
+}
+
+/// Design 4.1 items 2 and 3: under the home, not the home, no `.` name or `Library` on the way.
+fn check_place(dir: &Path, home: &Path) -> anyhow::Result<()> {
+    let Ok(rel) = dir.strip_prefix(home) else {
+        bail!(
+            "{} is outside your home directory {}. Projects live under the home",
+            dir.display(),
+            home.display()
+        );
+    };
+    if rel.as_os_str().is_empty() {
+        bail!(
+            "{} is your home directory itself. Register a directory under it",
+            dir.display()
+        );
+    }
+    if let Some(c) = rel.components().find(|c| {
+        let name = c.as_os_str();
+        name.to_string_lossy().starts_with('.') || is_named(name, "Library")
+    }) {
+        bail!(
+            "{} is inside {}, a hidden or system directory (names starting with `.` and `Library` are refused). Pick a directory elsewhere under the home",
+            dir.display(),
+            c.as_os_str().to_string_lossy()
+        );
+    }
+    Ok(())
+}
+
+/// Design 4.3: not one of the storage folders right under the home.
+fn check_storage(dir: &Path, home: &Path) -> anyhow::Result<()> {
+    let rel = dir.strip_prefix(home).unwrap_or(dir);
+    let mut parts = rel.components();
+    if let (Some(first), None) = (parts.next(), parts.next())
+        && let Some(name) = STORAGE_DIRS.iter().find(|s| is_named(first.as_os_str(), s))
+    {
+        bail!(
+            "{} is your {name} folder itself; `git init` there would make everything in it one repository. Register a directory inside it instead. {INIT_YOURSELF}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Owned by the user (the owner of the home stands for the user) and writable.
+/// ponytail: the owner is compared with the home's, not `getuid()`, to stay without libc.
+fn check_owner(dir: &Path, home: Option<&Path>) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(dir)?;
+    if let Some(home) = home
+        && std::fs::metadata(home)?.uid() != meta.uid()
+    {
+        bail!("{} belongs to another user. {INIT_YOURSELF}", dir.display());
+    }
+    if meta.mode() & 0o200 == 0 {
+        bail!("{} is not writable. {INIT_YOURSELF}", dir.display());
+    }
+    Ok(())
+}
+
+/// Directories below `dir` (down to `NESTED_GIT_DEPTH`) that hold a `.git`. Ignored names and symlinks are skipped.
+fn nested_repos(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..NESTED_GIT_DEPTH {
+        let mut next = Vec::new();
+        for d in &level {
+            let Ok(entries) = std::fs::read_dir(d) else {
+                continue;
+            };
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter(|e| !IGNORED.iter().any(|i| e.file_name() == *i) && e.file_name() != ".git")
+                .map(|e| e.path())
+                .collect();
+            subdirs.sort();
+            for sub in subdirs {
+                if sub.join(".git").symlink_metadata().is_ok() {
+                    found.push(sub);
+                } else {
+                    next.push(sub);
+                }
+            }
+        }
+        level = next;
+    }
+    found.sort();
+    found
+}
+
+/// Counts what the first commit would hold and refuses past the limits. Symlinks count as files of no size.
+fn measure(dir: &Path) -> anyhow::Result<Init> {
+    let mut plan = Init {
+        dir: dir.to_path_buf(),
+        create_dir: false,
+        files: 0,
+        bytes: 0,
+        ignore: Vec::new(),
+    };
+    let mut seen: Vec<(&'static str, bool)> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&d).with_context(|| format!("cannot read {}", d.display()))?;
+        for e in entries {
+            let e = e?;
+            let t = e.file_type()?;
+            if let Some(&name) = IGNORED.iter().find(|i| e.file_name() == **i) {
+                if !seen.iter().any(|(n, _)| *n == name) {
+                    seen.push((name, t.is_dir()));
+                }
+                continue;
+            }
+            if t.is_dir() {
+                stack.push(e.path());
+                continue;
+            }
+            let len = if t.is_symlink() {
+                0
+            } else {
+                e.metadata()?.len()
+            };
+            if len > INIT_MAX_FILE_BYTES {
+                bail!(
+                    "{} is {} MB; `git init` does not commit files over {} MB. {INIT_YOURSELF}",
+                    e.path().display(),
+                    len / MB,
+                    INIT_MAX_FILE_BYTES / MB
+                );
+            }
+            plan.files += 1;
+            plan.bytes += len;
+            if plan.files > INIT_MAX_FILES || plan.bytes > INIT_MAX_BYTES {
+                bail!(
+                    "{} holds more than {INIT_MAX_FILES} files or {} MB (counting stopped there), too much for `git init` to commit as it is. {INIT_YOURSELF}",
+                    dir.display(),
+                    INIT_MAX_BYTES / MB
+                );
+            }
+        }
+    }
+    plan.ignore = IGNORED
+        .iter()
+        .filter_map(|name| {
+            let (_, is_dir) = seen.iter().find(|(n, _)| n == name)?;
+            Some(if *is_dir {
+                format!("{name}/")
+            } else {
+                name.to_string()
+            })
+        })
+        .collect();
+    Ok(plan)
+}
+
+/// Looks at `path` and decides what registering it does. The error says why it cannot be a project.
+/// `home` is `None` only in tests that skip the location rules.
+fn inspect(path: &str, home: Option<&Path>) -> anyhow::Result<Plan> {
     let path = path.trim();
     if path.is_empty() {
         bail!("the path is empty");
     }
-    let dir = Path::new(path)
-        .canonicalize()
-        .with_context(|| format!("{path} does not exist"))?;
-    if !dir.is_dir() {
+    let typed = expand(path, home);
+    if !typed.is_absolute() {
+        bail!("{path} is not an absolute path. Give the full path (or one starting with ~/)");
+    }
+    let (dir, create_dir) = match typed.canonicalize() {
+        Ok(dir) => (dir, false),
+        Err(_) if typed.symlink_metadata().is_ok() => {
+            bail!("{path} is a symbolic link that leads nowhere")
+        }
+        Err(_) => {
+            // A missing directory is made, one level only, when its parent exists (design 4.3).
+            let parent = typed
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .filter(|p| p.is_dir());
+            match (parent, typed.file_name()) {
+                (Some(parent), Some(name)) => (parent.join(name), true),
+                _ => bail!("{path} does not exist, and neither does its parent directory"),
+            }
+        }
+    };
+    if !create_dir && !dir.is_dir() {
         bail!("{} is not a directory", dir.display());
     }
-    let Ok(toplevel) = git(&dir, &["rev-parse", "--show-toplevel"]) else {
+    if let Some(home) = home {
+        check_place(&dir, home)?;
+    }
+    if create_dir {
+        let parent = dir.parent().unwrap_or(&dir);
+        if let Ok(top) = git(parent, &["rev-parse", "--show-toplevel"]) {
+            bail!(
+                "{} does not exist and would be made inside the repository {top}. Register {top}, or pick a place outside it",
+                dir.display()
+            );
+        }
+        if let Some(home) = home {
+            check_storage(&dir, home)?;
+        }
+        check_owner(parent, home)?;
+        return Ok(Plan::Init(Init {
+            dir,
+            create_dir: true,
+            files: 0,
+            bytes: 0,
+            ignore: Vec::new(),
+        }));
+    }
+    if let Ok(toplevel) = git(&dir, &["rev-parse", "--show-toplevel"]) {
+        let found = inspect_repo(PathBuf::from(toplevel).canonicalize()?)?;
+        if let Some(home) = home {
+            check_place(&found.toplevel, home)?;
+        }
+        return Ok(Plan::Repo(found));
+    }
+    // Not in a work tree. A bare repository or a git directory is no place for `git init`.
+    if let Ok(bare) = git(&dir, &["rev-parse", "--is-bare-repository"]) {
+        if bare == "true" {
+            bail!("{} is a bare repository", dir.display());
+        }
+        bail!("{} is inside a git directory", dir.display());
+    }
+    if dir.join(".git").symlink_metadata().is_ok() {
         bail!(
-            "{} is not a git repository. Run `git init` there and make a first commit, then register it again",
+            "{} has a .git that git does not read as a repository. Repair or remove it first",
             dir.display()
         );
-    };
-    let toplevel = PathBuf::from(toplevel).canonicalize()?;
+    }
+    if let Some(home) = home {
+        check_storage(&dir, home)?;
+    }
+    let nested = nested_repos(&dir);
+    if !nested.is_empty() {
+        let shown: Vec<String> = nested
+            .iter()
+            .take(NESTED_SHOWN)
+            .map(|p| p.display().to_string())
+            .collect();
+        let more = nested.len().saturating_sub(NESTED_SHOWN);
+        bail!(
+            "{} is no repository but holds git repositories: {}{}. Register one of them instead of the whole directory",
+            dir.display(),
+            shown.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        );
+    }
+    check_owner(&dir, home)?;
+    Ok(Plan::Init(measure(&dir)?))
+}
+
+/// Design 4.1 items 5 to 7 for the repository at `toplevel` (canonical).
+fn inspect_repo(toplevel: PathBuf) -> anyhow::Result<Found> {
     if git(&toplevel, &["rev-parse", "--is-bare-repository"])? == "true" {
         bail!("{} is a bare repository", toplevel.display());
     }
@@ -291,10 +626,11 @@ fn dir_name(path: &Path) -> String {
         .unwrap_or_else(|| "project".into())
 }
 
-/// Validates `path` without registering it.
+/// Validates `path` without registering it (and without making anything).
 pub fn check(core: &Core, path: &str) -> anyhow::Result<Check> {
-    Ok(match inspect(path) {
-        Ok(found) => {
+    let home = home(core)?;
+    Ok(match inspect(path, home.as_deref()) {
+        Ok(Plan::Repo(found)) => {
             let path = found.toplevel.to_string_lossy().into_owned();
             let name = match by_path(core, &path)? {
                 Some(p) => p.name,
@@ -302,53 +638,119 @@ pub fn check(core: &Core, path: &str) -> anyhow::Result<Check> {
             };
             Check {
                 status: "ok".into(),
-                reason: None,
                 path: Some(path),
                 name: Some(name),
+                ..Default::default()
             }
         }
+        Ok(Plan::Init(init)) => Check {
+            status: "init".into(),
+            path: Some(init.dir.to_string_lossy().into_owned()),
+            name: Some(free_name(core, &dir_name(&init.dir))?),
+            files: Some(init.files),
+            bytes: Some(init.bytes),
+            create_dir: init.create_dir,
+            ..Default::default()
+        },
         Err(e) => Check {
             status: "refused".into(),
             reason: Some(format!("{e:#}")),
-            path: None,
-            name: None,
+            ..Default::default()
         },
     })
 }
 
-/// Registers the repository at `path` (a subdirectory registers its toplevel). A repository that is
-/// already registered is returned as it is, so calling this again is safe. `bot_id` holds the project memory.
-pub fn create(
-    core: &Core,
-    path: &str,
-    name: Option<&str>,
-    bot_id: Option<i64>,
-) -> anyhow::Result<Created> {
-    let found = inspect(path)?;
-    let path = found.toplevel.to_string_lossy().into_owned();
-    if let Some(project) = by_path(core, &path)? {
-        return Ok(Created {
-            project,
-            initialized: false,
-        });
-    }
-    let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
+/// The name a new project gets: `wanted` when free (taken is an error), else the directory name with a number.
+fn new_name(core: &Core, wanted: Option<&str>, dir: &Path) -> anyhow::Result<String> {
+    match wanted.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => {
-            let free = free_name(core, n)?;
-            if free != n {
+            if free_name(core, n)? != n {
                 bail!("another project is already named {n}");
             }
-            free
+            Ok(n.to_string())
         }
-        None => free_name(core, &dir_name(&found.toplevel))?,
-    };
+        None => free_name(core, &dir_name(dir)),
+    }
+}
+
+/// What `git_init` made, so a failure can take it back.
+#[derive(Default)]
+struct Made {
+    dir: bool,
+    git: bool,
+    gitignore: bool,
+}
+
+impl Made {
+    /// Removes what was made, newest first. Best effort: the caller reports the first error.
+    fn undo(&self, dir: &Path) {
+        if self.git {
+            let _ = std::fs::remove_dir_all(dir.join(".git"));
+        }
+        if self.gitignore {
+            let _ = std::fs::remove_file(dir.join(".gitignore"));
+        }
+        if self.dir {
+            // Only empty: anything someone put there meanwhile stays.
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Design 4.3: (make the directory,) `git init -b main`, a `.gitignore` when there is none, and a first
+/// commit of everything. On failure everything made here is removed again.
+fn git_init(init: &Init, made: &mut Made) -> anyhow::Result<()> {
+    let dir = &init.dir;
+    if init.create_dir {
+        std::fs::create_dir(dir).with_context(|| format!("cannot make {}", dir.display()))?;
+        made.dir = true;
+    }
+    made.git = true;
+    git(dir, &["init", "-q", "-b", "main"])?;
+    let gitignore = dir.join(".gitignore");
+    if gitignore.symlink_metadata().is_err() {
+        let mut lines = vec![".DS_Store".to_string(), ".env".into(), ".env.*".into()];
+        lines.extend(init.ignore.iter().filter(|l| *l != ".DS_Store").cloned());
+        std::fs::write(&gitignore, lines.join("\n") + "\n")?;
+        made.gitignore = true;
+    }
+    git(dir, &["add", "-A"])?;
+    let mut args: Vec<&str> = Vec::new();
+    let named = ["user.name", "user.email"]
+        .iter()
+        .all(|k| git(dir, &["config", k]).is_ok_and(|v| !v.is_empty()));
+    if !named {
+        args.extend([
+            "-c",
+            "user.name=my-harness",
+            "-c",
+            "user.email=harness@localhost",
+        ]);
+    }
+    // A signing prompt or a commit hook must not stop the first commit (the hooks would be the user's
+    // global ones; the repository has none yet).
+    args.extend([
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--no-verify",
+        "--allow-empty",
+        "-m",
+        "Initial commit",
+    ]);
+    git(dir, &args)?;
+    Ok(())
+}
+
+fn insert(core: &Core, name: &str, found: &Found, bot_id: Option<i64>) -> anyhow::Result<Project> {
     let id = core.db.with(|c| {
         c.execute(
             "INSERT INTO projects (name, path, default_branch, remote, github_repo, bot_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
                 name,
-                path,
+                found.toplevel.to_string_lossy(),
                 found.default_branch,
                 found.remote,
                 found.github_repo,
@@ -358,10 +760,72 @@ pub fn create(
         )?;
         Ok(c.last_insert_rowid())
     })?;
-    Ok(Created {
-        project: get(core, id)?,
-        initialized: false,
-    })
+    get(core, id)
+}
+
+/// Registers the repository at `path` (a subdirectory registers its toplevel); a directory in no repository
+/// gets `git init` first (design 4.3). A repository that is already registered is returned as it is, so
+/// calling this again is safe. `bot_id` holds the project memory. Sends no notification (see `register`).
+pub fn create(
+    core: &Core,
+    path: &str,
+    name: Option<&str>,
+    bot_id: Option<i64>,
+) -> anyhow::Result<Created> {
+    let home = home(core)?;
+    match inspect(path, home.as_deref())? {
+        Plan::Repo(found) => {
+            if let Some(project) = by_path(core, &found.toplevel.to_string_lossy())? {
+                return Ok(Created {
+                    project,
+                    initialized: false,
+                    existed: true,
+                });
+            }
+            let name = new_name(core, name, &found.toplevel)?;
+            Ok(Created {
+                project: insert(core, &name, &found, bot_id)?,
+                initialized: false,
+                existed: false,
+            })
+        }
+        Plan::Init(init) => {
+            // The name is settled first, so a taken one does not leave a fresh repository behind.
+            let name = new_name(core, name, &init.dir)?;
+            let mut made = Made::default();
+            let project = git_init(&init, &mut made)
+                .and_then(|()| inspect_repo(init.dir.clone()))
+                .and_then(|found| insert(core, &name, &found, bot_id));
+            match project {
+                Ok(project) => Ok(Created {
+                    project,
+                    initialized: true,
+                    existed: false,
+                }),
+                Err(e) => {
+                    made.undo(&init.dir);
+                    Err(e.context(format!(
+                        "git init in {} failed and was undone",
+                        init.dir.display()
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// `create` for a bot: a new project is announced (OS notification or in-app toast, design 4.1).
+pub async fn register(
+    core: &Core,
+    path: &str,
+    name: Option<&str>,
+    bot_id: i64,
+) -> anyhow::Result<Created> {
+    let made = create(core, path, name, Some(bot_id))?;
+    if !made.existed {
+        crate::notify::project_registered(core, &made.project, made.initialized, bot_id).await;
+    }
+    Ok(made)
 }
 
 /// A carried path stays inside the repository.
@@ -556,9 +1020,9 @@ pub(crate) mod tests {
             check(&core, &top.to_string_lossy()).unwrap(),
             Check {
                 status: "ok".into(),
-                reason: None,
                 path: Some(p.path.clone()),
                 name: Some(p.name.clone()),
+                ..Default::default()
             }
         );
     }
@@ -614,9 +1078,12 @@ pub(crate) mod tests {
             assert!(create(&core, &path.to_string_lossy(), None, None).is_err());
             c.reason.unwrap()
         };
-        assert!(refused(&tmp.path().join("missing")).contains("does not exist"));
-        let plain = tempfile::tempdir().unwrap();
-        assert!(refused(plain.path()).contains("not a git repository"));
+        assert!(refused(&tmp.path().join("missing/deeper")).contains("does not exist"));
+        assert!(refused(Path::new("relative/path")).contains("not an absolute path"));
+        let bare = tmp.path().join("bare");
+        sh(tmp.path(), "git init -q --bare bare");
+        assert!(refused(&bare).contains("bare repository"));
+        assert!(refused(&temp_repo().path().join(".git")).contains("git directory"));
 
         let repo = temp_repo();
         let wt = tmp.path().join("wt");
@@ -734,5 +1201,293 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(left, (4, 0, 0), "tasks stay, memory and hooks go");
+    }
+
+    /// A core whose home is `<data_dir>/home`, so the location rules apply.
+    fn core_at_home() -> (Arc<Core>, tempfile::TempDir, PathBuf) {
+        let (core, tmp) = core();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        (core, tmp, home)
+    }
+
+    /// A repository with one commit at `dir` (made with its parents).
+    fn repo_at(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        sh(
+            dir,
+            "git init -q -b main && git config user.name t && git config user.email t@t && echo hi > README.md && git add -A && git commit -qm init",
+        );
+    }
+
+    fn status(core: &Core, path: &Path) -> (String, String) {
+        let c = check(core, &path.to_string_lossy()).unwrap();
+        (c.status, c.reason.unwrap_or_default())
+    }
+
+    #[test]
+    fn registration_stays_under_the_home_and_out_of_hidden_places() {
+        let (core, _tmp, home) = core_at_home();
+        // Outside the home (a temp repo), the home itself, a dot directory, Library.
+        let outside = temp_repo();
+        assert!(
+            status(&core, outside.path())
+                .1
+                .contains("outside your home")
+        );
+        assert!(status(&core, &home).1.contains("home directory itself"));
+        for rel in [".config/tool", "Library/App", "code/.hidden/x"] {
+            repo_at(&home.join(rel));
+            let (st, reason) = status(&core, &home.join(rel));
+            assert_eq!(st, "refused", "{rel}");
+            assert!(reason.contains("hidden or system"), "{rel}: {reason}");
+            assert!(create(&core, &home.join(rel).to_string_lossy(), None, None).is_err());
+        }
+        // A symlink into a refused place is judged where it leads.
+        std::os::unix::fs::symlink(home.join(".config/tool"), home.join("link")).unwrap();
+        assert!(
+            status(&core, &home.join("link"))
+                .1
+                .contains("hidden or system")
+        );
+
+        // A repository under the home registers by its root, also through `~`.
+        repo_at(&home.join("code/app"));
+        std::fs::create_dir(home.join("code/app/src")).unwrap();
+        let made = create(&core, "~/code/app/src", None, None).unwrap();
+        assert_eq!(
+            (
+                made.project.path.clone(),
+                made.project.name.as_str(),
+                made.initialized,
+                made.existed
+            ),
+            (
+                home.join("code/app").to_string_lossy().into_owned(),
+                "app",
+                false,
+                false
+            )
+        );
+        assert!(create(&core, "~/code/app", None, None).unwrap().existed);
+        // The home being a repository does not make it registrable.
+        sh(&home, "git init -q -b main");
+        std::fs::create_dir_all(home.join("loose")).unwrap();
+        assert!(
+            status(&core, &home.join("loose"))
+                .1
+                .contains("home directory itself")
+        );
+        assert_eq!(list(&core).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn git_init_refuses_storage_folders_and_repository_holders() {
+        let (core, _tmp, home) = core_at_home();
+        for name in ["Documents", "Downloads", "desktop"] {
+            std::fs::create_dir(home.join(name)).unwrap();
+            let (st, reason) = status(&core, &home.join(name));
+            assert_eq!(st, "refused", "{name}");
+            assert!(
+                reason.contains("folder itself") && reason.contains("git init"),
+                "{reason}"
+            );
+        }
+        // A folder inside one, and any other name right under the home, are fine.
+        std::fs::create_dir(home.join("Documents/essay")).unwrap();
+        assert_eq!(status(&core, &home.join("Documents/essay")).0, "init");
+        std::fs::create_dir(home.join("sketch")).unwrap();
+        assert_eq!(status(&core, &home.join("sketch")).0, "init");
+
+        // Repositories down to depth 4 are found and named; deeper ones and ignored folders are not looked at.
+        let holder = home.join("programs");
+        repo_at(&holder.join("a/b/c/d"));
+        repo_at(&holder.join("one"));
+        let (st, reason) = status(&core, &holder);
+        assert_eq!(st, "refused");
+        assert!(
+            reason.contains(&*holder.join("a/b/c/d").to_string_lossy())
+                && reason.contains(&*holder.join("one").to_string_lossy())
+                && reason.contains("Register one of them"),
+            "{reason}"
+        );
+        let deep = home.join("deep");
+        repo_at(&deep.join("a/b/c/d/e"));
+        repo_at(&deep.join("node_modules/pkg"));
+        assert_eq!(status(&core, &deep).0, "init");
+        assert!(list(&core).unwrap().is_empty());
+    }
+
+    #[test]
+    fn git_init_refuses_large_contents() {
+        let (core, _tmp, home) = core_at_home();
+        let sparse = |path: &Path, bytes: u64| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(path).unwrap().set_len(bytes).unwrap();
+        };
+        // Too many files.
+        let many = home.join("many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..=INIT_MAX_FILES {
+            std::fs::write(many.join(format!("f{i}")), "").unwrap();
+        }
+        let (st, reason) = status(&core, &many);
+        assert_eq!(st, "refused");
+        assert!(
+            reason.contains("5000 files") && reason.contains("git init"),
+            "{reason}"
+        );
+        // Too many bytes, in files under the per-file limit.
+        let heavy = home.join("heavy");
+        for i in 0..5 {
+            sparse(&heavy.join(format!("part{i}")), 45 * MB);
+        }
+        assert!(status(&core, &heavy).1.contains("200 MB"));
+        // One file over 50 MB.
+        let big = home.join("big");
+        sparse(&big.join("sub/movie.mov"), 51 * MB);
+        let reason = status(&core, &big).1;
+        assert!(
+            reason.contains("movie.mov") && reason.contains("50 MB"),
+            "{reason}"
+        );
+        // Ignored names are not counted, and come back as `.gitignore` lines.
+        let built = home.join("built");
+        sparse(&built.join("target/debug/huge"), 300 * MB);
+        sparse(&built.join("web/node_modules/x.bin"), 60 * MB);
+        std::fs::write(built.join("main.rs"), "fn main() {}").unwrap();
+        let c = check(&core, &built.to_string_lossy()).unwrap();
+        assert_eq!(
+            (c.status.as_str(), c.files, c.bytes),
+            ("init", Some(1), Some(12))
+        );
+        let Plan::Init(init) = inspect(&built.to_string_lossy(), Some(&home)).unwrap() else {
+            panic!("not init");
+        };
+        assert_eq!(init.ignore, ["node_modules/", "target/"]);
+    }
+
+    #[test]
+    fn git_init_refuses_a_directory_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (core, _tmp, home) = core_at_home();
+        let ro = home.join("readonly");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let reason = status(&core, &ro).1;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(reason.contains("not writable"), "{reason}");
+    }
+
+    #[test]
+    fn git_init_commits_everything_and_a_worktree_can_be_made() {
+        let (core, tmp, home) = core_at_home();
+        let dir = home.join("notes");
+        std::fs::create_dir_all(dir.join("node_modules/x")).unwrap();
+        std::fs::write(dir.join("node_modules/x/i.js"), "x").unwrap();
+        std::fs::write(dir.join("todo.md"), "- a").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        let c = check(&core, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            (c.status.as_str(), c.files, c.create_dir),
+            ("init", Some(2), false)
+        );
+        assert!(!dir.join(".git").exists(), "check makes nothing");
+
+        // A failure after `git init` (here the insert: no bot 9) takes the repository back out.
+        assert!(create(&core, &dir.to_string_lossy(), None, Some(9)).is_err());
+        assert!(!dir.join(".git").exists() && !dir.join(".gitignore").exists());
+
+        let made = create(&core, &dir.to_string_lossy(), None, None).unwrap();
+        assert!(made.initialized && !made.existed);
+        let p = made.project;
+        assert_eq!(
+            (p.name.as_str(), p.default_branch.as_str()),
+            ("notes", "main")
+        );
+        assert_eq!(p.path, dir.to_string_lossy());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            ".DS_Store\n.env\n.env.*\nnode_modules/\n"
+        );
+        let files = git(&dir, &["ls-files"]).unwrap();
+        assert_eq!(files, ".gitignore\ntodo.md");
+        assert_eq!(
+            git(&dir, &["log", "--format=%s"]).unwrap(),
+            "Initial commit"
+        );
+        assert_eq!(git(&dir, &["status", "--porcelain"]).unwrap(), "");
+
+        // A task worktree can branch off it.
+        let wt = tmp.path().join("wt");
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "harness/task-1",
+                &wt.to_string_lossy(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("todo.md")).unwrap(), "- a");
+        // Registering again finds the repository it is now.
+        let again = create(&core, &dir.to_string_lossy(), None, None).unwrap();
+        assert!(again.existed && !again.initialized);
+    }
+
+    #[test]
+    fn git_init_keeps_a_gitignore_and_makes_a_missing_directory() {
+        let (core, _tmp, home) = core_at_home();
+        let dir = home.join("site");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), "out/\n").unwrap();
+        create(&core, &dir.to_string_lossy(), None, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "out/\n"
+        );
+
+        // One level is made when the parent exists; an empty directory gets an empty-ish first commit.
+        let fresh = home.join("site2");
+        let c = check(&core, "~/site2").unwrap();
+        assert_eq!((c.status.as_str(), c.create_dir), ("init", true));
+        assert!(!fresh.exists());
+        let made = create(&core, "~/site2", Some("fresh"), None).unwrap();
+        assert!(made.initialized && fresh.is_dir());
+        assert_eq!(made.project.name, "fresh");
+        assert_eq!(git(&fresh, &["ls-files"]).unwrap(), ".gitignore");
+        // A storage folder is not made either.
+        assert_eq!(status(&core, &home.join("Music")).0, "refused");
+        assert!(!home.join("Music").exists());
+    }
+
+    #[test]
+    fn a_failed_git_init_is_undone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (core, _tmp, home) = core_at_home();
+        let dir = home.join("broken");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("ok.txt"), "ok").unwrap();
+        let locked = dir.join("locked.txt");
+        std::fs::write(&locked, "secret").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = create(&core, &dir.to_string_lossy(), None, None).unwrap_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(format!("{err:#}").contains("undone"), "{err:#}");
+        assert!(!dir.join(".git").exists() && !dir.join(".gitignore").exists());
+        assert!(dir.join("ok.txt").exists() && locked.exists());
+        assert!(list(&core).unwrap().is_empty());
+
+        // A name that is taken stops before anything is made.
+        let other = home.join("other");
+        repo_at(&home.join("taken"));
+        create(&core, "~/taken", None, None).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        assert!(create(&core, "~/other", Some("taken"), None).is_err());
+        assert!(!other.join(".git").exists());
     }
 }

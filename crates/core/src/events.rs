@@ -72,6 +72,8 @@ pub enum NotificationKind {
     LongTaskDone,
     /// A repo's `target` directory outgrew `target_size_warn_gb`.
     DiskLow,
+    /// A bot registered a project (`projects::register`).
+    ProjectRegistered,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
