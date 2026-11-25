@@ -27,6 +27,12 @@ pub async fn send(core: &Core, n: Notification) -> anyhow::Result<()> {
     deliver(core, &n, kind_str(n.kind), &channels, None).await
 }
 
+/// Sends `n` once per `key`: later sends with the same key are dropped until its log rows are deleted.
+pub(crate) async fn send_once(core: &Core, n: Notification, key: String) -> anyhow::Result<()> {
+    let channels = routes(core, n.kind)?;
+    deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await
+}
+
 /// Recomputes the needs_input + review issues, queued reports and open answer forms count and emits CoreEvent::Badge.
 pub fn refresh_badge(core: &Core) -> anyhow::Result<()> {
     let count: i64 = core.db.with(|c| {
@@ -279,6 +285,7 @@ fn kind_str(kind: NotificationKind) -> &'static str {
         NotificationKind::QuotaExhausted => "quota_exhausted",
         NotificationKind::RoutineResult => "routine_result",
         NotificationKind::LongTaskDone => "long_task_done",
+        NotificationKind::DiskLow => "disk_low",
     }
 }
 
@@ -317,6 +324,7 @@ fn routes(core: &Core, kind: NotificationKind) -> anyhow::Result<Vec<Channel>> {
                     | BudgetExceeded
                     | QuotaLow
                     | QuotaExhausted
+                    | DiskLow
             ) {
                 v.push(Channel::Discord);
             }
@@ -408,7 +416,7 @@ fn embed(core: &Core, n: &Notification) -> anyhow::Result<serde_json::Value> {
     let color = match n.kind {
         IssueDone | LongTaskDone | RoutineResult => 0x2ecc71,
         IssueFailed | BudgetExceeded | QuotaExhausted => 0xe74c3c,
-        NeedsInput | ReviewReady | QuotaLow => 0xf1c40f,
+        NeedsInput | ReviewReady | QuotaLow | DiskLow => 0xf1c40f,
     };
     // ponytail: the embed labels follow the language at delivery, the title and body the one at creation.
     let lang = i18n::lang(core);

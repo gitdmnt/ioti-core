@@ -162,6 +162,15 @@ pub enum Msg<'a> {
         resumes: Option<(&'a str, &'a str)>,
         retry: &'a str,
     },
+    // target_size.rs
+    TargetSizeTitle {
+        repo: &'a str,
+    },
+    TargetSizeBody {
+        path: &'a str,
+        gb: f64,
+        limit_gb: f64,
+    },
     StillWaiting {
         id: i64,
         title: &'a str,
@@ -281,6 +290,18 @@ impl Msg<'_> {
             QuotaExhausted { provider, window } => match lang {
                 Ja => format!("上限に到達: {provider} {window}"),
                 En => format!("Limit reached: {provider} {window}"),
+            },
+            TargetSizeTitle { repo } => match lang {
+                Ja => format!("{repo} の target が大きくなっています"),
+                En => format!("{repo}'s target is getting large"),
+            },
+            TargetSizeBody { path, gb, limit_gb } => match lang {
+                Ja => format!(
+                    "{path} が {gb:.1}GB あります (しきい値 {limit_gb:.0}GB)。ビルドが止まっているときに cargo clean してください"
+                ),
+                En => format!(
+                    "{path} is {gb:.1}GB (limit {limit_gb:.0}GB). Run cargo clean while no build is running"
+                ),
             },
             QuotaLow { provider, window } => match lang {
                 Ja => format!("サブスク枠の残りわずか: {provider} {window}"),
@@ -474,6 +495,12 @@ mod tests {
             LimitWait {
                 resumes: Some(("2h 05m", "2026-01-01T10:00")),
                 retry: "10m",
+            },
+            TargetSizeTitle { repo: "r" },
+            TargetSizeBody {
+                path: "/p/target",
+                gb: 21.5,
+                limit_gb: 20.0,
             },
             StillWaiting { id: 1, title: "t" },
             NeedsInputFor { minutes: 20 },

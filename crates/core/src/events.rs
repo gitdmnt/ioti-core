@@ -76,6 +76,8 @@ pub enum NotificationKind {
     QuotaExhausted,
     RoutineResult,
     LongTaskDone,
+    /// A repo's `target` directory outgrew `target_size_warn_gb`.
+    DiskLow,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
