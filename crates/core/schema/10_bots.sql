@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS prefix_snapshots (
 -- Memories are permanent; expires_at (explicit only) demotes to `search` when reached, it never deletes.
 -- source: user|self|update|worker|task|consolidation, optionally with a ref (`task:7`, `worker:issue:3`)
 -- title: one line for the index ('' = derived from text); invalidate_note: free text for a later LLM check
--- stale: 1 = a `review` trigger fired; the memory needs a review
+-- stale: 1 = a `review` trigger fired (or the LLM judged invalidate_note true); the memory needs a review
+-- invalidate_checked_at: last time an LLM judged invalidate_note (M10 P3, oldest first, rate limited)
 CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY,
   bot_id INTEGER REFERENCES bots(id) ON DELETE CASCADE,
@@ -88,7 +89,8 @@ CREATE TABLE IF NOT EXISTS memories (
   last_used_at INTEGER,
   hit_count INTEGER NOT NULL DEFAULT 0,
   invalidate_note TEXT NOT NULL DEFAULT '',
-  stale INTEGER NOT NULL DEFAULT 0
+  stale INTEGER NOT NULL DEFAULT 0,
+  invalidate_checked_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS memories_bot ON memories(bot_id, visibility);
 CREATE INDEX IF NOT EXISTS memories_project ON memories(project_id, visibility);

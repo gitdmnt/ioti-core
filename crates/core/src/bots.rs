@@ -631,6 +631,7 @@ async fn run_turn(
             if let Err(e) = memory::update_pass(&core2, bot_id, &model2, &turn).await {
                 tracing::warn!("bot {bot_id} memory update failed: {e:#}");
             }
+            crate::invalidate::check_logged(&core2, bot_id, &model2, &turn).await;
         });
     }
     if let Err(e) = compaction::maybe_compact(core, bot.thread_id, &model, &ctx, &attribution).await

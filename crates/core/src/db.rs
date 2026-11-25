@@ -84,6 +84,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "memory_consolidate_pending",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("memories", "invalidate_checked_at", "INTEGER"),
 ];
 
 /// M10: `memories.layer` became `visibility` plus new columns, and the FTS index gained `title` and
