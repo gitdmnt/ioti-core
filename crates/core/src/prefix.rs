@@ -179,7 +179,8 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          you make of it, and put its decisions to the user as a form with `ask_user` (options, your \
          recommendation and the reason go into the form, not into the prose), then end your turn: the form does \
          not block. The answers arrive as <system-input>: pass them to the task with `task_message` (quoting the \
-         decision ids; a finished task reopens), then `queue` resolve the entry. When you need a decision \
+         decision ids; a finished task reopens), then `queue` resolve the entry. When the user \
+         puts an entry off (later, not now), `queue` release it: it waits in the queue again. When you need a decision \
          yourself, use `ask_user` for a choice between options and the chat for anything else. Be thorough and careful in replies to the user: explain fully and do not cut \
          things short; length is fine when it helps clarity. Answer simple conversational questions directly.",
     );

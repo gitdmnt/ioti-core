@@ -1,6 +1,6 @@
 //! The report queue's tools. Sub-agent tasks: `task_report` (the structured report of a turn, asked for by
 //! the report step in `tasks.rs`) and `ask` (decisions needed while the work goes on). The bot: `queue`
-//! (list, take, resolve, dismiss) and `ask_user` (a form for the user's decisions, `forms.rs`).
+//! (list, take, release, resolve, dismiss, history, show) and `ask_user` (a form for the user's decisions, `forms.rs`).
 
 use std::sync::Arc;
 
@@ -168,13 +168,16 @@ fn queue_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["list", "take", "resolve", "dismiss"] },
-            "id": { "type": "integer", "description": "take: the entry (default: the oldest queued). resolve, dismiss: required." },
+            "action": { "type": "string", "enum": ["list", "take", "release", "resolve", "dismiss", "history", "show"] },
+            "id": { "type": "integer", "description": "take: the entry (default: the oldest queued). release, resolve, dismiss, show: required." },
             "note": { "type": "string", "description": "resolve: one line on what the user decided." }
         },
         "required": ["action"]
     })
 }
+
+/// Closed entries `queue history` lists.
+const HISTORY: usize = 20;
 
 /// `queue`: the bot's side of the report queue.
 pub struct Queue {
@@ -205,6 +208,43 @@ impl Queue {
                 Some(e) => Ok(reports::render(&e)),
                 None => Ok("Nothing is queued.".into()),
             },
+            "release" => {
+                let e =
+                    reports::release(&self.core, Some(self.bot_id), need_id()?).map_err(fail)?;
+                Ok(format!(
+                    "Released #{}: it is queued again and its open form is withdrawn.",
+                    e.id
+                ))
+            }
+            "history" => {
+                let closed: Vec<String> = reports::list(&self.core, Some(self.bot_id), HISTORY)
+                    .map_err(fail)?
+                    .iter()
+                    .filter(|e| e.closed_at.is_some())
+                    .map(|e| {
+                        let note = if e.note.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (note: {})", e.note)
+                        };
+                        format!("{}{note}", reports::line(e))
+                    })
+                    .collect();
+                if closed.is_empty() {
+                    return Ok("No closed entries.".into());
+                }
+                Ok(closed.join("\n"))
+            }
+            "show" => {
+                let e = reports::get(&self.core, need_id()?).map_err(fail)?;
+                if e.bot_id != self.bot_id {
+                    return Err(ToolOutput::error(format!(
+                        "{QUEUE} failed: queue entry #{} not found",
+                        e.id
+                    )));
+                }
+                Ok(reports::show(&e))
+            }
             "resolve" => {
                 let e = reports::resolve(&self.core, Some(self.bot_id), need_id()?, &a.note)
                     .map_err(fail)?;
@@ -221,7 +261,7 @@ impl Queue {
                 Ok(format!("Dismissed #{}.", e.id))
             }
             other => Err(ToolOutput::error(format!(
-                "Unknown action `{other}`: use list, take, resolve or dismiss."
+                "Unknown action `{other}`: use list, take, release, resolve, dismiss, history or show."
             ))),
         }
     }
@@ -236,7 +276,10 @@ impl Tool for Queue {
                           entry in full (the oldest queued, or `id`) and marks it taken; take one at a time, and \
                           only when the user asks for the next one or hands one over. Then explain it in the chat, \
                           put its decisions to the user with `ask_user`, pass the answers to the task with \
-                          `task_message` when they arrive, and `resolve` the entry. `dismiss` closes an entry that is moot."
+                          `task_message` when they arrive, and `resolve` the entry. `release` puts a taken entry back to \
+                          queued and withdraws its open form: use it when the user says \"later\" or wants to set \
+                          the entry aside for now. `dismiss` closes an entry that is moot. `history` lists the \
+                          newest closed entries and `show` reads any entry in full without changing it."
                 .into(),
             parameters: queue_schema(),
         }

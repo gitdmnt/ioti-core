@@ -7,7 +7,7 @@
 //! task's final message verbatim.
 //!
 //! `queued` → `taken` (handed to the bot's main thread) → `resolved`; `dismissed` closes without handling.
-//! Queuing never starts a bot turn. An entry is taken by the bot's `queue` tool or by the user (Tasks tab),
+//! Queuing never starts a bot turn. An entry is taken by the bot's `queue` tool or by the user (task tray),
 //! one at a time; the bot then explains it in the chat, asks the user with a form (`forms.rs`), passes the answer to the task with
 //! `task_message` and resolves the entry. A task has at most one queued entry: a later report replaces it,
 //! a later `ask` adds its decisions. A new report also resolves the task's taken entries (superseded).
@@ -216,6 +216,26 @@ pub fn line(e: &Entry) -> String {
     )
 }
 
+/// A closed or open entry read back without changing it (`queue show`): status, the bot's note, the body.
+pub fn show(e: &Entry) -> String {
+    let mut out = format!(
+        "Queue entry #{} ({}, {}) from {}.\n",
+        e.id,
+        e.kind,
+        e.status,
+        origin(e)
+    );
+    if !e.note.is_empty() {
+        out.push_str(&format!("note: {}\n", e.note));
+    }
+    let body = render_body(&e.body);
+    out.push_str(if body.is_empty() { &e.raw } else { &body });
+    if let Some(t) = e.task_id {
+        out.push_str(&format!("\nFull final message: task_get {{\"id\": {t}}}."));
+    }
+    out
+}
+
 /// The whole entry for the bot: header, structured body, and how to answer. A body without any structure
 /// (the task never filed one) falls back to the raw final message.
 pub fn render(e: &Entry) -> String {
@@ -277,7 +297,7 @@ pub fn list(core: &Core, bot_id: Option<i64>, closed: usize) -> anyhow::Result<V
     })
 }
 
-/// bot id → queued entries (tab badges).
+/// bot id → queued entries.
 pub fn queued_counts(core: &Core) -> anyhow::Result<HashMap<i64, i64>> {
     core.db.with(|c| {
         Ok(c.prepare(
@@ -430,7 +450,7 @@ pub fn take(core: &Core, bot_id: i64, id: Option<i64>) -> anyhow::Result<Option<
     Ok(e)
 }
 
-/// The user's button in the Tasks tab: takes the entry (`id`, or the oldest queued) and hands it to the bot's
+/// The user's click in the task tray: takes the entry (`id`, or the oldest queued) and hands it to the bot's
 /// main thread as system input, which starts a bot turn.
 pub fn hand_over(core: &Arc<Core>, bot_id: i64, id: Option<i64>) -> anyhow::Result<Option<Entry>> {
     let Some(e) = take(core, bot_id, id)? else {
@@ -445,6 +465,27 @@ pub fn hand_over(core: &Arc<Core>, bot_id: i64, id: Option<i64>) -> anyhow::Resu
         ),
     )?;
     Ok(Some(e))
+}
+
+/// Puts a taken entry back to queued ("later"): `taken_at` is cleared and its open answer forms are withdrawn,
+/// so nothing about it waits on the user until it is taken again. `bot_id` None = any bot (UI). Nobody is told.
+pub fn release(core: &Core, bot_id: Option<i64>, id: i64) -> anyhow::Result<Entry> {
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE task_reports SET status = 'queued', taken_at = NULL
+             WHERE id = ?1 AND status = 'taken' AND (?2 IS NULL OR bot_id = ?2)",
+            params![id, bot_id],
+        )?)
+    })?;
+    let e = get(core, id)?;
+    anyhow::ensure!(
+        bot_id.is_none_or(|b| b == e.bot_id),
+        "queue entry #{id} not found"
+    );
+    anyhow::ensure!(n == 1, "queue entry #{id} is {}, not taken", e.status);
+    changed(core, &e);
+    forms::close_for_entry(core, e.id, e.bot_id)?;
+    Ok(e)
 }
 
 fn close(
@@ -761,6 +802,23 @@ mod tests {
         assert_eq!(get(&core, 1).unwrap().body.decisions.len(), 2);
         assert_eq!(get(&core, 3).unwrap().status, "queued");
 
+        // "Later": the taken entry goes back to queued, its open form is withdrawn, and it can be taken again.
+        let form = json!({"entry_id": 1, "questions": [{"id": "x", "question": "x?", "options": ["a", "b"]}]});
+        call(&main, "ask_user", form).await;
+        assert_eq!(crate::forms::list(&core, Some(bot.id)).unwrap().len(), 1);
+        let (out, err) = call(&theirs, "queue", json!({"action": "release", "id": 1})).await;
+        assert!(err && out.contains("not found"), "{out}");
+        let (out, err) = call(&main, "queue", json!({"action": "release", "id": 3})).await;
+        assert!(err && out.contains("is queued, not taken"), "{out}");
+        let (out, _) = call(&main, "queue", json!({"action": "release", "id": 1})).await;
+        assert!(out.starts_with("Released #1"), "{out}");
+        let e = get(&core, 1).unwrap();
+        assert!(e.status == "queued" && e.taken_at.is_none());
+        assert!(crate::forms::list(&core, Some(bot.id)).unwrap().is_empty());
+        assert_eq!(queued_counts(&core).unwrap()[&bot.id], 3);
+        let (out, _) = call(&main, "queue", json!({"action": "take"})).await;
+        assert!(out.starts_with("Queue entry #1 (ask)"), "{out}");
+
         let (out, err) = call(&main, "queue", json!({"action": "resolve"})).await;
         assert!(err && out.contains("needs `id`"), "{out}");
         let resolve = json!({"action": "resolve", "id": 1, "note": "x: a, y: b"});
@@ -778,6 +836,24 @@ mod tests {
         assert_eq!(out, "Dismissed #2.");
         let (out, err) = call(&main, "queue", json!({"action": "take", "id": 2})).await;
         assert!(err && out.contains("already dismissed"), "{out}");
+
+        // Closed entries stay readable for the bot.
+        let (out, _) = call(&main, "queue", json!({"action": "history"})).await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines.len() == 2
+                && lines[0].starts_with("#2 dismissed")
+                && lines[1].starts_with("#1 resolved"),
+            "{out}"
+        );
+        let (out, _) = call(&main, "queue", json!({"action": "show", "id": 1})).await;
+        assert!(
+            out.starts_with("Queue entry #1 (ask, resolved) from task #1 \"A\".\nnote: x: a, y: b\noutcome: second"),
+            "{out}"
+        );
+        assert_eq!(get(&core, 3).unwrap().status, "queued");
+        let (out, err) = call(&theirs, "queue", json!({"action": "show", "id": 1})).await;
+        assert!(err && out.contains("not found"), "{out}");
 
         let all = list(&core, Some(bot.id), 1).unwrap();
         let ids: Vec<i64> = all.iter().map(|e| e.id).collect();
