@@ -30,6 +30,30 @@ pub struct Compat {
     /// Chat Completions reasoning switch other than `reasoning_effort` ("qwen", "zai", "kimi", ...).
     #[serde(default)]
     pub thinking_format: Option<String>,
+    /// Chat Completions host accepts several system messages; otherwise the blocks are joined into one.
+    #[serde(default)]
+    pub multi_system: bool,
+    /// Host rejects sampling parameters (`temperature`).
+    #[serde(default)]
+    pub no_sampling: bool,
+    /// Tool-result messages must carry the tool `name` (Mistral).
+    #[serde(default)]
+    pub tool_result_name: bool,
+    /// Tool-call ids must be exactly 9 alphanumeric characters (Mistral).
+    #[serde(default)]
+    pub mistral_tool_ids: bool,
+    /// A user message may not directly follow tool results (Mistral); a bridging assistant turn is inserted.
+    #[serde(default)]
+    pub assistant_after_tool_result: bool,
+    /// Assistant turns with tool calls must carry `reasoning_content`.
+    #[serde(default)]
+    pub reasoning_for_tool_calls: bool,
+    /// Every assistant turn must carry `reasoning_content` (DeepSeek).
+    #[serde(default)]
+    pub reasoning_all_turns: bool,
+    /// Missing `reasoning_content` may be a "." placeholder instead of an empty string.
+    #[serde(default)]
+    pub synthetic_reasoning: bool,
 }
 
 #[derive(Deserialize)]

@@ -199,8 +199,8 @@ impl Run {
             Err(e) => return self.fail(Vec::new(), Usage::default(), StopReason::Error, e),
         };
         let kind = target.service.model.adapter_kind;
-        let req = convert::chat_request(&self.model, kind, &ctx, opts);
-        let options = convert::chat_options(&self.model, compat, kind, opts, target.extra_headers.clone());
+        let req = convert::chat_request(&self.model, compat, kind, &ctx, opts);
+        let options = convert::chat_options(&self.model, compat, kind, &req, opts, target.extra_headers.clone());
         let tool_prefix = auth.tool_prefix.as_deref().unwrap_or("");
 
         loop {
@@ -360,8 +360,8 @@ impl Run {
             self.send(ev);
         }
 
-        // Signed/redacted thought blocks genai only reports at the end (e.g. Responses encrypted reasoning,
-        // Anthropic redacted_thinking) are appended so streamed indices stay valid.
+        // Signed/redacted thought blocks genai only reports at the end (Responses encrypted reasoning,
+        // Anthropic redacted_thinking, OpenRouter reasoning_details) are appended so streamed indices stay valid.
         if let Some(captured) = &end.captured_content {
             for part in captured.iter() {
                 match part {
@@ -373,6 +373,13 @@ impl Run {
                             && !has_signature(&acc.content, data)
                         {
                             acc.content.push(Content::Thinking { thinking: String::new(), signature: Some(data.into()), redacted: true });
+                        }
+                    }
+                    // OpenRouter needs its reasoning_details back verbatim; kept as JSON in the signature.
+                    ContentPart::Custom(custom) if custom.typ().is_some_and(|t| t.starts_with("reasoning.")) => {
+                        let detail = custom.data().to_string();
+                        if !has_signature(&acc.content, &detail) {
+                            acc.content.push(Content::Thinking { thinking: String::new(), signature: Some(detail), redacted: false });
                         }
                     }
                     _ => {}

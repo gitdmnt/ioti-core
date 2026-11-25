@@ -42,11 +42,18 @@ pub(crate) struct Target {
 /// Resolves endpoint and authentication. Every genai target except Bedrock (SigV4) uses
 /// `AuthData::RequestOverride`, so the URL and the full header set are ours.
 pub(crate) fn target(model: &Model, compat: &Compat, auth: &ResolvedAuth) -> Result<Target, String> {
-    let kind = adapter_kind(&model.api).ok_or_else(|| format!("unsupported wire api: {}", model.api))?;
+    let base = auth.base_url.clone().unwrap_or_else(|| model.base_url.clone());
+    let base = substitute_google_placeholders(base.trim_end_matches('/'))?;
+    let vertex_anthropic = model.api == "anthropic-messages"
+        && (model.provider == "google-vertex" || base.contains(":streamRawPredict") || base.contains("aiplatform.googleapis.com"));
+    let kind = match adapter_kind(&model.api) {
+        // genai's Vertex adapter sends the Anthropic body without `model` and with `anthropic_version`.
+        Some(AdapterKind::Anthropic) if vertex_anthropic => AdapterKind::Vertex,
+        Some(kind) => kind,
+        None => return Err(format!("unsupported wire api: {}", model.api)),
+    };
     let wire_model = compat.request_model_id.clone().unwrap_or_else(|| model.id.clone());
     let iden = ModelIden::new(kind, wire_model.clone());
-    let base = auth.base_url.clone().unwrap_or_else(|| model.base_url.clone());
-    let base = substitute_google_placeholders(base.trim_end_matches('/'));
 
     // Header names are case-insensitive; lowercase so credential headers replace model headers.
     let mut headers: BTreeMap<String, String> =
@@ -70,6 +77,17 @@ pub(crate) fn target(model: &Model, compat: &Compat, auth: &ResolvedAuth) -> Res
         h.insert("authorization".into(), format!("Bearer {token}"));
     };
     let url = match model.api.as_str() {
+        "anthropic-messages" if vertex_anthropic => {
+            // Vertex takes a Google OAuth token; the version travels in the body.
+            if let Some(t) = bearer.or(key) {
+                set_bearer(&mut headers, t);
+            }
+            if base.contains(":streamRawPredict") {
+                base
+            } else {
+                format!("{}/publishers/anthropic/models/{wire_model}:streamRawPredict", vertex_prefix(false)?)
+            }
+        }
         "anthropic-messages" => {
             headers.entry("anthropic-version".into()).or_insert_with(|| ANTHROPIC_VERSION.into());
             match (bearer, key) {
@@ -161,28 +179,32 @@ fn vertex_host(location: &str) -> String {
     }
 }
 
-/// Catalog Vertex URLs carry `{location}`/`{project}` placeholders.
-fn substitute_google_placeholders(base: &str) -> String {
-    if !base.contains('{') {
-        return base.to_string();
-    }
-    let location = vertex_location();
-    let project = env_first(&["GOOGLE_CLOUD_PROJECT", "GCP_PROJECT", "GCLOUD_PROJECT"]).unwrap_or_default();
-    base.replace("{location}-aiplatform.googleapis.com", &vertex_host(&location))
-        .replace("{location}", &location)
-        .replace("{project}", &project)
+fn vertex_project() -> Result<String, String> {
+    env_first(&["GOOGLE_CLOUD_PROJECT", "GCP_PROJECT", "GCLOUD_PROJECT"])
+        .ok_or_else(|| "Vertex AI requires a project: set GOOGLE_CLOUD_PROJECT".into())
 }
 
-/// Vertex Gemini URL prefix: API keys use the project-less express endpoint, OAuth tokens the project path.
+/// Catalog Vertex URLs carry `{location}`/`{project}` placeholders.
+fn substitute_google_placeholders(base: &str) -> Result<String, String> {
+    if !base.contains('{') {
+        return Ok(base.to_string());
+    }
+    let location = vertex_location();
+    let mut out = base.replace("{location}-aiplatform.googleapis.com", &vertex_host(&location)).replace("{location}", &location);
+    if out.contains("{project}") {
+        out = out.replace("{project}", &vertex_project()?);
+    }
+    Ok(out)
+}
+
+/// Vertex URL prefix: API keys use the project-less express endpoint, OAuth tokens the project path.
 fn vertex_prefix(api_key: bool) -> Result<String, String> {
     let location = vertex_location();
     let host = vertex_host(&location);
     if api_key {
         return Ok(format!("https://{host}/v1"));
     }
-    let project = env_first(&["GOOGLE_CLOUD_PROJECT", "GCP_PROJECT", "GCLOUD_PROJECT"])
-        .ok_or("Vertex AI requires a project: set GOOGLE_CLOUD_PROJECT")?;
-    Ok(format!("https://{host}/v1/projects/{project}/locations/{location}"))
+    Ok(format!("https://{host}/v1/projects/{}/locations/{location}", vertex_project()?))
 }
 
 fn azure_base_from_env() -> Result<String, String> {
@@ -205,36 +227,45 @@ fn max_tool_id_len(api: &str) -> usize {
     if uses_completions_ids(api) { 40 } else { 64 }
 }
 
-fn valid_tool_id(id: &str, max: usize) -> bool {
-    !id.is_empty() && id.len() <= max && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn sanitize_tool_id(id: &str, max: usize) -> String {
-    let mut out: String =
-        id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
-    out.truncate(max);
-    if out.is_empty() { "call".into() } else { out }
-}
-
 /// Original tool-call id -> id the target accepts; stable and collision-free across one history.
 struct IdMap {
     max: usize,
+    /// Mistral: exactly 9 alphanumeric characters.
+    mistral: bool,
     map: HashMap<String, String>,
     used: HashSet<String>,
 }
 
 impl IdMap {
+    fn valid(&self, id: &str) -> bool {
+        if self.mistral {
+            return id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+        }
+        !id.is_empty() && id.len() <= self.max && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    fn sanitize(&self, id: &str) -> String {
+        if self.mistral {
+            let mut out: String = id.chars().filter(char::is_ascii_alphanumeric).take(9).collect();
+            out.push_str(&"ABCDEFGHI"[out.len()..]);
+            return out;
+        }
+        let mut out: String =
+            id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+        out.truncate(self.max);
+        if out.is_empty() { "call".into() } else { out }
+    }
+
     fn map(&mut self, id: &str) -> String {
         if let Some(mapped) = self.map.get(id) {
             return mapped.clone();
         }
-        let max = self.max;
-        let mut new = if valid_tool_id(id, max) { id.to_string() } else { sanitize_tool_id(id, max) };
+        let mut new = if self.valid(id) { id.to_string() } else { self.sanitize(id) };
         let mut n = 1;
         while self.used.contains(&new) {
-            let suffix = format!("_{n}");
-            let mut base = sanitize_tool_id(id, max);
-            base.truncate(max - suffix.len());
+            let suffix = if self.mistral { n.to_string() } else { format!("_{n}") };
+            let mut base = self.sanitize(id);
+            base.truncate(if self.mistral { 9 } else { self.max } - suffix.len());
             new = format!("{base}{suffix}");
             n += 1;
         }
@@ -249,8 +280,13 @@ impl IdMap {
 /// - rewrites tool-call ids the target rejects, consistently in calls and results,
 /// - synthesizes an error result for every tool call left without one, drops results without a call,
 /// - drops assistant messages left empty.
-pub(crate) fn transform_messages(messages: &[Message], target: &Model) -> Vec<Message> {
-    let mut ids = IdMap { max: max_tool_id_len(&target.api), map: HashMap::new(), used: HashSet::new() };
+pub(crate) fn transform_messages(messages: &[Message], target: &Model, compat: &Compat) -> Vec<Message> {
+    let mut ids = IdMap {
+        max: max_tool_id_len(&target.api),
+        mistral: compat.mistral_tool_ids,
+        map: HashMap::new(),
+        used: HashSet::new(),
+    };
 
     let mut out: Vec<Message> = Vec::with_capacity(messages.len());
     // Calls of the latest assistant message still waiting for a result: (id, name).
@@ -340,16 +376,24 @@ fn image(mime_type: &str, data: &str) -> ContentPart {
     ContentPart::Binary(Binary::from_base64(mime_type.to_string(), data.to_string(), None))
 }
 
-pub(crate) fn chat_request(model: &Model, kind: AdapterKind, ctx: &Context, opts: &StreamOptions) -> ChatRequest {
-    let anthropic = kind == AdapterKind::Anthropic;
+/// Bridge inserted where a host forbids a user message right after tool results.
+const TOOL_RESULT_BRIDGE: &str = "I have processed the tool results.";
+
+pub(crate) fn chat_request(model: &Model, compat: &Compat, kind: AdapterKind, ctx: &Context, opts: &StreamOptions) -> ChatRequest {
+    let anthropic = model.api == "anthropic-messages";
+    let completions = matches!(kind, AdapterKind::OpenAI | AdapterKind::OpenRouter);
+    let accepts_images = model.input.iter().any(|i| i == "image");
     let mut req = ChatRequest::default();
     let mut messages: Vec<ChatMessage> = Vec::new();
 
-    // Responses carries the system prompt as top-level `instructions` (required by Codex).
-    if kind == AdapterKind::OpenAIResp {
-        let system: Vec<&str> = ctx.system.iter().map(|b| b.text.as_str()).collect();
-        if !system.is_empty() {
-            req.system = Some(system.join("\n\n"));
+    // Responses carries the system prompt as top-level `instructions` (required by Codex);
+    // most Chat Completions hosts accept a single system message only.
+    if kind == AdapterKind::OpenAIResp || (completions && !compat.multi_system && ctx.system.len() > 1) {
+        let system = ctx.system.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        if kind == AdapterKind::OpenAIResp {
+            req.system = (!system.is_empty()).then_some(system);
+        } else {
+            messages.push(ChatMessage::system(system));
         }
     } else {
         for block in &ctx.system {
@@ -361,7 +405,21 @@ pub(crate) fn chat_request(model: &Model, kind: AdapterKind, ctx: &Context, opts
         }
     }
 
-    let history = transform_messages(&ctx.messages, model);
+    let image_part = |mime_type: &str, data: &str| {
+        if accepts_images {
+            image(mime_type, data)
+        } else {
+            ContentPart::Text("[image omitted: this model does not accept images]".into())
+        }
+    };
+    let push_user = |messages: &mut Vec<ChatMessage>, parts: Vec<ContentPart>| {
+        if compat.assistant_after_tool_result && messages.last().is_some_and(|m| m.role == ChatRole::Tool) {
+            messages.push(ChatMessage::assistant(TOOL_RESULT_BRIDGE));
+        }
+        messages.push(ChatMessage::user(MessageContent::from_iter(parts)));
+    };
+
+    let history = transform_messages(&ctx.messages, model, compat);
     let mut i = 0;
     while i < history.len() {
         match &history[i] {
@@ -370,17 +428,17 @@ pub(crate) fn chat_request(model: &Model, kind: AdapterKind, ctx: &Context, opts
                     .iter()
                     .filter_map(|c| match c {
                         Content::Text { text } => Some(ContentPart::Text(text.clone())),
-                        Content::Image { mime_type, data } => Some(image(mime_type, data)),
+                        Content::Image { mime_type, data } => Some(image_part(mime_type, data)),
                         _ => None,
                     })
                     .collect();
                 if !parts.is_empty() {
-                    messages.push(ChatMessage::user(MessageContent::from_iter(parts)));
+                    push_user(&mut messages, parts);
                 }
                 i += 1;
             }
             Message::Assistant { content, .. } => {
-                messages.push(ChatMessage::assistant(assistant_parts(content, anthropic)));
+                messages.push(ChatMessage::assistant(assistant_parts(content, model, compat, kind)));
                 i += 1;
             }
             Message::ToolResult { .. } => {
@@ -415,7 +473,7 @@ pub(crate) fn chat_request(model: &Model, kind: AdapterKind, ctx: &Context, opts
                             content: text,
                         }));
                         images.extend(content.iter().filter_map(|c| match c {
-                            Content::Image { mime_type, data } => Some(image(mime_type, data)),
+                            Content::Image { mime_type, data } => Some(image_part(mime_type, data)),
                             _ => None,
                         }));
                     }
@@ -426,7 +484,7 @@ pub(crate) fn chat_request(model: &Model, kind: AdapterKind, ctx: &Context, opts
                 if !images.is_empty() {
                     let mut user = vec![ContentPart::Text("Images from the tool results above:".into())];
                     user.extend(images);
-                    messages.push(ChatMessage::user(MessageContent::from_iter(user)));
+                    push_user(&mut messages, user);
                 }
             }
         }
@@ -450,7 +508,14 @@ pub(crate) fn chat_request(model: &Model, kind: AdapterKind, ctx: &Context, opts
     req
 }
 
-fn assistant_parts(content: &[Content], anthropic: bool) -> MessageContent {
+/// OpenRouter `reasoning_details` entries are stored verbatim (JSON) in a thinking block's signature.
+fn reasoning_detail(sig: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(sig).ok()?;
+    v.get("type")?.as_str()?.starts_with("reasoning.").then_some(v)
+}
+
+fn assistant_parts(content: &[Content], model: &Model, compat: &Compat, kind: AdapterKind) -> MessageContent {
+    let anthropic = model.api == "anthropic-messages";
     let mut parts = Vec::new();
     for c in content {
         match c {
@@ -458,6 +523,11 @@ fn assistant_parts(content: &[Content], anthropic: bool) -> MessageContent {
                 if anthropic {
                     parts.push(ContentPart::from_custom(json!({"type": "redacted_thinking", "data": sig}), None));
                 }
+            }
+            Content::Thinking { signature: Some(sig), .. }
+                if kind == AdapterKind::OpenRouter && reasoning_detail(sig).is_some() =>
+            {
+                parts.push(ContentPart::from_custom(reasoning_detail(sig).unwrap_or_default(), None));
             }
             Content::Thinking { thinking, signature, .. } => match (signature, anthropic) {
                 // Anthropic pairs each signature with its text, even when the text is empty.
@@ -486,7 +556,67 @@ fn assistant_parts(content: &[Content], anthropic: bool) -> MessageContent {
             Content::Image { .. } => {}
         }
     }
+    // Thinking-mode hosts validate that replayed turns carry `reasoning_content`.
+    let has_calls = content.iter().any(|c| matches!(c, Content::ToolCall { .. }));
+    let needs_reasoning = compat.reasoning_all_turns || (compat.reasoning_for_tool_calls && has_calls);
+    if needs_reasoning && !parts.iter().any(|p| matches!(p, ContentPart::ReasoningContent(_))) {
+        let placeholder = if compat.synthetic_reasoning { "." } else { "" };
+        parts.push(ContentPart::ReasoningContent(placeholder.into()));
+    }
     MessageContent::from_iter(parts)
+}
+
+/// Chat Completions `messages` for hosts that need the tool `name` on tool results (Mistral family).
+/// genai's OpenAI serializer never writes that field, so these requests replace genai's `messages`
+/// through `extra_body`. Reasoning is not replayed: these hosts reject `reasoning_content`.
+fn completions_messages_with_tool_names(req: &ChatRequest) -> Value {
+    let mut out = Vec::new();
+    for m in &req.messages {
+        let texts = || m.content.iter().filter_map(|p| match p {
+            ContentPart::Text(t) => Some(t.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n\n");
+        match m.role {
+            ChatRole::System => out.push(json!({"role": "system", "content": texts()})),
+            ChatRole::User => {
+                if m.content.iter().all(|p| matches!(p, ContentPart::Text(_))) {
+                    out.push(json!({"role": "user", "content": texts()}));
+                } else {
+                    let parts: Vec<Value> = m
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Text(t) => Some(json!({"type": "text", "text": t})),
+                            ContentPart::Binary(b) => Some(json!({"type": "image_url", "image_url": {"url": b.clone().into_url()}})),
+                            _ => None,
+                        })
+                        .collect();
+                    out.push(json!({"role": "user", "content": parts}));
+                }
+            }
+            ChatRole::Assistant => {
+                let mut msg = json!({"role": "assistant", "content": texts()});
+                let calls: Vec<Value> = m
+                    .content
+                    .tool_calls()
+                    .into_iter()
+                    .map(|c| json!({"id": c.call_id, "type": "function", "function": {"name": c.fn_name, "arguments": c.fn_arguments.to_string()}}))
+                    .collect();
+                if !calls.is_empty() {
+                    msg["tool_calls"] = json!(calls);
+                }
+                out.push(msg);
+            }
+            ChatRole::Tool => {
+                for p in m.content.iter() {
+                    if let ContentPart::ToolResponse(r) = p {
+                        out.push(json!({"role": "tool", "tool_call_id": r.call_id, "name": r.fn_name, "content": r.content}));
+                    }
+                }
+            }
+        }
+    }
+    Value::Array(out)
 }
 
 /// Output cap when the caller sets none: the model's own limit, capped so one turn cannot run away.
@@ -501,6 +631,7 @@ pub(crate) fn chat_options(
     model: &Model,
     compat: &Compat,
     kind: AdapterKind,
+    req: &ChatRequest,
     opts: &StreamOptions,
     extra_headers: Option<Headers>,
 ) -> ChatOptions {
@@ -510,19 +641,23 @@ pub(crate) fn chat_options(
         .with_capture_tool_calls(true)
         .with_capture_reasoning_content(model.reasoning);
     let mut extra = serde_json::Map::new();
+    let completions = matches!(kind, AdapterKind::OpenAI | AdapterKind::OpenRouter);
 
     // Anthropic rejects requests without max_tokens, so it ignores `omit_max_tokens`.
-    if !compat.omit_max_tokens || kind == AdapterKind::Anthropic {
+    if !compat.omit_max_tokens || model.api == "anthropic-messages" {
         let max = opts.max_tokens.unwrap_or_else(|| default_max_tokens(model));
-        match (&compat.max_tokens_field, kind) {
-            (Some(field), AdapterKind::OpenAI) => {
+        match &compat.max_tokens_field {
+            Some(field) if completions => {
                 extra.insert(field.clone(), json!(max));
             }
             _ => o = o.with_max_tokens(max),
         }
     }
-    if let Some(t) = opts.temperature {
+    if let (Some(t), false) = (opts.temperature, compat.no_sampling) {
         o = o.with_temperature(t as f64);
+    }
+    if compat.tool_result_name && completions {
+        extra.insert("messages".into(), completions_messages_with_tool_names(req));
     }
     if let (true, Some(effort)) = (model.reasoning, opts.reasoning) {
         match compat.thinking_format.as_deref() {
