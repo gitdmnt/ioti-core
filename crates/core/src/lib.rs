@@ -30,6 +30,7 @@ pub mod worker;
 pub mod forget;
 
 // StatsNotify
+pub mod calendar;
 pub mod notify;
 pub mod stats;
 
