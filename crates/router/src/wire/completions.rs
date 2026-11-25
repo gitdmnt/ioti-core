@@ -185,8 +185,9 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     }
     // omp `applyChatCompletionsReasoningParams` for an enabled effort, per host dialect, under the
     // host's thinking-on overlay (`when_thinking`), whose extra fields go in last.
-    // ponytail: Z.AI `thinking.keep` is not carried by the catalog dump, so those hosts get the plain
-    // switch.
+    // The Z.AI-style switch goes only where the host turns thinking off with it (omp switches on the
+    // disable mode, so Moonshot's Kimi K2.7 Code takes `reasoning_effort` alone), and carries
+    // `thinking.keep` where the catalog sets it (Moonshot Kimi K2.6).
     if let Some(plan) = plan.as_ref().filter(|p| p.is_off()) {
         off_fields(&mut body, compat, plan);
     } else if let Some(plan) = &plan {
@@ -195,6 +196,10 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         let format = when
             .and_then(|w| w.thinking_format.as_deref())
             .or(compat.thinking_format.as_deref());
+        let zai_switch = when
+            .and_then(|w| w.reasoning_disable_mode.as_deref())
+            .or(compat.reasoning_disable_mode.as_deref())
+            == Some("zai-thinking-disabled");
         match format {
             // omp `applyChatCompletionsCompatPolicy` returns before any reasoning field.
             _ if compat.no_reasoning_params => {}
@@ -218,14 +223,19 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
                 }
                 body.insert("chat_template_kwargs".into(), kwargs);
             }
-            Some("kimi") => {
-                body.insert(
-                    "thinking".into(),
-                    json!({"type": "enabled", "effort": effort}),
-                );
+            Some("kimi") if zai_switch => {
+                let mut thinking = json!({"type": "enabled", "effort": effort});
+                if let Some(keep) = &compat.thinking_keep {
+                    thinking["keep"] = json!(keep);
+                }
+                body.insert("thinking".into(), thinking);
             }
-            Some("zai") => {
-                body.insert("thinking".into(), json!({"type": "enabled"}));
+            Some("zai") if zai_switch => {
+                let mut thinking = json!({"type": "enabled"});
+                if let Some(keep) = &compat.thinking_keep {
+                    thinking["keep"] = json!(keep);
+                }
+                body.insert("thinking".into(), thinking);
                 if !compat.no_reasoning_effort {
                     body.insert("reasoning_effort".into(), json!(effort));
                 }

@@ -1014,3 +1014,31 @@ fn copilot_completions_take_no_reasoning_params() {
         "high"
     );
 }
+
+#[test]
+fn moonshot_k26_keeps_thinking() {
+    let c = catalog();
+    for e in [Minimal, Low, Medium, High] {
+        let b = body(&c, "moonshot/kimi-k2.6", Some(e));
+        assert_eq!(b["thinking"], json!({"type": "enabled", "keep": "all"}));
+        assert_eq!(b["reasoning_effort"], e.as_str());
+    }
+    // Off is the plain switch; the other Kimi rows on Moonshot take no `keep`.
+    assert_eq!(
+        body(&c, "moonshot/kimi-k2.6", Some(Off))["thinking"],
+        json!({"type": "disabled"})
+    );
+    assert_eq!(
+        body(&c, "moonshot/kimi-k2.5", Some(High))["thinking"],
+        json!({"type": "enabled"})
+    );
+    // Kimi K2.7 Code has no thinking switch on Moonshot: the level alone.
+    for r in [
+        "moonshot/kimi-k2.7-code",
+        "moonshot/kimi-k2.7-code-highspeed",
+    ] {
+        let b = body(&c, r, Some(High));
+        assert!(b.get("thinking").is_none(), "{r}");
+        assert_eq!(b["reasoning_effort"], "high", "{r}");
+    }
+}

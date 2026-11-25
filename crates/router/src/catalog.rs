@@ -70,6 +70,10 @@ pub struct Compat {
     /// `compat.supportsReasoningParams: false`).
     #[serde(default)]
     pub no_reasoning_params: bool,
+    /// `thinking.keep` sent with the Z.AI-style thinking switch (pi-catalog `compat.thinkingKeep`): "all"
+    /// on Moonshot's Kimi K2.6, which then keeps earlier turns' thinking.
+    #[serde(default)]
+    pub thinking_keep: Option<String>,
     /// Chat Completions host accepts `strict` on function tools.
     #[serde(default)]
     pub strict_tools: bool,
