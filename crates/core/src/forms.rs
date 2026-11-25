@@ -317,7 +317,8 @@ pub fn answer(core: &Arc<Core>, id: i64, answers: &[Answer]) -> anyhow::Result<F
     Ok(f)
 }
 
-/// Closes an open form without an answer (the user's button). The bot is not told.
+/// Closes an open form without an answer (the user's button). The bot is not told. A form of a taken queue
+/// entry puts the entry back to queued, like `reports::release`: closing means "later".
 pub fn dismiss(core: &Core, id: i64) -> anyhow::Result<Form> {
     let n = core.db.with(|c| {
         Ok(c.execute(
@@ -328,6 +329,11 @@ pub fn dismiss(core: &Core, id: i64) -> anyhow::Result<Form> {
     let f = get(core, id)?;
     anyhow::ensure!(n == 1, "form #{id} is already {}", f.status);
     changed(core, f.id, f.bot_id, &f.status);
+    if let Some(e) = f.entry_id
+        && reports::get(core, e)?.status == "taken"
+    {
+        reports::release(core, Some(f.bot_id), e)?;
+    }
     Ok(f)
 }
 
@@ -496,6 +502,21 @@ mod tests {
         assert!(answer(&core, 2, &answers).is_err(), "answered once");
         assert!(dismiss(&core, 2).is_err());
 
+        // Closing a form without an answer puts its taken entry back to queued.
+        call(&main, "queue", json!({"action": "take", "id": 1})).await;
+        call(
+            &main,
+            "ask_user",
+            json!({"entry_id": 1, "questions": [q("x")]}),
+        )
+        .await;
+        dismiss(&core, 3).unwrap();
+        let e = reports::get(&core, 1).unwrap();
+        assert!(e.status == "queued" && e.taken_at.is_none());
+        // A form without an entry is only closed.
+        call(&main, "ask_user", json!({"questions": [q("x")]})).await;
+        assert_eq!(dismiss(&core, 4).unwrap().status, "dismissed");
+
         // Resolving the entry closes a form that is still open for it.
         call(
             &main,
@@ -505,7 +526,7 @@ mod tests {
         .await;
         call(&main, "queue", json!({"action": "take", "id": 1})).await;
         call(&main, "queue", json!({"action": "resolve", "id": 1})).await;
-        assert_eq!(get(&core, 3).unwrap().status, "dismissed");
+        assert_eq!(get(&core, 5).unwrap().status, "dismissed");
         assert!(list(&core, None).unwrap().is_empty());
     }
 }
