@@ -8,6 +8,7 @@ pub mod migrate;
 pub mod agent;
 pub mod bots;
 pub mod compaction;
+pub mod consolidate;
 pub mod invalidate;
 pub mod memory;
 pub mod prefix;

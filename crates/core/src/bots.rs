@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::memory;
 use crate::{
-    Core, CoreEvent, Notification, NotificationKind, compaction, now_ms, prefix, thread, tools,
+    Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, now_ms, prefix,
+    thread, tools,
 };
 
 const MAX_STEPS: usize = 100;
@@ -28,6 +29,8 @@ const MAX_STEPS: usize = 100;
 const PREWARM_INTERVAL: Duration = Duration::from_secs(240);
 /// How long `done` shows before falling back to `idle`.
 const DONE_HOLD: Duration = Duration::from_secs(3);
+/// How often idle bots are checked for a due consolidation.
+const IDLE_CHECK: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Bot {
@@ -203,6 +206,8 @@ enum Input {
     },
     /// Continue a turn interrupted by an app restart.
     Resume,
+    /// Run a consolidation pass (idle or on request), then re-render the prefix at the next turn.
+    Consolidate(Option<oneshot::Sender<Result<consolidate::Report, String>>>),
 }
 
 struct Handle {
@@ -215,6 +220,10 @@ struct Handle {
     last_request: Mutex<Option<Instant>>,
     /// Last status written; the lock orders concurrent updates.
     status: Mutex<String>,
+    /// Held by the update pass, compaction and consolidation so they never overlap.
+    maint: tokio::sync::Mutex<()>,
+    /// When this process last started a consolidation pass (failed passes leave no log memory).
+    last_consolidation: Mutex<Option<i64>>,
 }
 
 impl Handle {
@@ -286,6 +295,8 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
                 busy: AtomicBool::new(false),
                 last_request: Mutex::new(None),
                 status: Mutex::new(status),
+                maint: tokio::sync::Mutex::new(()),
+                last_consolidation: Mutex::new(None),
             });
             tokio::spawn(queue(Arc::downgrade(core), bot_id, h.clone(), rx));
             h
@@ -293,8 +304,19 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
         .clone()
 }
 
-/// Resets stale statuses, demotes expired memories and resumes turns interrupted by the last shutdown.
+/// Resets stale statuses, demotes expired memories, resumes turns interrupted by the last shutdown and
+/// starts the idle consolidation check.
 pub fn start(core: Arc<Core>) {
+    let weak = Arc::downgrade(&core);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(IDLE_CHECK).await;
+            let Some(core) = weak.upgrade() else { break };
+            if let Err(e) = queue_idle_consolidations(&core) {
+                tracing::warn!("idle consolidation check: {e:#}");
+            }
+        }
+    });
     if let Err(e) = memory::demote_expired(&core) {
         tracing::warn!("demote_expired failed: {e:#}");
     }
@@ -413,6 +435,22 @@ async fn queue(
             batch.push(more);
         }
         h.pending.fetch_sub(batch.len(), Ordering::SeqCst);
+        let (jobs, batch): (Vec<Input>, Vec<Input>) = batch
+            .into_iter()
+            .partition(|i| matches!(i, Input::Consolidate(_)));
+        if !jobs.is_empty() {
+            h.busy.store(true, Ordering::SeqCst);
+            let result = consolidate_between_turns(&core, &h, bot_id).await;
+            for job in jobs {
+                if let Input::Consolidate(Some(reply)) = job {
+                    let _ = reply.send(result.clone());
+                }
+            }
+            h.busy.store(false, Ordering::SeqCst);
+        }
+        if batch.is_empty() {
+            continue;
+        }
         let cancel = CancellationToken::new();
         *h.turn.lock().unwrap() = cancel.clone();
         h.busy.store(true, Ordering::SeqCst);
@@ -423,6 +461,31 @@ async fn queue(
         *h.last_request.lock().unwrap() = Some(Instant::now());
         h.busy.store(false, Ordering::SeqCst);
     }
+}
+
+/// Consolidation queued between turns. The provider cache is cold (idle) or the user asked, so the frozen
+/// prefix is dropped and the next turn renders it again from the consolidated memory, in the same epoch.
+async fn consolidate_between_turns(
+    core: &Arc<Core>,
+    h: &Handle,
+    bot_id: i64,
+) -> Result<consolidate::Report, String> {
+    let _serial = h.maint.lock().await;
+    let result = run_consolidation(core, h, bot_id).await.and_then(|r| {
+        let thread_id = get(core, bot_id)?.thread_id;
+        core.db.with(|c| {
+            c.execute(
+                "DELETE FROM prefix_snapshots WHERE thread_id = ?1",
+                [thread_id],
+            )?;
+            Ok(())
+        })?;
+        Ok(r)
+    });
+    result.map_err(|e| {
+        tracing::warn!("bot {bot_id} memory consolidation failed: {e:#}");
+        format!("{e:#}")
+    })
 }
 
 fn turn_opts(bot: &Bot) -> StreamOptions {
@@ -538,7 +601,7 @@ async fn run_turn(
                 system.push(format!("<system-input>\n{}\n</system-input>", text.trim()));
                 replies.extend(reply);
             }
-            Input::Resume => {}
+            Input::Resume | Input::Consolidate(_) => {}
         }
     }
     if !system.is_empty() {
@@ -622,24 +685,97 @@ async fn run_turn(
         notify_long_task(core, &bot, &answer, started.elapsed(), started_ms).await;
     }
 
-    if matches!(
+    let update = matches!(
         stop,
         StopReason::Stop | StopReason::Length | StopReason::ToolUse
-    ) {
-        let (core2, model2) = (core.clone(), model.clone());
-        tokio::spawn(async move {
-            if let Err(e) = memory::update_pass(&core2, bot_id, &model2, &turn).await {
-                tracing::warn!("bot {bot_id} memory update failed: {e:#}");
-            }
-            crate::invalidate::check_logged(&core2, bot_id, &model2, &turn).await;
-        });
-    }
-    if let Err(e) = compaction::maybe_compact(core, bot.thread_id, &model, &ctx, &attribution).await
-    {
-        tracing::warn!("bot {bot_id} compaction failed: {e:#}");
+    )
+    .then_some(turn);
+    // A compaction ends the epoch: the next turn must wait for it (and the consolidation after it) so it
+    // renders the new prefix from the updated memory. Otherwise the memory work runs in the background.
+    let compact = (compaction::estimate(&ctx) > compaction::threshold(&model))
+        .then_some(Compact { ctx, attribution });
+    let wait = compact.is_some();
+    let work = maintain(core.clone(), h.clone(), bot.clone(), model, update, compact);
+    if wait {
+        work.await;
+    } else {
+        tokio::spawn(work);
     }
     if let Err(e) = memory::demote_expired(core) {
         tracing::warn!("demote_expired failed: {e:#}");
+    }
+    Ok(())
+}
+
+struct Compact {
+    ctx: Context,
+    attribution: Attribution,
+}
+
+/// Post-turn memory work, serialized per bot by `Handle::maint`: the update pass (and the invalidate_note
+/// check), then compaction, then consolidation when the compaction started a new epoch (before that
+/// epoch's prefix is rendered, so the next turn sees the consolidated memory).
+async fn maintain(
+    core: Arc<Core>,
+    h: Arc<Handle>,
+    bot: Bot,
+    model: router::Model,
+    turn: Option<Vec<Message>>,
+    compact: Option<Compact>,
+) {
+    let _serial = h.maint.lock().await;
+    if let Some(turn) = turn {
+        if let Err(e) = memory::update_pass(&core, bot.id, &model, &turn).await {
+            tracing::warn!("bot {} memory update failed: {e:#}", bot.id);
+        }
+        crate::invalidate::check_logged(&core, bot.id, &model, &turn).await;
+    }
+    let Some(Compact { ctx, attribution }) = compact else {
+        return;
+    };
+    if let Err(e) = compaction::compact(&core, bot.thread_id, &model, &ctx, &attribution).await {
+        return tracing::warn!("bot {} compaction failed: {e:#}", bot.id);
+    }
+    if let Err(e) = run_consolidation(&core, &h, bot.id).await {
+        tracing::warn!("bot {} memory consolidation failed: {e:#}", bot.id);
+    }
+}
+
+/// One consolidation pass; the caller holds `h.maint`.
+async fn run_consolidation(
+    core: &Core,
+    h: &Handle,
+    bot_id: i64,
+) -> anyhow::Result<consolidate::Report> {
+    *h.last_consolidation.lock().unwrap() = Some(now_ms());
+    consolidate::run(core, bot_id).await
+}
+
+/// Consolidates the bot's memory now (the "consolidate now" button). Queued behind the running turn and
+/// its memory work; the next turn re-renders the prefix so the result shows at once.
+pub async fn consolidate(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<consolidate::Report> {
+    get(core, bot_id)?;
+    let (tx, rx) = oneshot::channel();
+    handle(core, bot_id).send(Input::Consolidate(Some(tx)))?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("bot runtime stopped"))?
+        .map_err(anyhow::Error::msg)
+}
+
+/// Queues an idle consolidation for every bot that is due (`consolidate::due`).
+fn queue_idle_consolidations(core: &Arc<Core>) -> anyhow::Result<()> {
+    let now = now_ms();
+    for bot in list(core)? {
+        let h = handle(core, bot.id);
+        if h.busy.load(Ordering::SeqCst) || h.pending.load(Ordering::SeqCst) > 0 {
+            continue;
+        }
+        let last = *h.last_consolidation.lock().unwrap();
+        if consolidate::due(core, bot.id, now, last)? {
+            // Set now so the next check does not queue it again while it waits.
+            *h.last_consolidation.lock().unwrap() = Some(now);
+            h.send(Input::Consolidate(None))?;
+        }
     }
     Ok(())
 }
