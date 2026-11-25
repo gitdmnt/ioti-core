@@ -415,6 +415,13 @@ fn query<T>(
     })
 }
 
+/// Escapes `%`, `_` and the backslash for a `LIKE ? ESCAPE` pattern with a backslash escape.
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 fn ratio(n: f64, d: f64) -> f64 {
     if d > 0.0 { n / d } else { 0.0 }
 }
@@ -618,6 +625,106 @@ pub fn tools(core: &Core, f: &Filter) -> anyhow::Result<Vec<ToolStats>> {
     }
     out.sort_by_key(|t| std::cmp::Reverse(t.calls));
     Ok(out)
+}
+
+/// Finished sub-agent tasks of one model and effort. `None` = nothing was reported for the group (never 0).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LeaderboardRow {
+    /// `provider/id`.
+    pub model: String,
+    /// `None` = no reasoning request.
+    pub effort: Option<String>,
+    /// Roles the tasks were created with, sorted.
+    pub roles: Vec<String>,
+    /// done + failed + cancelled.
+    pub tasks: i64,
+    pub done: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    pub success_rate: f64,
+    /// Mean of `finished_at - started_at` over tasks that recorded a start.
+    pub avg_duration_ms: Option<f64>,
+    /// Tasks whose thread has at least one row in `requests`; the averages below are over these.
+    pub measured: i64,
+    pub avg_requests: Option<f64>,
+    /// Prompt tokens per task, cache reads and writes included.
+    pub avg_input_tokens: Option<f64>,
+    pub avg_output_tokens: Option<f64>,
+    pub avg_cost: Option<f64>,
+}
+
+/// Outcomes of finished tasks per model and effort, most tasks first. The time range applies to when the task
+/// finished; `thread_kind` does not apply. Usage is everything the task's thread ever requested, joined by thread.
+// ponytail: deleted tasks drop out (the row is the only place that holds the outcome). Keeping them needs an
+// outcome table in stats written at each finish.
+pub fn leaderboard(core: &Core, f: &Filter) -> anyhow::Result<Vec<LeaderboardRow>> {
+    let mut w = String::from("t.status IN ('done','failed','cancelled')");
+    let mut p: Vec<Value> = Vec::new();
+    let mut add = |cond: &str, v: Value| {
+        w.push_str(" AND ");
+        w.push_str(cond);
+        p.push(v);
+    };
+    if let Some(v) = f.from {
+        add("COALESCE(t.finished_at, t.updated_at) >= ?", v.into());
+    }
+    if let Some(v) = f.to {
+        add("COALESCE(t.finished_at, t.updated_at) < ?", v.into());
+    }
+    if let Some(v) = f.project_id {
+        add("t.project_id = ?", v.into());
+    }
+    if let Some(v) = f.bot_id {
+        add("t.bot_id = ?", v.into());
+    }
+    if let Some(v) = &f.model {
+        add("t.model = ?", v.clone().into());
+    }
+    if let Some(v) = &f.provider {
+        add(
+            "t.model LIKE ? ESCAPE '\\'",
+            format!("{}/%", like_escape(v)).into(),
+        );
+    }
+    let sql = format!(
+        "WITH u AS (SELECT thread_id, COUNT(*) AS n,
+                           SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS i,
+                           SUM(output_tokens) AS o, SUM(cost_total) AS c
+                    FROM requests WHERE thread_id IS NOT NULL GROUP BY thread_id)
+         SELECT t.model, t.effort, COUNT(*), SUM(t.status = 'done'), SUM(t.status = 'failed'),
+                SUM(t.status = 'cancelled'),
+                AVG(CASE WHEN t.started_at IS NOT NULL AND t.finished_at IS NOT NULL
+                         THEN t.finished_at - t.started_at END),
+                COUNT(u.thread_id), AVG(u.n), AVG(u.i), AVG(u.o), AVG(u.c),
+                (SELECT group_concat(role) FROM (SELECT DISTINCT t2.role AS role FROM tasks t2
+                   WHERE t2.model = t.model AND t2.effort IS t.effort AND t2.role IS NOT NULL
+                     AND t2.status IN ('done','failed','cancelled') ORDER BY 1))
+         FROM tasks t LEFT JOIN u ON u.thread_id = t.thread_id
+         WHERE {w} GROUP BY t.model, t.effort ORDER BY COUNT(*) DESC, t.model, t.effort"
+    );
+    query(core, &sql, p, |r| {
+        let tasks: i64 = r.get(2)?;
+        let done: i64 = r.get(3)?;
+        let roles: Option<String> = r.get(12)?;
+        Ok(LeaderboardRow {
+            model: r.get(0)?,
+            effort: r.get(1)?,
+            roles: roles
+                .map(|s| s.split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
+            tasks,
+            done,
+            failed: r.get(4)?,
+            cancelled: r.get(5)?,
+            success_rate: ratio(done as f64, tasks as f64),
+            avg_duration_ms: r.get(6)?,
+            measured: r.get(7)?,
+            avg_requests: r.get(8)?,
+            avg_input_tokens: r.get(9)?,
+            avg_output_tokens: r.get(10)?,
+            avg_cost: r.get(11)?,
+        })
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1677,6 +1784,95 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn leaderboard_groups_finished_tasks_by_model_and_effort() {
+        let core = core();
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'anthropic/claude', 0);
+                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES
+                       (11, 'task', 1, 0), (12, 'task', 1, 0), (13, 'task', 1, 0), (14, 'task', 1, 0), (15, 'task', 1, 0);
+                     INSERT INTO tasks(id, bot_id, thread_id, title, model, role, effort, status, created_at,
+                                       updated_at, started_at, finished_at) VALUES
+                       (1, 1, 11, 't', 'anthropic/claude', 'smol', 'high', 'done', 0, 0, 1000, 4000),
+                       (2, 1, 12, 't', 'anthropic/claude', 'default', 'high', 'failed', 0, 0, NULL, 5000),
+                       (3, 1, 13, 't', 'anthropic/claude', NULL, NULL, 'cancelled', 0, 0, NULL, 6000),
+                       (4, 1, 14, 't', 'anthropic/claude', NULL, 'high', 'working', 0, 0, 1000, NULL),
+                       (5, 1, 15, 't', 'openai/gpt', NULL, 'low', 'done', 0, 0, 1000, 1100);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let m = RequestMetrics::default();
+        let h = hashes(&[]);
+        record(
+            &core,
+            Some(11),
+            &assistant(100, 10, 50, 50, StopReason::Stop),
+            &m,
+            &h,
+        );
+        record(
+            &core,
+            Some(11),
+            &assistant(200, 30, 0, 0, StopReason::Stop),
+            &m,
+            &h,
+        );
+        // The running task's usage is not counted.
+        record(
+            &core,
+            Some(14),
+            &assistant(999, 999, 0, 0, StopReason::Stop),
+            &m,
+            &h,
+        );
+
+        let rows = leaderboard(&core, &Filter::default()).unwrap();
+        assert_eq!(rows.len(), 3);
+        let high = &rows[0];
+        assert_eq!(
+            (high.model.as_str(), high.effort.as_deref()),
+            ("anthropic/claude", Some("high"))
+        );
+        assert_eq!(
+            (high.tasks, high.done, high.failed, high.cancelled),
+            (2, 1, 1, 0)
+        );
+        assert_eq!(high.success_rate, 0.5);
+        assert_eq!(high.roles, ["default", "smol"]);
+        assert_eq!(high.avg_duration_ms, Some(3000.0));
+        assert_eq!((high.measured, high.avg_requests), (1, Some(2.0)));
+        assert_eq!(
+            (high.avg_input_tokens, high.avg_output_tokens),
+            (Some(400.0), Some(40.0))
+        );
+        assert!(high.avg_cost.unwrap() > 0.0);
+        // Nothing reported stays None, not 0.
+        let none = rows.iter().find(|r| r.effort.is_none()).unwrap();
+        assert_eq!((none.tasks, none.cancelled, none.success_rate), (1, 1, 0.0));
+        assert_eq!((none.avg_duration_ms, none.measured), (None, 0));
+        assert!(
+            none.avg_cost.is_none() && none.avg_input_tokens.is_none() && none.roles.is_empty()
+        );
+
+        let f = Filter {
+            provider: Some("openai".into()),
+            ..Default::default()
+        };
+        let rows = leaderboard(&core, &f).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "openai/gpt");
+        let f = Filter {
+            from: Some(4500),
+            to: Some(5500),
+            ..Default::default()
+        };
+        let rows = leaderboard(&core, &f).unwrap();
+        assert_eq!((rows.len(), rows[0].tasks, rows[0].failed), (1, 1, 1));
     }
 
     #[test]
