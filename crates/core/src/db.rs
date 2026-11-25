@@ -9,6 +9,7 @@ const SCHEMA: &[&str] = &[
     include_str!("../schema/20_projects.sql"),
     include_str!("../schema/30_stats.sql"),
     include_str!("../schema/40_forget.sql"),
+    include_str!("../schema/50_skills.sql"),
 ];
 
 /// ponytail: one connection behind a mutex; split into a reader pool if UI queries contend with agent writes.
