@@ -30,6 +30,9 @@ pub mod worktree;
 // Forget
 pub mod forget;
 
+// Skills
+pub mod skills;
+
 // StatsNotify
 pub mod calendar;
 pub mod i18n;
