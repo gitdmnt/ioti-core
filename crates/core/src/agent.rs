@@ -860,7 +860,7 @@ mod tests {
             ctx.messages[4]
         );
         assert!(
-            thread::visible_text(&ctx.messages[6]).ends_with(":1999: line 1999"),
+            thread::visible_text(&ctx.messages[6]).contains("*1999|line 1999\n"),
             "{:?}",
             ctx.messages[6]
         );

@@ -20,10 +20,10 @@ use apply::{EditError, apply_with_recovery, mismatch};
 use parse::{FileOp, Section};
 use store::{Clipboard, payload_hash, seen_lines_from_body};
 
-pub use store::{EditStore, file_hash, for_thread};
+pub use store::{EditStore, MAX_TAGGED_FILE_BYTES, file_hash, for_thread};
 
 /// omp `prompts/hashline.md`, minus the block (`N*`) operations.
-pub const DESCRIPTION: &str = "Hashline patches existing files; new files: `write`. Each file: `[PATH#TAG]`, `TAG` required 4-hex snapshot from latest `read`. Numbers: original `LINE:TEXT`, never hunk-shifted.
+pub const DESCRIPTION: &str = "Hashline patches existing files; new files: `write`. Each file: `[PATH#TAG]`, `TAG` required 4-hex snapshot from latest `read`/`grep`. Numbers: original `LINE:TEXT`, never hunk-shifted.
 
 <ops>
 `PUT N.=M:` replace inclusive N–M with `+` body (`N.=N` for one line).

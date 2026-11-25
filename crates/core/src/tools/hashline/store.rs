@@ -15,6 +15,8 @@ pub const MAX_VERSIONS_PER_PATH: usize = 4;
 pub const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Larger files are tagged but not snapshotted (no stale recovery, no seen-lines guard).
 pub const MAX_SNAPSHOT_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Larger files get no tag at all (omp `MAX_TAGGED_FILE_BYTES`); `grep` shows them untagged.
+pub const MAX_TAGGED_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const NOOP_HARD_LIMIT: u32 = 3;
 /// Threads whose stores are kept; the least recently used one goes first.
 const MAX_THREADS: usize = 64;

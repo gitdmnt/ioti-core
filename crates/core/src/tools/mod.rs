@@ -29,7 +29,7 @@ pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(fs::Write),
         Arc::new(fs::Edit),
         Arc::new(shell::Bash),
-        Arc::new(search::Grep),
+        Arc::new(search::Grep::default()),
         Arc::new(search::Glob),
         Arc::new(web_search::WebSearch),
         Arc::new(web_fetch::WebFetch),
@@ -53,7 +53,7 @@ pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dy
 pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(fs::Read),
-        Arc::new(search::Grep),
+        Arc::new(search::Grep::default()),
         Arc::new(search::Glob),
         Arc::new(web_search::WebSearch),
         Arc::new(web_fetch::WebFetch),

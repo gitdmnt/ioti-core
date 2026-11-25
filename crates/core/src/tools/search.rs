@@ -10,16 +10,17 @@ use router::ToolDef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::hashline::{self, FileText};
 use super::{display, parse, resolve, resolve_readable};
 use crate::agent::{Tool, ToolCx, ToolOutput};
 
 const MAX_MATCHES: usize = 200;
 const MAX_FILES: usize = 500;
-const MAX_MATCH_LINE: usize = 300;
 
 fn walk(root: &Path) -> impl Iterator<Item = PathBuf> {
     WalkBuilder::new(root)
         .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
         .build()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -36,7 +37,16 @@ fn matcher(pattern: &str) -> Result<GlobMatcher, ToolOutput> {
         })
 }
 
-pub struct Grep;
+/// Grep, ported in its output from omp 18.22 (`tools/grep.ts`): every file with a hit is a
+/// section headed `[PATH#TAG]`, where the tag is the whole file's snapshot tag (as `read`
+/// gives it), and its rows are `*LINE:TEXT` (hit) or ` LINE:TEXT` (context). The rows shown are
+/// recorded as seen, so `edit` can patch them under that header without a `read` first.
+/// omp's context defaults are 0 lines before and after; the fields set them (tests).
+#[derive(Default)]
+pub struct Grep {
+    pub context_before: usize,
+    pub context_after: usize,
+}
 
 #[derive(Deserialize)]
 struct GrepArgs {
@@ -60,13 +70,137 @@ fn grep_schema() -> Value {
     })
 }
 
+/// Byte budget of the rows of one `grep` reply. Like a `read` page, the reply stays under the
+/// agent loop's spill threshold (12 KiB), so the rows recorded as seen are exactly the ones
+/// the model received (omp records only the rows its byte cap kept).
+const MAX_BYTES: usize = 10 * 1024;
+
+/// One file's hits: its rows in line order, `None` between rows that are not adjacent.
+struct Section {
+    header: String,
+    rows: Vec<Option<Row>>,
+}
+
+struct Row {
+    line: u32,
+    text: String,
+    /// Cut at `MAX_COLUMNS`: shown, but not seen in full.
+    cut: bool,
+}
+
+/// Rows to show for `hits` (0-based line indices, ascending) with context around each.
+fn rows_for(
+    lines: &[&str],
+    hits: &[usize],
+    before: usize,
+    after: usize,
+    tagged: bool,
+) -> Vec<Option<Row>> {
+    let mut rows = Vec::new();
+    let mut next = 0; // first line index not yet emitted
+    for (n, &hit) in hits.iter().enumerate() {
+        let start = hit.saturating_sub(before).max(next);
+        let end = (hit + after).min(lines.len() - 1);
+        if start > end {
+            continue; // already shown as context of an earlier hit
+        }
+        if start > next && !rows.is_empty() {
+            rows.push(None);
+        }
+        for (index, &line) in lines.iter().enumerate().take(end + 1).skip(start) {
+            let is_hit = hits[n..].binary_search(&index).is_ok();
+            let cut = line.chars().count() > hashline::MAX_COLUMNS;
+            let text = if cut {
+                let head: String = line.chars().take(hashline::MAX_COLUMNS).collect();
+                format!("{head}…")
+            } else {
+                line.to_owned()
+            };
+            let marker = if is_hit { '*' } else { ' ' };
+            let sep = if tagged { ':' } else { '|' };
+            rows.push(Some(Row {
+                line: index as u32 + 1,
+                text: format!("{marker}{}{sep}{text}", index + 1),
+                cut,
+            }));
+            next = index + 1;
+        }
+    }
+    rows
+}
+
+impl Section {
+    fn row_text(row: &Option<Row>) -> &str {
+        row.as_ref().map_or("...", |r| r.text.as_str())
+    }
+}
+
+/// Where the byte budget stopped the output.
+enum Cut {
+    /// Before a section: the files from there on are not shown.
+    BeforeFile,
+    /// Inside the section with this header.
+    Inside(String),
+}
+
+#[derive(Default)]
+struct GrepOutput {
+    body: String,
+    bytes: usize,
+    matches: usize,
+    stopped_at_matches: bool,
+    cut: Option<Cut>,
+    untagged: bool,
+}
+
+impl GrepOutput {
+    /// Append as much of `section` as fits the byte budget (the header with at least one row,
+    /// whole rows only). Returns the lines kept as seen, or `None` when nothing fit.
+    fn push(&mut self, section: &Section) -> Option<Vec<u32>> {
+        let sep = if self.body.is_empty() { 0 } else { 2 };
+        let first = section
+            .rows
+            .first()
+            .map_or(0, |r| Section::row_text(r).len() + 1);
+        if self.bytes + sep + section.header.len() + 1 + first > MAX_BYTES {
+            self.cut = Some(Cut::BeforeFile);
+            return None;
+        }
+        if sep > 0 {
+            self.body.push_str("\n\n");
+        }
+        self.body.push_str(&section.header);
+        self.bytes += sep + section.header.len() + 1;
+        let mut seen = Vec::new();
+        for row in &section.rows {
+            let text = Section::row_text(row);
+            if self.bytes + text.len() + 1 > MAX_BYTES {
+                self.cut = Some(Cut::Inside(section.header.clone()));
+                break;
+            }
+            self.body.push('\n');
+            self.body.push_str(text);
+            self.bytes += text.len() + 1;
+            if let Some(row) = row
+                && !row.cut
+            {
+                seen.push(row.line);
+            }
+        }
+        Some(seen)
+    }
+}
+
 impl Tool for Grep {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "grep".into(),
             description: format!(
-                "Search file contents with a regex. Returns `path:line: text` (at most {MAX_MATCHES} matches). \
-                 Respects .gitignore and skips hidden and binary files."
+                "Search file contents with a regex (Rust syntax), matched per line. Respects .gitignore and skips hidden and binary files.
+
+Output: one section per file, `[PATH#TAG]` then `*LINE:TEXT` per matching line (` LINE:TEXT` for context, `...` between separated rows). The tag is the file's `read` snapshot tag: `edit` can patch the shown lines directly under that `[PATH#TAG]`, no `read` needed first. Lines not shown (behind `...` or outside the section) and rows cut with `…` are unseen: `read` them before editing. A file shown as `[PATH]` with `LINE|TEXT` rows (not UTF-8, over 64 MiB, or outside the working directory) cannot be edited.
+At most {MAX_MATCHES} matches and about {} KB of rows per call.",
+                MAX_BYTES / 1024
             ),
             parameters: grep_schema(),
         }
@@ -99,8 +233,10 @@ impl Tool for Grep {
             };
             let cx2 = cx.clone();
             let pattern = a.pattern.clone();
+            let (before, after) = (self.context_before, self.context_after);
             let job = tokio::task::spawn_blocking(move || {
-                let mut out = Vec::new();
+                let store = hashline::for_thread(cx2.thread_id);
+                let mut out = GrepOutput::default();
                 for path in walk(&root) {
                     let rel = display(&cx2, &path);
                     if filter.as_ref().is_some_and(|f| !f.is_match(&rel)) {
@@ -112,20 +248,66 @@ impl Tool for Grep {
                     if bytes[..bytes.len().min(8192)].contains(&0) {
                         continue;
                     }
-                    let text = String::from_utf8_lossy(&bytes);
-                    for (i, line) in text.lines().enumerate() {
+                    // Lines as `read` numbers them: BOM stripped, CR/CRLF normalized to LF.
+                    let decoded = FileText::decode(&bytes).ok();
+                    let utf8 = decoded.is_some();
+                    let file =
+                        decoded.unwrap_or_else(|| FileText::new(&String::from_utf8_lossy(&bytes)));
+                    let text = file.text.as_str();
+                    let mut lines: Vec<&str> = text.split('\n').collect();
+                    if text.is_empty() || text.ends_with('\n') {
+                        lines.pop();
+                    }
+                    let mut hits = Vec::new();
+                    for (index, line) in lines.iter().enumerate() {
                         if re.is_match(line) {
-                            let line: String = line.trim().chars().take(MAX_MATCH_LINE).collect();
-                            out.push(format!("{rel}:{}: {line}", i + 1));
-                            if out.len() >= MAX_MATCHES {
-                                return out;
+                            hits.push(index);
+                            if out.matches + hits.len() >= MAX_MATCHES {
+                                out.stopped_at_matches = true;
+                                break;
                             }
                         }
+                    }
+                    if hits.is_empty() {
+                        if out.stopped_at_matches {
+                            break;
+                        }
+                        continue;
+                    }
+                    out.matches += hits.len();
+                    // omp tags a file when it is UTF-8 and at most 64 MiB; untagged files
+                    // show `LINE|TEXT` rows that `edit` cannot use. Files `edit` may not touch
+                    // (this thread's spilled outputs) get no tag either, like omp's
+                    // immutable sources.
+                    let tag = (utf8
+                        && bytes.len() <= hashline::MAX_TAGGED_FILE_BYTES
+                        && resolve(&cx2, &path.display().to_string()).is_ok())
+                    .then(|| hashline::file_hash(text));
+                    let section = Section {
+                        header: match &tag {
+                            Some(tag) => hashline::format_header(&rel, tag),
+                            None => format!("[{rel}]"),
+                        },
+                        rows: rows_for(&lines, &hits, before, after, tag.is_some()),
+                    };
+                    let Some(seen) = out.push(&section) else {
+                        break;
+                    };
+                    match &tag {
+                        // An empty set would mean "unrestricted": 0 marks "nothing seen in full".
+                        Some(_) => {
+                            let seen = if seen.is_empty() { vec![0] } else { seen };
+                            store.record(&path, text, Some(&seen));
+                        }
+                        None => out.untagged = true,
+                    }
+                    if out.cut.is_some() || out.stopped_at_matches {
+                        break;
                     }
                 }
                 out
             });
-            let found = match job.await {
+            let out = match job.await {
                 Ok(f) => f,
                 Err(e) => {
                     return ToolOutput::error(format!(
@@ -133,16 +315,36 @@ impl Tool for Grep {
                     ));
                 }
             };
-            if found.is_empty() {
+            if out.body.is_empty() {
                 return ToolOutput::text(format!(
                     "No matches for /{pattern}/. Try a broader pattern, `ignore_case`, or a different path."
                 ));
             }
-            let mut text = found.join("\n");
-            if found.len() >= MAX_MATCHES {
-                text.push_str(&format!(
-                    "\n[Stopped at {MAX_MATCHES} matches. Narrow the pattern, `path` or `glob`.]"
-                ));
+            let mut notices = Vec::new();
+            match &out.cut {
+                Some(Cut::BeforeFile) => notices.push(format!(
+                    "[Output stopped at {} KB; files after the last section are not shown. Narrow the pattern, `path` or `glob`.]",
+                    MAX_BYTES / 1024
+                )),
+                Some(Cut::Inside(header)) => notices.push(format!(
+                    "[Output stopped at {} KB inside {header}; its later rows and the files after it are not shown. Narrow the pattern, `path` or `glob`.]",
+                    MAX_BYTES / 1024
+                )),
+                None if out.stopped_at_matches => notices.push(format!(
+                    "[Stopped at {MAX_MATCHES} matches. Narrow the pattern, `path` or `glob`.]"
+                )),
+                None => {}
+            }
+            if out.untagged {
+                notices.push(
+                    "[Sections headed `[PATH]` without a tag (`LINE|TEXT` rows) cannot be edited with `edit`.]"
+                        .into(),
+                );
+            }
+            let mut text = out.body;
+            if !notices.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&notices.join("\n"));
             }
             ToolOutput::text(text)
         })

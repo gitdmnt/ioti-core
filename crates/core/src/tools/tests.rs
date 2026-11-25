@@ -470,11 +470,190 @@ async fn grep_and_glob_respect_gitignore() {
     let out = tool("grep")
         .call(json!({"pattern": "needle\\(", "glob": "**/*.rs"}), &cx)
         .await;
-    assert_eq!(text(&out), "src/a.rs:2: fn needle() {}");
+    let head = header(&out);
+    assert!(head.starts_with("[src/a.rs#"), "{head}");
+    assert_eq!(text(&out), format!("{head}\n*2:fn needle() {{}}"));
     let out = tool("glob").call(json!({"pattern": "**/*.rs"}), &cx).await;
     assert_eq!(text(&out), "src/a.rs");
     let out = tool("grep").call(json!({"pattern": "("}), &cx).await;
     assert!(out.is_error && text(&out).contains("Invalid regex"));
+}
+
+/// The `[PATH#TAG]` / `[PATH]` section headers of a `grep` reply, in order.
+fn sections(out: &ToolOutput) -> Vec<String> {
+    let text = text(out);
+    assert!(!out.is_error, "{text}");
+    text.lines()
+        .filter(|l| l.starts_with('[') && l.ends_with(']') && !l.contains(' '))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn edit_with(head: &str, ops: &str, cx: &ToolCx) -> ToolOutput {
+    call("edit", json!({"input": format!("{head}\n{ops}\n")}), cx).await
+}
+
+#[tokio::test]
+async fn grep_tags_its_hits_for_edit_without_a_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = "fn a() {}\nlet x = 1;\nlet y = 2;\nfn needle() {}\nlet z = 3;\n";
+    std::fs::write(dir.path().join("a.rs"), a).unwrap();
+    std::fs::write(dir.path().join("b.rs"), "// needle\nkeep\n").unwrap();
+    let cx = cx(dir.path());
+
+    let out = call("grep", json!({"pattern": "needle"}), &cx).await;
+    let heads = sections(&out);
+    assert_eq!(heads.len(), 2, "{}", text(&out));
+    let (ha, hb) = (&heads[0], &heads[1]);
+    // The tag is the whole file's, as `read` computes it.
+    assert_eq!(*ha, format!("[a.rs#{}]", hashline::file_hash(a)));
+    assert_eq!(
+        text(&out),
+        format!("{ha}\n*4:fn needle() {{}}\n\n{hb}\n*1:// needle")
+    );
+
+    // A hit line is editable straight from the grep reply.
+    let out = edit_with(ha, "PUT 4.=4:\n+fn found() {}", &cx).await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        "fn a() {}\nlet x = 1;\nlet y = 2;\nfn found() {}\nlet z = 3;\n"
+    );
+    // A line the grep did not show is not.
+    let out = edit_with(hb, "PUT 2.=2:\n+changed", &cx).await;
+    assert!(
+        out.is_error && text(&out).contains("never displayed"),
+        "{}",
+        text(&out)
+    );
+    // A file changed after the grep makes its tag stale.
+    std::fs::write(
+        dir.path().join("b.rs"),
+        "// needle (edited elsewhere)\nkeep\n",
+    )
+    .unwrap();
+    let out = edit_with(hb, "PUT 1.=1:\n+// mine", &cx).await;
+    assert!(
+        out.is_error && text(&out).contains("file changed between read and edit"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[tokio::test]
+async fn grep_context_rows_are_seen_and_gaps_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let body: String = (1..=10)
+        .map(|i| match i {
+            3 | 5 | 9 => format!("hit {i}\n"),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    std::fs::write(dir.path().join("f.txt"), body).unwrap();
+    let cx = cx(dir.path());
+    let grep = search::Grep {
+        context_before: 1,
+        context_after: 1,
+    };
+
+    let out = grep.call(json!({"pattern": "^hit"}), &cx).await;
+    let head = header(&out);
+    assert_eq!(
+        text(&out),
+        format!(
+            "{head}\n 2:line 2\n*3:hit 3\n 4:line 4\n*5:hit 5\n 6:line 6\n...\n 8:line 8\n*9:hit 9\n 10:line 10"
+        )
+    );
+    let out = edit_with(&head, "PUT 7.=7:\n+LINE 7", &cx).await;
+    assert!(
+        out.is_error && text(&out).contains("never displayed"),
+        "{}",
+        text(&out)
+    );
+    let out = edit_with(&head, "PUT 2.=2:\n+LINE 2\nPUT 10.=10:\n+LINE 10", &cx).await;
+    assert!(!out.is_error, "{}", text(&out));
+}
+
+#[tokio::test]
+async fn grep_tags_like_read_and_leaves_non_utf8_untagged() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a_win.txt"), "\u{feff}one\r\nneedle\r\n").unwrap();
+    std::fs::write(
+        dir.path().join("b_sjis.txt"),
+        [0x82, 0xa0, b'\n', b'n', b'e', b'e', b'd', b'l', b'e', b'\n'],
+    )
+    .unwrap();
+    let cx = cx(dir.path());
+
+    let out = call("grep", json!({"pattern": "needle"}), &cx).await;
+    let heads = sections(&out);
+    // BOM and CRLF are normalized before hashing, exactly as `read` does.
+    assert_eq!(
+        heads[0],
+        format!("[a_win.txt#{}]", hashline::file_hash("one\nneedle\n"))
+    );
+    assert_eq!(
+        text(&out),
+        format!(
+            "{}\n*2:needle\n\n[b_sjis.txt]\n*2|needle\n\n\
+             [Sections headed `[PATH]` without a tag (`LINE|TEXT` rows) cannot be edited with `edit`.]",
+            heads[0]
+        )
+    );
+    let out = edit_with(&heads[0], "PUT 2.=2:\n+found", &cx).await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(
+        std::fs::read(dir.path().join("a_win.txt")).unwrap(),
+        "\u{feff}one\r\nfound\r\n".as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn grep_stays_under_the_spill_threshold_and_records_only_what_it_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = "x".repeat(100);
+    for f in 0..30 {
+        let body: String = (1..=10).map(|i| format!("needle {i} {row}\n")).collect();
+        std::fs::write(dir.path().join(format!("f{f:02}.txt")), body).unwrap();
+    }
+    let cx = cx(dir.path());
+
+    let out = call("grep", json!({"pattern": "needle"}), &cx).await;
+    let shown = text(&out);
+    assert!(shown.len() < 12 * 1024, "{}", shown.len());
+    let note = shown.lines().last().unwrap();
+    assert!(
+        note.starts_with("[Output stopped at 10 KB inside [f"),
+        "{note}"
+    );
+    // The section the budget cut: its last shown row is seen, the next one is not.
+    let cut_head = note
+        .split(" inside ")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .unwrap()
+        .to_owned();
+    let section = shown.split(&format!("{cut_head}\n")).nth(1).unwrap();
+    let last: u32 = section
+        .lines()
+        .take_while(|l| l.starts_with('*'))
+        .last()
+        .map(|l| l[1..l.find(':').unwrap()].parse().unwrap())
+        .unwrap();
+    assert!(last < 10, "{section}");
+    let out = edit_with(
+        &cut_head,
+        &format!("PUT {}.={}:\n+y", last + 1, last + 1),
+        &cx,
+    )
+    .await;
+    assert!(
+        out.is_error && text(&out).contains("never displayed"),
+        "{}",
+        text(&out)
+    );
+    let out = edit_with(&cut_head, &format!("PUT {last}.={last}:\n+y"), &cx).await;
+    assert!(!out.is_error, "{}", text(&out));
 }
 
 #[tokio::test]
@@ -529,8 +708,12 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
     let out = tool("grep")
         .call(json!({"pattern": "alp", "path": mine_file}), &cx)
         .await;
+    // `edit` cannot touch the spilled output, so grep shows it without a tag.
     assert!(
-        !out.is_error && text(&out).ends_with(":1: alpha"),
+        text(&out).ends_with(
+            "/spill/1/c1.txt]\n*1|alpha\n\n\
+             [Sections headed `[PATH]` without a tag (`LINE|TEXT` rows) cannot be edited with `edit`.]"
+        ),
         "{}",
         text(&out)
     );
