@@ -157,10 +157,11 @@ impl Orchestrate {
             }
             "task_get" => {
                 "A task's details as JSON: status, note, percent, instruction and result (once finished). For \
-                 a task in a project also `project`, `worktree`, `branch`, `merge_state` (none, pending, merged, \
-                 held, conflict, hook_failed, blocked, pr_open, stacked, pr_closed), `pr_url`, and `diff`: \
-                 commits ahead of and behind the default branch, `git diff --stat` of the branch, uncommitted \
-                 files in the worktree."
+                 a task in a project also `project`, `worktree`, `worktree_state` (ready; none: cleaned up or \
+                 not made yet; missing: recorded but not on disk; the next turn makes it again in both), \
+                 `branch`, `merge_state` (none, pending, merged, held, conflict, hook_failed, blocked, pr_open, \
+                 stacked, pr_closed), `pr_url`, and `diff`: commits ahead of and behind the default branch, \
+                 `git diff --stat` of the branch, uncommitted files in the worktree."
             }
             "task_message" => {
                 "Send a follow-up instruction to a task. Interrupts its running turn; reopens a finished task."
@@ -411,6 +412,13 @@ fn details(core: &Core, t: &Task) -> anyhow::Result<Value> {
             "default_branch": p.default_branch,
             "integrate": t.integrate.as_deref().unwrap_or(&p.integrate),
         });
+        if t.isolation == "worktree" {
+            v["worktree_state"] = json!(match t.worktree.as_deref() {
+                Some(tree) if worktree::is_tree(std::path::Path::new(tree)) => "ready",
+                Some(_) => "missing",
+                None => "none",
+            });
+        }
         v["diff"] = match worktree::diff(core, t.id) {
             Ok(d) => serde_json::to_value(d)?,
             Err(e) => json!({ "error": format!("{e:#}") }),

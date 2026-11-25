@@ -865,7 +865,7 @@ async fn run_turn(
             // Read again: `ensure` wrote the worktree.
             get(core, id).and_then(|task| prepare(core, &task, &cancel))
         }
-        Err(e) => Err(e.context("worktree")),
+        Err(e) => Err(e.context("the turn did not start: the task's worktree could not be made")),
     };
     let mut merge = None;
     let (result, ran) = match prepared {
@@ -977,14 +977,29 @@ fn prepare(
         .map(|pid| projects::get(core, pid))
         .transpose()?;
     let cwd = match (&project, &task.worktree) {
-        (Some(_), Some(tree)) if task.isolation == "worktree" => PathBuf::from(tree),
+        (Some(p), Some(tree)) if task.isolation == "worktree" => {
+            // Never made here: an empty directory at a removed worktree's path would let the turn run
+            // without git (task #77). `ensure` has just made or checked it.
+            let tree = PathBuf::from(tree);
+            anyhow::ensure!(
+                worktree::is_tree(&tree),
+                "the worktree {} of task {} in project {} is gone or not a git worktree",
+                tree.display(),
+                task.id,
+                p.name
+            );
+            tree
+        }
         (Some(p), _) if task.isolation == "worktree" => {
             anyhow::bail!("task {} has no worktree in project {}", task.id, p.name)
         }
         (Some(p), _) => PathBuf::from(&p.path),
-        (None, _) => workspace(core, task.bot_id),
+        (None, _) => {
+            let dir = workspace(core, task.bot_id);
+            std::fs::create_dir_all(&dir)?;
+            dir
+        }
     };
-    std::fs::create_dir_all(&cwd)?;
     let prefix = prefix::for_task(core, &bot, task, &cwd)?;
     let (_, messages) = thread::load_live(core, task.thread_id)?;
     let mut tools = task_tools(core, &bot, task.id);
@@ -2108,6 +2123,106 @@ mod tests {
         );
         assert!(tree.exists());
         assert_eq!(git(main, &["log", "--format=%s", "main"]), "main\ninit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reopened_task_works_in_a_worktree_made_again_after_the_clean_up() {
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                bash("c1", "echo one > a.txt && git add -A && git commit -qm one"),
+                ScriptedLlm::text("Edited"),
+                filed("edited a.txt"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+                // Reopened: works and commits in the worktree made again.
+                bash("c2", "echo two > b.txt && git add -A && git commit -qm two"),
+                ScriptedLlm::text("Edited again"),
+                filed("edited b.txt"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let (repo, t) = project_task(&core, &bot);
+        let main = repo.path();
+        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        // Merged and cleaned up: no directory is left at the worktree's path, and task_get says so.
+        eventually(|| get(&core, t.id).unwrap().worktree.is_none()).await;
+        let tree = worktree::path_for(&core, t.project_id.unwrap(), t.id);
+        assert!(!tree.exists());
+        let (out, err) = call_tool(&core, &bot, "task_get", json!({"id": t.id})).await;
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            !err && v["worktree_state"] == "none" && v["branch"].is_null(),
+            "{out}"
+        );
+        eventually(|| llm.seen.lock().unwrap().len() == 6).await;
+        // `main` moves on, then the orchestrator reopens the task.
+        crate::worktree::tests::sh(main, "echo m > m.txt && git add -A && git commit -qm main");
+        send_as(&core, t.id, "also add b.txt".into(), false).unwrap();
+        eventually(|| bot_inputs(&core, &bot).len() == 2).await;
+        let report = &bot_inputs(&core, &bot)[1];
+        assert!(
+            report.contains("outcome: edited b.txt") && report.contains("Merged into `main`: "),
+            "{report}"
+        );
+        assert_eq!(
+            git(main, &["log", "--format=%s", "main"]),
+            "two\nmain\none\ninit"
+        );
+        eventually(|| get(&core, t.id).unwrap().worktree.is_none()).await;
+        let t = get(&core, t.id).unwrap();
+        assert_eq!(
+            (t.status.as_str(), t.merge_state.as_str()),
+            ("done", "merged")
+        );
+        eventually(|| llm.seen.lock().unwrap().len() == 12).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turn_fails_when_the_worktree_cannot_be_made() {
+        let (core, _llm, _dir) = testutil::core(vec![ScriptedLlm::text("Relayed")], 200_000);
+        let bot = new_bot(&core);
+        let repo = crate::worktree::tests::temp_repo();
+        // A ref in the way of the task's branch name: `git worktree add -b` refuses.
+        let next: i64 = core
+            .db
+            .with(|c| {
+                Ok(
+                    c.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM tasks", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        git(
+            repo.path(),
+            &["branch", &format!("{}/x", worktree::branch_name(next))],
+        );
+        let project = projects::create(&core, repo.path().to_str().unwrap(), None, None)
+            .unwrap()
+            .project;
+        let input = TaskInput {
+            title: "Edit".into(),
+            instruction: "edit".into(),
+            project_id: Some(project.id),
+            ..Default::default()
+        };
+        let t = create(&core, bot.id, &input).unwrap();
+        assert_eq!(t.id, next);
+        eventually(|| status_is(&core, t.id, "failed")).await;
+        let t = get(&core, t.id).unwrap();
+        assert!(
+            t.note.contains("the task's worktree could not be made")
+                && t.note.contains("could not make the worktree"),
+            "{}",
+            t.note
+        );
+        let tree = worktree::path_for(&core, project.id, t.id);
+        assert!(t.worktree.is_none() && !tree.exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]
