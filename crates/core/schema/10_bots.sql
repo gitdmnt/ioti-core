@@ -1,4 +1,5 @@
--- OWNER: CoreBots. Content-bearing tables (forget scope): threads/events/events_fts, prefix_snapshots, memories/memories_fts.
+-- OWNER: CoreBots. Content-bearing tables (forget scope): threads/events/events_fts, prefix_snapshots, memories/memories_fts,
+-- tasks (title, note), questions (title, body, options, answer).
 CREATE TABLE IF NOT EXISTS bots (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -41,9 +42,30 @@ CREATE TABLE IF NOT EXISTS tasks (
   percent INTEGER,                      -- 0-100 when the sub-agent reports one
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  finished_at INTEGER
+  finished_at INTEGER,
+  started_at INTEGER                    -- first thinking/working; NULL = never ran or before this column (calendar.rs falls back)
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, id);
+
+-- Open decisions a bot or one of its tasks asked the user (`ask_user`, questions.rs). Non-blocking: the answer is
+-- delivered later as system input to the asking task while it runs, else to the bot's thread.
+-- Content-bearing columns (forget scope): title, body, options, recommended, answer.
+CREATE TABLE IF NOT EXISTS questions (
+  id INTEGER PRIMARY KEY,
+  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE, -- the asking thread (bot or task)
+  task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,              -- set when a sub-agent asked
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',        -- Markdown context
+  options TEXT NOT NULL DEFAULT '[]',   -- JSON array of suggested answers
+  recommended TEXT,                     -- one of options
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','dismissed')),
+  answer TEXT,
+  created_at INTEGER NOT NULL,
+  answered_at INTEGER                   -- answered or dismissed
+);
+CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status, id);
+CREATE INDEX IF NOT EXISTS idx_questions_bot ON questions(bot_id, id);
 
 -- Append-only transcript. kind: 'message' (body = router::Message JSON) | 'summary' (body = {"text": ...}, starts an epoch)
 CREATE TABLE IF NOT EXISTS events (

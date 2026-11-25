@@ -88,6 +88,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "role", "TEXT"),
     ("tasks", "effort", "TEXT"),
     ("bots", "model_roles", "TEXT"),
+    ("tasks", "started_at", "INTEGER"),
 ];
 
 /// M10: `memories.layer` became `visibility` plus new columns, and the FTS index gained `title` and

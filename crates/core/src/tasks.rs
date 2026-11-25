@@ -307,12 +307,13 @@ fn status(core: &Core, id: i64) -> anyhow::Result<String> {
         .with(|c| Ok(c.query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0))?))
 }
 
-/// Writes `status` (and `finished_at`); emits TaskChanged and returns true when it changed.
+/// Writes `status` (and `finished_at`, `started_at` on the first run); emits TaskChanged and returns true when it changed.
 fn set_status(core: &Core, id: i64, bot_id: i64, status: &str) -> anyhow::Result<bool> {
     let n = core.db.with(|c| {
         Ok(c.execute(
             "UPDATE tasks SET status = ?2, updated_at = ?3,
-               finished_at = CASE WHEN ?2 IN ('done','failed','cancelled') THEN ?3 END
+               finished_at = CASE WHEN ?2 IN ('done','failed','cancelled') THEN ?3 END,
+               started_at = COALESCE(started_at, CASE WHEN ?2 IN ('thinking','working') THEN ?3 END)
              WHERE id = ?1 AND status != ?2",
             params![id, status, now_ms()],
         )?)
