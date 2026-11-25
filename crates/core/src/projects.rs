@@ -809,7 +809,7 @@ pub fn create(
     }
 }
 
-/// `create` for a bot: a new project is announced (OS notification or in-app toast, design 4.1).
+/// `create` for a bot: a new project is announced (OS notification, design 4.1).
 pub async fn register(
     core: &Core,
     path: &str,

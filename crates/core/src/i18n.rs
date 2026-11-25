@@ -1,4 +1,4 @@
-//! OWNER: StatsNotify. Strings Rust shows to the user (OS notifications, in-app toasts, Discord embeds, the tray
+//! OWNER: StatsNotify. Strings Rust shows to the user (OS notifications, Discord embeds, the tray
 //! menu) in the UI language. Errors, prompts, tool descriptions and system inputs stay in English.
 //!
 //! Every [`Msg`] arm matches on [`Lang`] without a wildcard, so a message missing one language does not compile.
