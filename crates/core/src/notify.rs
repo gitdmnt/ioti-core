@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use rusqlite::OptionalExtension;
 
+use crate::i18n::{self, BudgetScope, Lang, Msg};
 use crate::{Core, CoreEvent, Notification, NotificationKind, now_ms};
 
 const DEDUPE_WINDOW_MS: i64 = 60_000;
@@ -44,10 +45,11 @@ pub fn refresh_badge(core: &Core) -> anyhow::Result<()> {
 
 /// Sends a test message on one channel ("os" | "discord") and returns the delivery error, if any.
 pub async fn test_send(core: &Core, channel: &str) -> anyhow::Result<()> {
+    let lang = i18n::lang(core);
     let n = Notification {
         kind: NotificationKind::RoutineResult,
-        title: "my-harness test notification".into(),
-        body: "If you can read this, notifications work.".into(),
+        title: Msg::TestTitle.text(lang),
+        body: Msg::TestBody.text(lang),
         link: None,
         issue_id: None,
         bot_id: None,
@@ -90,18 +92,20 @@ pub fn start(core: Arc<Core>) {
 /// One pass of the background checks; each alert fires once per period (keyed in notification_log).
 pub async fn tick(core: &Core) -> anyhow::Result<()> {
     escalate(core).await?;
+    let lang = i18n::lang(core);
     for b in crate::stats::budgets(core)?
         .into_iter()
         .filter(|b| b.exceeded)
     {
-        let scope = match b.project_id {
-            Some(p) => format!("project {p}"),
-            None => b.scope.clone(),
-        };
+        let scope = BudgetScope::from_stats(&b.scope, b.project_id);
         let n = Notification {
             kind: NotificationKind::BudgetExceeded,
-            title: format!("Budget exceeded: {scope}"),
-            body: format!("${:.2} spent of ${:.2}", b.spent_usd, b.limit_usd),
+            title: Msg::BudgetExceeded(scope).text(lang),
+            body: Msg::BudgetSpent {
+                spent: b.spent_usd,
+                limit: b.limit_usd,
+            }
+            .text(lang),
             link: Some("harness://stats".into()),
             issue_id: None,
             bot_id: None,
@@ -120,7 +124,7 @@ pub async fn tick(core: &Core) -> anyhow::Result<()> {
         .setting::<f64>("quota_low_threshold")?
         .unwrap_or(0.9);
     for q in crate::stats::quota(core)?.into_iter().filter(|q| !q.stale) {
-        if let Some((n, key)) = quota_alert(&q, threshold, now_ms()) {
+        if let Some((n, key)) = quota_alert(&q, threshold, now_ms(), lang) {
             let channels = routes(core, n.kind)?;
             deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await?;
         }
@@ -135,50 +139,43 @@ pub(crate) fn quota_alert(
     q: &crate::stats::QuotaStatus,
     low_threshold: f64,
     now: i64,
+    lang: Lang,
 ) -> Option<(Notification, String)> {
     let period = q.resets_at.map_or(0, |r| (r + 1_800_000) / 3_600_000);
     let resets = match q.resets_at {
-        Some(r) if r > now => format!(
-            ", resets in {} ({})",
-            fmt_wait(r - now),
-            router::quota::fmt_iso(r)
-        ),
-        _ => String::new(),
+        Some(r) if r > now => Some((i18n::wait(lang, r - now), router::quota::fmt_iso(r))),
+        _ => None,
     };
+    let (provider, window) = (q.provider.as_str(), q.window.as_str());
     let (kind, title, tag) = if q.limited {
         (
             NotificationKind::QuotaExhausted,
-            format!("Limit reached: {} {}", q.provider, q.window),
+            Msg::QuotaExhausted { provider, window }.text(lang),
             "quota_exhausted",
         )
     } else if q.used_fraction >= low_threshold {
         (
             NotificationKind::QuotaLow,
-            format!("Quota low: {} {}", q.provider, q.window),
+            Msg::QuotaLow { provider, window }.text(lang),
             "quota",
         )
     } else {
         return None;
     };
+    let body = Msg::QuotaUsed {
+        pct: q.used_fraction * 100.0,
+        resets: resets.as_ref().map(|(w, at)| (w.as_str(), at.as_str())),
+    }
+    .text(lang);
     let n = Notification {
         kind,
         title,
-        body: format!("{:.0}% used{resets}", q.used_fraction * 100.0),
+        body,
         link: Some("harness://stats".into()),
         issue_id: None,
         bot_id: None,
     };
     Some((n, format!("{tag}:{}:{}:{period}", q.provider, q.window)))
-}
-
-/// `2h 05m`, `3d 4h`, `12m`.
-fn fmt_wait(ms: i64) -> String {
-    let m = ms / 60_000;
-    match m {
-        m if m >= 1440 => format!("{}d {}h", m / 1440, m % 1440 / 60),
-        m if m >= 60 => format!("{}h {:02}m", m / 60, m % 60),
-        m => format!("{m}m"),
-    }
 }
 
 /// needs_input unanswered longer than `escalate_after_min` -> Discord once per needs_input entry.
@@ -196,11 +193,15 @@ async fn escalate(core: &Core) -> anyhow::Result<()> {
         let rows = st.query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     })?;
+    let lang = i18n::lang(core);
     for (id, title, since) in stale {
         let n = Notification {
             kind: NotificationKind::NeedsInput,
-            title: format!("Still waiting for you: #{id} {title}"),
-            body: format!("Needs input for {} min", (now_ms() - since) / 60_000),
+            title: Msg::StillWaiting { id, title: &title }.text(lang),
+            body: Msg::NeedsInputFor {
+                minutes: (now_ms() - since) / 60_000,
+            }
+            .text(lang),
             link: Some(format!("harness://issue/{id}")),
             issue_id: Some(id),
             bot_id: None,
@@ -374,6 +375,8 @@ fn embed(core: &Core, n: &Notification) -> anyhow::Result<serde_json::Value> {
         IssueFailed | BudgetExceeded | QuotaExhausted => 0xe74c3c,
         NeedsInput | ReviewReady | QuotaLow => 0xf1c40f,
     };
+    // ponytail: the embed labels follow the language at delivery, the title and body the one at creation.
+    let lang = i18n::lang(core);
     let mut fields = Vec::new();
     if let Some(issue) = n.issue_id {
         let (cost, started, finished): (f64, Option<i64>, Option<i64>) = core.db.with(|c| {
@@ -392,17 +395,23 @@ fn embed(core: &Core, n: &Notification) -> anyhow::Result<serde_json::Value> {
                 .unwrap_or((None, None));
             Ok((cost, times.0, times.1))
         })?;
-        fields.push(
-            serde_json::json!({"name": "Cost", "value": format!("${cost:.2}"), "inline": true}),
-        );
+        fields.push(serde_json::json!({
+            "name": Msg::DiscordCost.text(lang),
+            "value": format!("${cost:.2}"),
+            "inline": true,
+        }));
         if let (Some(s), Some(f)) = (started, finished) {
-            let secs = (f - s).max(0) / 1000;
-            fields.push(serde_json::json!({"name": "Duration", "value": format!("{}m {}s", secs / 60, secs % 60), "inline": true}));
+            let secs = ((f - s).max(0) / 1000) as u64;
+            fields.push(serde_json::json!({
+                "name": Msg::DiscordDuration.text(lang),
+                "value": i18n::duration(lang, secs),
+                "inline": true,
+            }));
         }
     }
     if let Some(link) = &n.link {
         // Discord only links http(s) URLs, so the deep link is shown as text.
-        fields.push(serde_json::json!({"name": "Open", "value": link}));
+        fields.push(serde_json::json!({"name": Msg::DiscordOpen.text(lang), "value": link}));
     }
     Ok(serde_json::json!({
         "embeds": [{
@@ -798,10 +807,17 @@ mod tests {
             limited: false,
             stale: false,
         };
-        let (n, key) = quota_alert(&q, 0.9, 0).unwrap();
+        let (n, key) = quota_alert(&q, 0.9, 0, Lang::En).unwrap();
         assert_eq!(
             (n.kind, key.as_str()),
             (NotificationKind::QuotaLow, "quota:anthropic:5h:0")
+        );
+        let (n, _) = quota_alert(&q, 0.9, 10 - 7_500_000, Lang::Ja).unwrap();
+        assert_eq!(n.title, "サブスク枠の残りわずか: anthropic 5h");
+        assert!(
+            n.body.starts_with("95% 使用、2時間5分後に回復 ("),
+            "{}",
+            n.body
         );
         assert!(
             quota_alert(
@@ -810,7 +826,8 @@ mod tests {
                     ..q
                 },
                 0.9,
-                0
+                0,
+                Lang::En
             )
             .is_none()
         );

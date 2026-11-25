@@ -32,6 +32,7 @@ pub mod forget;
 
 // StatsNotify
 pub mod calendar;
+pub mod i18n;
 pub mod notify;
 pub mod stats;
 
