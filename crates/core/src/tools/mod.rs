@@ -1,1 +1,117 @@
 //! OWNER: CoreBots. Built-in tools (fs, shell, search, memory).
+
+mod fs;
+mod memory;
+mod search;
+mod shell;
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::Core;
+use crate::agent::{Tool, ToolCx, ToolOutput};
+
+/// read, write, edit, bash, grep, glob — confined to `ToolCx::cwd`.
+pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(fs::Read),
+        Arc::new(fs::Write),
+        Arc::new(fs::Edit),
+        Arc::new(shell::Bash),
+        Arc::new(search::Grep),
+        Arc::new(search::Glob),
+    ]
+}
+
+/// read, grep, glob (reviewers, inspection-only agents).
+pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
+    vec![Arc::new(fs::Read), Arc::new(search::Grep), Arc::new(search::Glob)]
+}
+
+/// memory_search, memory_write over the bot's memories and the projects it leads.
+pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(memory::Search { core: core.clone(), bot_id }),
+        Arc::new(memory::Write { core: core.clone(), bot_id }),
+    ]
+}
+
+/// Every selectable built-in tool name, sorted.
+pub fn names() -> Vec<String> {
+    let mut names: Vec<String> = coding_tools().iter().map(|t| t.def().name).collect();
+    names.extend([memory::SEARCH.to_string(), memory::WRITE.to_string()]);
+    names.sort();
+    names
+}
+
+/// Decodes tool arguments; the error tells the model what was expected.
+fn parse<T: DeserializeOwned>(tool: &str, args: Value, schema: &Value) -> Result<T, ToolOutput> {
+    serde_json::from_value(args).map_err(|e| {
+        ToolOutput::error(format!("Invalid arguments for `{tool}`: {e}. Call it again with arguments matching this schema: {schema}"))
+    })
+}
+
+/// Resolves `path` (relative to `cx.cwd`, or absolute) and rejects anything outside `cx.cwd`, symlinks included.
+fn resolve(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
+    resolve_in(cx, path, false)
+}
+
+/// Like `resolve`, but also accepts this thread's spilled tool outputs (`cx.spill_dir`).
+fn resolve_readable(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
+    resolve_in(cx, path, true)
+}
+
+fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, ToolOutput> {
+    let root = cx.cwd.canonicalize().unwrap_or_else(|_| cx.cwd.clone());
+    let p = Path::new(path);
+    let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    let mut lexical = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            Component::CurDir => {}
+            c => lexical.push(c),
+        }
+    }
+    // Canonicalize the longest existing ancestor so symlinks cannot escape the root.
+    let mut existing = lexical.clone();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => rest.push(name.to_os_string()),
+            None => break,
+        }
+        existing.pop();
+    }
+    let mut real = existing.canonicalize().unwrap_or(existing);
+    for name in rest.into_iter().rev() {
+        real.push(name);
+    }
+    if real.starts_with(&root) {
+        return Ok(real);
+    }
+    if allow_spill && let Some(dir) = &cx.spill_dir {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if real.starts_with(&dir) {
+            return Ok(real);
+        }
+    }
+    Err(ToolOutput::error(format!(
+        "`{path}` is outside the working directory {}. Use a path inside it (relative paths resolve against it).",
+        root.display()
+    )))
+}
+
+/// `path` relative to `cx.cwd` for display.
+fn display(cx: &ToolCx, path: &Path) -> String {
+    let root = cx.cwd.canonicalize().unwrap_or_else(|_| cx.cwd.clone());
+    path.strip_prefix(&root).unwrap_or(path).display().to_string()
+}
+
+#[cfg(test)]
+mod tests;

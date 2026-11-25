@@ -1,1 +1,141 @@
-//! OWNER: CoreBots.
+//! OWNER: CoreBots. Frozen system prefix per (thread, compaction epoch).
+//!
+//! Section names match the stats sections (`system`, `memory`, `history`) so `cache_break` can name them.
+
+use std::collections::BTreeMap;
+
+use router::{CacheTtl, SystemBlock, ToolDef};
+use rusqlite::{OptionalExtension, params};
+
+use crate::Core;
+use crate::bots::Bot;
+use crate::memory::{self, Scope};
+use crate::thread;
+
+/// Relevant log memories rendered into the prefix.
+const LOG_LIMIT: usize = 30;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefix {
+    pub blocks: Vec<SystemBlock>,
+    /// section name -> hash of its block text
+    pub hashes: BTreeMap<String, String>,
+}
+
+/// Stable 64-bit FNV-1a, hex. Stored hashes are compared across app versions, so no `DefaultHasher`.
+pub fn hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+pub fn tools_hash(tools: &[ToolDef]) -> String {
+    hash(&serde_json::to_string(tools).unwrap_or_default())
+}
+
+/// The frozen prefix for the thread's current epoch. On the first request of an epoch `render` produces
+/// (section, text) pairs; empty sections are skipped and the last block gets a Long cache breakpoint.
+pub fn frozen(
+    core: &Core,
+    thread_id: i64,
+    render: impl FnOnce() -> anyhow::Result<Vec<(String, String)>>,
+) -> anyhow::Result<Prefix> {
+    let epoch = thread::epoch(core, thread_id)?;
+    if let Some(p) = load(core, thread_id, Some(epoch))? {
+        return Ok(p);
+    }
+    let sections: Vec<(String, String)> = render()?.into_iter().filter(|(_, t)| !t.trim().is_empty()).collect();
+    let mut blocks: Vec<SystemBlock> = sections.iter().map(|(_, t)| SystemBlock { text: t.clone(), cache: None }).collect();
+    if let Some(last) = blocks.last_mut() {
+        last.cache = Some(CacheTtl::Long);
+    }
+    let hashes: BTreeMap<String, String> = sections.iter().map(|(name, t)| (name.clone(), hash(t))).collect();
+    let (b, h) = (serde_json::to_string(&blocks)?, serde_json::to_string(&hashes)?);
+    core.db.with(|c| {
+        c.execute(
+            "INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(thread_id) DO UPDATE SET epoch = excluded.epoch, blocks = excluded.blocks, hashes = excluded.hashes",
+            params![thread_id, epoch, b, h],
+        )?;
+        Ok(())
+    })?;
+    Ok(Prefix { blocks, hashes })
+}
+
+/// The stored snapshot (any epoch when `epoch` is None).
+pub fn load(core: &Core, thread_id: i64, epoch: Option<i64>) -> anyhow::Result<Option<Prefix>> {
+    let row: Option<(i64, String, String)> = core.db.with(|c| {
+        Ok(c.query_row("SELECT epoch, blocks, hashes FROM prefix_snapshots WHERE thread_id = ?1", [thread_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?)
+    })?;
+    match row {
+        Some((e, blocks, hashes)) if epoch.is_none_or(|want| want == e) => {
+            Ok(Some(Prefix { blocks: serde_json::from_str(&blocks)?, hashes: serde_json::from_str(&hashes)? }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Bot prefix: role prompt, memory (profile, relevant log, led projects), and the epoch's summary.
+pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
+    frozen(core, bot.thread_id, || {
+        let (summary, live) = thread::load_live(core, bot.thread_id)?;
+        // Relevance query: the most recent user text in the live thread.
+        let query = live
+            .iter()
+            .rev()
+            .find(|m| matches!(m, router::Message::User { .. }))
+            .map(thread::visible_text)
+            .unwrap_or_default();
+        Ok(vec![
+            ("system".into(), role_prompt(bot)),
+            ("memory".into(), render_bot_memory(core, bot.id, &query)?),
+            ("history".into(), summary.map(|s| format!("# Summary of the conversation so far\n\n{s}")).unwrap_or_default()),
+        ])
+    })
+}
+
+fn role_prompt(bot: &Bot) -> String {
+    let mut s = format!("You are {}", bot.name);
+    if !bot.title.is_empty() {
+        s.push_str(&format!(", {}", bot.title));
+    }
+    s.push_str(
+        ".\nYou are a persistent assistant: this conversation never resets. Older turns are summarized and \
+         durable facts are kept in your memory (shown below and searchable with `memory_search`). \
+         Your replies stream directly to the user's chat.\n\
+         Messages wrapped in <system-input> come from routines or project workers, not from the user.",
+    );
+    if !bot.role_prompt.trim().is_empty() {
+        s.push_str("\n\n# Role\n\n");
+        s.push_str(bot.role_prompt.trim());
+    }
+    s
+}
+
+fn render_bot_memory(core: &Core, bot_id: i64, query: &str) -> anyhow::Result<String> {
+    let mut out = String::new();
+    let profile = memory::profile_text(core, Scope::Bot(bot_id))?;
+    if !profile.is_empty() {
+        out.push_str("# Profile (durable facts)\n\n");
+        out.push_str(&profile);
+        out.push('\n');
+    }
+    let log = memory::relevant_log(core, Scope::Bot(bot_id), query, LOG_LIMIT)?;
+    if !log.is_empty() {
+        out.push_str("\n# Log (dated events)\n\n");
+        out.push_str(&memory::render_items(&log));
+    }
+    for (pid, name) in memory::led_projects(core, bot_id)? {
+        let text = memory::render_for_prompt(core, Scope::Project(pid))?;
+        if !text.is_empty() {
+            out.push_str(&format!("\n# Project memory: {name} (project_id {pid})\n\n{text}"));
+        }
+    }
+    Ok(out.trim_end().to_string())
+}

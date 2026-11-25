@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS bots (
   avatar TEXT NOT NULL DEFAULT '',
   role_prompt TEXT NOT NULL DEFAULT '',
   model TEXT NOT NULL,                -- provider/id
+  tools TEXT NOT NULL DEFAULT '[]',   -- JSON tool names; [] = all built-in tools
   status TEXT NOT NULL DEFAULT 'idle', -- idle|thinking|working|waiting|blocked|done
   created_at INTEGER NOT NULL
 );
@@ -30,8 +31,12 @@ CREATE TABLE IF NOT EXISTS events (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(thread_id, id);
--- rowid = events.id; text = plain text extracted from body. Maintained by thread.rs (no triggers: extraction needs Rust).
+-- rowid = events.id; text = plain text extracted from body. Inserts are maintained by thread.rs (extraction needs Rust);
+-- the delete trigger keeps FK cascades (thread/bot deletion) from leaving orphaned index rows.
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, content='', contentless_delete=1);
+CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+  DELETE FROM events_fts WHERE rowid = old.id;
+END;
 
 -- Frozen system prefix per thread+epoch. blocks = JSON Vec<router::SystemBlock>; hashes = JSON {section: hash}
 CREATE TABLE IF NOT EXISTS prefix_snapshots (

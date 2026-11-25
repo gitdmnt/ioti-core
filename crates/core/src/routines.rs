@@ -1,1 +1,177 @@
-//! OWNER: CoreBots.
+//! OWNER: CoreBots. Cron routines: a prompt queued to a bot on schedule, result sent as a notification.
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Local};
+use rusqlite::{OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+use crate::{Core, Notification, NotificationKind, bots, notify, now_ms};
+
+/// How long a routine waits for the bot's turn before reporting a timeout.
+const RESULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Routine {
+    pub id: i64,
+    pub bot_id: i64,
+    pub cron: String,
+    pub prompt: String,
+    pub enabled: bool,
+    pub last_run_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoutineInput {
+    pub bot_id: i64,
+    /// 5-field (`min hour dom mon dow`) or 6/7-field with seconds (local time).
+    pub cron: String,
+    pub prompt: String,
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+}
+
+fn enabled_default() -> bool {
+    true
+}
+
+/// Parses a cron expression; 5-field expressions get a leading `0` seconds field.
+pub fn schedule(expr: &str) -> anyhow::Result<cron::Schedule> {
+    let expr = expr.trim();
+    let full = if expr.split_whitespace().count() == 5 { format!("0 {expr}") } else { expr.to_string() };
+    cron::Schedule::from_str(&full).map_err(|e| anyhow::anyhow!("invalid cron expression `{expr}`: {e}"))
+}
+
+fn row(r: &Row) -> rusqlite::Result<Routine> {
+    Ok(Routine {
+        id: r.get(0)?,
+        bot_id: r.get(1)?,
+        cron: r.get(2)?,
+        prompt: r.get(3)?,
+        enabled: r.get(4)?,
+        last_run_at: r.get(5)?,
+    })
+}
+
+const SELECT: &str = "SELECT id, bot_id, cron, prompt, enabled, last_run_at FROM routines";
+
+fn validate(input: &RoutineInput) -> anyhow::Result<()> {
+    schedule(&input.cron)?;
+    anyhow::ensure!(!input.prompt.trim().is_empty(), "routine prompt is empty");
+    Ok(())
+}
+
+pub fn create(core: &Core, input: &RoutineInput) -> anyhow::Result<Routine> {
+    validate(input)?;
+    let id = core.db.with(|c| {
+        c.execute(
+            "INSERT INTO routines(bot_id, cron, prompt, enabled) VALUES (?1, ?2, ?3, ?4)",
+            params![input.bot_id, input.cron.trim(), input.prompt, input.enabled],
+        )?;
+        Ok(c.last_insert_rowid())
+    })?;
+    get(core, id)
+}
+
+pub fn get(core: &Core, id: i64) -> anyhow::Result<Routine> {
+    core.db
+        .with(|c| Ok(c.query_row(&format!("{SELECT} WHERE id = ?1"), [id], row).optional()?))?
+        .ok_or_else(|| anyhow::anyhow!("routine {id} does not exist"))
+}
+
+pub fn list(core: &Core, bot_id: Option<i64>) -> anyhow::Result<Vec<Routine>> {
+    core.db.with(|c| {
+        let mut stmt = c.prepare(&format!("{SELECT} WHERE ?1 IS NULL OR bot_id = ?1 ORDER BY id"))?;
+        Ok(stmt.query_map([bot_id], row)?.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+pub fn update(core: &Core, id: i64, input: &RoutineInput) -> anyhow::Result<Routine> {
+    validate(input)?;
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE routines SET bot_id = ?1, cron = ?2, prompt = ?3, enabled = ?4 WHERE id = ?5",
+            params![input.bot_id, input.cron.trim(), input.prompt, input.enabled, id],
+        )?)
+    })?;
+    anyhow::ensure!(n == 1, "routine {id} does not exist");
+    get(core, id)
+}
+
+pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
+    core.db.with(|c| {
+        c.execute("DELETE FROM routines WHERE id = ?1", [id])?;
+        Ok(())
+    })
+}
+
+/// Routines with an occurrence in (since, now].
+pub fn due(core: &Core, since: DateTime<Local>, now: DateTime<Local>) -> anyhow::Result<Vec<Routine>> {
+    Ok(list(core, None)?
+        .into_iter()
+        .filter(|r| r.enabled)
+        .filter(|r| schedule(&r.cron).ok().and_then(|s| s.after(&since).next()).is_some_and(|next| next <= now))
+        .collect())
+}
+
+/// Minute ticker. Occurrences missed while the app was closed are not replayed.
+pub fn start(core: Arc<Core>) {
+    tokio::spawn(async move {
+        let mut since = Local::now();
+        loop {
+            let secs_left = 60 - u64::from(chrono::Timelike::second(&Local::now()));
+            tokio::time::sleep(Duration::from_secs(secs_left)).await;
+            let now = Local::now();
+            match due(&core, since, now) {
+                Ok(routines) => {
+                    for r in routines {
+                        tokio::spawn(fire(core.clone(), r));
+                    }
+                }
+                Err(e) => tracing::error!("routines: {e:#}"),
+            }
+            since = now;
+        }
+    });
+}
+
+/// Queues the prompt to the bot, waits for the turn and notifies with a short summary.
+pub async fn fire(core: Arc<Core>, r: Routine) {
+    let _ = core.db.with(|c| {
+        c.execute("UPDATE routines SET last_run_at = ?1 WHERE id = ?2", params![now_ms(), r.id])?;
+        Ok(())
+    });
+    let (tx, rx) = oneshot::channel();
+    let text = format!("Routine #{} (`{}`):\n{}", r.id, r.cron, r.prompt);
+    let body = match bots::enqueue(&core, r.bot_id, text, Some(tx)) {
+        Err(e) => format!("Could not start: {e:#}"),
+        Ok(()) => match tokio::time::timeout(RESULT_TIMEOUT, rx).await {
+            Ok(Ok(answer)) if !answer.trim().is_empty() => summarize(&answer),
+            Ok(Ok(_)) => "Finished without a text reply.".into(),
+            Ok(Err(_)) => "The turn ended before replying (interrupted or failed).".into(),
+            Err(_) => "Still running after 30 minutes.".into(),
+        },
+    };
+    let name = bots::get(&core, r.bot_id).map(|b| b.name).unwrap_or_else(|_| format!("Bot {}", r.bot_id));
+    let n = Notification {
+        kind: NotificationKind::RoutineResult,
+        title: format!("{name}: routine #{}", r.id),
+        body,
+        link: Some(format!("herness://bot/{}", r.bot_id)),
+        issue_id: None,
+        bot_id: Some(r.bot_id),
+    };
+    if let Err(e) = notify::send(&core, n).await {
+        tracing::warn!("routine {} notification failed: {e:#}", r.id);
+    }
+}
+
+/// First 3 non-empty lines, at most 300 chars.
+fn summarize(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect();
+    let s = lines.join("\n");
+    if s.chars().count() > 300 { format!("{}…", s.chars().take(300).collect::<String>()) } else { s }
+}
