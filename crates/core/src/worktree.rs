@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use rusqlite::{OptionalExtension, params};
 
 use crate::projects::{self, Project};
@@ -156,6 +156,17 @@ impl Row {
         let p = PathBuf::from(self.worktree.as_deref()?);
         p.join(".git").exists().then_some(p)
     }
+
+    /// The worktree, when it is on disk and git can use it (`ensure` makes it again otherwise).
+    fn live_tree(&self) -> Option<PathBuf> {
+        self.tree().filter(|p| is_tree(p))
+    }
+}
+
+/// Whether `dir` is a git work tree with a commit checked out: not missing, not an empty directory left
+/// behind, and not a worktree whose bookkeeping in the main repository was pruned.
+pub fn is_tree(dir: &Path) -> bool {
+    dir.join(".git").exists() && git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
 }
 
 /// None: the task has no project.
@@ -355,7 +366,9 @@ pub struct Ready {
 }
 
 /// Start of a turn: makes the task's worktree, or reuses it and lets it catch up with its base when it is
-/// clean. None: the task has no project or reads the main checkout (`isolation = none`).
+/// clean. A worktree that is gone or unusable (an empty directory, pruned bookkeeping) is made again, from the
+/// branch when it is left and else from the base. None: the task has no project or reads the main checkout
+/// (`isolation = none`). Err: it could not be made; the turn must not start.
 pub fn ensure(core: &Core, task_id: i64) -> anyhow::Result<Option<Ready>> {
     let Some(row) = load(core, task_id)? else {
         return Ok(None);
@@ -365,11 +378,18 @@ pub fn ensure(core: &Core, task_id: i64) -> anyhow::Result<Option<Ready>> {
     }
     let (repo, branch) = (row.repo(), row.branch());
     let path = path_for(core, row.project.id, task_id);
+    let fail = || {
+        format!(
+            "could not make the worktree {} on branch `{branch}` in {}",
+            path.display(),
+            repo.display()
+        )
+    };
     // Order (design 5.7, V0): add without a checkout, clone, then check out. The sources end up newer than
     // every cloned artifact, so cargo rebuilds the workspace's crates and never takes the main checkout's.
-    let made = with_repo(repo, || -> anyhow::Result<Option<bool>> {
-        if row.tree().is_some() {
-            return Ok(None);
+    let made = with_repo(repo, || -> anyhow::Result<Result<PathBuf, bool>> {
+        if let Some(tree) = row.live_tree() {
+            return Ok(Ok(tree));
         }
         git(repo, &["worktree", "prune"])?;
         if path.exists() {
@@ -400,19 +420,22 @@ pub fn ensure(core: &Core, task_id: i64) -> anyhow::Result<Option<Ready>> {
                 ],
             )?;
         }
-        Ok(Some(kept))
-    })?;
-    let Some(kept) = made else {
-        let tree = row.tree().expect("checked under the lock");
-        catch_up(core, &tree, &row);
-        return Ok(Some(Ready {
-            path: tree,
-            created: false,
-            notes: Vec::new(),
-        }));
+        Ok(Err(kept))
+    })
+    .with_context(fail)?;
+    let kept = match made {
+        Ok(tree) => {
+            catch_up(core, &tree, &row);
+            return Ok(Some(Ready {
+                path: tree,
+                created: false,
+                notes: Vec::new(),
+            }));
+        }
+        Err(kept) => kept,
     };
     let notes = carry(repo, &path, &carry_paths(&row.project));
-    git(&path, &["reset", "--hard"])?;
+    git(&path, &["reset", "--hard"]).with_context(fail)?;
     let base_sha = match row.base_sha.as_deref() {
         Some(b) if kept && is_ancestor(repo, b, &branch) => b.to_owned(),
         _ if kept => git(repo, &["merge-base", row.base(), &branch])?,
@@ -707,67 +730,96 @@ pub fn pre_merge_hooks(_core: &Core, _project_id: i64) -> Vec<(String, String)> 
 /// The directory is moved aside and deleted in the background (a cloned `target` has tens of thousands of
 /// files).
 fn remove(core: &Core, row: &Row, keep_branch: bool) -> anyhow::Result<()> {
-    let (repo, branch) = (row.repo(), row.branch());
-    let trash = root(core).join(".trash");
-    with_repo(repo, || {
-        if let Some(path) = row.worktree.as_deref().map(Path::new)
-            && path.exists()
-        {
-            std::fs::create_dir_all(&trash)?;
-            let aside = trash.join(format!("{}-{}", row.task_id, now_ms()));
-            if std::fs::rename(path, &aside).is_ok() {
-                std::thread::spawn(move || std::fs::remove_dir_all(aside));
-            } else {
-                let _ = git(repo, &["worktree", "remove", "--force", &text(path)]);
-                let _ = std::fs::remove_dir_all(path);
-            }
-        }
-        git(repo, &["worktree", "prune"])?;
-        let exists = git(repo, &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
-        let gone = !exists
-            || (!keep_branch
-                && ahead(repo, row.base(), &branch).is_ok_and(|n| n == 0)
-                && git(repo, &["branch", "-D", &branch]).is_ok());
-        core.db.with(|c| {
-            c.execute(
-                "UPDATE tasks SET worktree = NULL, branch = CASE WHEN ?2 THEN NULL ELSE branch END WHERE id = ?1",
-                params![row.task_id, gone],
-            )?;
-            Ok(())
-        })
-    })?;
+    with_repo(row.repo(), || remove_locked(core, row, keep_branch))?;
     changed(core, row);
     Ok(())
 }
 
-/// Removes the worktree of a task that is finished with it (5.6): `done`, integrated (or nothing to
-/// integrate, or waiting on a pull request: then the branch stays) and no open queue entry. Called after a
-/// turn's handover and when a queue entry closes. Returns whether it removed the worktree.
-pub fn settle(core: &Core, task_id: i64) -> anyhow::Result<bool> {
-    let Some(row) = load(core, task_id)? else {
-        return Ok(false);
-    };
+/// `remove` for a caller that holds the repo lock. The directory goes entirely, so nothing empty is left
+/// at the worktree's path.
+fn remove_locked(core: &Core, row: &Row, keep_branch: bool) -> anyhow::Result<()> {
+    let (repo, branch) = (row.repo(), row.branch());
+    let trash = root(core).join(".trash");
+    if let Some(path) = row.worktree.as_deref().map(Path::new)
+        && path.exists()
+    {
+        std::fs::create_dir_all(&trash)?;
+        let aside = trash.join(format!("{}-{}", row.task_id, now_ms()));
+        if std::fs::rename(path, &aside).is_ok() {
+            std::thread::spawn(move || std::fs::remove_dir_all(aside));
+        } else {
+            let _ = git(repo, &["worktree", "remove", "--force", &text(path)]);
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+    git(repo, &["worktree", "prune"])?;
+    let exists = git(repo, &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
+    let gone = !exists
+        || (!keep_branch
+            && ahead(repo, row.base(), &branch).is_ok_and(|n| n == 0)
+            && git(repo, &["branch", "-D", &branch]).is_ok());
+    core.db.with(|c| {
+        c.execute(
+            "UPDATE tasks SET worktree = NULL, branch = CASE WHEN ?2 THEN NULL ELSE branch END WHERE id = ?1",
+            params![row.task_id, gone],
+        )?;
+        Ok(())
+    })
+}
+
+/// Some(keep_branch) when the task is finished with its worktree (5.6).
+fn finished_with(core: &Core, row: &Row) -> anyhow::Result<Option<bool>> {
     let keep_branch = match row.merge_state.as_str() {
         "merged" | "none" => false,
         "pr_open" | "stacked" => true,
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
     if row.status != "done" || row.worktree.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let open: i64 = core.db.with(|c| {
         Ok(c.query_row(
             "SELECT COUNT(*) FROM task_reports WHERE task_id = ?1 AND status IN ('queued','taken')",
-            [task_id],
+            [row.task_id],
             |r| r.get(0),
         )?)
     })?;
     // Uncommitted changes are work nobody else has: the worktree stays until the task commits or the user
     // deletes it.
     if open > 0 || row.tree().is_some_and(|t| is_dirty(&t).unwrap_or(true)) {
+        return Ok(None);
+    }
+    Ok(Some(keep_branch))
+}
+
+/// Removes the worktree of a task that is finished with it (5.6): `done`, integrated (or nothing to
+/// integrate, or waiting on a pull request: then the branch stays) and no open queue entry. Called after a
+/// turn's handover and when a queue entry closes. Returns whether it removed the worktree.
+pub fn settle(core: &Core, task_id: i64) -> anyhow::Result<bool> {
+    let Some(first) = load(core, task_id)? else {
+        return Ok(false);
+    };
+    if finished_with(core, &first)?.is_none() {
         return Ok(false);
     }
-    remove(core, &row, keep_branch)?;
+    // A new turn can start meanwhile: a message sent while the queue entry closes (task #77). The turn sets
+    // its status before `ensure` takes the repo lock, so the checks are made again under that lock: either
+    // this sees the new status and keeps the worktree, or it removes the worktree first and `ensure` makes
+    // it again. Without that, the turn could reuse a worktree that is removed under it.
+    let removed = with_repo(first.repo(), || -> anyhow::Result<Option<Row>> {
+        let Some(row) = load(core, task_id)?.filter(|r| r.project.id == first.project.id) else {
+            return Ok(None);
+        };
+        let Some(keep_branch) = finished_with(core, &row)? else {
+            return Ok(None);
+        };
+        remove_locked(core, &row, keep_branch)?;
+        Ok(Some(row))
+    })?;
+    let Some(row) = removed else {
+        return Ok(false);
+    };
+    changed(core, &row);
     Ok(true)
 }
 
@@ -836,7 +888,7 @@ pub fn diff(core: &Core, task_id: i64) -> anyhow::Result<Option<Diff>> {
     if git(repo, &["rev-parse", "--verify", "--quiet", &branch]).is_err() {
         return Ok(None);
     }
-    let uncommitted = match row.tree() {
+    let uncommitted = match row.live_tree() {
         Some(tree) => git(&tree, &["status", "--porcelain"])?.lines().count(),
         None => 0,
     };
@@ -860,7 +912,16 @@ pub fn sweep_stale(core: &Core) -> anyhow::Result<()> {
     })?;
     for id in ids {
         let r = load(core, id).and_then(|row| match row {
-            Some(row) => remove(core, &row, false),
+            // Checked again under the lock, as in `settle`: a reopened task is not stale.
+            Some(row) => with_repo(row.repo(), || match load(core, id)? {
+                Some(now)
+                    if now.project.id == row.project.id
+                        && matches!(now.status.as_str(), "cancelled" | "failed") =>
+                {
+                    remove_locked(core, &now, false).map(|()| changed(core, &now))
+                }
+                _ => Ok(()),
+            }),
             None => Ok(()),
         });
         if let Err(e) = r {
@@ -1275,6 +1336,88 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert!(ensure(&f.core, a).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reopened_task_gets_its_worktree_back_after_the_clean_up() {
+        let f = Fix::new();
+        sh(
+            f.main(),
+            "echo target > .gitignore && git add -A && git commit -qm ignore && mkdir -p target/debug && echo obj > target/debug/lib",
+        );
+        // Merged and settled: the directory and the branch are gone (nothing empty is left behind).
+        let (a, tree) = f.task("done");
+        commit(&tree, "a.txt", "A");
+        assert!(merged(&f.integrate(a).await));
+        assert!(settle(&f.core, a).unwrap());
+        let row = f.row(a);
+        assert!(row.worktree.is_none() && !tree.exists());
+        assert!(git(f.main(), &["rev-parse", "--verify", &row.branch()]).is_err());
+        // `main` moves on; the task is reopened: a fresh branch from the current `main`, carried paths and all.
+        commit(f.main(), "m.txt", "M");
+        let back = ensure(&f.core, a).unwrap().unwrap();
+        assert!(back.created && back.path == tree && is_tree(&tree));
+        assert_eq!(
+            git(&tree, &["branch", "--show-current"]).unwrap(),
+            branch_name(a)
+        );
+        let head = git(f.main(), &["rev-parse", "main"]).unwrap();
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(f.row(a).base_sha.as_deref(), Some(head.as_str()));
+        assert_eq!(read(&tree, "m.txt"), "M");
+        assert_eq!(read(&tree, "target/debug/lib"), "obj");
+        // It works there: a new commit merges.
+        commit(&tree, "b.txt", "B");
+        assert!(merged(&f.integrate(a).await));
+        assert_eq!(read(f.main(), "b.txt"), "B");
+
+        // What task #77 met: the row still names the path, but only an empty directory is there.
+        let (b, tree_b) = f.task("done");
+        let tree_text = text(&tree_b);
+        git(f.main(), &["worktree", "remove", "--force", &tree_text]).unwrap();
+        git(f.main(), &["branch", "-D", &branch_name(b)]).unwrap();
+        std::fs::create_dir_all(&tree_b).unwrap();
+        assert!(f.row(b).worktree.is_some() && !is_tree(&tree_b));
+        let back = ensure(&f.core, b).unwrap().unwrap();
+        assert!(back.created && is_tree(&tree_b));
+        assert_eq!(read(&tree_b, "b.txt"), "B");
+
+        // A `.git` whose bookkeeping in the main repository is gone is made again too.
+        let admin = git(&tree_b, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        std::fs::remove_dir_all(admin).unwrap();
+        assert!(tree_b.join(".git").exists() && !is_tree(&tree_b));
+        assert!(ensure(&f.core, b).unwrap().unwrap().created && is_tree(&tree_b));
+
+        // It cannot be made (a ref in the way of the branch name): an error, and no directory to run in.
+        let (c, tree_c) = f.task("done");
+        remove(&f.core, &f.row(c), false).unwrap();
+        git(f.main(), &["branch", &format!("{}/x", branch_name(c))]).unwrap();
+        let err = format!("{:#}", ensure(&f.core, c).unwrap_err());
+        assert!(
+            err.contains("could not make the worktree") && err.contains(&branch_name(c)),
+            "{err}"
+        );
+        assert!(!tree_c.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settle_keeps_the_worktree_of_a_turn_that_starts_meanwhile() {
+        let f = Fix::new();
+        let (a, tree) = f.task("done");
+        // `settle` passes its first checks, then waits for the repo lock (held by `ensure` of a new turn).
+        let lock = lock_of(&REPO_LOCKS, Path::new(&f.project.path));
+        let held = lock.lock().unwrap();
+        let core = f.core.clone();
+        let settling = std::thread::spawn(move || settle(&core, a).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // The turn set its status before taking the lock, and reuses the worktree.
+        f.core
+            .db
+            .with(|c| Ok(c.execute("UPDATE tasks SET status = 'queued' WHERE id = ?1", [a])?))
+            .unwrap();
+        drop(held);
+        assert!(!settling.join().unwrap());
+        assert!(is_tree(&tree) && f.row(a).worktree.is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
