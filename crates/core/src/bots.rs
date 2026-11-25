@@ -211,6 +211,7 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
         h.turn.lock().unwrap().cancel();
     }
     crate::tasks::abort_bot(core, id);
+    crate::discord::forget_bot(core, id);
     let threads: Vec<i64> = core.db.with(|c| {
         let ids = c
             .prepare("SELECT id FROM threads WHERE bot_id = ?1")?
@@ -248,7 +249,11 @@ fn set_status(core: &Core, bot_id: i64, status: &str) {
 // ---- runtime -------------------------------------------------------------------------------------------
 
 enum Input {
-    User(String),
+    /// A user message: `origin` is `human` (typed in the app) or `discord` (`discord.rs`).
+    User {
+        content: Vec<Content>,
+        origin: &'static str,
+    },
     System {
         text: String,
         reply: Option<oneshot::Sender<String>>,
@@ -396,13 +401,23 @@ pub fn start(core: Arc<Core>) {
 
 /// Interrupts the running turn (if any); the message runs in the next turn. Output arrives as CoreEvents.
 pub fn send_user_message(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<()> {
+    send_user_input(core, bot_id, vec![Content::Text { text }], "human")
+}
+
+/// `send_user_message` with any content (text and images) and the origin to record (`human` or `discord`).
+pub fn send_user_input(
+    core: &Arc<Core>,
+    bot_id: i64,
+    content: Vec<Content>,
+    origin: &'static str,
+) -> anyhow::Result<()> {
     get(core, bot_id)?;
     let h = handle(core, bot_id);
     h.turn.lock().unwrap().cancel();
     if h.busy.load(Ordering::SeqCst) {
         h.set_status(core, bot_id, "waiting");
     }
-    h.send(Input::User(text))
+    h.send(Input::User { content, origin })
 }
 
 /// Queues a non-user input (routine prompt, task report). Pending inputs are batched into one turn.
@@ -513,6 +528,7 @@ async fn queue(
         if let Err(e) = run_turn(&core, &h, bot_id, batch, cancel).await {
             tracing::error!("bot {bot_id} turn failed: {e:#}");
             h.set_status(&core, bot_id, "blocked");
+            crate::discord::turn_ended(&core, bot_id, None);
         }
         *h.last_request.lock().unwrap() = Some(Instant::now());
         h.busy.store(false, Ordering::SeqCst);
@@ -662,8 +678,12 @@ async fn run_turn(
     let mut system = Vec::new();
     for input in batch {
         match input {
-            Input::User(text) => {
-                thread::append_input(core, bot.thread_id, &user(text), "human")?;
+            Input::User { content, origin } => {
+                let msg = Message::User {
+                    content,
+                    timestamp: now_ms(),
+                };
+                thread::append_input(core, bot.thread_id, &msg, origin)?;
             }
             Input::System { text, reply } => {
                 system.push(format!("<system-input>\n{}\n</system-input>", text.trim()));
@@ -750,6 +770,7 @@ async fn run_turn(
             h.set_status_if(&core, bot_id, "idle", |cur| cur == "done");
         });
     }
+    crate::discord::turn_ended(core, bot_id, Some((&answer, stop)));
     if stop != StopReason::Aborted {
         notify_long_task(core, &bot, &answer, started.elapsed(), started_ms).await;
     }

@@ -210,6 +210,30 @@ pub enum Msg<'a> {
         path: &'a str,
         initialized: bool,
     },
+    // discord.rs
+    /// First DM after the bot joined a server with the user.
+    DiscordHello {
+        name: &'a str,
+    },
+    /// The turn failed; details stay in the app.
+    DiscordTurnFailed,
+    /// `n` images were not passed on: the model takes no images (`unsupported`) or they could not be read.
+    DiscordImagesSkipped {
+        n: usize,
+        unsupported: bool,
+    },
+    /// Caption of a reply sent as a file because it is too long for messages.
+    DiscordLongReply,
+    /// An answer form opened; its questions follow.
+    DiscordFormWaiting {
+        title: &'a str,
+    },
+    DiscordFormFooter,
+    /// A report queue entry with decisions arrived from a task.
+    DiscordReportWaiting {
+        task: &'a str,
+        name: &'a str,
+    },
     // src-tauri shell.rs
     TrayShow,
     TrayQuit,
@@ -355,6 +379,62 @@ impl Msg<'_> {
                 Ja => "終了".into(),
                 En => "Quit".into(),
             },
+            DiscordHello { name } => match lang {
+                Ja => format!(
+                    "{name} です。IOTI とつながりました。ここに書いたことは、アプリの {name} との会話にそのまま入ります。返事ができるのは Mac で IOTI が起動している間だけです。"
+                ),
+                En => format!(
+                    "This is {name}, now connected to IOTI. What you write here goes into the same conversation as {name} in the app. I can answer only while IOTI is running on the Mac."
+                ),
+            },
+            DiscordTurnFailed => match lang {
+                Ja => "エラーで止まりました。くわしくはアプリで確認してください。".into(),
+                En => "Stopped on an error. See the app for details.".into(),
+            },
+            DiscordImagesSkipped { n, unsupported } => match (lang, unsupported) {
+                (Ja, true) => {
+                    format!(
+                        "今のモデルは画像を読めないので、画像 {n} 枚は渡さずに文章だけ送りました。"
+                    )
+                }
+                (Ja, false) => format!("画像 {n} 枚を読み込めなかったので、文章だけ送りました。"),
+                (En, true) => format!(
+                    "The current model cannot read images, so {} left out and only the text was sent.",
+                    if n == 1 {
+                        "1 image was".to_string()
+                    } else {
+                        format!("{n} images were")
+                    }
+                ),
+                (En, false) => format!(
+                    "{} not be read, so only the text was sent.",
+                    if n == 1 {
+                        "1 image could".to_string()
+                    } else {
+                        format!("{n} images could")
+                    }
+                ),
+            },
+            DiscordLongReply => match lang {
+                Ja => "返事が長いので、全文をファイルにしました。".into(),
+                En => "The reply is long, so the full text is in the file.".into(),
+            },
+            DiscordFormWaiting { title } => match lang {
+                Ja => format!("質問が届いています: {title}"),
+                En => format!("A question is waiting: {title}"),
+            },
+            DiscordFormFooter => match lang {
+                Ja => "アプリの回答フォームで答えてください。".into(),
+                En => "Answer it in the answer form in the app.".into(),
+            },
+            DiscordReportWaiting { task, name } => match lang {
+                Ja => format!(
+                    "判断待ちが届いています: {task}。アプリの報告キューで確認できます。ここで話しかければ {name} が説明します。"
+                ),
+                En => format!(
+                    "A decision is waiting: {task}. It is in the report queue in the app; ask here and {name} explains it."
+                ),
+            },
         }
     }
 }
@@ -428,6 +508,23 @@ mod tests {
             ProjectRegisteredAt {
                 path: "/Users/u/p",
                 initialized: true,
+            },
+            DiscordHello { name: "Ann" },
+            DiscordTurnFailed,
+            DiscordImagesSkipped {
+                n: 2,
+                unsupported: true,
+            },
+            DiscordImagesSkipped {
+                n: 1,
+                unsupported: false,
+            },
+            DiscordLongReply,
+            DiscordFormWaiting { title: "t" },
+            DiscordFormFooter,
+            DiscordReportWaiting {
+                task: "Task #1",
+                name: "Ann",
             },
             TrayShow,
             TrayQuit,

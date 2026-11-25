@@ -29,6 +29,9 @@ pub mod project_backfill;
 pub mod projects;
 pub mod worktree;
 
+// Discord
+pub mod discord;
+
 // Forget
 pub mod forget;
 

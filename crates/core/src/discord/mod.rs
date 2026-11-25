@@ -1,0 +1,958 @@
+//! OWNER: Discord. Two-way Discord: a bot with its own Discord bot token talks in Discord under its own
+//! name and avatar, in its main thread, as if the user typed in the app.
+//!
+//! - Token: in the credential store (`AuthStore`: Keychain in release builds, auth.json in debug) as the
+//!   API key of provider `discord-bot-<bot id>`. Checked with Discord before it is stored.
+//! - `discord_bots` setting (UI): per bot id, `allowed_users` (Discord user ids; the application owner is
+//!   filled in when the token is saved) and `server_mentions` (also answer an @mention in a server channel;
+//!   DMs always work). Read per message, so edits apply at once. Everyone else is ignored.
+//! - `discord_state` setting (internal, ids only): per bot, the channel the user last wrote from, the newest
+//!   message taken, whether the first DM was sent and the profile last synced.
+//!
+//! In: a message from an allowed user (a DM, or a server message mentioning the bot) becomes a user input of
+//! the bot's thread with origin `discord`; images go along when the model takes images. Like a message typed
+//! in the app it interrupts the running turn and runs next.
+//! Out: the conversation answers where the user last wrote. After each turn, when the newest user input of
+//! the thread came from Discord, the final text goes to that channel, split to 2,000 characters (tool calls
+//! stay in the app; a typing indicator shows while the bot works). Answer forms and queued reports are
+//! announced there too, to be handled in the app.
+//! Connection: twilight-gateway keeps the session (heartbeats, resume, reconnects with backoff) and
+//! twilight-http waits out rate limits; sends retry network errors, 429 and 5xx. After a new session (app
+//! start, a long sleep) messages written in that channel meanwhile are fetched once (`catch_up`).
+
+mod split;
+
+use std::collections::{HashMap, HashSet};
+use std::future::IntoFuture;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use router::{Content, StopReason};
+use rusqlite::OptionalExtension;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use twilight_gateway::{
+    Event, EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt as _,
+};
+use twilight_http::Client;
+use twilight_http::error::ErrorType;
+use twilight_http::response::Response;
+use twilight_model::channel::Attachment;
+use twilight_model::channel::Message as DMessage;
+use twilight_model::channel::message::{AllowedMentions, MessageType};
+use twilight_model::http::attachment::Attachment as Upload;
+use twilight_model::id::Id;
+use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, UserMarker};
+use twilight_model::oauth::Application;
+
+use crate::events::RecvError;
+use crate::i18n::{self, Lang, Msg};
+use crate::{Core, CoreEvent, bots, forms, now_ms, reports};
+
+pub const CONFIG_KEY: &str = "discord_bots";
+const STATE_KEY: &str = "discord_state";
+/// View Channels, Send Messages, Embed Links, Attach Files, Read Message History.
+const PERMISSIONS: u64 = 117_760;
+/// Discord shows a typing indicator for about 10 seconds.
+const TYPING_EVERY: Duration = Duration::from_secs(8);
+const TYPING_MAX: Duration = Duration::from_secs(30 * 60);
+/// Messages written while the connection was down: at most this many, at most this old.
+const CATCH_UP_LIMIT: u16 = 20;
+const CATCH_UP_MAX_AGE_MS: i64 = 12 * 3_600_000;
+/// A reply needing more messages than this goes as one Markdown file.
+const MAX_PARTS: usize = 8;
+const MAX_IMAGE_BYTES: u64 = 20 << 20;
+/// Size budget of one image passed to the model (resized and re-encoded to fit).
+const IMAGE_BUDGET: usize = 750 * 1024;
+const SEND_ATTEMPTS: u32 = 4;
+
+/// Credential store provider id holding the bot's Discord token.
+pub fn token_key(bot_id: i64) -> String {
+    format!("discord-bot-{bot_id}")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BotConfig {
+    /// Discord user ids allowed to talk to the bot.
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
+    /// Answer an @mention in a server channel too (DMs always).
+    #[serde(default = "yes")]
+    pub server_mentions: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for BotConfig {
+    fn default() -> Self {
+        Self {
+            allowed_users: Vec::new(),
+            server_mentions: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct BotState {
+    /// Where the user last wrote from: replies go there.
+    #[serde(default)]
+    channel_id: Option<u64>,
+    /// The newest message taken (snowflakes grow with time, across channels).
+    #[serde(default)]
+    last_message_id: Option<u64>,
+    #[serde(default)]
+    greeted: bool,
+    /// Hash of the name and avatar last set on the Discord bot user.
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+/// What the bot's settings show.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Status {
+    /// off (no token) | connecting | online | error (stopped: Discord refused the token)
+    pub state: String,
+    /// The Discord bot user's name, once connected.
+    pub user: Option<String>,
+    /// Adds the bot to a server of the user's (needed once: a bot can only DM people it shares a server with).
+    pub invite_url: Option<String>,
+    /// Servers the bot is in.
+    pub guilds: usize,
+    /// The last problem (English), also while online (e.g. the first DM could not be sent).
+    pub error: Option<String>,
+}
+
+pub fn config(core: &Core, bot_id: i64) -> BotConfig {
+    map::<BotConfig>(core, CONFIG_KEY)
+        .remove(&bot_id.to_string())
+        .unwrap_or_default()
+}
+
+fn state(core: &Core, bot_id: i64) -> BotState {
+    map::<BotState>(core, STATE_KEY)
+        .remove(&bot_id.to_string())
+        .unwrap_or_default()
+}
+
+fn map<T: DeserializeOwned>(core: &Core, key: &str) -> HashMap<String, T> {
+    match core.db.setting::<HashMap<String, T>>(key) {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("setting {key}: {e:#}");
+            HashMap::new()
+        }
+    }
+}
+
+/// Serializes read-modify-write of the two settings maps.
+static MAPS: Mutex<()> = Mutex::new(());
+
+/// Applies `f` to the bot's entry (`None` when absent; set it to `None` to drop the entry).
+fn edit<T: Serialize + DeserializeOwned>(
+    core: &Core,
+    key: &str,
+    bot_id: i64,
+    f: impl FnOnce(&mut Option<T>),
+) -> anyhow::Result<()> {
+    let _g = MAPS.lock().unwrap();
+    let mut m = map::<T>(core, key);
+    let mut entry = m.remove(&bot_id.to_string());
+    f(&mut entry);
+    if let Some(e) = entry {
+        m.insert(bot_id.to_string(), e);
+    }
+    core.db.set_setting(key, &m)
+}
+
+fn edit_state(core: &Core, bot_id: i64, f: impl FnOnce(&mut BotState)) {
+    let r = edit::<BotState>(core, STATE_KEY, bot_id, |s| f(s.get_or_insert_default()));
+    if let Err(e) = r {
+        tracing::warn!("discord state of bot {bot_id}: {e:#}");
+    }
+}
+
+// ---- connections ------------------------------------------------------------------------------------
+
+struct Live {
+    bot_id: i64,
+    http: Client,
+    cancel: CancellationToken,
+    status: Mutex<Status>,
+    me: Mutex<Option<Id<UserMarker>>>,
+    typing: Mutex<Option<CancellationToken>>,
+    /// Keeps the parts of one reply together and replies in order.
+    send: tokio::sync::Mutex<()>,
+    greet: tokio::sync::Mutex<()>,
+    inbox: mpsc::UnboundedSender<Vec<DMessage>>,
+}
+
+/// Keyed by Core address and bot id, like the bot runtimes (tests run several Cores).
+type Conns = HashMap<(usize, i64), Arc<Live>>;
+
+static CONNS: LazyLock<Mutex<Conns>> = LazyLock::new(Mutex::default);
+
+fn conn_key(core: &Core, bot_id: i64) -> (usize, i64) {
+    (core as *const Core as usize, bot_id)
+}
+
+fn live(core: &Core, bot_id: i64) -> Option<Arc<Live>> {
+    CONNS.lock().unwrap().get(&conn_key(core, bot_id)).cloned()
+}
+
+fn set_status(core: &Core, live: &Live, f: impl FnOnce(&mut Status)) {
+    let changed = {
+        let mut s = live.status.lock().unwrap();
+        let before = s.clone();
+        f(&mut s);
+        *s != before
+    };
+    if changed {
+        core.emit(CoreEvent::DiscordChanged {
+            bot_id: live.bot_id,
+        });
+    }
+}
+
+pub fn status(core: &Core, bot_id: i64) -> Status {
+    match live(core, bot_id) {
+        Some(l) => l.status.lock().unwrap().clone(),
+        None => Status {
+            state: "off".into(),
+            ..Default::default()
+        },
+    }
+}
+
+/// Connects every bot that has a token, and announces forms and queued reports to Discord.
+pub fn start(core: Arc<Core>) {
+    let events = core.events.subscribe();
+    tokio::spawn(watch(Arc::downgrade(&core), events));
+    tokio::spawn(async move {
+        for bot in bots::list(&core).unwrap_or_default() {
+            connect(&core, bot.id).await;
+        }
+    });
+}
+
+/// (Re)connects the bot with its stored token; disconnects it when there is none.
+pub async fn connect(core: &Arc<Core>, bot_id: i64) {
+    disconnect(core, bot_id);
+    let Some(token) = core.auth.credential(&token_key(bot_id)).await else {
+        return;
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    let live = Arc::new(Live {
+        bot_id,
+        http: Client::new(token.clone()),
+        cancel: CancellationToken::new(),
+        status: Mutex::new(Status {
+            state: "connecting".into(),
+            ..Default::default()
+        }),
+        me: Mutex::new(None),
+        typing: Mutex::new(None),
+        send: tokio::sync::Mutex::new(()),
+        greet: tokio::sync::Mutex::new(()),
+        inbox: tx,
+    });
+    CONNS
+        .lock()
+        .unwrap()
+        .insert(conn_key(core, bot_id), live.clone());
+    core.emit(CoreEvent::DiscordChanged { bot_id });
+    tokio::spawn(inbox(Arc::downgrade(core), live.clone(), rx));
+    tokio::spawn(run(Arc::downgrade(core), live, token));
+}
+
+fn disconnect(core: &Core, bot_id: i64) {
+    let old = CONNS.lock().unwrap().remove(&conn_key(core, bot_id));
+    if let Some(l) = old {
+        l.cancel.cancel();
+        stop_typing(&l);
+        core.emit(CoreEvent::DiscordChanged { bot_id });
+    }
+}
+
+/// Checks `token` with Discord, stores it, lets the application owner in when nobody is allowed yet, and
+/// connects. A token Discord refuses is not stored.
+pub async fn set_token(core: &Arc<Core>, bot_id: i64, token: &str) -> anyhow::Result<Status> {
+    bots::get(core, bot_id)?;
+    let token = token.trim();
+    let token = token
+        .strip_prefix("Bot ")
+        .unwrap_or(token)
+        .trim()
+        .to_string();
+    anyhow::ensure!(!token.is_empty(), "the Discord token is empty");
+    let http = Client::new(token.clone());
+    let app = match http.current_user_application().await {
+        Ok(r) => r.model().await?,
+        Err(e) if unauthorized(&e) => anyhow::bail!(
+            "Discord refused this token. Copy it again with Reset Token on the Bot page of the Developer Portal."
+        ),
+        Err(e) => return Err(anyhow::Error::new(e).context("checking the token with Discord")),
+    };
+    core.auth.set_api_key(&token_key(bot_id), &token)?;
+    // Another application: its DM channel and messages are not this one's.
+    edit::<BotState>(core, STATE_KEY, bot_id, |s| *s = None)?;
+    allow_owner(core, bot_id, &app)?;
+    connect(core, bot_id).await;
+    Ok(status(core, bot_id))
+}
+
+pub fn remove_token(core: &Core, bot_id: i64) -> anyhow::Result<()> {
+    disconnect(core, bot_id);
+    core.auth.remove(&token_key(bot_id))?;
+    edit::<BotState>(core, STATE_KEY, bot_id, |s| *s = None)
+}
+
+/// The bot was deleted: drops its connection, token and settings.
+pub fn forget_bot(core: &Core, bot_id: i64) {
+    disconnect(core, bot_id);
+    let r = core
+        .auth
+        .remove(&token_key(bot_id))
+        .and_then(|_| edit::<BotState>(core, STATE_KEY, bot_id, |s| *s = None))
+        .and_then(|_| edit::<BotConfig>(core, CONFIG_KEY, bot_id, |c| *c = None));
+    if let Err(e) = r {
+        tracing::warn!("forgetting the Discord setup of bot {bot_id}: {e:#}");
+    }
+}
+
+/// Lets the application owner (the team owner for a team app) in when no user is allowed yet: whoever made
+/// the token, so nobody has to look up their user id.
+fn allow_owner(core: &Core, bot_id: i64, app: &Application) -> anyhow::Result<()> {
+    let owner = (app.team.as_ref().map(|t| t.owner_user_id)).or(app.owner.as_ref().map(|u| u.id));
+    let Some(owner) = owner else { return Ok(()) };
+    edit::<BotConfig>(core, CONFIG_KEY, bot_id, |c| {
+        let c = c.get_or_insert_default();
+        if c.allowed_users.iter().all(|u| u.trim().is_empty()) {
+            c.allowed_users = vec![owner.to_string()];
+        }
+    })
+}
+
+/// The bot's name or avatar changed in the app: set them on the Discord bot user too.
+pub fn bot_updated(core: &Arc<Core>, bot_id: i64) {
+    let Some(live) = live(core, bot_id) else {
+        return;
+    };
+    let core = core.clone();
+    tokio::spawn(async move { sync_profile(&core, &live).await });
+}
+
+fn invite_url(app: Id<ApplicationMarker>) -> String {
+    format!(
+        "https://discord.com/oauth2/authorize?client_id={app}&scope=bot&permissions={PERMISSIONS}"
+    )
+}
+
+/// Close codes after which Discord will not take the session back.
+fn close_reason(code: u16) -> String {
+    match code {
+        4004 => {
+            "Discord refused the token (it was reset or is wrong). Paste the current token again."
+                .into()
+        }
+        4013 | 4014 => format!("Discord refused the requested intents (close code {code})."),
+        _ => format!("Discord closed the connection (close code {code})."),
+    }
+}
+
+async fn run(core: Weak<Core>, live: Arc<Live>, token: String) {
+    // No privileged intent: Discord sends the content of DMs and of messages mentioning the bot anyway.
+    let intents = Intents::DIRECT_MESSAGES | Intents::GUILD_MESSAGES | Intents::GUILDS;
+    let mut shard = Shard::new(ShardId::ONE, token, intents);
+    let wanted = EventTypeFlags::READY
+        | EventTypeFlags::RESUMED
+        | EventTypeFlags::GUILD_CREATE
+        | EventTypeFlags::GUILD_DELETE
+        | EventTypeFlags::MESSAGE_CREATE;
+    let mut guilds = HashSet::new();
+    loop {
+        let item = tokio::select! {
+            _ = live.cancel.cancelled() => break,
+            item = shard.next_event(wanted) => item,
+        };
+        let Some(core) = core.upgrade() else { break };
+        let event = match item {
+            None => break,
+            Some(Ok(e)) => e,
+            Some(Err(e)) => {
+                tracing::warn!("discord bot {}: {e}", live.bot_id);
+                set_status(&core, &live, |s| {
+                    s.state = "connecting".into();
+                    s.error = Some(e.to_string());
+                });
+                continue;
+            }
+        };
+        match event {
+            Event::Ready(r) => {
+                *live.me.lock().unwrap() = Some(r.user.id);
+                guilds = r.guilds.iter().map(|g| g.id).collect();
+                set_status(&core, &live, |s| {
+                    s.state = "online".into();
+                    s.user = Some(r.user.name.clone());
+                    s.invite_url = Some(invite_url(r.application.id));
+                    s.guilds = guilds.len();
+                    s.error = None;
+                });
+                let live = live.clone();
+                tokio::spawn(async move { after_ready(&core, &live).await });
+            }
+            Event::Resumed => set_status(&core, &live, |s| {
+                s.state = "online".into();
+                s.error = None;
+            }),
+            Event::GuildCreate(g) => {
+                guilds.insert(g.id());
+                set_status(&core, &live, |s| s.guilds = guilds.len());
+                let live = live.clone();
+                tokio::spawn(async move { greet(&core, &live).await });
+            }
+            Event::GuildDelete(g) => {
+                guilds.remove(&g.id);
+                set_status(&core, &live, |s| s.guilds = guilds.len());
+            }
+            Event::MessageCreate(m) => {
+                let _ = live.inbox.send(vec![m.message]);
+            }
+            Event::GatewayClose(frame) => {
+                let fatal = matches!(shard.state(), ShardState::FatallyClosed);
+                let reason = frame.map(|f| close_reason(f.code));
+                tracing::warn!("discord bot {} closed: {reason:?}", live.bot_id);
+                set_status(&core, &live, |s| {
+                    s.state = if fatal { "error" } else { "connecting" }.into();
+                    s.error = reason;
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn after_ready(core: &Arc<Core>, live: &Arc<Live>) {
+    if config(core, live.bot_id).allowed_users.is_empty() {
+        match live.http.current_user_application().await {
+            Ok(r) => match r.model().await {
+                Ok(app) => {
+                    if let Err(e) = allow_owner(core, live.bot_id, &app) {
+                        tracing::warn!("discord allow owner: {e:#}");
+                    }
+                }
+                Err(e) => tracing::warn!("discord application: {e}"),
+            },
+            Err(e) => tracing::warn!("discord application: {e}"),
+        }
+    }
+    sync_profile(core, live).await;
+    greet(core, live).await;
+    catch_up(core, live).await;
+}
+
+/// Sets the bot's name and image avatar on the Discord bot user, once per change.
+async fn sync_profile(core: &Arc<Core>, live: &Live) {
+    let Ok(bot) = bots::get(core, live.bot_id) else {
+        return;
+    };
+    let avatar = (bot.avatar.starts_with("data:image/")).then_some(bot.avatar.as_str());
+    let hash = sha2::Sha256::digest(format!("{}\0{}", bot.name, avatar.unwrap_or("")));
+    let key: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    if state(core, live.bot_id).profile.as_deref() == Some(key.as_str()) {
+        return;
+    }
+    let current = live.status.lock().unwrap().user.clone();
+    let name = bot.name.trim();
+    let mut req = live.http.update_current_user();
+    if current.as_deref() != Some(name) {
+        req = req.username(name);
+    }
+    if avatar.is_some() {
+        req = req.avatar(avatar);
+    }
+    match req.await {
+        Ok(_) => {
+            edit_state(core, live.bot_id, |s| s.profile = Some(key));
+            set_status(core, live, |s| s.user = Some(name.to_string()));
+        }
+        Err(e) => {
+            tracing::warn!("discord bot {} profile: {e}", live.bot_id);
+            set_status(core, live, |s| {
+                s.error = Some(format!("Could not set the name or avatar on Discord: {e}"))
+            });
+        }
+    }
+}
+
+/// Sends the first DM to the first allowed user once the bot shares a server with them, so the DM is there
+/// to reply to.
+async fn greet(core: &Arc<Core>, live: &Live) {
+    let _g = live.greet.lock().await;
+    if state(core, live.bot_id).greeted || live.status.lock().unwrap().guilds == 0 {
+        return;
+    }
+    let first = config(core, live.bot_id).allowed_users.into_iter().next();
+    let Some(user) = first
+        .and_then(|u| u.trim().parse().ok())
+        .and_then(Id::new_checked)
+    else {
+        return;
+    };
+    let Ok(bot) = bots::get(core, live.bot_id) else {
+        return;
+    };
+    let lang = i18n::lang(core);
+    let sent = async {
+        let channel = live
+            .http
+            .create_private_channel(user)
+            .await?
+            .model()
+            .await?;
+        send_text(
+            live,
+            channel.id,
+            &Msg::DiscordHello { name: &bot.name }.text(lang),
+            lang,
+        )
+        .await?;
+        anyhow::Ok(channel.id)
+    }
+    .await;
+    match sent {
+        Ok(channel) => edit_state(core, live.bot_id, |s| {
+            s.greeted = true;
+            s.channel_id.get_or_insert(channel.get());
+        }),
+        Err(e) => {
+            tracing::warn!("discord bot {} first DM: {e:#}", live.bot_id);
+            set_status(core, live, |s| {
+                s.error = Some(format!("Could not send the first DM: {e:#}"))
+            });
+        }
+    }
+}
+
+/// After a new session: messages written in the reply channel while the connection was down.
+async fn catch_up(core: &Arc<Core>, live: &Live) {
+    let st = state(core, live.bot_id);
+    let (Some(channel), Some(after)) = (
+        st.channel_id.and_then(Id::new_checked),
+        st.last_message_id.and_then(Id::new_checked),
+    ) else {
+        return;
+    };
+    let fetched = async {
+        let r = live
+            .http
+            .channel_messages(channel)
+            .after(after)
+            .limit(CATCH_UP_LIMIT)
+            .await?;
+        anyhow::Ok(r.models().await?)
+    }
+    .await;
+    let mut missed = match fetched {
+        Ok(m) => m,
+        Err(e) => return tracing::warn!("discord bot {} catch up: {e:#}", live.bot_id),
+    };
+    let cutoff = now_ms() - CATCH_UP_MAX_AGE_MS;
+    missed.retain(|m| m.timestamp.as_micros() / 1000 >= cutoff);
+    missed.sort_by_key(|m| m.id);
+    if !missed.is_empty() {
+        let _ = live.inbox.send(missed);
+    }
+}
+
+// ---- in ---------------------------------------------------------------------------------------------
+
+/// Takes messages in arrival order (image downloads must not reorder them).
+async fn inbox(core: Weak<Core>, live: Arc<Live>, mut rx: mpsc::UnboundedReceiver<Vec<DMessage>>) {
+    while let Some(batch) = rx.recv().await {
+        let Some(core) = core.upgrade() else { break };
+        if live.cancel.is_cancelled() {
+            break;
+        }
+        if let Err(e) = take(&core, &live, batch).await {
+            tracing::warn!("discord bot {} message: {e:#}", live.bot_id);
+        }
+    }
+}
+
+/// Whether the bot answers `m`: an allowed user's own message, in a DM or mentioning the bot in a server.
+fn accepts(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage) -> bool {
+    if m.author.bot || Some(m.author.id) == me {
+        return false;
+    }
+    if !matches!(m.kind, MessageType::Regular | MessageType::Reply) {
+        return false;
+    }
+    let author = m.author.id.to_string();
+    if !cfg.allowed_users.iter().any(|u| u.trim() == author) {
+        return false;
+    }
+    match m.guild_id {
+        None => true,
+        Some(_) => {
+            cfg.server_mentions && me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me))
+        }
+    }
+}
+
+/// The text without the bot's own mention.
+fn clean_text(m: &DMessage, me: Option<Id<UserMarker>>) -> String {
+    let mut text = m.content.clone();
+    if let Some(me) = me {
+        text = text
+            .replace(&format!("<@{me}>"), "")
+            .replace(&format!("<@!{me}>"), "");
+    }
+    text.trim().to_string()
+}
+
+fn is_image(a: &Attachment) -> bool {
+    match &a.content_type {
+        Some(t) => t.starts_with("image/"),
+        None => {
+            let name = a.filename.to_ascii_lowercase();
+            [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                .iter()
+                .any(|e| name.ends_with(e))
+        }
+    }
+}
+
+async fn fetch_image(a: &Attachment) -> Option<Content> {
+    if a.size > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(&a.url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let bytes = resp.bytes().await.ok()?;
+    let img = tokio::task::spawn_blocking(move || {
+        crate::web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET)
+    })
+    .await
+    .ok()??;
+    Some(Content::Image {
+        mime_type: img.mime_type,
+        data: base64::engine::general_purpose::STANDARD.encode(img.buffer),
+    })
+}
+
+async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyhow::Result<()> {
+    let cfg = config(core, live.bot_id);
+    let me = *live.me.lock().unwrap();
+    let seen = state(core, live.bot_id).last_message_id.unwrap_or(0);
+    let bot = bots::get(core, live.bot_id)?;
+    let images_ok =
+        (core.catalog.get(&bot.model)).is_some_and(|m| m.input.iter().any(|i| i == "image"));
+    let mut content = Vec::new();
+    let (mut skipped, mut last) = (0, None);
+    for m in &batch {
+        if m.id.get() <= seen || !accepts(&cfg, me, m) {
+            continue;
+        }
+        last = Some(m);
+        let text = clean_text(m, me);
+        if !text.is_empty() {
+            content.push(Content::Text { text });
+        }
+        for a in &m.attachments {
+            if !is_image(a) {
+                // Signed CDN links stay readable for about a day; the bot can fetch them.
+                content.push(Content::Text {
+                    text: format!("[attachment {} ({} bytes)] {}", a.filename, a.size, a.url),
+                });
+            } else if !images_ok {
+                skipped += 1;
+            } else {
+                match fetch_image(a).await {
+                    Some(img) => content.push(img),
+                    None => skipped += 1,
+                }
+            }
+        }
+    }
+    let Some(last) = last else { return Ok(()) };
+    let channel = last.channel_id;
+    edit_state(core, live.bot_id, |s| {
+        s.channel_id = Some(channel.get());
+        s.last_message_id = Some(last.id.get());
+    });
+    let lang = i18n::lang(core);
+    if skipped > 0 {
+        let notice = Msg::DiscordImagesSkipped {
+            n: skipped,
+            unsupported: !images_ok,
+        }
+        .text(lang);
+        if let Err(e) = send_text(live, channel, &notice, lang).await {
+            tracing::warn!("discord bot {} notice: {e:#}", live.bot_id);
+        }
+    }
+    if content.is_empty() {
+        return Ok(());
+    }
+    bots::send_user_input(core, live.bot_id, content, "discord")?;
+    start_typing(core, live, channel);
+    Ok(())
+}
+
+fn start_typing(core: &Arc<Core>, live: &Arc<Live>, channel: Id<ChannelMarker>) {
+    let token = CancellationToken::new();
+    if let Some(old) = live.typing.lock().unwrap().replace(token.clone()) {
+        old.cancel();
+    }
+    let (core, live) = (Arc::downgrade(core), live.clone());
+    tokio::spawn(async move {
+        let started = Instant::now();
+        while started.elapsed() < TYPING_MAX && !token.is_cancelled() {
+            let _ = live.http.create_typing_trigger(channel).await;
+            tokio::select! {
+                _ = token.cancelled() => break,
+                _ = tokio::time::sleep(TYPING_EVERY) => {}
+            }
+            // The turn ended without a reply here (stopped in the app, or it never started).
+            let Some(core) = core.upgrade() else { break };
+            let idle = bots::get(&core, live.bot_id)
+                .is_ok_and(|b| matches!(b.status.as_str(), "idle" | "blocked" | "done"));
+            if idle && started.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+        }
+    });
+}
+
+fn stop_typing(live: &Live) {
+    if let Some(t) = live.typing.lock().unwrap().take() {
+        t.cancel();
+    }
+}
+
+// ---- out --------------------------------------------------------------------------------------------
+
+/// Where the conversation answers: the channel the user last wrote from, when the newest user input of
+/// the bot's thread came from Discord (a message typed in the app takes the conversation back).
+fn reply_channel(core: &Core, bot_id: i64) -> Option<Id<ChannelMarker>> {
+    let bot = bots::get(core, bot_id).ok()?;
+    let origin: Option<String> = core
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT origin FROM events WHERE thread_id = ?1 AND origin IN ('human', 'discord') ORDER BY id DESC LIMIT 1",
+                [bot.thread_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+        .ok()?;
+    if origin.as_deref() != Some("discord") {
+        return None;
+    }
+    state(core, bot_id).channel_id.and_then(Id::new_checked)
+}
+
+/// A turn of the bot ended (`None`: it failed before running). Sends its final text to Discord when the
+/// conversation is there; an aborted turn sends nothing (the next one answers).
+pub fn turn_ended(core: &Arc<Core>, bot_id: i64, result: Option<(&str, StopReason)>) {
+    let Some(live) = live(core, bot_id) else {
+        return;
+    };
+    let lang = i18n::lang(core);
+    let failed = || Msg::DiscordTurnFailed.text(lang);
+    let text = match result {
+        Some((_, StopReason::Aborted)) => return,
+        Some((answer, StopReason::Error)) if !answer.trim().is_empty() => {
+            format!("{}\n\n{}", answer.trim(), failed())
+        }
+        Some((_, StopReason::Error)) | None => failed(),
+        Some((answer, _)) => answer.trim().to_string(),
+    };
+    stop_typing(&live);
+    if text.is_empty() {
+        return;
+    }
+    let core = core.clone();
+    tokio::spawn(async move {
+        let Some(channel) = reply_channel(&core, bot_id) else {
+            return;
+        };
+        if let Err(e) = send_text(&live, channel, &text, lang).await {
+            tracing::warn!("discord bot {bot_id} reply: {e:#}");
+        }
+    });
+}
+
+/// Announces new answer forms and queued reports where the conversation is, once each.
+async fn watch(core: Weak<Core>, mut rx: crate::events::Receiver) {
+    let mut told = HashSet::new();
+    loop {
+        let event = match rx.recv().await {
+            Ok(e) => e,
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => break,
+        };
+        let Some(core) = core.upgrade() else { break };
+        let (bot_id, notice) = match event {
+            CoreEvent::FormChanged {
+                form_id,
+                bot_id,
+                status,
+            } if status == "open" && told.insert(("form", form_id)) => {
+                (bot_id, form_notice(&core, form_id))
+            }
+            CoreEvent::ReportChanged {
+                report_id,
+                bot_id,
+                status,
+            } if status == "queued" && told.insert(("report", report_id)) => {
+                (bot_id, report_notice(&core, report_id))
+            }
+            _ => continue,
+        };
+        let (Some(live), Some(notice)) = (live(&core, bot_id), notice) else {
+            continue;
+        };
+        let Some(channel) = reply_channel(&core, bot_id) else {
+            continue;
+        };
+        let lang = i18n::lang(&core);
+        tokio::spawn(async move {
+            if let Err(e) = send_text(&live, channel, &notice, lang).await {
+                tracing::warn!("discord bot {bot_id} notice: {e:#}");
+            }
+        });
+    }
+}
+
+fn form_notice(core: &Core, form_id: i64) -> Option<String> {
+    let f = forms::get(core, form_id).ok()?;
+    let lang = i18n::lang(core);
+    let mut s = Msg::DiscordFormWaiting { title: &f.title }.text(lang);
+    for (i, q) in f.questions.iter().enumerate() {
+        s.push_str(&format!("\n{}. {}", i + 1, q.question.trim()));
+        if !q.options.is_empty() {
+            s.push_str(&format!(" ({})", q.options.join(" / ")));
+        }
+    }
+    s.push_str("\n\n");
+    s.push_str(&Msg::DiscordFormFooter.text(lang));
+    Some(s)
+}
+
+fn report_notice(core: &Core, report_id: i64) -> Option<String> {
+    let e = reports::get(core, report_id).ok()?;
+    let bot = bots::get(core, e.bot_id).ok()?;
+    let task = match (e.task_id, &e.task_title) {
+        (Some(id), Some(title)) => format!("#{id} {title}"),
+        (Some(id), None) => format!("#{id}"),
+        _ => format!("#{}", e.id),
+    };
+    Some(
+        Msg::DiscordReportWaiting {
+            task: &task,
+            name: &bot.name,
+        }
+        .text(i18n::lang(core)),
+    )
+}
+
+/// Sends `text` as one reply: parts of at most 2,000 characters, or one Markdown file with a caption when
+/// that takes more than `MAX_PARTS` messages. Nobody is pinged.
+async fn send_text(
+    live: &Live,
+    channel: Id<ChannelMarker>,
+    text: &str,
+    lang: Lang,
+) -> anyhow::Result<()> {
+    let _g = live.send.lock().await;
+    let none = AllowedMentions::default();
+    let parts = split::split(text, split::LIMIT);
+    if parts.len() > MAX_PARTS {
+        let caption = Msg::DiscordLongReply.text(lang);
+        let file = [Upload::from_bytes(
+            "reply.md".into(),
+            text.as_bytes().to_vec(),
+            1,
+        )];
+        let sent = retry(|| {
+            live.http
+                .create_message(channel)
+                .content(&caption)
+                .attachments(&file)
+                .allowed_mentions(Some(&none))
+        })
+        .await;
+        match sent {
+            Ok(_) => return Ok(()),
+            // No Attach Files permission in a server channel: fall back to messages.
+            Err(e) => tracing::warn!("discord file reply: {e:#}"),
+        }
+    }
+    for p in &parts {
+        retry(|| {
+            live.http
+                .create_message(channel)
+                .content(p)
+                .allowed_mentions(Some(&none))
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Retries network errors, 429 and 5xx with backoff (twilight-http already waits for known rate limits).
+async fn retry<T, R>(mut request: impl FnMut() -> R) -> anyhow::Result<Response<T>>
+where
+    R: IntoFuture<Output = Result<Response<T>, twilight_http::Error>>,
+{
+    let mut wait = Duration::from_secs(1);
+    let mut attempt = 1;
+    loop {
+        match request().await {
+            Ok(r) => return Ok(r),
+            Err(e) if attempt < SEND_ATTEMPTS && transient(&e) => {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn unauthorized(e: &twilight_http::Error) -> bool {
+    match e.kind() {
+        ErrorType::Unauthorized => true,
+        ErrorType::Response { status, .. } => status.get() == 401,
+        _ => false,
+    }
+}
+
+fn transient(e: &twilight_http::Error) -> bool {
+    match e.kind() {
+        ErrorType::RequestError | ErrorType::RequestTimedOut => true,
+        ErrorType::Response { status, .. } => status.get() == 429 || status.is_server_error(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;

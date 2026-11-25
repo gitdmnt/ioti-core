@@ -73,6 +73,10 @@ pub enum CoreEvent {
         thread_id: i64,
         until: Option<i64>,
     },
+    /// A bot's Discord connection (`discord.rs`) changed state; read it with `discord::status`.
+    DiscordChanged {
+        bot_id: i64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

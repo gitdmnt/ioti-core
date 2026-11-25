@@ -1,0 +1,193 @@
+use router::ScriptedLlm;
+
+use super::*;
+use crate::agent::testutil::{self, eventually};
+use crate::bots::{Bot, BotInput};
+use crate::thread;
+
+const ME: u64 = 900;
+const OWNER: u64 = 100;
+
+/// A Discord message as the gateway sends it.
+fn message(id: u64, author: u64, guild: Option<u64>, content: &str, mentions: &[u64]) -> DMessage {
+    let user = |id: u64| serde_json::json!({"id": id.to_string(), "username": "u", "discriminator": "0", "avatar": null, "public_flags": 0});
+    let mut m = serde_json::json!({
+        "id": id.to_string(),
+        "channel_id": "50",
+        "author": user(author),
+        "content": content,
+        "timestamp": "2026-11-26T10:00:00.000000+00:00",
+        "edited_timestamp": null,
+        "tts": false,
+        "mention_everyone": false,
+        "mentions": mentions.iter().map(|&u| user(u)).collect::<Vec<_>>(),
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": false,
+        "type": 0,
+    });
+    if let Some(g) = guild {
+        m["guild_id"] = g.to_string().into();
+    }
+    serde_json::from_value(m).unwrap()
+}
+
+fn cfg(server_mentions: bool) -> BotConfig {
+    BotConfig {
+        allowed_users: vec![OWNER.to_string()],
+        server_mentions,
+    }
+}
+
+#[test]
+fn only_allowed_users_in_dms_or_mentioning_the_bot_in_a_server() {
+    let me = Id::new_checked(ME);
+    let on = cfg(true);
+    assert!(accepts(&on, me, &message(1, OWNER, None, "hi", &[])));
+    assert!(
+        !accepts(&on, me, &message(1, 7, None, "hi", &[])),
+        "stranger"
+    );
+    assert!(
+        !accepts(&on, me, &message(1, ME, None, "hi", &[])),
+        "itself"
+    );
+    assert!(
+        !accepts(&on, me, &message(1, OWNER, Some(3), "hi", &[])),
+        "server message without a mention"
+    );
+    assert!(accepts(
+        &on,
+        me,
+        &message(1, OWNER, Some(3), "<@900> hi", &[ME])
+    ));
+    assert!(!accepts(
+        &cfg(false),
+        me,
+        &message(1, OWNER, Some(3), "<@900> hi", &[ME])
+    ));
+    assert!(
+        !accepts(
+            &BotConfig::default(),
+            me,
+            &message(1, OWNER, None, "hi", &[])
+        ),
+        "nobody allowed"
+    );
+}
+
+#[test]
+fn the_bots_own_mention_is_dropped_from_the_text() {
+    let m = message(1, OWNER, Some(3), "<@900> 今日の予定は？ <@!900>", &[ME]);
+    assert_eq!(clean_text(&m, Id::new_checked(ME)), "今日の予定は？");
+}
+
+#[test]
+fn config_defaults_and_entries_per_bot() {
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    assert_eq!(config(&core, 3), BotConfig::default());
+    assert!(BotConfig::default().server_mentions);
+    let saved = serde_json::json!({"3": {"allowed_users": ["42"]}});
+    core.db.set_setting(CONFIG_KEY, &saved).unwrap();
+    assert_eq!(config(&core, 3).allowed_users, ["42"]);
+    assert!(
+        config(&core, 3).server_mentions,
+        "missing field defaults to on"
+    );
+    edit_state(&core, 3, |s| s.channel_id = Some(50));
+    forget_bot(&core, 3);
+    assert_eq!(config(&core, 3), BotConfig::default());
+    assert_eq!(state(&core, 3).channel_id, None);
+    assert_eq!(status(&core, 3).state, "off");
+}
+
+fn new_bot(core: &Core) -> Bot {
+    bots::create(
+        core,
+        &BotInput {
+            name: "ゆず".into(),
+            model: "test/m".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn input(core: &Core, bot: &Bot, origin: &str) {
+    let msg = router::Message::User {
+        content: vec![Content::Text { text: "x".into() }],
+        timestamp: 0,
+    };
+    thread::append_input(core, bot.thread_id, &msg, origin).unwrap();
+}
+
+#[test]
+fn replies_go_to_discord_while_the_user_last_wrote_there() {
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    let bot = new_bot(&core);
+    edit_state(&core, bot.id, |s| s.channel_id = Some(50));
+    assert_eq!(reply_channel(&core, bot.id), None, "nothing written yet");
+    input(&core, &bot, "discord");
+    assert_eq!(reply_channel(&core, bot.id), Id::new_checked(50));
+    input(&core, &bot, "system");
+    assert_eq!(
+        reply_channel(&core, bot.id),
+        Id::new_checked(50),
+        "a task report keeps the conversation in Discord"
+    );
+    input(&core, &bot, "human");
+    assert_eq!(reply_channel(&core, bot.id), None, "typed in the app");
+}
+
+#[tokio::test]
+async fn a_discord_message_runs_in_the_bots_thread_with_its_origin() {
+    let (core, _llm, _dir) = testutil::core(
+        vec![
+            ScriptedLlm::text("こんにちは"),
+            ScriptedLlm::text(r#"{"ops":[]}"#),
+        ],
+        200_000,
+    );
+    let bot = new_bot(&core);
+    let content = vec![
+        Content::Text {
+            text: "やあ".into(),
+        },
+        Content::Image {
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+        },
+    ];
+    bots::send_user_input(&core, bot.id, content, "discord").unwrap();
+    eventually(|| {
+        thread::load_live(&core, bot.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .any(|m| matches!(m, router::Message::Assistant { .. }))
+    })
+    .await;
+    let rows = thread::events(&core, bot.thread_id, None, 10).unwrap();
+    assert_eq!(rows[0].origin.as_deref(), Some("discord"));
+    let thread::EventItem::Message {
+        message: router::Message::User { content, .. },
+    } = &rows[0].item
+    else {
+        panic!("{:?}", rows[0].item);
+    };
+    assert!(
+        matches!(content[1], Content::Image { .. }),
+        "the image is kept"
+    );
+}
+
+#[test]
+fn messages_never_ping_and_invites_ask_for_the_minimal_permissions() {
+    assert_eq!(
+        invite_url(Id::new(123)),
+        "https://discord.com/oauth2/authorize?client_id=123&scope=bot&permissions=117760"
+    );
+    let none = serde_json::to_value(AllowedMentions::default()).unwrap();
+    assert_eq!(none["parse"], serde_json::json!([]));
+}
