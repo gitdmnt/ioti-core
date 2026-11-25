@@ -230,23 +230,11 @@ fn notify_new(core: &Arc<Core>, f: &Form) {
 
 /// The submission as the bot reads it: every question with what the user chose and wrote, then what to do.
 pub fn render_answers(f: &Form) -> String {
-    let mut from = Vec::new();
-    if let Some(e) = f.entry_id {
-        from.push(format!("queue entry #{e}"));
-    }
-    if let Some(t) = f.task_id {
-        from.push(match &f.task_title {
-            Some(title) => format!("task #{t} \"{title}\""),
-            None => format!("task #{t}"),
-        });
-    }
     let mut out = format!("The user answered form #{}", f.id);
     if !f.title.is_empty() {
         out.push_str(&format!(" \"{}\"", f.title));
     }
-    if !from.is_empty() {
-        out.push_str(&format!(" ({})", from.join(", ")));
-    }
+    out.push_str(&origin(f));
     out.push_str(".\n");
     for q in &f.questions {
         out.push_str(&format!("- [{}] {}\n", q.id, q.question));
@@ -277,6 +265,63 @@ pub fn render_answers(f: &Form) -> String {
         (None, None) => {}
     }
     out.trim_end().to_owned()
+}
+
+/// Where the form comes from, e.g. ` (queue entry #3, task #5 "Title")`; empty when it has neither.
+fn origin(f: &Form) -> String {
+    let mut from = Vec::new();
+    if let Some(e) = f.entry_id {
+        from.push(format!("queue entry #{e}"));
+    }
+    if let Some(t) = f.task_id {
+        from.push(match &f.task_title {
+            Some(title) => format!("task #{t} \"{title}\""),
+            None => format!("task #{t}"),
+        });
+    }
+    if from.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", from.join(", "))
+    }
+}
+
+/// The user's "explain" button on one question: the question goes to the bot's main thread as system input,
+/// which starts a bot turn. The form stays open.
+pub fn explain(core: &Arc<Core>, id: i64, question_id: &str) -> anyhow::Result<()> {
+    let f = get(core, id)?;
+    anyhow::ensure!(f.status == "open", "form #{id} is already {}", f.status);
+    let q = f
+        .questions
+        .iter()
+        .find(|q| q.id == question_id)
+        .ok_or_else(|| anyhow::anyhow!("form #{id} has no question `{question_id}`"))?;
+    bots::enqueue_system_input(core, f.bot_id, render_explain(&f, q))
+}
+
+/// The explain request as the bot reads it: the question as the form shows it, then what is wanted.
+pub fn render_explain(f: &Form, q: &Question) -> String {
+    let mut out = format!("The user asks you to explain a question of form #{}", f.id);
+    if !f.title.is_empty() {
+        out.push_str(&format!(" \"{}\"", f.title));
+    }
+    out.push_str(&origin(f));
+    out.push_str(&format!(".\n- [{}] {}\n", q.id, q.question));
+    for o in &q.options {
+        out.push_str(&format!("  option: {o}\n"));
+    }
+    if let Some(r) = &q.recommended {
+        out.push_str(&format!("  recommended: {r}\n"));
+    }
+    if !q.reason.is_empty() {
+        out.push_str(&format!("  reason: {}\n", q.reason));
+    }
+    out.push_str(
+        "Explain it in the chat in plain words: what is being decided, what each option means in practice and \
+         what follows from it, and why you recommend what you do. Do not answer for the user and do not call \
+         ask_user again: the form stays open and the user answers there.",
+    );
+    out
 }
 
 /// The user's submission: stores the answers and hands them to the bot's main thread as system input, which
@@ -486,6 +531,17 @@ mod tests {
                 ..Default::default()
             },
         ];
+        // "Explain this": the question goes to the bot as it stands; the form stays open.
+        let open = get(&core, 2).unwrap();
+        let text = render_explain(&open, &open.questions[0]);
+        assert!(
+            text.starts_with("The user asks you to explain a question of form #2 \"Pick\" (queue entry #1, task #1 \"A\").\n- [x] x?\n  option: ")
+                && text.contains("Do not answer for the user"),
+            "{text}"
+        );
+        assert!(explain(&core, 2, "nope").is_err());
+        assert_eq!(get(&core, 2).unwrap().status, "open");
+
         let f = answer(&core, 2, &answers).unwrap();
         assert_eq!(f.status, "answered");
         assert_eq!(f.answers.len(), 1, "unknown ids are dropped");
@@ -501,6 +557,10 @@ mod tests {
         );
         assert!(answer(&core, 2, &answers).is_err(), "answered once");
         assert!(dismiss(&core, 2).is_err());
+        assert!(
+            explain(&core, 2, "x").is_err(),
+            "closed forms explain nothing"
+        );
 
         // Closing a form without an answer puts its taken entry back to queued.
         call(&main, "queue", json!({"action": "take", "id": 1})).await;
