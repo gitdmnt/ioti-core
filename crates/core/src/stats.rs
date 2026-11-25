@@ -46,3 +46,9 @@ pub fn record_memory_op(core: &Core, bot_id: Option<i64>, op: &str, layer: Optio
     let _ = (core, bot_id, op, layer, n);
     todo!("StatsNotify")
 }
+
+/// Called by CoreIssues on every issue state change (feeds success rate, time-to-done, interventions).
+pub fn record_issue_transition(core: &Core, issue_id: i64, project_id: i64, from: Option<&str>, to: &str) -> anyhow::Result<()> {
+    let _ = (core, issue_id, project_id, from, to);
+    todo!("StatsNotify")
+}

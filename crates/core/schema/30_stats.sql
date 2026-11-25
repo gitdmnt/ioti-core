@@ -76,3 +76,13 @@ CREATE TABLE IF NOT EXISTS notification_log (
   attempts INTEGER NOT NULL DEFAULT 1,
   error TEXT
 );
+
+-- Every issue state change (CoreIssues calls stats::record_issue_transition).
+CREATE TABLE IF NOT EXISTS issue_transitions (
+  ts INTEGER NOT NULL,
+  issue_id INTEGER NOT NULL,
+  project_id INTEGER NOT NULL,
+  from_state TEXT,
+  to_state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issue_transitions_issue ON issue_transitions(issue_id, ts);

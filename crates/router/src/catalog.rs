@@ -12,6 +12,11 @@ impl Catalog {
         todo!("RouterCore: {custom_path:?}")
     }
 
+    /// Fixed model list, no custom file (tests).
+    pub fn from_models(models: Vec<Model>) -> Self {
+        todo!("RouterCore: {}", models.len())
+    }
+
     pub fn all(&self) -> Vec<Model> {
         todo!("RouterCore")
     }

@@ -41,6 +41,24 @@ impl Db {
         let mut conn = self.0.lock().unwrap();
         f(&mut conn)
     }
+
+    /// `settings` row decoded from JSON; None when unset.
+    pub fn setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
+        use rusqlite::OptionalExtension;
+        self.with(|c| {
+            let v: Option<String> =
+                c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+            Ok(v.map(|v| serde_json::from_str(&v)).transpose()?)
+        })
+    }
+
+    pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> anyhow::Result<()> {
+        let v = serde_json::to_string(value)?;
+        self.with(|c| {
+            c.execute("INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, v))?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
