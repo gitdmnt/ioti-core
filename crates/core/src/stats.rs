@@ -631,6 +631,91 @@ pub fn breakdown_series(
     })
 }
 
+/// Which comparison row a request belongs to over requests alias `r` and threads alias `th`: `project`
+/// (recorded with a project), `unassigned` (a task thread without one) or `bot` (the bots' own work:
+/// conversation, memory passes, compaction of a bot thread, images outside a task, forget).
+const PROJECT_GROUP_SQL: &str = "CASE WHEN r.project_id IS NOT NULL THEN 'project'
+    WHEN r.thread_kind = 'task' OR th.kind = 'task' THEN 'unassigned' ELSE 'bot' END";
+
+/// Whether a request ran on a task thread (its turns and compactions).
+const TASK_THREAD_SQL: &str = "(r.thread_kind = 'task' OR th.kind = 'task')";
+
+/// One row of the project comparison.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProjectRow {
+    /// `project` | `unassigned` | `bot`, as in `PROJECT_GROUP_SQL`.
+    pub group: String,
+    pub project_id: Option<i64>,
+    pub label: Option<String>,
+    /// Task threads with a request in the range.
+    pub tasks: i64,
+    /// Of `tasks`, the ones whose branch was merged.
+    pub merged_tasks: i64,
+    /// Sum of model response time.
+    pub model_ms: i64,
+    /// Time the tasks' turns ran: per task thread, the union of its request and tool call spans, so the
+    /// idle time between turns (and waits for a limit) is left out. Parallel tasks add up.
+    pub work_ms: i64,
+    #[serde(flatten)]
+    pub totals: Totals,
+}
+
+/// Projects side by side: projects by cost, then task threads without a project, then the bots' own work.
+/// Compaction on a task thread is recorded with the task's project, so it counts there.
+pub fn project_compare(core: &Core, f: &Filter) -> anyhow::Result<Vec<ProjectRow>> {
+    let (w, p) = f.clause("r.ts", "r.");
+    let sql = format!(
+        "SELECT {PROJECT_GROUP_SQL} AS g, r.project_id AS pid, MAX(pr.name),
+                COUNT(DISTINCT CASE WHEN {TASK_THREAD_SQL} THEN r.thread_id END), COUNT(DISTINCT tk.id),
+                COALESCE(SUM(r.duration_ms), 0), {TOTALS_SQL}
+         FROM requests r LEFT JOIN threads th ON th.id = r.thread_id
+           LEFT JOIN projects pr ON pr.id = r.project_id
+           LEFT JOIN tasks tk ON tk.thread_id = r.thread_id AND tk.merge_state = 'merged'
+         WHERE {w} GROUP BY g, pid ORDER BY g = 'bot', g = 'unassigned', SUM(r.cost_total) DESC"
+    );
+    let mut rows = query(core, &sql, p, |row| {
+        Ok(ProjectRow {
+            group: row.get(0)?,
+            project_id: row.get(1)?,
+            label: row.get(2)?,
+            tasks: row.get(3)?,
+            merged_tasks: row.get(4)?,
+            model_ms: row.get(5)?,
+            work_ms: 0,
+            totals: Totals::from_row(row, 6)?,
+        })
+    })?;
+    // Spans sorted by start per thread: each adds the part past the furthest end so far.
+    let (wr, mut pr) = f.clause("r.ts", "r.");
+    let (wc, mut pc) = f.clause("c.ts", "r.");
+    pr.append(&mut pc);
+    let sql = format!(
+        "WITH iv AS (
+           SELECT r.thread_id AS t, {PROJECT_GROUP_SQL} AS g, r.project_id AS pid, r.ts - r.duration_ms AS s, r.ts AS e
+           FROM requests r LEFT JOIN threads th ON th.id = r.thread_id WHERE {wr} AND {TASK_THREAD_SQL}
+           UNION ALL
+           SELECT r.thread_id, {PROJECT_GROUP_SQL}, r.project_id, c.ts - c.duration_ms, c.ts
+           FROM tool_calls c JOIN requests r ON r.id = c.request_id LEFT JOIN threads th ON th.id = r.thread_id
+           WHERE {wc} AND {TASK_THREAD_SQL}
+         ), m AS (
+           SELECT g, pid, s, e, MAX(e) OVER (PARTITION BY t ORDER BY s, e ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS pe
+           FROM iv
+         )
+         SELECT g, pid, SUM(MAX(0, e - MAX(s, COALESCE(pe, s)))) FROM m GROUP BY g, pid"
+    );
+    let work: Vec<(String, Option<i64>, i64)> =
+        query(core, &sql, pr, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    for (g, pid, ms) in work {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.group == g && r.project_id == pid)
+        {
+            row.work_ms = ms;
+        }
+    }
+    Ok(rows)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ToolStats {
     pub tool: String,
@@ -1921,6 +2006,71 @@ mod tests {
     }
 
     #[test]
+    fn project_compare_groups_work_and_unions_turn_spans() {
+        let core = core();
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'anthropic/claude', 0);
+                     INSERT INTO projects(id, name, path, default_branch, created_at) VALUES (1, 'alpha', '/a', 'main', 0);
+                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (11, 'task', 1, 0), (12, 'task', 1, 0), (13, 'bot', 1, 0);
+                     INSERT INTO tasks(id, bot_id, thread_id, project_id, title, model, status, merge_state, created_at, updated_at)
+                       VALUES (1, 1, 11, 1, 't', 'anthropic/claude', 'done', 'merged', 0, 0),
+                              (2, 1, 12, NULL, 't', 'anthropic/claude', 'done', 'none', 0, 0);
+                     INSERT INTO requests (id, ts, thread_id, thread_kind, bot_id, project_id, provider, model, api, stop_reason,
+                       duration_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window) VALUES
+                       (1, 2000, 11, 'task', 1, 1, 'p', 'm', 'a', 'stop', 1000, 10, 5, 30, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
+                       (2, 5000, 11, 'task', 1, 1, 'p', 'm', 'a', 'stop', 1000, 10, 5, 30, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
+                       (3, 100000, 11, 'compaction', 1, 1, 'p', 'm', 'a', 'stop', 2000, 10, 5, 0, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
+                       (4, 2000, 12, 'task', 1, NULL, 'p', 'm', 'a', 'stop', 500, 1, 1, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 1),
+                       (5, 2000, 13, 'bot', 1, NULL, 'p', 'm', 'a', 'stop', 800, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1),
+                       (6, 2500, NULL, 'memory', 1, NULL, 'p', 'm', 'a', 'stop', 300, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1),
+                       (7, 3000, 13, 'compaction', 1, NULL, 'p', 'm', 'a', 'stop', 300, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1);
+                     INSERT INTO tool_calls (ts, request_id, thread_id, tool, duration_ms, is_error, args_chars, result_chars) VALUES
+                       (3500, 1, 11, 'bash', 1500, 0, 1, 1),
+                       (3000, 1, 11, 'read', 500, 0, 1, 1),
+                       (2600, 5, 13, 'bash', 500, 0, 1, 1);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let rows = project_compare(&core, &Filter::default()).unwrap();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.group.as_str(),
+                    r.label.as_deref(),
+                    r.tasks,
+                    r.merged_tasks,
+                    r.totals.requests,
+                    r.model_ms,
+                    r.work_ms,
+                )
+            })
+            .collect();
+        // alpha: request spans 1000-2000, 4000-5000 and 98000-100000 plus tools 2000-3500 (2500-3000
+        // inside it); the idle time from 5000 to 98000 is not work.
+        assert_eq!(
+            got,
+            [
+                ("project", Some("alpha"), 1, 1, 3, 4000, 5500),
+                ("unassigned", None, 1, 0, 1, 500, 500),
+                ("bot", None, 0, 0, 3, 1400, 0),
+            ]
+        );
+        assert!((rows[0].totals.cache_read_rate - 60.0 / 90.0).abs() < 1e-9);
+
+        let f = Filter {
+            to: Some(50_000),
+            ..Default::default()
+        };
+        let rows = project_compare(&core, &f).unwrap();
+        assert_eq!((rows[0].totals.requests, rows[0].work_ms), (2, 3500));
+    }
+
+    #[test]
     fn cost_no_cache_and_cache_break() {
         let core = core();
         let metrics = RequestMetrics {
@@ -2646,8 +2796,11 @@ mod bench {
             let t = Instant::now();
             cache_diagnostics(&core, f).unwrap();
             let c = t.elapsed();
+            let t = Instant::now();
+            project_compare(&core, f).unwrap();
+            let pc = t.elapsed();
             println!(
-                "{name}: overview {o:?}, daily series {s:?}, by model {b:?}, cache diagnostics {c:?}"
+                "{name}: overview {o:?}, daily series {s:?}, by model {b:?}, cache diagnostics {c:?}, projects {pc:?}"
             );
         }
     }
