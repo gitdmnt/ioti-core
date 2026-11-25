@@ -580,6 +580,7 @@ async fn run_turn(
             cwd,
             cancel: cancel.clone(),
             spill_dir: None,
+            web: None,
         },
         attribution: attribution.clone(),
     };

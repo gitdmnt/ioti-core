@@ -551,6 +551,7 @@ fn prepare(
             cwd,
             cancel: cancel.clone(),
             spill_dir: None,
+            web: None,
         },
         attribution: Attribution {
             thread_kind: "task".into(),
@@ -759,6 +760,8 @@ mod tests {
                 "memory_search",
                 "read",
                 "task_progress",
+                "web_fetch",
+                "web_search",
                 "write"
             ]
         );

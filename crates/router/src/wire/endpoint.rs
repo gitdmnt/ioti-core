@@ -8,18 +8,14 @@ use crate::catalog::Compat;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-pub(crate) struct Endpoint {
+pub struct Endpoint {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     /// Anthropic Messages served by Vertex `:streamRawPredict` (body without `model`, with `anthropic_version`).
     pub vertex_anthropic: bool,
 }
 
-pub(crate) fn target(
-    model: &Model,
-    compat: &Compat,
-    auth: &ResolvedAuth,
-) -> Result<Endpoint, String> {
+pub fn target(model: &Model, compat: &Compat, auth: &ResolvedAuth) -> Result<Endpoint, String> {
     if super::protocol(&model.api).is_none() {
         return Err(format!("unsupported wire api: {}", model.api));
     }

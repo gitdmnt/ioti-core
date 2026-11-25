@@ -4,7 +4,7 @@
 mod anthropic;
 mod bedrock;
 mod completions;
-mod endpoint;
+pub(crate) mod endpoint;
 mod google;
 mod http;
 mod ollama;

@@ -465,6 +465,24 @@ impl AuthStore {
         bail!("no credentials for provider {p}: {}", fix.join(", or "))
     }
 
+    /// Bare secret for `provider` (web search/fetch services): env var first, then a stored API key,
+    /// then a fresh OAuth access token. `None` when nothing is configured or the refresh failed.
+    pub async fn credential(&self, provider: &str) -> Option<String> {
+        if let Some((_, key)) = env::lookup(provider, &*self.env) {
+            return Some(key);
+        }
+        let stored = self.stored.lock().unwrap().api_keys.get(provider).cloned();
+        if stored.is_some() {
+            return stored;
+        }
+        self.oauth_fresh(provider)
+            .await
+            .ok()
+            .flatten()
+            .map(|c| c.access)
+            .filter(|a| !a.trim().is_empty())
+    }
+
     /// Fresh OAuth credential for `provider`, refreshing (single-flight) when it expires within 60 s.
     pub(crate) async fn oauth_fresh(&self, provider: &str) -> Result<Option<OAuthCred>> {
         let Some(cred) = self.oauth_cred(provider) else {

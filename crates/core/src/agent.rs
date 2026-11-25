@@ -31,6 +31,9 @@ pub struct ToolCx {
     /// This thread's spilled tool outputs, readable by `read`/`grep` besides `cwd`.
     /// `run` always sets it (`data_dir/tool-outputs/<thread_id>`); construct with `None`.
     pub spill_dir: Option<PathBuf>,
+    /// Credentials, catalog and session model for `web_search`/`web_fetch`.
+    /// `run` always sets it from `Core` and `LoopParams::model`; construct with `None`.
+    pub web: Option<crate::web::WebEnv>,
 }
 
 /// Where oversized tool results of a thread are written.
@@ -338,6 +341,7 @@ async fn execute_calls(
     let cancel = &p.tool_cx.cancel;
     let tool_cx = ToolCx {
         spill_dir: Some(spill_dir(core, thread_id)),
+        web: Some(crate::web::WebEnv::new(core, Some(p.model.clone()))),
         ..p.tool_cx.clone()
     };
     for (id, name, args) in calls {
@@ -709,6 +713,7 @@ mod tests {
                 cwd,
                 cancel: CancellationToken::new(),
                 spill_dir: None,
+                web: None,
             },
             attribution: Attribution {
                 thread_kind: "worker".into(),
@@ -808,7 +813,7 @@ mod tests {
         let text = thread::visible_text(&ctx.messages[2]);
         assert!(
             text.contains("Unknown tool `nope`")
-                && text.contains("bash, edit, glob, grep, read, write"),
+                && text.contains("bash, edit, glob, grep, read, web_fetch, web_search, write"),
             "{text}"
         );
     }

@@ -438,6 +438,7 @@ impl Run {
                 cwd: self.wt.clone(),
                 cancel,
                 spill_dir: None,
+                web: None,
             },
             attribution: Attribution {
                 thread_kind: kind.into(),

@@ -1,10 +1,14 @@
-//! OWNER: CoreBots. Built-in tools (fs, shell, search, memory, tasks).
+//! OWNER: CoreBots. Built-in tools (fs, shell, search, web, memory, tasks).
 
 mod fs;
 mod memory;
 mod search;
 mod shell;
 mod tasks;
+mod web_fetch;
+mod web_search;
+
+pub use web_search::init_x_search;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +19,7 @@ use serde_json::Value;
 use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 
-/// read, write, edit, bash, grep, glob — confined to `ToolCx::cwd`.
+/// read, write, edit, bash, grep, glob (confined to `ToolCx::cwd`), web_search, web_fetch.
 pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(fs::Read),
@@ -24,6 +28,8 @@ pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(shell::Bash),
         Arc::new(search::Grep),
         Arc::new(search::Glob),
+        Arc::new(web_search::WebSearch),
+        Arc::new(web_fetch::WebFetch),
     ]
 }
 
@@ -36,12 +42,14 @@ pub fn configured(names: &[String]) -> Vec<Arc<dyn Tool>> {
     all
 }
 
-/// read, grep, glob (reviewers, inspection-only agents).
+/// read, grep, glob, web_search, web_fetch (reviewers, inspection-only agents).
 pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(fs::Read),
         Arc::new(search::Grep),
         Arc::new(search::Glob),
+        Arc::new(web_search::WebSearch),
+        Arc::new(web_fetch::WebFetch),
     ]
 }
 

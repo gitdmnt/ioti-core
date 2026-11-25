@@ -66,6 +66,12 @@ pub struct Compat {
     /// Anthropic thinking control: "adaptive" (`thinking.type: adaptive` + `output_config.effort`) or budget when unset.
     #[serde(default)]
     pub anthropic_thinking: Option<String>,
+    /// Hosted web search backend the model grounds through: "anthropic", "gemini", "codex", "openai", "xai", "openrouter".
+    #[serde(default)]
+    pub web_search: Option<String>,
+    /// Cheaper same-provider model id `web_search` swaps to for hosted searches.
+    #[serde(default)]
+    pub web_search_model: Option<String>,
 }
 
 #[derive(Deserialize)]

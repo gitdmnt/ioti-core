@@ -14,6 +14,8 @@ pub use catalog::Catalog;
 pub use llm::Router;
 pub use scripted::ScriptedLlm;
 pub use types::*;
+/// URL and full header set a model's request goes to (web search groundings reuse the router's transport).
+pub use wire::endpoint::{Endpoint as WireEndpoint, target as wire_endpoint};
 
 use futures::stream::BoxStream;
 

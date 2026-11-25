@@ -9,6 +9,7 @@ fn cx(dir: &Path) -> ToolCx {
         cwd: dir.to_path_buf(),
         cancel: CancellationToken::new(),
         spill_dir: None,
+        web: None,
     }
 }
 
@@ -163,7 +164,7 @@ fn descriptions_are_short() {
     for t in coding_tools() {
         assert!(t.def().description.len() < 4_000);
     }
-    assert_eq!(names().len(), 6);
+    assert_eq!(names().len(), 8);
 }
 
 #[tokio::test]
@@ -227,6 +228,7 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
             json!({"path": mine_file}),
             &super::super::agent::ToolCx {
                 spill_dir: None,
+                web: None,
                 ..cx.clone()
             },
         )
