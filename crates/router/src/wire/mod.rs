@@ -552,17 +552,25 @@ async fn http_attempt(
     if !limits.is_empty() {
         run.metrics.rate_limit = limits;
     }
+    let mut quota = crate::quota::from_headers(&headers, now_ms());
     if !resp.status().is_success() {
         let body = with_cancel(cancel, resp.text()).await;
         let Some(body) = body else {
             run.abort(Vec::new());
             return Attempt::Done;
         };
-        let error = StreamError {
-            message: format!("HTTP {status}: {}", body.unwrap_or_default()),
-            retryable: is_transient(status),
-        };
+        let body = body.unwrap_or_default();
+        if status == 429 {
+            crate::quota::apply_rejection(&mut quota, &body);
+        }
+        let error = usage_limit_error(status, &body, &quota);
+        if !quota.is_empty() {
+            run.metrics.quota = quota;
+        }
         return run.attempt_failed(acc, error, retry_after(&headers));
+    }
+    if !quota.is_empty() {
+        run.metrics.quota = quota;
     }
 
     let mut body = http::Frames::new(resp, req.ndjson);
@@ -596,6 +604,23 @@ async fn http_attempt(
                 };
             }
         }
+    }
+}
+
+/// A refused request; a subscription window at its limit is not retried (it reopens at `resets_at`).
+fn usage_limit_error(status: u16, body: &str, quota: &[crate::quota::QuotaWindow]) -> StreamError {
+    match crate::quota::limit_hit(quota).filter(|_| status == 429) {
+        Some(w) => StreamError::fatal(format!(
+            "HTTP {status}: usage limit reached ({} {}, resets {}): {body}",
+            w.provider,
+            w.window,
+            w.resets_at
+                .map_or_else(|| "at an unknown time".into(), crate::quota::fmt_iso),
+        )),
+        None => StreamError {
+            message: format!("HTTP {status}: {body}"),
+            retryable: is_transient(status),
+        },
     }
 }
 

@@ -261,6 +261,9 @@ pub struct RequestMetrics {
     /// Normalized rate-limit headers (e.g. "requests-remaining" -> "42").
     #[serde(default)]
     pub rate_limit: BTreeMap<String, String>,
+    /// Subscription windows from the response headers (Claude 5h/weekly, Codex primary/secondary).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota: Vec<crate::quota::QuotaWindow>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -10,6 +10,7 @@ fn w(provider: &str, window: &str, used: f64, resets_at: Option<i64>) -> QuotaWi
         window: window.into(),
         used_fraction: used,
         resets_at,
+        limited: used >= 1.0,
     }
 }
 
@@ -218,5 +219,159 @@ async fn fetch_all_queries_logged_in_providers() {
     assert!(
         log.iter()
             .all(|r| r.headers.contains("authorization: bearer a"))
+    );
+}
+
+fn hmap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn claude_unified_headers() {
+    // Shape of a live Claude Max response (2026-11-25), plus a 5h window.
+    let h = hmap(&[
+        ("anthropic-ratelimit-unified-5h-utilization", "0.42"),
+        ("anthropic-ratelimit-unified-5h-reset", "1795640400"),
+        ("anthropic-ratelimit-unified-5h-status", "allowed"),
+        ("anthropic-ratelimit-unified-7d-utilization", "0.12"),
+        ("anthropic-ratelimit-unified-7d-reset", "1796191200"),
+        ("anthropic-ratelimit-unified-7d-status", "allowed"),
+        ("anthropic-ratelimit-unified-fallback-percentage", "0.5"),
+        ("anthropic-ratelimit-unified-overage-status", "rejected"),
+        (
+            "anthropic-ratelimit-unified-representative-claim",
+            "seven_day",
+        ),
+        ("anthropic-ratelimit-unified-reset", "1796191200"),
+        ("anthropic-ratelimit-unified-status", "allowed"),
+    ]);
+    assert_eq!(
+        from_headers(&h, 0),
+        vec![
+            w("anthropic", "5h", 0.42, Some(1_795_640_400_000)),
+            w("anthropic", "weekly", 0.12, Some(1_796_191_200_000)),
+        ]
+    );
+    assert!(from_headers(&hmap(&[("anthropic-ratelimit-requests-limit", "50")]), 0).is_empty());
+}
+
+#[test]
+fn claude_rejection_marks_the_binding_window() {
+    let h = hmap(&[
+        ("anthropic-ratelimit-unified-5h-utilization", "1.0"),
+        ("anthropic-ratelimit-unified-5h-reset", "1795640400"),
+        ("anthropic-ratelimit-unified-5h-status", "rejected"),
+        ("anthropic-ratelimit-unified-7d-utilization", "0.5"),
+        ("anthropic-ratelimit-unified-7d-reset", "1796191200"),
+        ("anthropic-ratelimit-unified-status", "rejected"),
+        (
+            "anthropic-ratelimit-unified-representative-claim",
+            "five_hour",
+        ),
+        ("anthropic-ratelimit-unified-reset", "1795640400"),
+    ]);
+    let out = from_headers(&h, 0);
+    assert!(out[0].limited && out[0].window == "5h");
+    assert!(!out[1].limited);
+    assert_eq!(limit_hit(&out).unwrap().window, "5h");
+
+    // A 429 carrying only the rejection triple still yields the window.
+    let h = hmap(&[
+        ("anthropic-ratelimit-unified-status", "rejected"),
+        (
+            "anthropic-ratelimit-unified-representative-claim",
+            "seven_day",
+        ),
+        ("anthropic-ratelimit-unified-reset", "1796191200"),
+    ]);
+    assert_eq!(
+        from_headers(&h, 0),
+        vec![w("anthropic", "weekly", 1.0, Some(1_796_191_200_000))]
+    );
+}
+
+#[test]
+fn codex_headers() {
+    // Live ChatGPT Plus response headers (2026-11-25).
+    let h = hmap(&[
+        ("x-codex-active-limit", "premium"),
+        ("x-codex-plan-type", "plus"),
+        ("x-codex-primary-over-secondary-limit-percent", "0"),
+        ("x-codex-primary-reset-after-seconds", "13206"),
+        ("x-codex-primary-reset-at", "1795634541"),
+        ("x-codex-primary-used-percent", "0"),
+        ("x-codex-primary-window-minutes", "300"),
+        ("x-codex-secondary-reset-after-seconds", "243150"),
+        ("x-codex-secondary-reset-at", "1795864486"),
+        ("x-codex-secondary-used-percent", "7"),
+        ("x-codex-secondary-window-minutes", "10080"),
+    ]);
+    assert_eq!(
+        from_headers(&h, 0),
+        vec![
+            w("openai-codex", "5h", 0.0, Some(1_795_634_541_000)),
+            w("openai-codex", "weekly", 0.07, Some(1_795_864_486_000)),
+        ]
+    );
+    // reset-after-seconds is the fallback; an unknown window keeps its slot name.
+    let h = hmap(&[
+        ("x-codex-primary-used-percent", "100"),
+        ("x-codex-primary-reset-after-seconds", "60"),
+    ]);
+    let out = from_headers(&h, 1_000);
+    assert_eq!(out, vec![w("openai-codex", "primary", 1.0, Some(61_000))]);
+    assert!(out[0].limited);
+}
+
+#[test]
+fn codex_usage_limit_body() {
+    let body = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1795864486}}"#;
+    // The window whose reset the body names.
+    let mut ws = vec![
+        w("openai-codex", "5h", 0.4, Some(1_795_634_541_000)),
+        w("openai-codex", "weekly", 0.98, Some(1_795_864_486_000)),
+    ];
+    apply_rejection(&mut ws, body);
+    assert_eq!(
+        ws.iter().map(|w| w.limited).collect::<Vec<_>>(),
+        [false, true]
+    );
+    // Without a matching reset, the fullest window.
+    let mut ws = vec![
+        w("openai-codex", "5h", 0.9, None),
+        w("openai-codex", "weekly", 0.3, None),
+    ];
+    apply_rejection(&mut ws, body);
+    assert!(ws[0].limited && !ws[1].limited);
+    assert_eq!(ws[0].resets_at, Some(1_795_864_486_000));
+    // No headers at all.
+    let mut ws = Vec::new();
+    apply_rejection(&mut ws, body);
+    assert_eq!(
+        ws,
+        vec![w(
+            "openai-codex",
+            "usage-limit",
+            1.0,
+            Some(1_795_864_486_000)
+        )]
+    );
+    // A plain throttle is not a usage limit.
+    let mut ws = vec![w("openai-codex", "5h", 0.2, None)];
+    apply_rejection(&mut ws, r#"{"error":{"type":"rate_limit_exceeded"}}"#);
+    apply_rejection(&mut ws, "slow down");
+    assert!(limit_hit(&ws).is_none());
+}
+
+#[test]
+fn iso_formatting() {
+    assert_eq!(fmt_iso(0), "1970-01-01T00:00:00Z");
+    assert_eq!(fmt_iso(1_796_191_200_000), "2026-12-02T06:00:00Z");
+    assert_eq!(
+        parse_iso(&fmt_iso(1_795_640_400_000)),
+        Some(1_795_640_400_000)
     );
 }

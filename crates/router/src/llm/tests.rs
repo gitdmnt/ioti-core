@@ -2011,3 +2011,113 @@ async fn chat_models_cannot_generate_images() {
         .unwrap_err();
     assert!(err.to_string().contains("not an image model"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_windows_from_response_headers() {
+    let body = sse(&[
+        json!({"type": "response.output_text.delta", "item_id": "m", "output_index": 0, "content_index": 0, "delta": "hi"}),
+        json!({"type": "response.completed", "response": {"id": "r", "status": "completed", "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+    ]);
+    let headers = vec![
+        ("x-codex-primary-used-percent", "12"),
+        ("x-codex-primary-window-minutes", "300"),
+        ("x-codex-primary-reset-at", "1795634541"),
+        ("x-codex-secondary-used-percent", "7"),
+        ("x-codex-secondary-window-minutes", "10080"),
+        ("x-codex-secondary-reset-at", "1795864486"),
+    ];
+    let (base, _) = serve(vec![(200, headers, body)]).await;
+    let m = model("openai", "gpt-5", "openai-responses", &format!("{base}/v1"));
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("k"),
+    ))
+    .await;
+    let (_, _, _, metrics) = done(&events);
+    let got: Vec<(&str, &str, f64)> = metrics
+        .quota
+        .iter()
+        .map(|w| (w.provider.as_str(), w.window.as_str(), w.used_fraction))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("openai-codex", "5h", 0.12),
+            ("openai-codex", "weekly", 0.07)
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn usage_limit_429_is_terminal_and_names_the_window() {
+    let (base, seen) = serve(vec![(
+        429,
+        vec![
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-representative-claim", "five_hour"),
+            ("anthropic-ratelimit-unified-reset", "1795640400"),
+            ("anthropic-ratelimit-unified-5h-utilization", "1.0"),
+            ("anthropic-ratelimit-unified-5h-reset", "1795640400"),
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("retry-after", "0"),
+        ],
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#.into(),
+    )])
+    .await;
+    let m = model(
+        "anthropic",
+        "claude-sonnet-4-5",
+        "anthropic-messages",
+        &base,
+    );
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("sk-ant"),
+    ))
+    .await;
+    let Some(Event::Error {
+        message: Message::Assistant { error, .. },
+        metrics,
+    }) = events.last()
+    else {
+        panic!("{events:?}")
+    };
+    let error = error.as_deref().unwrap();
+    assert!(
+        error.starts_with(
+            "HTTP 429: usage limit reached (anthropic 5h, resets 2026-11-25T21:00:00Z)"
+        ),
+        "{error}"
+    );
+    assert_eq!(metrics.retries, 0, "a usage limit is not retried");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(metrics.quota[0].limited);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_usage_limit_body_without_headers() {
+    let (base, _) = serve(vec![(
+        429,
+        vec![],
+        r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1795864486}}"#.into(),
+    )])
+    .await;
+    let m = model("openai", "gpt-5", "openai-responses", &format!("{base}/v1"));
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("k"),
+    ))
+    .await;
+    let Some(Event::Error { metrics, .. }) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(metrics.retries, 0);
+    assert_eq!(metrics.quota[0].window, "usage-limit");
+    assert!(metrics.quota[0].limited);
+}

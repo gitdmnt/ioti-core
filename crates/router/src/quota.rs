@@ -1,6 +1,8 @@
 //! OWNER: RouterAuth. Subscription quota windows (Claude, Codex, Copilot, Gemini, xAI).
 //! Ported from omp `pi-ai/src/usage/{claude,openai-codex,github-copilot,gemini,xai-oauth}.ts`.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +19,10 @@ pub struct QuotaWindow {
     pub used_fraction: f64,
     /// unix ms
     pub resets_at: Option<i64>,
+    /// The provider refuses requests in this window until `resets_at` (Claude `rejected`,
+    /// Codex `usage_limit_reached`, or 100% used).
+    #[serde(default)]
+    pub limited: bool,
 }
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -74,6 +80,7 @@ fn window(
         window: name.into(),
         used_fraction: used_fraction.clamp(0.0, 1.0),
         resets_at,
+        limited: used_fraction >= 1.0,
     }
 }
 
@@ -249,6 +256,158 @@ pub(crate) fn parse_codex(v: &Value, now: i64) -> Vec<QuotaWindow> {
         push(&format!("{}-", slug(label)), rate);
     }
     out
+}
+
+// ---- response headers ----
+
+/// Claude `anthropic-ratelimit-unified-<key>-*` window keys: (header key, window name, claim name).
+/// The claim is what `anthropic-ratelimit-unified-representative-claim` names when that window binds.
+const CLAUDE_UNIFIED: &[(&str, &str, &str)] = &[
+    ("5h", "5h", "five_hour"),
+    ("7d", "weekly", "seven_day"),
+    ("7d_oi", "weekly-fable", "seven_day_overage_included"),
+    ("7d_opus", "weekly-opus", "seven_day_opus"),
+    ("7d_sonnet", "weekly-sonnet", "seven_day_sonnet"),
+];
+
+/// Subscription windows carried on model responses: Claude `anthropic-ratelimit-unified-*` and Codex
+/// `x-codex-{primary,secondary}-*` (keys lowercase). Ported from omp `parseClaudeRateLimitHeaders` and
+/// `parseCodexRateLimitHeaders` (`pi-ai/src/usage/{claude,openai-codex}.ts`). Window names match the
+/// usage endpoints, so both sources update the same rows.
+pub fn from_headers(headers: &BTreeMap<String, String>, now: i64) -> Vec<QuotaWindow> {
+    let mut out = claude_headers(headers);
+    out.extend(codex_headers(headers, now));
+    out
+}
+
+fn header_num(headers: &BTreeMap<String, String>, key: &str) -> Option<f64> {
+    headers.get(key)?.trim().parse::<f64>().ok()
+}
+
+/// Epoch seconds (or ms) to unix ms; 0 and negatives mean "not reported".
+fn epoch_ms(v: f64) -> Option<i64> {
+    match v {
+        v if v >= 1e12 => Some(v as i64),
+        v if v > 0.0 => Some((v * 1000.0) as i64),
+        _ => None,
+    }
+}
+
+fn claude_headers(headers: &BTreeMap<String, String>) -> Vec<QuotaWindow> {
+    const P: &str = "anthropic";
+    const PREFIX: &str = "anthropic-ratelimit-unified-";
+    let get = |k: &str| headers.get(&format!("{PREFIX}{k}")).map(|v| v.trim());
+    let mut out = Vec::new();
+    for (key, name, _) in CLAUDE_UNIFIED {
+        let used = header_num(headers, &format!("{PREFIX}{key}-utilization"));
+        let resets = header_num(headers, &format!("{PREFIX}{key}-reset")).and_then(epoch_ms);
+        let Some(used) = used else { continue };
+        let mut w = window(P, *name, used, resets);
+        w.limited |= get(&format!("{key}-status")) == Some("rejected");
+        out.push(w);
+    }
+    // A rejection names the binding window; a 429 may carry only these three headers.
+    if get("status") == Some("rejected") {
+        let claim = get("representative-claim").unwrap_or("five_hour");
+        let name = CLAUDE_UNIFIED
+            .iter()
+            .find(|(_, _, c)| *c == claim)
+            .map_or_else(
+                || format!("unified-{}", slug(claim)),
+                |(_, n, _)| n.to_string(),
+            );
+        let resets = header_num(headers, &format!("{PREFIX}reset")).and_then(epoch_ms);
+        match out.iter_mut().find(|w| w.window == name) {
+            Some(w) => {
+                w.limited = true;
+                w.resets_at = w.resets_at.or(resets);
+            }
+            None => out.push(window(P, name, 1.0, resets)),
+        }
+    }
+    out
+}
+
+fn codex_headers(headers: &BTreeMap<String, String>, now: i64) -> Vec<QuotaWindow> {
+    const P: &str = "openai-codex";
+    let mut out = Vec::new();
+    for key in ["primary", "secondary"] {
+        let field = |f: &str| header_num(headers, &format!("x-codex-{key}-{f}"));
+        let Some(pct) = field("used-percent") else {
+            continue;
+        };
+        let resets = field("reset-at")
+            .and_then(epoch_ms)
+            .or_else(|| field("reset-after-seconds").map(|s| now + (s.max(0.0) * 1000.0) as i64));
+        let name = window_name(field("window-minutes").map(|m| m * 60.0), key);
+        out.push(window(P, name, pct / 100.0, resets));
+    }
+    out
+}
+
+/// Marks the exhausted window of a 429 body: Codex `{"error":{"type":"usage_limit_reached",
+/// "resets_at":<epoch s>}}` (codex-rs `api_bridge.rs`). Claude rejections already arrive in headers.
+pub fn apply_rejection(windows: &mut Vec<QuotaWindow>, body: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return;
+    };
+    let Some(err) = v.get("error") else { return };
+    if err.get("type").and_then(Value::as_str) != Some("usage_limit_reached") {
+        return;
+    }
+    let resets = err.get("resets_at").and_then(num).and_then(epoch_ms);
+    let mut codex: Vec<&mut QuotaWindow> = windows
+        .iter_mut()
+        .filter(|w| w.provider == "openai-codex")
+        .collect();
+    if codex.iter().any(|w| w.limited) {
+        return;
+    }
+    // The window whose reset the body names, else the fullest one.
+    let near = |w: &QuotaWindow| match (w.resets_at, resets) {
+        (Some(a), Some(b)) => (a - b).abs() <= 120_000,
+        _ => false,
+    };
+    let target = match codex.iter().position(|w| near(w)) {
+        Some(i) => Some(i),
+        None => (0..codex.len())
+            .max_by(|&a, &b| codex[a].used_fraction.total_cmp(&codex[b].used_fraction)),
+    };
+    match target {
+        Some(i) => {
+            let w = &mut codex[i];
+            w.limited = true;
+            w.resets_at = w.resets_at.or(resets);
+        }
+        None => windows.push(window("openai-codex", "usage-limit", 1.0, resets)),
+    }
+}
+
+/// The first exhausted window, for the error text of a refused request.
+pub fn limit_hit(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
+    windows.iter().find(|w| w.limited)
+}
+
+/// `2026-11-25T10:30:00Z` from unix ms (UTC, second precision).
+pub fn fmt_iso(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 // ---- GitHub Copilot ----
