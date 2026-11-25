@@ -1,0 +1,44 @@
+//! Core -> UI event bus. src-tauri forwards every variant to the webview as `core-event`.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CoreEvent {
+    /// Live model output for a thread.
+    Stream { thread_id: i64, event: router::Event },
+    /// A row was appended to (or rewritten in) `events` for this thread.
+    ThreadChanged { thread_id: i64 },
+    BotStatus { bot_id: i64, status: String },
+    IssueChanged { issue_id: i64, project_id: i64, state: String },
+    /// Show as an OS notification (src-tauri suppresses it while the window is focused).
+    Notification(Notification),
+    /// Dock badge: items waiting on the user (needs_input + review).
+    Badge { count: u32 },
+    ForgetChanged { job_id: i64, state: String },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKind {
+    IssueDone,
+    IssueFailed,
+    NeedsInput,
+    ReviewReady,
+    BudgetExceeded,
+    QuotaLow,
+    RoutineResult,
+    LongTaskDone,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Notification {
+    pub kind: NotificationKind,
+    pub title: String,
+    /// 1-3 lines: result summary, cost, duration, changed files.
+    pub body: String,
+    /// Deep link, e.g. `herness://issue/12`.
+    pub link: Option<String>,
+    pub issue_id: Option<i64>,
+    pub bot_id: Option<i64>,
+}
