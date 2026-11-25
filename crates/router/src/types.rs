@@ -1,4 +1,4 @@
-//! Persisted, provider-neutral types. Core stores these as JSON; genai types never leave this crate.
+//! Persisted, provider-neutral types. Core stores these as JSON; wire formats never leave this crate.
 
 use std::collections::BTreeMap;
 

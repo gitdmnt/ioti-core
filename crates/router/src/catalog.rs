@@ -54,6 +54,18 @@ pub struct Compat {
     /// Missing `reasoning_content` may be a "." placeholder instead of an empty string.
     #[serde(default)]
     pub synthetic_reasoning: bool,
+    /// Chat Completions field carrying reasoning text on replay ("reasoning_content" when unset).
+    #[serde(default)]
+    pub reasoning_field: Option<String>,
+    /// Chat Completions host rejects `reasoning_effort`.
+    #[serde(default)]
+    pub no_reasoning_effort: bool,
+    /// Chat Completions host accepts `strict` on function tools.
+    #[serde(default)]
+    pub strict_tools: bool,
+    /// Anthropic thinking control: "adaptive" (`thinking.type: adaptive` + `output_config.effort`) or budget when unset.
+    #[serde(default)]
+    pub anthropic_thinking: Option<String>,
 }
 
 #[derive(Deserialize)]

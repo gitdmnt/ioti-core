@@ -1,4 +1,4 @@
-//! Model router: omp catalog + subscription auth on top of genai.
+//! Model router: omp catalog, subscription auth and a hand-written wire layer per provider protocol.
 
 pub mod auth;
 pub mod catalog;
@@ -7,6 +7,7 @@ pub mod llm;
 pub mod quota;
 pub mod scripted;
 pub mod types;
+mod wire;
 
 pub use auth::AuthStore;
 pub use catalog::Catalog;

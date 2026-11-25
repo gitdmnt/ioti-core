@@ -2,15 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
-use genai::adapter::AdapterKind;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::convert::{adapter_kind, transform_messages};
 use super::*;
-use crate::{CacheTtl, Effort, Message, ModelCost, ToolDef};
-use genai::chat::ChatRole;
+use crate::wire::{
+    Protocol, completions_body, now_ms, protocol, rate_limit_headers, retry_after, target,
+    transform_messages,
+};
+use crate::{CacheTtl, Cost, Effort, Message, ModelCost, RequestMetrics, ToolDef, Usage};
 
 // region: helpers
 
@@ -178,16 +179,29 @@ fn run_stream(
     opts: &StreamOptions,
     auth: ResolvedAuth,
 ) -> EventStream {
-    let client = Client::builder().build().unwrap();
-    let compat = Compat::default();
+    run_stream_with(model, Compat::default(), ctx, opts, auth)
+}
+
+fn run_stream_with(
+    model: &Model,
+    compat: Compat,
+    ctx: &Context,
+    opts: &StreamOptions,
+    auth: ResolvedAuth,
+) -> EventStream {
     drive(produce(
-        client,
         model.clone(),
         compat,
         ctx.clone(),
         opts.clone(),
         async move { Ok(auth) },
     ))
+}
+
+fn has_signature(content: &[Content], sig: &str) -> bool {
+    content
+        .iter()
+        .any(|c| matches!(c, Content::Thinking { signature: Some(s), .. } if s == sig))
 }
 
 async fn collect(stream: EventStream) -> Vec<Event> {
@@ -270,58 +284,31 @@ fn approx(a: f64, b: f64) {
 
 #[test]
 fn api_mapping() {
-    assert_eq!(
-        adapter_kind("openai-completions"),
-        Some(AdapterKind::OpenAI)
-    );
-    assert_eq!(adapter_kind("openrouter"), Some(AdapterKind::OpenRouter));
-    assert_eq!(
-        adapter_kind("anthropic-messages"),
-        Some(AdapterKind::Anthropic)
-    );
-    assert_eq!(
-        adapter_kind("openai-responses"),
-        Some(AdapterKind::OpenAIResp)
-    );
-    assert_eq!(
-        adapter_kind("azure-openai-responses"),
-        Some(AdapterKind::OpenAIResp)
-    );
-    assert_eq!(
-        adapter_kind("openai-codex-responses"),
-        Some(AdapterKind::OpenAIResp)
-    );
-    assert_eq!(
-        adapter_kind("bedrock-converse-stream"),
-        Some(AdapterKind::BedrockSigv4)
-    );
-    assert_eq!(
-        adapter_kind("google-generative-ai"),
-        Some(AdapterKind::Gemini)
-    );
-    assert_eq!(adapter_kind("google-vertex"), Some(AdapterKind::Vertex));
-    assert_eq!(adapter_kind("ollama-chat"), Some(AdapterKind::OllamaCloud));
-    assert_eq!(adapter_kind("google-gemini-cli"), None);
-    assert_eq!(adapter_kind("cursor-agent"), None);
+    let cases = [
+        ("openai-completions", Some(Protocol::Completions)),
+        ("openrouter", Some(Protocol::Completions)),
+        ("anthropic-messages", Some(Protocol::Anthropic)),
+        ("openai-responses", Some(Protocol::Responses)),
+        ("azure-openai-responses", Some(Protocol::Responses)),
+        ("openai-codex-responses", Some(Protocol::Responses)),
+        ("bedrock-converse-stream", Some(Protocol::Bedrock)),
+        ("google-generative-ai", Some(Protocol::Google)),
+        ("google-vertex", Some(Protocol::Google)),
+        ("ollama-chat", Some(Protocol::Ollama)),
+        ("google-gemini-cli", None),
+        ("cursor-agent", None),
+    ];
+    for (api, expected) in cases {
+        assert_eq!(protocol(api), expected, "{api}");
+    }
 }
 
 #[test]
 fn targets_endpoint_and_auth() {
-    let url_headers =
-        |m: &Model, auth: &ResolvedAuth| match convert::target(m, &Compat::default(), auth)
-            .unwrap()
-            .service
-            .auth
-        {
-            genai::resolver::AuthData::RequestOverride { url, headers } => (
-                url,
-                headers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect::<BTreeMap<_, _>>(),
-            ),
-            _ => panic!("expected override"),
-        };
+    let url_headers = |m: &Model, auth: &ResolvedAuth| {
+        let ep = target(m, &Compat::default(), auth).unwrap();
+        (ep.url, ep.headers)
+    };
     let codex = model(
         "openai-codex",
         "gpt-5",
@@ -389,11 +376,11 @@ fn targets_endpoint_and_auth() {
         request_model_id: Some("wire-id".into()),
         ..Default::default()
     };
-    let t = convert::target(&routed, &compat, &ResolvedAuth::default()).unwrap();
-    assert_eq!(t.service.model.model_name.to_string(), "wire-id");
+    let body = completions_body(&routed, &compat, &weather_ctx(), &StreamOptions::default());
+    assert_eq!(body["model"], "wire-id");
     routed.api = "cursor-agent".into();
     assert!(
-        convert::target(&routed, &compat, &ResolvedAuth::default())
+        target(&routed, &compat, &ResolvedAuth::default())
             .err()
             .unwrap()
             .contains("cursor-agent")
@@ -1168,7 +1155,45 @@ fn claude_oauth_shaping_prefixes_system_and_tools() {
     assert!(
         matches!(&shaped.messages[2], Message::ToolResult { tool_name, .. } if tool_name == "_get_weather")
     );
-    assert_eq!(strip_prefix("_get_weather", "_"), "get_weather");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_oauth_tool_prefix_round_trip() {
+    let body = named_sse(&[
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 5, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_9", "name": "_get_weather", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"city\":\"Paris\"}"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 7}}),
+        json!({"type": "message_stop"}),
+    ]);
+    let (base, seen) = serve(vec![(200, vec![], body)]).await;
+    let m = model(
+        "anthropic",
+        "claude-sonnet-4-5",
+        "anthropic-messages",
+        &base,
+    );
+    let auth = ResolvedAuth {
+        system_prefix: Some("You are Claude Code.".into()),
+        tool_prefix: Some("_".into()),
+        ..bearer("oat")
+    };
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        auth,
+    ))
+    .await;
+    let (content, _, stop, _) = done(&events);
+    assert_eq!(stop, StopReason::ToolUse);
+    assert_eq!(content[0], call("toolu_9"));
+    assert_eq!(tool_end(&events).1, "get_weather");
+    let req = &seen.lock().unwrap()[0];
+    assert_eq!(req.body["tools"][0]["name"], "_get_weather");
+    assert_eq!(req.body["system"][0]["text"], "You are Claude Code.");
+    assert_eq!(req.headers["authorization"], "Bearer oat");
 }
 
 fn bearer(t: &str) -> ResolvedAuth {
@@ -1278,6 +1303,79 @@ async fn vertex_gemini_with_oauth() {
         req.body["systemInstruction"]["parts"][0]["text"],
         "You are helpful."
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_encrypted_reasoning_round_trip() {
+    let item = json!({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Think."}], "encrypted_content": "ENC"});
+    let first = sse(&[
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+        json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": "Think."}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        json!({"type": "response.output_text.delta", "output_index": 1, "content_index": 0, "delta": "Done."}),
+        json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 10, "output_tokens": 5}}}),
+    ]);
+    let second = sse(&[
+        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "Again."}),
+        json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 20, "output_tokens": 2}}}),
+    ]);
+    let (base, seen) = serve(vec![(200, vec![], first), (200, vec![], second)]).await;
+    let mut m = model(
+        "openai-codex",
+        "gpt-5",
+        "openai-codex-responses",
+        &format!("{base}/backend-api"),
+    );
+    m.reasoning = true;
+    let opts = StreamOptions {
+        reasoning: Some(Effort::Medium),
+        temperature: Some(0.3),
+        max_tokens: Some(1000),
+        session_id: Some("sess".into()),
+        ..Default::default()
+    };
+    let mut ctx = weather_ctx();
+    let events = collect(run_stream(&m, &ctx, &opts, bearer("tok"))).await;
+    let (content, usage, stop, _) = done(&events);
+    assert_eq!(stop, StopReason::Stop);
+    let Content::Thinking {
+        thinking,
+        signature: Some(sig),
+        ..
+    } = &content[0]
+    else {
+        panic!("{content:?}")
+    };
+    assert_eq!(thinking, "Think.");
+    assert_eq!(serde_json::from_str::<Value>(sig).unwrap(), item);
+    assert_eq!(text_of(&content), "Done.");
+    assert_eq!((usage.input, usage.output), (10, 5));
+
+    let Some(Event::Done { message, .. }) = events.last() else {
+        unreachable!()
+    };
+    ctx.messages.push(message.clone());
+    ctx.messages.push(user("more"));
+    let events = collect(run_stream(&m, &ctx, &opts, bearer("tok"))).await;
+    assert_eq!(text_of(&done(&events).0), "Again.");
+
+    let reqs = seen.lock().unwrap();
+    let req = &reqs[0];
+    assert_eq!(req.path, "/backend-api/codex/responses");
+    assert_eq!(req.headers["authorization"], "Bearer tok");
+    assert_eq!(req.body["store"], false);
+    assert_eq!(req.body["instructions"], "You are helpful.");
+    assert_eq!(req.body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(req.body["reasoning"]["effort"], "medium");
+    assert_eq!(req.body["prompt_cache_key"], "sess");
+    // The Codex backend refuses output caps and sampling parameters.
+    assert!(req.body.get("max_output_tokens").is_none());
+    assert!(req.body.get("temperature").is_none());
+    // The encrypted reasoning item goes back verbatim, before the assistant text.
+    let input = reqs[1].body["input"].as_array().unwrap();
+    assert_eq!(input[1], item);
+    assert_eq!(input[2]["type"], "message");
+    assert_eq!(input[2]["content"][0]["text"], "Done.");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1481,6 +1579,15 @@ fn mistral_compat() -> Compat {
     }
 }
 
+fn roles(body: &Value) -> Vec<&str> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect()
+}
+
 #[test]
 fn completions_compat_shapes_history() {
     let m = model(
@@ -1504,48 +1611,21 @@ fn completions_compat_shapes_history() {
         tool_result("call_abc|fc_123456789", "sunny"),
         user("thanks"),
     ]);
-    let req = convert::chat_request(
-        &m,
-        &mistral_compat(),
-        AdapterKind::OpenAI,
-        &ctx,
-        &StreamOptions::default(),
-    );
-    let roles: Vec<ChatRole> = req.messages.iter().map(|m| m.role.clone()).collect();
-    // One joined system message (no multi_system), a bridge between tool result and user.
-    assert_eq!(
-        roles,
-        [
-            ChatRole::System,
-            ChatRole::User,
-            ChatRole::Assistant,
-            ChatRole::Tool,
-            ChatRole::Assistant,
-            ChatRole::User
-        ]
-    );
-    assert_eq!(
-        req.messages[0].content.joined_texts().unwrap(),
-        "You are helpful.\n\nSecond."
-    );
-    let id = &req.messages[2].content.tool_calls()[0].call_id;
-    assert_eq!(id.len(), 9);
-    assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
-
     let opts = StreamOptions {
         temperature: Some(0.5),
         ..Default::default()
     };
-    let o = convert::chat_options(
-        &m,
-        &mistral_compat(),
-        AdapterKind::OpenAI,
-        &req,
-        &opts,
-        None,
+    let body = completions_body(&m, &mistral_compat(), &ctx, &opts);
+    // One joined system message (no multi_system), a bridge between tool result and user.
+    assert_eq!(
+        roles(&body),
+        ["system", "user", "assistant", "tool", "assistant", "user"]
     );
-    assert!(o.temperature.is_none());
-    let messages = &o.extra_body.as_ref().unwrap()["messages"];
+    let messages = &body["messages"];
+    assert_eq!(messages[0]["content"], "You are helpful.\n\nSecond.");
+    let id = messages[2]["tool_calls"][0]["id"].as_str().unwrap();
+    assert_eq!(id.len(), 9);
+    assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
     assert_eq!(
         messages[3],
         json!({"role": "tool", "tool_call_id": id, "name": "get_weather", "content": "sunny"})
@@ -1554,27 +1634,22 @@ fn completions_compat_shapes_history() {
         messages[4],
         json!({"role": "assistant", "content": "I have processed the tool results."})
     );
-    assert_eq!(messages[2]["tool_calls"][0]["id"], json!(id));
+    assert!(body.get("temperature").is_none());
+    // Mistral-family hosts reject reasoning fields they did not ask for.
+    assert!(messages[2].get("reasoning_content").is_none());
 
-    // Hosts that accept several system messages keep the blocks apart.
+    // Without the flags: no tool name, no bridge, temperature sent, several system messages kept.
     let multi = Compat {
         multi_system: true,
         ..Default::default()
     };
-    let req = convert::chat_request(
-        &m,
-        &multi,
-        AdapterKind::OpenAI,
-        &ctx,
-        &StreamOptions::default(),
-    );
+    let body = completions_body(&m, &multi, &ctx, &opts);
     assert_eq!(
-        req.messages
-            .iter()
-            .filter(|m| m.role == ChatRole::System)
-            .count(),
-        2
+        roles(&body),
+        ["system", "system", "user", "assistant", "tool", "user"]
     );
+    assert!(body["messages"][4].get("name").is_none());
+    assert_eq!(body["temperature"], json!(0.5));
 }
 
 #[test]
@@ -1605,23 +1680,18 @@ fn completions_compat_reasoning_content_placeholders() {
         user("ok"),
     ]);
     let reasoning = |compat: &Compat| -> Vec<Option<String>> {
-        convert::chat_request(
-            &m,
-            compat,
-            AdapterKind::OpenAI,
-            &ctx,
-            &StreamOptions::default(),
-        )
-        .messages
-        .iter()
-        .filter(|m| m.role == ChatRole::Assistant)
-        .map(|m| {
-            m.content.iter().find_map(|p| match p {
-                ContentPart::ReasoningContent(r) => Some(r.clone()),
-                _ => None,
+        let body = completions_body(&m, compat, &ctx, &StreamOptions::default());
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| {
+                m.get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
             })
-        })
-        .collect()
+            .collect()
     };
     let strict_all = Compat {
         reasoning_for_tool_calls: true,
@@ -1639,6 +1709,115 @@ fn completions_compat_reasoning_content_placeholders() {
     };
     assert_eq!(reasoning(&tool_turns_only), [Some(".".to_string()), None]);
     assert_eq!(reasoning(&Compat::default()), [None, None]);
+}
+
+#[test]
+fn completions_reasoning_field_variants() {
+    let m = model(
+        "kimi",
+        "k3",
+        "openai-completions",
+        "https://api.example.com/v1",
+    );
+    let thinking = Content::Thinking {
+        thinking: "Need weather.".into(),
+        signature: None,
+        redacted: false,
+    };
+    let mut ctx = weather_ctx();
+    ctx.messages.extend([
+        assistant(
+            "kimi",
+            "openai-completions",
+            vec![thinking, call("c1")],
+            StopReason::ToolUse,
+        ),
+        tool_result("c1", "sunny"),
+    ]);
+    let body =
+        |m: &Model, compat: &Compat| completions_body(m, compat, &ctx, &StreamOptions::default());
+
+    // Own-origin thinking replays under the host's field name.
+    let named = Compat {
+        reasoning_for_tool_calls: true,
+        reasoning_field: Some("reasoning".into()),
+        ..Default::default()
+    };
+    let replayed = &body(&m, &named)["messages"][2];
+    assert_eq!(replayed["reasoning"], "Need weather.");
+    assert!(replayed.get("reasoning_content").is_none());
+    let default_field = Compat {
+        reasoning_for_tool_calls: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        body(&m, &default_field)["messages"][2]["reasoning_content"],
+        "Need weather."
+    );
+    // OpenRouter defaults to its own `reasoning` field (foreign thinking is dropped, so a placeholder).
+    let mut or = m.clone();
+    or.api = "openrouter".into();
+    let b = body(&or, &default_field);
+    assert_eq!(b["messages"][2]["reasoning"], "", "{b}");
+    assert!(b["messages"][2].get("reasoning_content").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completions_streams_each_reasoning_field() {
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let chunk = |delta: Value, finish: Value| json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+        let body = sse(&[
+            chunk(json!({field: "Hmm."}), Value::Null),
+            chunk(json!({"content": "Hi"}), json!("stop")),
+        ]) + "data: [DONE]\n\n";
+        let (base, _) = serve(vec![(200, vec![], body)]).await;
+        let m = model("x", "m", "openai-completions", &format!("{base}/v1"));
+        let events = collect(run_stream(
+            &m,
+            &weather_ctx(),
+            &StreamOptions::default(),
+            key("k"),
+        ))
+        .await;
+        let (content, _, _, _) = done(&events);
+        assert_eq!(
+            content[0],
+            Content::Thinking {
+                thinking: "Hmm.".into(),
+                signature: None,
+                redacted: false
+            },
+            "{field}"
+        );
+        assert_eq!(text_of(&content), "Hi");
+    }
+}
+
+#[test]
+fn completions_strict_only_where_supported() {
+    let m = model("x", "m", "openai-completions", "https://api.example.com/v1");
+    let mut ctx = weather_ctx();
+    let strict_of = |ctx: &Context, compat: &Compat| {
+        completions_body(&m, compat, ctx, &StreamOptions::default())["tools"][0]["function"]
+            .get("strict")
+            .cloned()
+    };
+    // Non-strict hosts never see the field.
+    assert_eq!(strict_of(&ctx, &Compat::default()), None);
+    let strict = Compat {
+        strict_tools: true,
+        ..Default::default()
+    };
+    // `weather_ctx`'s schema is open (no `additionalProperties: false`), so strict mode cannot hold.
+    assert_eq!(strict_of(&ctx, &strict), None);
+    ctx.tools[0].parameters = json!({
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": false,
+    });
+    assert_eq!(strict_of(&ctx, &strict), Some(json!(true)));
+    assert_eq!(strict_of(&ctx, &Compat::default()), None);
 }
 
 #[test]
@@ -1660,21 +1839,7 @@ fn images_are_replaced_for_text_only_models() {
         ],
         timestamp: 1,
     }];
-    let req = convert::chat_request(
-        &m,
-        &Compat::default(),
-        AdapterKind::OpenAI,
-        &ctx,
-        &StreamOptions::default(),
-    );
-    let user = req
-        .messages
-        .iter()
-        .find(|m| m.role == ChatRole::User)
-        .unwrap();
-    assert!(
-        user.content
-            .iter()
-            .all(|p| matches!(p, ContentPart::Text(_)))
-    );
+    let body = completions_body(&m, &Compat::default(), &ctx, &StreamOptions::default());
+    let parts = body["messages"][1]["content"].as_array().unwrap();
+    assert!(parts.iter().all(|p| p["type"] == "text"), "{parts:?}");
 }
