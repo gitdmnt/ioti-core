@@ -752,3 +752,66 @@ fn malformed_input_says_what_a_patch_looks_like() {
     );
     assert!(ctx.text("a.rs").contains("let bare = 2;\n"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// A tag whose 4 hex digits match other content by chance
+
+/// Two different contents whose 4-hex tags are equal (about 300 tries by the birthday bound).
+fn colliding_texts() -> (String, String) {
+    let mut tags = HashMap::new();
+    for i in 0.. {
+        let text = format!("let value = {i};\nfn keep() {{}}\n");
+        if let Some(first) = tags.insert(file_hash(&text), text.clone()) {
+            return (first, text);
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_tag_that_matches_other_content_by_chance_is_stale() {
+    let ctx = Ctx::new();
+    let (seen, other) = colliding_texts();
+    ctx.write("a.rs", &seen);
+    let tag = ctx.read("a.rs");
+    // Another writer leaves content with the same 4 hex digits.
+    ctx.write("a.rs", &other);
+    assert_eq!(ctx.head_tag("a.rs"), tag);
+    let err = ctx
+        .edit(&format!("[a.rs#{tag}]\nPUT 1.=1:\n+let value = -1;\n"))
+        .unwrap_err();
+    assert!(
+        err.starts_with("Edit rejected for a.rs: file changed between read and edit.")
+            && err.contains(&format!("the current file still hashes to #{tag}"))
+            && err.contains(&format!("1:{}", other.lines().next().unwrap())),
+        "{err}"
+    );
+    assert_eq!(ctx.text("a.rs"), other);
+    // The rejection showed the current content under that tag: resending applies to it.
+    ctx.edit(&format!("[a.rs#{tag}]\nPUT 1.=1:\n+let value = -1;\n"))
+        .unwrap();
+    assert_eq!(ctx.text("a.rs"), "let value = -1;\nfn keep() {}\n");
+}
+
+#[test]
+fn files_too_large_to_snapshot_still_catch_a_chance_tag_match() {
+    let ctx = Ctx::new();
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    let body = line.repeat(store::MAX_SNAPSHOT_FILE_BYTES / line.len() + 2);
+    let _collide = store::force_tag("ABCD");
+    ctx.write("big.txt", &format!("first\n{body}"));
+    let tag = ctx.read_lines("big.txt", &[1, 2, 3]);
+    assert_eq!(tag, "ABCD");
+    assert!(ctx.store.head(&ctx.path("big.txt")).is_none());
+    ctx.write("big.txt", &format!("second\n{body}"));
+    let err = ctx
+        .edit("[big.txt#ABCD]\nPUT 2.=2:\n+changed\n")
+        .unwrap_err();
+    assert!(
+        err.contains("the current file still hashes to #ABCD") && err.contains("2:0123"),
+        "{err}"
+    );
+    assert!(ctx.text("big.txt").starts_with("second\n0123"));
+    ctx.edit("[big.txt#ABCD]\nPUT 2.=2:\n+changed\n").unwrap();
+    assert!(ctx.text("big.txt").starts_with("second\nchanged\n0123"));
+}

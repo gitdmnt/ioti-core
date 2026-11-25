@@ -911,7 +911,11 @@ pub fn apply_with_recovery(
 ) -> Result<ApplyResult, EditError> {
     let reject = || mismatch(display, &parsed.anchor_lines(), key, normalized, tag, store);
     validate_clipboard_sequence(edits, clipboard)?;
-    if file_hash(normalized).eq_ignore_ascii_case(tag) {
+    // The 4 hex digits can match by chance: when this store issued the tag, the content it
+    // was issued for must be the current one, or the tag is stale.
+    if file_hash(normalized).eq_ignore_ascii_case(tag)
+        && store.tag_names_content(key, tag, normalized) != Some(false)
+    {
         if let Some(max_columns) = seen_line_guard {
             assert_seen_lines(
                 display,

@@ -13,11 +13,14 @@ use super::diff;
 pub const MAX_PATHS: usize = 256;
 pub const MAX_VERSIONS_PER_PATH: usize = 4;
 pub const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-/// Larger files are tagged but not snapshotted (no stale recovery, no seen-lines guard).
+/// Larger files are tagged but not snapshotted (no stale recovery, no seen-lines guard); only
+/// their tag and content fingerprint are kept.
 pub const MAX_SNAPSHOT_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Larger files get no tag at all (omp `MAX_TAGGED_FILE_BYTES`); `grep` shows them untagged.
 pub const MAX_TAGGED_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const NOOP_HARD_LIMIT: u32 = 3;
+/// Tags issued per path whose content fingerprint is kept (newest first).
+const MAX_ISSUED_PER_PATH: usize = 16;
 /// Threads whose stores are kept; the least recently used one goes first.
 const MAX_THREADS: usize = 64;
 
@@ -72,9 +75,8 @@ fn xxh32(data: &[u8]) -> u32 {
     hash ^ (hash >> 16)
 }
 
-/// The 4-hex snapshot tag: xxh32 of the text with trailing spaces, tabs and CRs of every line
-/// removed, low 16 bits.
-pub fn file_hash(text: &str) -> String {
+/// The text with trailing spaces, tabs and CRs of every line removed: what a tag covers.
+fn normalize_for_tag(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len());
     for segment in text.split_inclusive('\n') {
         let (line, newline) = match segment.strip_suffix('\n') {
@@ -84,7 +86,56 @@ pub fn file_hash(text: &str) -> String {
         normalized.push_str(line.trim_end_matches([' ', '\t', '\r']));
         normalized.push_str(newline);
     }
+    normalized
+}
+
+fn tag_of(normalized: &str) -> String {
+    #[cfg(test)]
+    if let Some(tag) = FORCED_TAG.with(|forced| forced.borrow().clone()) {
+        return tag;
+    }
     format!("{:04X}", xxh32(normalized.as_bytes()) & 0xffff)
+}
+
+/// 64 bits over what the tag covers, kept beside every issued tag: two contents that share
+/// the 4 hex digits by chance still differ here. SipHash with fixed keys (`DefaultHasher::new`)
+/// is stable within a process, which is all an in-memory store needs.
+fn fingerprint_of(normalized: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    hasher.write(normalized.as_bytes());
+    hasher.finish()
+}
+
+/// The 4-hex snapshot tag: xxh32 of the text with trailing spaces, tabs and CRs of every line
+/// removed, low 16 bits.
+pub fn file_hash(text: &str) -> String {
+    tag_of(&normalize_for_tag(text))
+}
+
+/// The tag and the 64-bit fingerprint of `text`, from one normalization.
+pub fn tag_and_fingerprint(text: &str) -> (String, u64) {
+    let normalized = normalize_for_tag(text);
+    (tag_of(&normalized), fingerprint_of(&normalized))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_TAG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: every text tags as `tag` on this thread until the guard drops, so any two
+/// contents collide on the 4 hex digits.
+#[cfg(test)]
+pub fn force_tag(tag: &str) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCED_TAG.with(|forced| forced.borrow_mut().take());
+        }
+    }
+    FORCED_TAG.with(|forced| *forced.borrow_mut() = Some(tag.to_owned()));
+    Reset
 }
 
 /// Identity of an edit payload for the no-op loop guard.
@@ -161,7 +212,18 @@ struct Stored {
 #[derive(Default)]
 struct History {
     versions: Vec<Stored>,
+    /// `(tag, fingerprint)` of every content a tag was issued for, newest first, including
+    /// files too large to snapshot: what a tag meant when the model was given it.
+    issued: Vec<(String, u64)>,
     touched: u64,
+}
+
+fn note_issued(history: &mut History, tag: &str, fingerprint: u64) {
+    history
+        .issued
+        .retain(|(t, f)| !(t == tag && *f == fingerprint));
+    history.issued.insert(0, (tag.to_owned(), fingerprint));
+    history.issued.truncate(MAX_ISSUED_PER_PATH);
 }
 
 #[derive(Default)]
@@ -214,8 +276,16 @@ impl EditStore {
         seen_lines: Option<&[u32]>,
         parent: Option<&str>,
     ) -> String {
-        let hash = file_hash(text);
+        let (hash, fingerprint) = tag_and_fingerprint(text);
         if text.len() > MAX_SNAPSHOT_FILE_BYTES {
+            // No snapshot, but the fingerprint, so a chance tag match is still caught.
+            let mut state = self.lock();
+            state.clock += 1;
+            let touched = state.clock;
+            let history = state.histories.entry(path.to_owned()).or_default();
+            history.touched = touched;
+            note_issued(history, &hash, fingerprint);
+            evict(&mut state);
             return hash;
         }
         let mut state = self.lock();
@@ -224,6 +294,7 @@ impl EditStore {
         let touched = state.clock;
         let history = state.histories.entry(path.to_owned()).or_default();
         history.touched = touched;
+        note_issued(history, &hash, fingerprint);
         if let Some(index) = history
             .versions
             .iter()
@@ -289,6 +360,26 @@ impl EditStore {
 
     pub fn has_hash(&self, path: &Path, hash: &str) -> bool {
         self.by_hash(path, hash).is_some()
+            || self
+                .lock()
+                .histories
+                .get(path)
+                .is_some_and(|h| h.issued.iter().any(|(t, _)| t == hash))
+    }
+
+    /// Whether `text` is the content the newest issue of `tag` for `path` was made for.
+    /// `None` when this store never issued `tag` for `path` (a tag from before a restart, or
+    /// from another conversation): only the 4 hex digits can be compared then.
+    pub fn tag_names_content(&self, path: &Path, tag: &str, text: &str) -> Option<bool> {
+        let (_, fingerprint) = tag_and_fingerprint(text);
+        let state = self.lock();
+        let (_, issued) = state
+            .histories
+            .get(path)?
+            .issued
+            .iter()
+            .find(|(t, _)| t.eq_ignore_ascii_case(tag))?;
+        Some(*issued == fingerprint)
     }
 
     /// Newest first.
@@ -309,7 +400,9 @@ impl EditStore {
         let mut paths: Vec<PathBuf> = state
             .histories
             .iter()
-            .filter(|(_, h)| h.versions.iter().any(|v| v.hash == hash))
+            .filter(|(_, h)| {
+                h.versions.iter().any(|v| v.hash == hash) || h.issued.iter().any(|(t, _)| t == hash)
+            })
             .map(|(path, _)| path.clone())
             .collect();
         paths.sort();
@@ -329,16 +422,22 @@ impl EditStore {
             return;
         };
         let mut merged = source.versions;
+        let mut issued = source.issued;
         if let Some(destination) = state.histories.remove(to) {
             merged.extend(destination.versions);
+            issued.extend(destination.issued);
         }
         let mut hashes = BTreeSet::new();
         merged.retain(|v| hashes.insert(v.hash.clone()));
         merged.truncate(MAX_VERSIONS_PER_PATH);
+        let mut seen = BTreeSet::new();
+        issued.retain(|entry| seen.insert(entry.clone()));
+        issued.truncate(MAX_ISSUED_PER_PATH);
         state.histories.insert(
             to.to_owned(),
             History {
                 versions: merged,
+                issued,
                 touched,
             },
         );
@@ -637,6 +736,48 @@ mod tests {
         assert!(store.head(Path::new("from")).is_none());
         assert!(store.by_hash(Path::new("to"), &shared).is_some());
         assert_eq!(store.paths_with_hash(&shared), [PathBuf::from("to")]);
+    }
+
+    #[test]
+    fn an_issued_tag_remembers_the_content_it_named() {
+        let store = EditStore::new();
+        let path = Path::new("a.rs");
+        let tag = store.record(path, "one  \ntwo\n", None);
+        assert_eq!(
+            store.tag_names_content(path, &tag, "one\ntwo\n"),
+            Some(true)
+        );
+        assert_eq!(store.tag_names_content(Path::new("b.rs"), &tag, "x"), None);
+        assert_eq!(store.tag_names_content(path, "0000", "x"), None);
+        let _collide = force_tag(&tag);
+        assert_eq!(store.tag_names_content(path, &tag, "three\n"), Some(false));
+        // The newest content issued under the tag is what it names.
+        store.record(path, "three\n", None);
+        assert_eq!(store.tag_names_content(path, &tag, "three\n"), Some(true));
+        assert_eq!(
+            store.tag_names_content(path, &tag, "one\ntwo\n"),
+            Some(false)
+        );
+        store.relocate(path, Path::new("b.rs"));
+        assert_eq!(
+            store.tag_names_content(Path::new("b.rs"), &tag, "three\n"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn files_too_large_to_snapshot_keep_only_their_tag_and_fingerprint() {
+        let store = EditStore::new();
+        let path = Path::new("big");
+        let text = "x".repeat(MAX_SNAPSHOT_FILE_BYTES + 1);
+        let tag = store.record(path, &text, None);
+        assert!(store.head(path).is_none());
+        assert!(store.has_hash(path, &tag));
+        assert_eq!(store.paths_with_hash(&tag), [PathBuf::from("big")]);
+        assert_eq!(store.tag_names_content(path, &tag, &text), Some(true));
+        let _collide = force_tag(&tag);
+        let other = "y".repeat(MAX_SNAPSHOT_FILE_BYTES + 1);
+        assert_eq!(store.tag_names_content(path, &tag, &other), Some(false));
     }
 
     #[test]

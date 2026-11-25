@@ -305,7 +305,19 @@ pub struct MismatchDetails<'a> {
 pub fn format_mismatch_message(d: &MismatchDetails<'_>) -> String {
     let path = d.path;
     let context = format_anchored_context(d.anchor_lines, d.file_lines);
-    let mut lines = if d.hash_recognized {
+    let mut lines = if d.hash_recognized && d.expected.eq_ignore_ascii_case(d.actual) {
+        vec![
+            format!("Edit rejected for {path}: file changed between read and edit."),
+            format!(
+                "Section is bound to #{0}; the current file still hashes to #{0}, but its content \
+                 is not the one that tag was issued for (the 4 hex digits matched by chance, or \
+                 only trailing whitespace changed). If the rows below are the ones you mean, \
+                 resend the edit under #{0}; otherwise re-read the file with `read` before \
+                 retrying.",
+                d.actual
+            ),
+        ]
+    } else if d.hash_recognized {
         vec![
             format!("Edit rejected for {path}: file changed between read and edit."),
             format!(
