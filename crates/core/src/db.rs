@@ -90,7 +90,6 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "effort", "TEXT"),
     ("bots", "model_roles", "TEXT"),
     ("tasks", "started_at", "INTEGER"),
-    ("report_items", "answer_note", "TEXT"),
     ("quota_snapshots", "limited", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
@@ -197,6 +196,7 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
         }
     }
     crate::roles::migrate_legacy(conn)?;
+    crate::reports::migrate_m12(conn)?;
     Ok(())
 }
 
@@ -227,30 +227,78 @@ mod tests {
     }
 
     #[test]
-    fn report_items_gain_answer_note_and_keep_answers() {
+    fn m12_reports_move_into_the_queue() {
         let conn = Connection::open_in_memory().unwrap();
+        // The oldest shipped shape: `report_items` without `answer_note`.
         conn.execute_batch(
             "CREATE TABLE reports (id INTEGER PRIMARY KEY, bot_id INTEGER NOT NULL, title TEXT NOT NULL,
                status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, answered_at INTEGER);
+             CREATE TABLE report_sections (id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+               task_id INTEGER, body TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
              CREATE TABLE report_items (id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL, section_id INTEGER NOT NULL,
                thread_id INTEGER NOT NULL, task_id INTEGER, key TEXT NOT NULL, question TEXT NOT NULL,
                context TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, options TEXT NOT NULL DEFAULT '[]', recommended TEXT,
                default_value TEXT, required INTEGER NOT NULL DEFAULT 1, answer TEXT, answered_at INTEGER);
-             INSERT INTO report_items(report_id, section_id, thread_id, key, question, kind, answer)
-               VALUES (1, 1, 1, 'db', 'DB?', 'choice', 'sqlite');",
+             CREATE TABLE bots (id INTEGER PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+               avatar TEXT NOT NULL DEFAULT '', role_prompt TEXT NOT NULL DEFAULT '', model TEXT NOT NULL,
+               tools TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'idle', created_at INTEGER NOT NULL);
+             INSERT INTO bots(name, model, created_at) VALUES ('old', 'p/m', 0);
+             INSERT INTO reports(id, bot_id, title, status, created_at, updated_at, answered_at)
+               VALUES (1, 1, 'Storage', 'answered', 10, 20, 30), (2, 1, 'Open one', 'open', 11, 21, NULL),
+                      (3, 1, 'Moot', 'dismissed', 12, 22, 32);
+             INSERT INTO report_sections(id, report_id, thread_id, body, created_at)
+               VALUES (1, 1, 1, 'first', 10), (2, 1, 1, 'second', 20), (3, 2, 1, 'pending', 11);
+             INSERT INTO report_items(report_id, section_id, thread_id, key, question, context, kind, options, recommended, answer)
+               VALUES (1, 1, 1, 'db', 'DB?', 'why', 'choice', '[\"sqlite\",\"pg\"]', 'sqlite', 'sqlite'),
+                      (2, 3, 1, 'go', 'Go?', '', 'yes_no', '[\"yes\",\"no\"]', NULL, NULL);",
         )
         .unwrap();
         let db = super::Db::init(conn).unwrap();
-        let (answer, note): (String, Option<String>) = db
+        type Row = (i64, String, String, String, String, Option<i64>);
+        let rows: Vec<Row> = db
             .with(|c| {
-                Ok(
-                    c.query_row("SELECT answer, answer_note FROM report_items", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?,
-                )
+                Ok(c.prepare(
+                    "SELECT id, status, body, raw, note, closed_at FROM task_reports ORDER BY id",
+                )?
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
             })
             .unwrap();
-        assert_eq!((answer.as_str(), note), ("sqlite", None));
+        let statuses: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(statuses, ["resolved", "queued", "dismissed"]);
+        assert_eq!(rows[0].3, "# Storage\n\nfirst\n\nsecond");
+        assert_eq!((rows[0].4.as_str(), rows[0].5), ("[db] sqlite", Some(30)));
+        let body: crate::reports::Body = serde_json::from_str(&rows[0].2).unwrap();
+        let d = &body.decisions[0];
+        assert_eq!(
+            (
+                d.id.as_str(),
+                d.reason.as_str(),
+                d.recommended.as_deref(),
+                d.options.len()
+            ),
+            ("db", "why", Some("sqlite"), 2)
+        );
+        assert_eq!((rows[1].4.as_str(), rows[1].5), ("", None));
+        let left: i64 = db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('reports','report_sections','report_items')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(left, 0, "the old tables are gone");
     }
 
     #[test]

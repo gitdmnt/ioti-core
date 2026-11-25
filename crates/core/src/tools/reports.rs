@@ -1,4 +1,6 @@
-//! `report_to_user`: list open reports, create one per topic, append sections and decisions, dismiss.
+//! The report queue's tools. Sub-agent tasks: `task_report` (the structured report of a turn, asked for by
+//! the report step in `tasks.rs`) and `ask` (decisions needed while the work goes on). The bot: `queue`
+//! (list, take, resolve, dismiss).
 
 use std::sync::Arc;
 
@@ -9,181 +11,241 @@ use serde_json::{Value, json};
 
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use crate::reports::{self, ItemInput, Report, Writer};
-use crate::{Core, now_ms};
+use crate::reports::{self, Body, Decision};
+use crate::{Core, tasks};
 
-pub const NAME: &str = "report_to_user";
+pub const REPORT: &str = "task_report";
+pub const ASK: &str = "ask";
+pub const QUEUE: &str = "queue";
 
-/// Writes as the bot (`task_id` None) or as one of its sub-agent tasks.
-pub struct ReportToUser {
-    pub core: Arc<Core>,
-    pub bot_id: i64,
-    pub task_id: Option<i64>,
+fn decisions_schema(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "description": description,
+        "items": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Short key, unique here; quoted back with the answer." },
+                "question": { "type": "string" },
+                "options": { "type": "array", "items": { "type": "string" }, "description": "The choices; omit for a free-text answer." },
+                "recommended": { "type": "string", "description": "The option you recommend." },
+                "reason": { "type": "string", "description": "What the decision affects and why you recommend that option." }
+            },
+            "required": ["id", "question"]
+        }
+    })
 }
 
-#[derive(Deserialize)]
-struct Args {
-    action: String,
-    #[serde(default)]
-    report_id: Option<i64>,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    items: Vec<ItemInput>,
+fn strings(description: &str) -> Value {
+    json!({ "type": "array", "items": { "type": "string" }, "description": description })
 }
 
-fn schema() -> Value {
+fn report_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["list", "create", "append", "dismiss"] },
-            "report_id": { "type": "integer", "description": "append, dismiss: the report." },
-            "title": { "type": "string", "description": "create: short topic title." },
-            "body": { "type": "string", "description": "create, append: Markdown section explaining the situation first: what happened, findings, trade-offs, what each decision affects." },
-            "items": {
-                "type": "array",
-                "description": "create, append: decisions for the user, answered in one form. Omit when there is nothing to decide.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string", "description": "Short key, unique in the report, echoed with the answer." },
-                        "question": { "type": "string" },
-                        "context": { "type": "string", "description": "One or two lines specific to this decision." },
-                        "kind": { "type": "string", "enum": ["choice", "multi_choice", "text", "yes_no"], "description": "Default choice." },
-                        "options": { "type": "array", "items": { "type": "string" }, "description": "choice, multi_choice: at least two." },
-                        "recommended": { "type": "string", "description": "The option you recommend." },
-                        "default": { "type": "string", "description": "Prefilled answer (an option, or text)." },
-                        "required": { "type": "boolean", "description": "Default true." }
-                    },
-                    "required": ["id", "question"]
-                }
+            "outcome": { "type": "string", "description": "What this turn did and found, in a few sentences. Say plainly what is not done." },
+            "commits": strings("Commits made this turn: `<short hash> <subject>`."),
+            "files": strings("Files changed (paths)."),
+            "checks": strings("Checks run and their results, e.g. `cargo test --workspace: 412 passed`. Name the ones you skipped."),
+            "risks": strings("Risks, unverified points, known gaps."),
+            "decisions": decisions_schema("Every decision only the user can make that is still open, including ones you asked earlier and got no answer to. Empty when there is none."),
+        },
+        "required": ["outcome", "decisions"]
+    })
+}
+
+/// `task_report`: files the structured report of the task's current turn (`tasks::file_report`).
+pub struct TaskReport {
+    pub core: Arc<Core>,
+    pub task_id: i64,
+}
+
+impl Tool for TaskReport {
+    fn def(&self) -> ToolDef {
+        ToolDef {
+            name: REPORT.into(),
+            description: "Files the structured report of your turn. Call it once, when the report step asks for it \
+                          after your final message (calling it again replaces the report). Without decisions it goes \
+                          to the orchestrator at once; with decisions it waits in the report queue until the \
+                          orchestrator takes it."
+                .into(),
+            parameters: report_schema(),
+        }
+    }
+
+    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let body: Body = match parse(REPORT, args, &report_schema()) {
+                Ok(b) => b,
+                Err(e) => return e,
+            };
+            let filed = reports::validate(&body)
+                .and_then(|b| tasks::file_report(&self.core, self.task_id, b));
+            match filed {
+                Ok(()) => ToolOutput::text(
+                    "Report filed. End your turn now: reply with `Reported.` only.",
+                ),
+                Err(e) => ToolOutput::error(format!("{REPORT} failed: {e:#}")),
             }
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct AskArgs {
+    #[serde(default)]
+    context: String,
+    decisions: Vec<Decision>,
+}
+
+fn ask_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "context": { "type": "string", "description": "The situation: what you found and why you need the decisions." },
+            "decisions": decisions_schema("The decisions, at least one."),
+        },
+        "required": ["context", "decisions"]
+    })
+}
+
+/// `ask`: decisions a task needs while it keeps working.
+pub struct Ask {
+    pub core: Arc<Core>,
+    pub task_id: i64,
+}
+
+impl Tool for Ask {
+    fn def(&self) -> ToolDef {
+        ToolDef {
+            name: ASK.into(),
+            description: "Asks the user for decisions while you keep working. They wait in the report queue until the \
+                          orchestrator takes them up with the user; the answer comes back later as a message to you \
+                          (a finished task is reopened). It does not block: continue with what does not depend on \
+                          the answer, or end your turn. Decisions that only come up at the end belong in \
+                          `task_report` instead."
+                .into(),
+            parameters: ask_schema(),
+        }
+    }
+
+    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let a: AskArgs = match parse(ASK, args, &ask_schema()) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            let body = Body {
+                outcome: a.context,
+                decisions: a.decisions,
+                ..Default::default()
+            };
+            match reports::enqueue(&self.core, self.task_id, "ask", &body, "") {
+                Ok(e) => ToolOutput::text(format!(
+                    "Queued as #{} ({} open decision(s)). Do not wait: continue other work or end your turn.",
+                    e.id,
+                    e.body.decisions.len()
+                )),
+                Err(e) => ToolOutput::error(format!("{ASK} failed: {e:#}")),
+            }
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct QueueArgs {
+    action: String,
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    note: String,
+}
+
+fn queue_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["list", "take", "resolve", "dismiss"] },
+            "id": { "type": "integer", "description": "take: the entry (default: the oldest queued). resolve, dismiss: required." },
+            "note": { "type": "string", "description": "resolve: one line on what the user decided." }
         },
         "required": ["action"]
     })
 }
 
-fn ago(ms: i64) -> String {
-    let min = (now_ms() - ms).max(0) / 60_000;
-    match min {
-        0 => "just now".into(),
-        m if m < 60 => format!("{m}m ago"),
-        m if m < 48 * 60 => format!("{}h ago", m / 60),
-        m => format!("{}d ago", m / (24 * 60)),
-    }
+/// `queue`: the bot's side of the report queue.
+pub struct Queue {
+    pub core: Arc<Core>,
+    pub bot_id: i64,
 }
 
-fn line(r: &Report) -> String {
-    let open = r.items.iter().filter(|i| i.answer.is_none()).count();
-    let mut s = format!(
-        "#{} {} ({} sections, {open} open decisions, updated {})",
-        r.id,
-        r.title,
-        r.sections.len(),
-        ago(r.updated_at)
-    );
-    let summary = reports::summary(r);
-    if !summary.is_empty() {
-        s.push_str(&format!("\n  {summary}"));
-    }
-    s
-}
-
-impl ReportToUser {
+impl Queue {
     fn run(&self, args: Value) -> Result<String, ToolOutput> {
-        let schema = schema();
-        let a: Args = parse(NAME, args, &schema)?;
-        let fail = |e: anyhow::Error| ToolOutput::error(format!("{NAME} failed: {e:#}"));
-        let w = Writer {
-            bot_id: self.bot_id,
-            task_id: self.task_id,
-        };
+        let a: QueueArgs = parse(QUEUE, args, &queue_schema())?;
+        let fail = |e: anyhow::Error| ToolOutput::error(format!("{QUEUE} failed: {e:#}"));
         let need_id = || {
-            a.report_id
-                .ok_or_else(|| ToolOutput::error(format!("{} needs `report_id`.", a.action)))
-        };
-        let done = |verb: &str, r: &Report| {
-            let open = r.items.iter().filter(|i| i.answer.is_none()).count();
-            if open == 0 {
-                format!(
-                    "{verb} report #{} \"{}\" in the user's Reports tab.",
-                    r.id, r.title
-                )
-            } else {
-                format!(
-                    "{verb} report #{} \"{}\"; {open} decision(s) wait in the user's Reports tab. Answers to your \
-                     items arrive later as <system-input>; do not wait: continue other work or end your turn.",
-                    r.id, r.title
-                )
-            }
+            a.id.ok_or_else(|| ToolOutput::error(format!("{} needs `id`.", a.action)))
         };
         match a.action.as_str() {
             "list" => {
-                let open: Vec<Report> = reports::list(&self.core, Some(self.bot_id), 0)
+                let open: Vec<String> = reports::list(&self.core, Some(self.bot_id), 0)
                     .map_err(fail)?
-                    .into_iter()
-                    .filter(|r| r.status == "open")
+                    .iter()
+                    .map(reports::line)
                     .collect();
                 if open.is_empty() {
-                    return Ok("No open reports.".into());
+                    return Ok("The report queue is empty.".into());
                 }
-                Ok(open.iter().map(line).collect::<Vec<_>>().join("\n"))
+                Ok(open.join("\n"))
             }
-            "create" => {
-                let r =
-                    reports::create(&self.core, w, &a.title, &a.body, &a.items).map_err(fail)?;
-                Ok(done("Created", &r))
-            }
-            "append" => {
-                let r =
-                    reports::append(&self.core, w, need_id()?, &a.body, &a.items).map_err(fail)?;
-                Ok(done("Appended to", &r))
+            "take" => match reports::take(&self.core, self.bot_id, a.id).map_err(fail)? {
+                Some(e) => Ok(reports::render(&e)),
+                None => Ok("Nothing is queued.".into()),
+            },
+            "resolve" => {
+                let e = reports::resolve(&self.core, Some(self.bot_id), need_id()?, &a.note)
+                    .map_err(fail)?;
+                let left = reports::queued_counts(&self.core)
+                    .map_err(fail)?
+                    .get(&self.bot_id)
+                    .copied()
+                    .unwrap_or(0);
+                Ok(format!("Resolved #{}. {left} queued.", e.id))
             }
             "dismiss" => {
-                let id = need_id()?;
-                if self.task_id.is_some() {
-                    return Err(ToolOutput::error(
-                        "Only the bot itself can dismiss reports; append a note instead.",
-                    ));
-                }
-                match reports::get(&self.core, id) {
-                    Ok(r) if r.bot_id == self.bot_id => {}
-                    _ => {
-                        return Err(ToolOutput::error(format!(
-                            "Report #{id} is not one of yours. Call {NAME} with action list for valid ids."
-                        )));
-                    }
-                }
-                reports::dismiss(&self.core, id, false).map_err(fail)?;
-                Ok(format!("Report #{id} dismissed."))
+                let e =
+                    reports::dismiss(&self.core, Some(self.bot_id), need_id()?).map_err(fail)?;
+                Ok(format!("Dismissed #{}.", e.id))
             }
             other => Err(ToolOutput::error(format!(
-                "Unknown action `{other}`: use list, create, append or dismiss."
+                "Unknown action `{other}`: use list, take, resolve or dismiss."
             ))),
         }
     }
 }
 
-impl Tool for ReportToUser {
+impl Tool for Queue {
     fn def(&self) -> ToolDef {
         ToolDef {
-            name: NAME.into(),
-            description: "Reports to the user, one per topic: Markdown sections explaining the situation, then \
-                decision items the user answers in one form (choice, multi_choice, text, yes_no; mark the option you \
-                recommend; the user may also answer an option item in free text, alone or beside the options). Put user-facing findings and every decision here instead of asking in prose, especially \
-                several decisions at once. Before `create`, call `list`: if an open report covers a related topic, \
-                `append` a section (and items) to it; otherwise create a new one. Keep the user's Reports tab short. \
-                It does not block: each answer arrives later as <system-input> to the thread that asked it (a \
-                finished task is reopened). `dismiss` (bot only) closes a report, e.g. after consolidating it into \
-                another; its unanswered items are dropped, so re-ask them in the new report."
+            name: QUEUE.into(),
+            description: "The report queue: reports of your tasks that carry decisions for the user. Entries wait \
+                          there without starting a turn. `list` shows queued and taken entries. `take` returns one \
+                          entry in full (the oldest queued, or `id`) and marks it taken; take one at a time, and \
+                          only when the user asks for the next one or hands one over. Then explain it in the chat, \
+                          ask the user its decisions, pass the answers to the task with `task_message`, and \
+                          `resolve` the entry. `dismiss` closes an entry that is moot."
                 .into(),
-            parameters: schema(),
+            parameters: queue_schema(),
         }
     }
 
     fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
-        Box::pin(async move { self.run(args).map_or_else(|e| e, ToolOutput::text) })
+        Box::pin(async move {
+            match self.run(args) {
+                Ok(text) => ToolOutput::text(text),
+                Err(e) => e,
+            }
+        })
     }
 }

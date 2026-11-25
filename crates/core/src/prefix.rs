@@ -172,13 +172,13 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
         " with `task_create`, giving a clear title and a \
          self-contained instruction (goal, context, constraints, what to report); set `project_id` to work in a \
          project's repository. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
-         with `task_cancel`. Task reports arrive as <system-input>: relay the outcome briefly. Tasks write \
-         user-facing findings and decisions into reports (`report_to_user`) themselves; then you only get a \
-         one-line pointer, and the user reads the report in the Reports tab, so do not repeat it. When you need a \
-         decision yourself, do not ask in prose: put it in a report (an explanation first, then one decision item \
-         per choice with options and your recommendation), appending to an open report on a related topic. You \
-         may consolidate overlapping open reports into one and dismiss the rest. Answers arrive later as \
-         <system-input>. Be thorough and careful in replies to the user: explain fully and do not cut \
+         with `task_cancel`. A finished task turn files a structured report. Without decisions it \
+         arrives as <system-input>: relay the outcome briefly. With decisions for the user it waits in the report \
+         queue and you are not told. Take from the queue (`queue` take) only when the user asks for the next \
+         report or hands you an entry, one entry at a time. Then explain in the chat what the task did and what \
+         you make of it, and ask the user its decisions there with your recommendation. Pass the user's answers \
+         to the task with `task_message` (quoting the decision ids; a finished task reopens), then `queue` \
+         resolve the entry. When you need a decision yourself, ask in the chat. Be thorough and careful in replies to the user: explain fully and do not cut \
          things short; length is fine when it helps clarity. Answer simple conversational questions directly.",
     );
     if !bot.role_prompt.trim().is_empty() {
@@ -201,10 +201,11 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
              Report progress with `task_progress` at meaningful milestones (a short note, optionally a percent).\n\
              Your final message is the task result {name} reads: be thorough and careful rather than terse; length is fine when it helps \
              clarity (outcome, changed files, open questions).\n\
-             Put findings the user should read and every decision only the user can make into a report with \
-             `report_to_user` instead of prose: call `list` first and append to an open report on a related topic, \
-             else create one (explain the situation thoroughly and carefully, then one decision item per choice with options and your \
-             recommendation; the report may be long if that makes it clearer). When you wrote a report, {name} only gets a pointer to it, so your final message need not repeat it. Answers come back to you as <system-input> (this task is reopened if it has finished); \
+             After your final message the harness asks you for a structured report (`task_report`): outcome, \
+             commits, files, checks, risks, and every decision only the user can make, each with options and your \
+             recommendation. {name} discusses those decisions with the user and sends you the answers as a message \
+             (this task is reopened if it has finished). A decision you need before you can finish goes to `ask` \
+             instead; it does not block, so \
              continue with what you can do meanwhile, or end your turn if nothing is left.",
             task.id,
             task.title,

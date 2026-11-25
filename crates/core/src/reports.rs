@@ -1,1090 +1,782 @@
-//! OWNER: CoreBots. Reports to the user (`report_to_user`), one per topic.
+//! OWNER: CoreBots. The report queue: what sub-agent tasks need the user to decide.
 //!
-//! A report is a title, Markdown sections and decision items the user answers in one form (choice, multi_choice,
-//! text, yes_no). The bot and its sub-agent tasks write them directly: `create` starts a topic, `append` adds a
-//! section (and more items) to an open one, so related work lands in one place instead of one report per task.
-//! Each section and item records the thread that wrote it. Writing never blocks: the report stays `open` in the
-//! bot's Reports tab. On submit every answer goes back, as system input, to the thread that asked it (several
-//! items of one thread in one input); a finished task reopens like on `task_message`. A report without items is
-//! closed by marking it read, which delivers nothing. Answered or dismissed reports take no more appends.
+//! One entry = one task's report that carries decisions: its end-of-turn report (`task_report`, kind `report`)
+//! or a question raised while it keeps working (`ask`, kind `ask`). Reports without decisions never come here;
+//! they go straight to the owner bot as system input (`tasks.rs`). The queue is written for the bot, not for a
+//! human reader: entries hold a structured body (outcome, commits, files, checks, risks, decisions) plus the
+//! task's final message verbatim.
+//!
+//! `queued` → `taken` (handed to the bot's main thread) → `resolved`; `dismissed` closes without handling.
+//! Queuing never starts a bot turn. An entry is taken by the bot's `queue` tool or by the user (Tasks tab),
+//! one at a time; the bot then explains it in the chat, asks the user, passes the answer to the task with
+//! `task_message` and resolves the entry. A task has at most one queued entry: a later report replaces it,
+//! a later `ask` adds its decisions. A new report also resolves the task's taken entries (superseded).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{Core, CoreEvent, Notification, NotificationKind, bots, notify, now_ms, tasks};
 
-pub const KINDS: [&str; 4] = ["choice", "multi_choice", "text", "yes_no"];
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Decision {
+    /// Short key, unique in the entry; the bot quotes it when it passes the answer on.
+    #[serde(default)]
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub recommended: Option<String>,
+    /// Why it matters and why the recommendation.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// The structured report, as `task_report` and `ask` take it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Body {
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub commits: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<String>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+    #[serde(default)]
+    pub decisions: Vec<Decision>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Report {
+pub struct Entry {
     pub id: i64,
     pub bot_id: i64,
-    pub title: String,
-    /// open|answered|dismissed
+    /// None: migrated from a report the bot itself wrote (M12).
+    pub task_id: Option<i64>,
+    pub task_title: Option<String>,
+    /// report|ask
+    pub kind: String,
+    /// queued|taken|resolved|dismissed
     pub status: String,
+    pub body: Body,
+    /// The task's final message of that turn, verbatim (empty for `ask`).
+    pub raw: String,
+    /// The bot's note on resolve.
+    pub note: String,
     pub created_at: i64,
-    /// Last append.
     pub updated_at: i64,
-    pub answered_at: Option<i64>,
-    pub sections: Vec<Section>,
-    pub items: Vec<Item>,
+    pub taken_at: Option<i64>,
+    pub closed_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Section {
-    pub id: i64,
-    pub thread_id: i64,
-    /// The sub-agent task that wrote it; None = the bot itself.
-    pub task_id: Option<i64>,
-    /// Markdown.
-    pub body: String,
-    pub created_at: i64,
-}
+const SELECT: &str = "SELECT r.id, r.bot_id, r.task_id, t.title, r.kind, r.status, r.body, r.raw, r.note, r.created_at, r.updated_at, r.taken_at, r.closed_at
+     FROM task_reports r LEFT JOIN tasks t ON t.id = r.task_id";
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Item {
-    /// The asker's id for the item, unique per report.
-    pub id: String,
-    pub section_id: i64,
-    /// The asking thread: it gets the answer.
-    pub thread_id: i64,
-    pub task_id: Option<i64>,
-    pub question: String,
-    pub context: String,
-    /// choice|multi_choice|text|yes_no
-    pub kind: String,
-    pub options: Vec<String>,
-    pub recommended: Option<String>,
-    pub default: Option<String>,
-    pub required: bool,
-    /// The chosen option or text; multi_choice: a JSON array of options. None = no option chosen.
-    pub answer: Option<String>,
-    /// Free text the user wrote besides the options (choice, multi_choice, yes_no). With no option chosen it
-    /// stands alone as an "other" answer.
-    pub note: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ItemInput {
-    #[serde(default)]
-    pub id: String,
-    pub question: String,
-    #[serde(default)]
-    pub context: String,
-    #[serde(default = "default_kind")]
-    pub kind: String,
-    #[serde(default)]
-    pub options: Vec<String>,
-    #[serde(default)]
-    pub recommended: Option<String>,
-    #[serde(default)]
-    pub default: Option<String>,
-    #[serde(default = "yes")]
-    pub required: bool,
-}
-
-fn default_kind() -> String {
-    "choice".into()
-}
-
-fn yes() -> bool {
-    true
-}
-
-/// The thread writing to a report: the bot's own (`task_id` None) or one of its tasks.
-#[derive(Clone, Copy, Debug)]
-pub struct Writer {
-    pub bot_id: i64,
-    pub task_id: Option<i64>,
-}
-
-impl Writer {
-    fn thread_id(&self, core: &Core) -> anyhow::Result<i64> {
-        Ok(match self.task_id {
-            Some(t) => {
-                let task = tasks::get(core, t)?;
-                anyhow::ensure!(
-                    task.bot_id == self.bot_id,
-                    "task {t} belongs to another bot"
-                );
-                task.thread_id
-            }
-            None => bots::get(core, self.bot_id)?.thread_id,
-        })
-    }
-}
-
-const SELECT: &str =
-    "SELECT id, bot_id, title, status, created_at, updated_at, answered_at FROM reports";
-
-fn row(r: &rusqlite::Row) -> rusqlite::Result<Report> {
-    Ok(Report {
+fn row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
+    Ok(Entry {
         id: r.get(0)?,
         bot_id: r.get(1)?,
-        title: r.get(2)?,
-        status: r.get(3)?,
-        created_at: r.get(4)?,
-        updated_at: r.get(5)?,
-        answered_at: r.get(6)?,
-        sections: Vec::new(),
-        items: Vec::new(),
+        task_id: r.get(2)?,
+        task_title: r.get(3)?,
+        kind: r.get(4)?,
+        status: r.get(5)?,
+        body: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        raw: r.get(7)?,
+        note: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        taken_at: r.get(11)?,
+        closed_at: r.get(12)?,
     })
 }
 
-fn hydrate(c: &Connection, r: &mut Report) -> rusqlite::Result<()> {
-    r.sections = c
-        .prepare_cached(
-            "SELECT id, thread_id, task_id, body, created_at FROM report_sections WHERE report_id = ?1 ORDER BY id",
-        )?
-        .query_map([r.id], |r| {
-            Ok(Section {
-                id: r.get(0)?,
-                thread_id: r.get(1)?,
-                task_id: r.get(2)?,
-                body: r.get(3)?,
-                created_at: r.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    r.items = c
-        .prepare_cached(
-            "SELECT key, section_id, thread_id, task_id, question, context, kind, options, recommended, default_value, required, answer, answer_note
-             FROM report_items WHERE report_id = ?1 ORDER BY id",
-        )?
-        .query_map([r.id], |r| {
-            Ok(Item {
-                id: r.get(0)?,
-                section_id: r.get(1)?,
-                thread_id: r.get(2)?,
-                task_id: r.get(3)?,
-                question: r.get(4)?,
-                context: r.get(5)?,
-                kind: r.get(6)?,
-                options: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-                recommended: r.get(8)?,
-                default: r.get(9)?,
-                required: r.get(10)?,
-                answer: r.get(11)?,
-                note: r.get(12)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(())
-}
-
-fn trimmed(s: &Option<String>) -> Option<String> {
-    s.as_deref()
-        .map(str::trim)
+fn clean(list: &[String]) -> Vec<String> {
+    list.iter()
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .collect()
 }
 
-/// Checks and normalizes one item; `n` = its 1-based position in the report, for messages and the default id.
-fn validate_item(n: usize, it: &ItemInput) -> anyhow::Result<ItemInput> {
-    let question = it.question.trim();
-    anyhow::ensure!(!question.is_empty(), "item {n}: question is empty");
-    let kind = it.kind.trim();
-    anyhow::ensure!(
-        KINDS.contains(&kind),
-        "item {n}: kind must be one of {}",
-        KINDS.join(", ")
-    );
-    let mut options: Vec<String> = it
-        .options
-        .iter()
-        .map(|o| o.trim().to_owned())
-        .filter(|o| !o.is_empty())
-        .collect();
-    match kind {
-        "yes_no" => options = vec!["yes".into(), "no".into()],
-        "text" => options.clear(),
-        _ => anyhow::ensure!(
-            options.len() >= 2,
-            "item {n}: {kind} needs at least two options"
-        ),
+/// Trims every field, drops empty list entries, numbers decisions without an id and rejects malformed ones.
+pub fn validate(b: &Body) -> anyhow::Result<Body> {
+    let mut decisions = Vec::new();
+    for (n, d) in b.decisions.iter().enumerate() {
+        let n = n + 1;
+        let question = d.question.trim();
+        anyhow::ensure!(!question.is_empty(), "decision {n}: question is empty");
+        let options = clean(&d.options);
+        let recommended = d
+            .recommended
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let (Some(r), false) = (&recommended, options.is_empty()) {
+            anyhow::ensure!(
+                options.contains(r),
+                "decision {n}: recommended `{r}` is not one of its options"
+            );
+        }
+        let id = match d.id.trim() {
+            "" => n.to_string(),
+            id => id.to_owned(),
+        };
+        anyhow::ensure!(
+            decisions.iter().all(|o: &Decision| o.id != id),
+            "decision {n}: id `{id}` is used twice"
+        );
+        decisions.push(Decision {
+            id,
+            question: question.into(),
+            options,
+            recommended,
+            reason: d.reason.trim().into(),
+        });
     }
-    let (recommended, default) = (trimmed(&it.recommended), trimmed(&it.default));
-    if kind != "text" {
-        for (what, v) in [("recommended", &recommended), ("default", &default)] {
-            if let Some(v) = v {
-                anyhow::ensure!(
-                    options.contains(v),
-                    "item {n}: {what} `{v}` is not one of its options"
-                );
+    Ok(Body {
+        outcome: b.outcome.trim().into(),
+        commits: clean(&b.commits),
+        files: clean(&b.files),
+        checks: clean(&b.checks),
+        risks: clean(&b.risks),
+        decisions,
+    })
+}
+
+/// The body as plain `key: value` text for the bot. Empty fields are left out.
+pub fn render_body(b: &Body) -> String {
+    let mut out = String::new();
+    if !b.outcome.is_empty() {
+        out.push_str(&format!("outcome: {}\n", b.outcome));
+    }
+    for (name, list) in [
+        ("commits", &b.commits),
+        ("files", &b.files),
+        ("checks", &b.checks),
+        ("risks", &b.risks),
+    ] {
+        if !list.is_empty() {
+            out.push_str(&format!("{name}:\n"));
+            for l in list {
+                out.push_str(&format!("- {l}\n"));
             }
         }
     }
-    let id = it.id.trim();
-    Ok(ItemInput {
-        id: if id.is_empty() {
-            n.to_string()
+    if !b.decisions.is_empty() {
+        out.push_str("decisions:\n");
+        for d in &b.decisions {
+            out.push_str(&format!("- [{}] {}\n", d.id, d.question));
+            if !d.options.is_empty() {
+                out.push_str(&format!("  options: {}\n", d.options.join(" | ")));
+            }
+            if let Some(r) = &d.recommended {
+                out.push_str(&format!("  recommended: {r}\n"));
+            }
+            if !d.reason.is_empty() {
+                out.push_str(&format!("  reason: {}\n", d.reason));
+            }
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn origin(e: &Entry) -> String {
+    match (e.task_id, &e.task_title) {
+        (Some(id), Some(title)) => format!("task #{id} \"{title}\""),
+        (Some(id), None) => format!("task #{id}"),
+        (None, _) => "the bot itself".into(),
+    }
+}
+
+/// One line for `queue list`.
+pub fn line(e: &Entry) -> String {
+    let first = e.body.outcome.lines().next().unwrap_or("");
+    let mut cut: String = first.chars().take(120).collect();
+    if first.chars().count() > 120 {
+        cut.push('…');
+    }
+    format!(
+        "#{} {} {} from {}, {} decision(s){}",
+        e.id,
+        e.status,
+        e.kind,
+        origin(e),
+        e.body.decisions.len(),
+        if cut.is_empty() {
+            String::new()
         } else {
-            id.into()
-        },
-        question: question.into(),
-        context: it.context.trim().into(),
-        kind: kind.into(),
-        options,
-        recommended,
-        default,
-        required: it.required,
-    })
-}
-
-/// Starts a report on a new topic with its first section.
-pub fn create(
-    core: &Arc<Core>,
-    w: Writer,
-    title: &str,
-    body: &str,
-    items: &[ItemInput],
-) -> anyhow::Result<Report> {
-    let title = title.trim();
-    anyhow::ensure!(!title.is_empty(), "title is empty");
-    let thread_id = w.thread_id(core)?;
-    let now = now_ms();
-    let id = core.db.with(|c| {
-        c.execute(
-            "INSERT INTO reports(bot_id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-            params![w.bot_id, title, now],
-        )?;
-        Ok(c.last_insert_rowid())
-    })?;
-    // One transaction would be tidier; a failed section insert leaves the report empty, so remove it.
-    if let Err(e) = add_section(core, id, w, thread_id, body, items) {
-        core.db
-            .with(|c| Ok(c.execute("DELETE FROM reports WHERE id = ?1", [id])?))?;
-        return Err(e);
-    }
-    written(core, id, w, !items.is_empty())
-}
-
-/// Adds a section (and more items) to an open report of the same bot.
-pub fn append(
-    core: &Arc<Core>,
-    w: Writer,
-    report_id: i64,
-    body: &str,
-    items: &[ItemInput],
-) -> anyhow::Result<Report> {
-    let r = get(core, report_id)?;
-    anyhow::ensure!(
-        r.bot_id == w.bot_id,
-        "report #{report_id} belongs to another bot"
-    );
-    anyhow::ensure!(
-        r.status == "open",
-        "report #{report_id} is already {}; create a new report instead",
-        r.status
-    );
-    let thread_id = w.thread_id(core)?;
-    add_section(core, report_id, w, thread_id, body, items)?;
-    written(core, report_id, w, !items.is_empty())
-}
-
-fn add_section(
-    core: &Core,
-    report_id: i64,
-    w: Writer,
-    thread_id: i64,
-    body: &str,
-    items: &[ItemInput],
-) -> anyhow::Result<()> {
-    let body = body.trim();
-    anyhow::ensure!(
-        !body.is_empty() || !items.is_empty(),
-        "give a body or decision items"
-    );
-    core.db.with(|c| {
-        let tx = c.transaction()?;
-        let status: String =
-            tx.query_row("SELECT status FROM reports WHERE id = ?1", [report_id], |r| r.get(0))?;
-        anyhow::ensure!(status == "open", "report #{report_id} is already {status}; create a new report instead");
-        let mut keys: Vec<String> = tx
-            .prepare("SELECT key FROM report_items WHERE report_id = ?1")?
-            .query_map([report_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let now = now_ms();
-        tx.execute(
-            "INSERT INTO report_sections(report_id, thread_id, task_id, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![report_id, thread_id, w.task_id, body, now],
-        )?;
-        let section_id = tx.last_insert_rowid();
-        for it in items {
-            let it = validate_item(keys.len() + 1, it)?;
-            anyhow::ensure!(!keys.contains(&it.id), "item id `{}` is already used in report #{report_id}", it.id);
-            tx.execute(
-                "INSERT INTO report_items(report_id, section_id, thread_id, task_id, key, question, context, kind, options, recommended, default_value, required)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    report_id,
-                    section_id,
-                    thread_id,
-                    w.task_id,
-                    it.id,
-                    it.question,
-                    it.context,
-                    it.kind,
-                    serde_json::to_string(&it.options)?,
-                    it.recommended,
-                    it.default,
-                    it.required
-                ],
-            )?;
-            keys.push(it.id);
+            format!(": {cut}")
         }
-        tx.execute("UPDATE reports SET updated_at = ?2 WHERE id = ?1", params![report_id, now])?;
-        tx.commit()?;
-        Ok(())
-    })
+    )
 }
 
-/// After a create or append: event, badge, and a notification when new decisions wait.
-fn written(core: &Arc<Core>, id: i64, w: Writer, decisions: bool) -> anyhow::Result<Report> {
-    let r = get(core, id)?;
-    changed(core, &r);
-    if decisions {
-        let bot = bots::get(core, w.bot_id)?;
-        let open = r.items.iter().filter(|i| i.answer.is_none()).count();
-        let note = Notification {
-            kind: NotificationKind::NeedsInput,
-            title: format!("{}: {}", bot.name, r.title),
-            body: format!(
-                "{open} decision{} waiting in the Reports tab.",
-                if open == 1 { "" } else { "s" }
-            ),
-            link: Some(format!("harness://bot/{}", w.bot_id)),
-            issue_id: None,
-            bot_id: Some(w.bot_id),
-        };
-        // Discord may retry for a while; the writing turn must not wait for it.
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let core = core.clone();
-            rt.spawn(async move {
-                if let Err(e) = notify::send(&core, note).await {
-                    tracing::warn!("report notification failed: {e:#}");
-                }
-            });
-        }
+/// The whole entry for the bot: header, structured body, and how to answer. A body without any structure
+/// (the task never filed one) falls back to the raw final message.
+pub fn render(e: &Entry) -> String {
+    let mut out = format!("Queue entry #{} ({}) from {}.\n", e.id, e.kind, origin(e));
+    let body = render_body(&e.body);
+    if body.is_empty() {
+        out.push_str(&e.raw);
+    } else {
+        out.push_str(&body);
     }
-    Ok(r)
+    if let Some(t) = e.task_id {
+        out.push_str(&format!(
+            "\nFull final message: task_get {{\"id\": {t}}}. Explain this to the user in the chat and ask the \
+             decisions. Pass the answers to the task with task_message {{\"id\": {t}, ...}} (quote the decision \
+             ids), then call queue {{\"action\": \"resolve\", \"id\": {}}}.",
+            e.id
+        ));
+    } else {
+        out.push_str(&format!(
+            "\nExplain this to the user in the chat and ask the decisions, then call queue {{\"action\": \
+             \"resolve\", \"id\": {}}}.",
+            e.id
+        ));
+    }
+    out
 }
 
-pub fn get(core: &Core, id: i64) -> anyhow::Result<Report> {
-    core.db.with(|c| {
-        let mut r = c
-            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], row)
-            .optional()?
-            .ok_or_else(|| anyhow::anyhow!("report {id} does not exist"))?;
-        hydrate(c, &mut r)?;
-        Ok(r)
-    })
+fn get_in(c: &Connection, id: i64) -> anyhow::Result<Entry> {
+    c.query_row(&format!("{SELECT} WHERE r.id = ?1"), [id], row)
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("queue entry #{id} not found"))
 }
 
-/// Open reports (last updated first), then up to `closed` answered or dismissed ones (newest first).
-/// `bot_id` None = every bot.
-pub fn list(core: &Core, bot_id: Option<i64>, closed: usize) -> anyhow::Result<Vec<Report>> {
+pub fn get(core: &Core, id: i64) -> anyhow::Result<Entry> {
+    core.db.with(|c| get_in(c, id))
+}
+
+/// Queued and taken entries of the bot (`None` = every bot), oldest first, then the newest `closed` resolved
+/// or dismissed ones.
+pub fn list(core: &Core, bot_id: Option<i64>, closed: usize) -> anyhow::Result<Vec<Entry>> {
     core.db.with(|c| {
-        let mut out: Vec<Report> = c
+        let mut out: Vec<Entry> = c
             .prepare(&format!(
-                "{SELECT} WHERE status = 'open' AND (?1 IS NULL OR bot_id = ?1) ORDER BY updated_at DESC, id DESC"
+                "{SELECT} WHERE (?1 IS NULL OR r.bot_id = ?1) AND r.status IN ('queued','taken') ORDER BY r.id"
             ))?
             .query_map([bot_id], row)?
             .collect::<rusqlite::Result<_>>()?;
-        let rest = c
+        let old: Vec<Entry> = c
             .prepare(&format!(
-                "{SELECT} WHERE status != 'open' AND (?1 IS NULL OR bot_id = ?1) ORDER BY answered_at DESC, id DESC LIMIT ?2"
+                "{SELECT} WHERE (?1 IS NULL OR r.bot_id = ?1) AND r.status IN ('resolved','dismissed')
+                 ORDER BY r.closed_at DESC, r.id DESC LIMIT ?2"
             ))?
             .query_map(params![bot_id, closed as i64], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        out.extend(rest);
-        for r in &mut out {
-            hydrate(c, r)?;
-        }
+            .collect::<rusqlite::Result<_>>()?;
+        out.extend(old);
         Ok(out)
     })
 }
 
-/// Number of open reports per bot (tab badges).
-pub fn open_counts(core: &Core) -> anyhow::Result<HashMap<i64, i64>> {
-    core.db.with(|c| {
-        Ok(
-            c.prepare(
-                "SELECT bot_id, COUNT(*) FROM reports WHERE status = 'open' GROUP BY bot_id",
-            )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?,
-        )
-    })
-}
-
-/// First line of the first section's text, without Markdown heading marks (for compact listings).
-pub fn summary(r: &Report) -> String {
-    let line = r
-        .sections
-        .iter()
-        .flat_map(|s| s.body.lines())
-        .map(|l| l.trim().trim_start_matches('#').trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let mut s: String = line.chars().take(120).collect();
-    if line.chars().count() > 120 {
-        s.push('…');
-    }
-    s
-}
-
-/// Reports the task wrote to or appended to at or after `since` (ms): (id, title, unanswered items).
-pub fn touched_by_task(
-    core: &Core,
-    task_id: i64,
-    since: i64,
-) -> anyhow::Result<Vec<(i64, String, i64)>> {
+/// bot id → queued entries (tab badges).
+pub fn queued_counts(core: &Core) -> anyhow::Result<HashMap<i64, i64>> {
     core.db.with(|c| {
         Ok(c.prepare(
-            "SELECT r.id, r.title, (SELECT COUNT(*) FROM report_items i WHERE i.report_id = r.id AND i.answer IS NULL)
-             FROM reports r WHERE r.status = 'open' AND r.id IN
-               (SELECT report_id FROM report_sections WHERE task_id = ?1 AND created_at >= ?2)
-             ORDER BY r.id",
+            "SELECT bot_id, COUNT(*) FROM task_reports WHERE status = 'queued' GROUP BY bot_id",
         )?
-        .query_map(params![task_id, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
     })
 }
 
-/// Normalizes one submitted answer (string, or array for multi_choice); None = unanswered.
-fn answer_value(it: &Item, v: Option<&Value>) -> anyhow::Result<Option<String>> {
-    let q = &it.question;
-    match (it.kind.as_str(), v) {
-        (_, None | Some(Value::Null)) => Ok(None),
-        ("multi_choice", Some(Value::Array(vs))) => {
-            let picked = vs
-                .iter()
-                .map(|v| {
-                    let s = v.as_str().unwrap_or_default();
-                    anyhow::ensure!(
-                        it.options.iter().any(|o| o == s),
-                        "`{s}` is not an option of \"{q}\""
-                    );
-                    Ok(s.to_owned())
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            Ok((!picked.is_empty())
-                .then(|| serde_json::to_string(&picked))
-                .transpose()?)
-        }
-        ("multi_choice", Some(_)) => anyhow::bail!("\"{q}\" takes a list of options"),
-        (kind, Some(Value::String(s))) => {
-            let s = s.trim();
-            if s.is_empty() {
-                return Ok(None);
-            }
-            anyhow::ensure!(
-                kind == "text" || it.options.iter().any(|o| o == s),
-                "`{s}` is not an option of \"{q}\""
-            );
-            Ok(Some(s.to_owned()))
-        }
-        (_, Some(_)) => anyhow::bail!("\"{q}\" takes a string"),
-    }
-}
-
-/// Normalizes one submitted free-text note; only option kinds take one (a text item's answer is free text).
-fn note_value(it: &Item, v: Option<&String>) -> anyhow::Result<Option<String>> {
-    let Some(v) = v.map(|v| v.trim()).filter(|v| !v.is_empty()) else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        it.kind != "text",
-        "\"{}\" is a text item; put the text in its answer",
-        it.question
-    );
-    Ok(Some(v.to_owned()))
-}
-
-/// Readable answer for the delivered text (multi_choice JSON → comma list), keeping the chosen options apart
-/// from the user's own words: `A (note: …)`, or `other: …` when only free text was given.
-fn display(it: &Item) -> String {
-    let picked = it.answer.as_ref().map(|a| {
-        if it.kind == "multi_choice" {
-            serde_json::from_str::<Vec<String>>(a)
-                .map(|v| v.join(", "))
-                .unwrap_or_else(|_| a.clone())
-        } else {
-            a.clone()
-        }
-    });
-    // Continuation lines stay inside the item's bullet.
-    let note = it.note.as_ref().map(|n| n.replace('\n', "\n    "));
-    match (picked, note) {
-        (None, None) => "(no answer)".into(),
-        (Some(p), None) => p,
-        (Some(p), Some(n)) => format!("{p} (note: {n})"),
-        (None, Some(n)) => format!("other: {n}"),
-    }
-}
-
-/// Items grouped by the asking thread, in order of first appearance.
-fn by_thread(items: &[Item]) -> Vec<(i64, Option<i64>, Vec<&Item>)> {
-    let mut groups: Vec<(i64, Option<i64>, Vec<&Item>)> = Vec::new();
-    for it in items {
-        match groups.iter_mut().find(|g| g.0 == it.thread_id) {
-            Some(g) => g.2.push(it),
-            None => groups.push((it.thread_id, it.task_id, vec![it])),
-        }
-    }
-    groups
-}
-
-/// The user's form from the Reports tab: item id → answer (string, or array for multi_choice), and item id →
-/// free-text note for option kinds. A required item needs an option or a note (free text alone counts as
-/// "other"). Marks the report answered and sends each asking thread its answers as one system input
-/// (a finished task reopens). A report without items is just marked read; nothing is delivered.
-pub fn submit(
+/// Puts a task's report or question into the queue. The task's queued entry, if any, is reused: a `report`
+/// replaces its content, an `ask` adds its decisions (same id = replaced). A new `report` entry resolves the
+/// task's taken entries. Never starts a bot turn; a new entry raises a needs_input notification.
+pub fn enqueue(
     core: &Arc<Core>,
-    id: i64,
-    answers: &HashMap<String, Value>,
-    notes: &HashMap<String, String>,
-) -> anyhow::Result<Report> {
-    let r = get(core, id)?;
-    anyhow::ensure!(r.status == "open", "report #{id} is already {}", r.status);
-    let mut values = Vec::new();
-    for it in &r.items {
-        let v = answer_value(it, answers.get(&it.id))?;
-        let note = note_value(it, notes.get(&it.id))?;
-        anyhow::ensure!(
-            v.is_some() || note.is_some() || !it.required,
-            "\"{}\" needs an answer",
-            it.question
-        );
-        values.push((it.id.clone(), v, note));
-    }
+    task_id: i64,
+    kind: &str,
+    body: &Body,
+    raw: &str,
+) -> anyhow::Result<Entry> {
+    anyhow::ensure!(matches!(kind, "report" | "ask"), "unknown kind `{kind}`");
+    let body = validate(body)?;
+    anyhow::ensure!(!body.decisions.is_empty(), "nothing to decide");
+    let task = tasks::get(core, task_id)?;
     let now = now_ms();
-    let n = core.db.with(|c| {
+    let (id, new) = core.db.with(|c| {
         let tx = c.transaction()?;
-        let n = tx.execute(
-            "UPDATE reports SET status = 'answered', answered_at = ?2 WHERE id = ?1 AND status = 'open'",
-            params![id, now],
-        )?;
-        for (key, v, note) in &values {
-            let answered = (v.is_some() || note.is_some()).then_some(now);
+        let queued: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, body FROM task_reports WHERE task_id = ?1 AND status = 'queued' ORDER BY id DESC LIMIT 1",
+                [task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let out = match queued {
+            Some((id, old)) => {
+                let merged = if kind == "ask" {
+                    let mut m: Body = serde_json::from_str(&old).unwrap_or_default();
+                    if !body.outcome.is_empty() {
+                        m.outcome = body.outcome.clone();
+                    }
+                    m.decisions
+                        .retain(|d| body.decisions.iter().all(|n| n.id != d.id));
+                    m.decisions.extend(body.decisions.iter().cloned());
+                    m
+                } else {
+                    body.clone()
+                };
+                // An `ask` on top of a queued report keeps the report's kind and final message.
+                tx.execute(
+                    "UPDATE task_reports SET body = ?2, updated_at = ?3,
+                       kind = CASE WHEN ?4 = 'report' THEN 'report' ELSE kind END,
+                       raw = CASE WHEN ?4 = 'report' THEN ?5 ELSE raw END
+                     WHERE id = ?1",
+                    params![id, serde_json::to_string(&merged)?, now, kind, raw],
+                )?;
+                (id, false)
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO task_reports(bot_id, task_id, kind, body, raw, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![task.bot_id, task_id, kind, serde_json::to_string(&body)?, raw, now],
+                )?;
+                (tx.last_insert_rowid(), true)
+            }
+        };
+        if kind == "report" {
             tx.execute(
-                "UPDATE report_items SET answer = ?3, answer_note = ?4, answered_at = ?5 WHERE report_id = ?1 AND key = ?2",
-                params![id, key, v, note, answered],
+                "UPDATE task_reports SET status = 'resolved', closed_at = ?3, note = 'superseded by #' || ?2
+                 WHERE task_id = ?1 AND status = 'taken'",
+                params![task_id, out.0, now],
             )?;
         }
         tx.commit()?;
-        Ok(n)
+        Ok(out)
     })?;
-    // An append between the read above and the update would add an item the form never showed.
-    anyhow::ensure!(n == 1, "report #{id} is no longer open");
-    let r = get(core, id)?;
-    changed(core, &r);
-    for (thread_id, task_id, items) in by_thread(&r.items) {
-        let mut text = format!("The user answered report #{} \"{}\":", r.id, r.title);
-        for it in items {
-            text.push_str(&format!(
-                "\n- [{}] {} → {}",
-                it.id,
-                it.question,
-                display(it)
-            ));
-        }
-        if let Err(e) = send(core, &r, thread_id, task_id, text, true) {
-            tracing::warn!("report #{id}: delivering answers to thread {thread_id} failed: {e:#}");
-        }
+    let e = get(core, id)?;
+    changed(core, &e);
+    if new {
+        notify_new(core, &e);
     }
-    Ok(r)
+    Ok(e)
 }
 
-/// Closes an open report without answers. `by_user` (the Reports tab) tells the threads that asked items, except
-/// tasks that have finished (they are not reopened for this). The bot dismissing a report (consolidation, moot)
-/// tells nobody.
-pub fn dismiss(core: &Arc<Core>, id: i64, by_user: bool) -> anyhow::Result<Report> {
+fn notify_new(core: &Arc<Core>, e: &Entry) {
+    let name = bots::get(core, e.bot_id)
+        .map(|b| b.name)
+        .unwrap_or_default();
+    let n = e.body.decisions.len();
+    let note = Notification {
+        kind: NotificationKind::NeedsInput,
+        title: format!(
+            "{name}: {}",
+            e.task_title.as_deref().unwrap_or("report queue")
+        ),
+        body: format!(
+            "{n} decision{} waiting in the report queue.",
+            if n == 1 { "" } else { "s" }
+        ),
+        link: Some(format!("harness://bot/{}", e.bot_id)),
+        issue_id: None,
+        bot_id: Some(e.bot_id),
+    };
+    // Discord may retry for a while; the writing turn must not wait for it.
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let core = core.clone();
+        rt.spawn(async move {
+            if let Err(e) = notify::send(&core, note).await {
+                tracing::warn!("queue notification failed: {e:#}");
+            }
+        });
+    }
+}
+
+/// Marks one queued entry of the bot taken and returns it: `id`, or the oldest. None when nothing is queued.
+/// Taking a taken entry again returns it as it is (the bot rereads it); closed ones are an error.
+pub fn take(core: &Core, bot_id: i64, id: Option<i64>) -> anyhow::Result<Option<Entry>> {
+    let e = core.db.with(|c| {
+        let tx = c.transaction()?;
+        let id = match id {
+            Some(id) => Some(id),
+            None => tx
+                .query_row(
+                    "SELECT id FROM task_reports WHERE bot_id = ?1 AND status = 'queued' ORDER BY id LIMIT 1",
+                    [bot_id],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
+        let Some(id) = id else { return Ok(None) };
+        let e = get_in(&tx, id)?;
+        anyhow::ensure!(e.bot_id == bot_id, "queue entry #{id} not found");
+        anyhow::ensure!(
+            matches!(e.status.as_str(), "queued" | "taken"),
+            "queue entry #{id} is already {}",
+            e.status
+        );
+        tx.execute(
+            "UPDATE task_reports SET status = 'taken', taken_at = COALESCE(taken_at, ?2) WHERE id = ?1",
+            params![id, now_ms()],
+        )?;
+        let e = get_in(&tx, id)?;
+        tx.commit()?;
+        Ok(Some(e))
+    })?;
+    if let Some(e) = &e {
+        changed(core, e);
+    }
+    Ok(e)
+}
+
+/// The user's button in the Tasks tab: takes the entry (`id`, or the oldest queued) and hands it to the bot's
+/// main thread as system input, which starts a bot turn.
+pub fn hand_over(core: &Arc<Core>, bot_id: i64, id: Option<i64>) -> anyhow::Result<Option<Entry>> {
+    let Some(e) = take(core, bot_id, id)? else {
+        return Ok(None);
+    };
+    bots::enqueue_system_input(
+        core,
+        bot_id,
+        format!(
+            "The user handed you this from the report queue.\n{}",
+            render(&e)
+        ),
+    )?;
+    Ok(Some(e))
+}
+
+fn close(
+    core: &Core,
+    bot_id: Option<i64>,
+    id: i64,
+    status: &str,
+    note: &str,
+) -> anyhow::Result<Entry> {
     let n = core.db.with(|c| {
         Ok(c.execute(
-            "UPDATE reports SET status = 'dismissed', answered_at = ?2 WHERE id = ?1 AND status = 'open'",
-            params![id, now_ms()],
+            "UPDATE task_reports SET status = ?2, closed_at = ?3, note = ?4
+             WHERE id = ?1 AND status IN ('queued','taken') AND (?5 IS NULL OR bot_id = ?5)",
+            params![id, status, now_ms(), note.trim(), bot_id],
         )?)
     })?;
-    let r = get(core, id)?;
-    anyhow::ensure!(n == 1, "report #{id} is already {}", r.status);
-    changed(core, &r);
-    if by_user {
-        for (thread_id, task_id, _) in by_thread(&r.items) {
-            let text = format!(
-                "The user dismissed report #{} \"{}\" without answering. Do not wait for it; decide yourself or report again later if it still matters.",
-                r.id, r.title
-            );
-            if let Err(e) = send(core, &r, thread_id, task_id, text, false) {
-                tracing::warn!("report #{id}: dismissal notice failed: {e:#}");
-            }
-        }
-    }
-    Ok(r)
+    let e = get(core, id)?;
+    anyhow::ensure!(
+        bot_id.is_none_or(|b| b == e.bot_id),
+        "queue entry #{id} not found"
+    );
+    anyhow::ensure!(n == 1, "queue entry #{id} is already {}", e.status);
+    changed(core, &e);
+    Ok(e)
 }
 
-/// To the asking task (`reopen`: also when it has finished) or the bot's own thread.
-fn send(
-    core: &Arc<Core>,
-    r: &Report,
-    thread_id: i64,
-    task_id: Option<i64>,
-    text: String,
-    reopen: bool,
-) -> anyhow::Result<()> {
-    match task_id {
-        Some(t) if reopen => tasks::send_system(core, t, &text),
-        Some(t) => tasks::deliver_system(core, t, &text).map(|_| ()),
-        None => {
-            anyhow::ensure!(
-                bots::get(core, r.bot_id)?.thread_id == thread_id,
-                "thread {thread_id} is not the bot's"
-            );
-            bots::enqueue_system_input(core, r.bot_id, text)
-        }
-    }
+/// The bot handled the entry (answers passed on, or nothing left to do). `bot_id` None = any bot (UI).
+pub fn resolve(core: &Core, bot_id: Option<i64>, id: i64, note: &str) -> anyhow::Result<Entry> {
+    close(core, bot_id, id, "resolved", note)
 }
 
-fn changed(core: &Core, r: &Report) {
+/// Closes the entry without handling it. Nobody is told: the task is not reopened.
+pub fn dismiss(core: &Core, bot_id: Option<i64>, id: i64) -> anyhow::Result<Entry> {
+    close(core, bot_id, id, "dismissed", "")
+}
+
+fn changed(core: &Core, e: &Entry) {
     core.emit(CoreEvent::ReportChanged {
-        report_id: r.id,
-        bot_id: r.bot_id,
-        status: r.status.clone(),
+        report_id: e.id,
+        bot_id: e.bot_id,
+        status: e.status.clone(),
     });
     if let Err(e) = notify::refresh_badge(core) {
         tracing::warn!("badge refresh failed: {e:#}");
     }
 }
 
+/// M12 → queue: moves `reports`, `report_sections` and `report_items` into `task_reports` and drops them.
+/// open → queued, answered → resolved, dismissed → dismissed. Sections become `raw` (joined, under the title),
+/// items become decisions (the answer, if any, goes into `note`). The entry's task is the first section's.
+pub(crate) fn migrate_m12(conn: &Connection) -> anyhow::Result<()> {
+    let old: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'reports'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !old {
+        return Ok(());
+    }
+    let has_note: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('report_items') WHERE name = 'answer_note'",
+        [],
+        |r| r.get(0),
+    )?;
+    let note_col = if has_note { "answer_note" } else { "NULL" };
+    type Old = (i64, i64, String, String, i64, i64, Option<i64>);
+    let reports: Vec<Old> = conn
+        .prepare("SELECT id, bot_id, title, status, created_at, updated_at, answered_at FROM reports ORDER BY id")?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, bot_id, title, status, created_at, updated_at, answered_at) in reports {
+        let sections: Vec<(Option<i64>, String)> = conn
+            .prepare("SELECT task_id, body FROM report_sections WHERE report_id = ?1 ORDER BY id")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut answers = Vec::new();
+        let decisions: Vec<Decision> = conn
+            .prepare(&format!(
+                "SELECT key, question, context, options, recommended, answer, {note_col} FROM report_items WHERE report_id = ?1 ORDER BY id"
+            ))?
+            .query_map([id], |r| {
+                Ok((
+                    Decision {
+                        id: r.get(0)?,
+                        question: r.get(1)?,
+                        reason: r.get(2)?,
+                        options: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                        recommended: r.get(4)?,
+                    },
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|(d, answer, note)| {
+                let parts: Vec<String> = answer.into_iter().chain(note).collect();
+                if !parts.is_empty() {
+                    answers.push(format!("[{}] {}", d.id, parts.join(" / ")));
+                }
+                d
+            })
+            .collect();
+        let task_id = sections.iter().find_map(|(t, _)| *t);
+        let mut raw = format!("# {title}");
+        for (_, body) in &sections {
+            raw.push_str("\n\n");
+            raw.push_str(body);
+        }
+        let body = Body {
+            outcome: title,
+            decisions,
+            ..Default::default()
+        };
+        let status = match status.as_str() {
+            "open" => "queued",
+            "answered" => "resolved",
+            _ => "dismissed",
+        };
+        conn.execute(
+            "INSERT INTO task_reports(bot_id, task_id, kind, status, body, raw, note, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, 'report', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                bot_id,
+                task_id,
+                status,
+                serde_json::to_string(&body)?,
+                raw,
+                answers.join("\n"),
+                created_at,
+                updated_at,
+                answered_at
+            ],
+        )?;
+    }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS report_items; DROP TABLE IF EXISTS report_sections; DROP TABLE reports;",
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use router::{Content, Message, ScriptedLlm};
-    use serde_json::json;
+    use router::ScriptedLlm;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
-    use crate::agent::{ToolCx, ToolOutput};
-    use crate::bots::{Bot, BotInput};
+    use crate::agent::{Tool, ToolCx};
+    use crate::bots::BotInput;
     use crate::tasks::TaskInput;
-    use crate::thread;
+    use crate::tools;
 
     const NOOP: &str = r#"{"ops":[]}"#;
 
-    fn new_bot(core: &Core) -> Bot {
-        bots::create(
-            core,
-            &BotInput {
-                name: "Ann".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-    }
-
-    fn bot_w(bot: &Bot) -> Writer {
-        Writer {
-            bot_id: bot.id,
-            task_id: None,
-        }
-    }
-
-    fn inputs(core: &Core, thread_id: i64) -> Vec<String> {
-        thread::load_live(core, thread_id)
-            .unwrap()
-            .1
-            .iter()
-            .filter(|m| matches!(m, Message::User { .. }))
-            .map(thread::visible_text)
-            .collect()
-    }
-
-    fn item(id: &str, kind: &str, options: &[&str]) -> ItemInput {
-        ItemInput {
-            id: id.into(),
-            question: format!("{id}?"),
-            kind: kind.into(),
-            options: options.iter().map(|s| s.to_string()).collect(),
-            required: true,
-            ..Default::default()
-        }
-    }
-
-    fn cx(core: &Core) -> ToolCx {
+    fn cx() -> ToolCx {
         ToolCx {
             thread_id: 0,
-            cwd: core.data_dir.clone(),
+            cwd: std::env::temp_dir(),
             cancel: Default::default(),
             spill_dir: None,
             web: None,
         }
     }
 
-    fn text(out: &ToolOutput) -> String {
-        out.content
+    async fn call(tools: &[Arc<dyn Tool>], name: &str, args: Value) -> (String, bool) {
+        let tool = tools.iter().find(|t| t.def().name == name).unwrap();
+        let out = tool.call(args, &cx()).await;
+        let text = out
+            .content
             .iter()
             .filter_map(|c| match c {
-                Content::Text { text } => Some(text.as_str()),
+                router::Content::Text { text } => Some(text.as_str()),
                 _ => None,
             })
-            .collect()
+            .collect();
+        (text, out.is_error)
+    }
+
+    fn decision(id: &str) -> Value {
+        json!({"id": id, "question": format!("{id}?"), "options": ["a", "b"], "recommended": "a"})
     }
 
     #[test]
-    fn create_and_append_validate() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = new_bot(&core);
-        let w = bot_w(&bot);
-        let bad =
-            |items: Vec<ItemInput>| create(&core, w, "T", "b", &items).unwrap_err().to_string();
-        assert!(bad(vec![item("a", "choice", &["x"])]).contains("at least two"));
-        assert!(bad(vec![item("a", "nope", &[])]).contains("kind must be"));
-        let mut rec = item("a", "choice", &["x", "y"]);
-        rec.recommended = Some("z".into());
-        assert!(bad(vec![rec]).contains("not one of its options"));
-        assert!(bad(vec![item("a", "text", &[]), item("a", "text", &[])]).contains("already used"));
-        assert!(
-            list(&core, None, 10).unwrap().is_empty(),
-            "failed creates leave nothing"
-        );
-
-        let r = create(
-            &core,
-            w,
-            "DB",
-            "# Findings\nSQLite is enough.",
-            &[item("go", "yes_no", &[])],
-        )
-        .unwrap();
-        assert_eq!(r.items[0].options, ["yes", "no"]);
-        assert_eq!(summary(&r), "Findings");
-        let r = append(&core, w, r.id, "More.", &[item("", "text", &["ignored"])]).unwrap();
-        assert_eq!(r.sections.len(), 2);
-        assert_eq!(
-            (r.items[1].id.as_str(), r.items[1].section_id),
-            ("2", r.sections[1].id)
-        );
-        assert!(
-            append(&core, w, r.id, "", &[item("go", "text", &[])])
-                .unwrap_err()
-                .to_string()
-                .contains("already used")
-        );
-
-        let other = new_bot(&core);
-        assert!(append(&core, bot_w(&other), r.id, "x", &[]).is_err());
-        dismiss(&core, r.id, false).unwrap();
-        let err = append(&core, w, r.id, "late", &[]).unwrap_err().to_string();
-        assert!(err.contains("create a new report"), "{err}");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn submit_checks_answers_and_delivers_to_the_bot() {
-        let (core, _llm, _dir) = testutil::core(
-            vec![ScriptedLlm::text("noted"), ScriptedLlm::text(NOOP)],
-            200_000,
-        );
-        let bot = new_bot(&core);
-        let mut db = item("db", "choice", &["sqlite", "postgres"]);
-        db.recommended = Some("sqlite".into());
-        let mut note = item("note", "text", &[]);
-        note.required = false;
-        let r = create(
-            &core,
-            bot_w(&bot),
-            "DB choice",
-            "body",
-            &[db, item("feat", "multi_choice", &["a", "b", "c"]), note],
-        )
-        .unwrap();
-        assert_eq!(open_counts(&core).unwrap()[&bot.id], 1);
-
-        let err = submit(
-            &core,
-            r.id,
-            &HashMap::from([("db".into(), json!("sqlite"))]),
-            &HashMap::new(),
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("\"feat?\" needs an answer"),
-            "{err}"
-        );
-        let err = submit(
-            &core,
-            r.id,
-            &HashMap::from([("db".into(), json!("mysql")), ("feat".into(), json!(["a"]))]),
-            &HashMap::new(),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("not an option"), "{err}");
-
-        let answers = HashMap::from([
-            ("db".into(), json!("sqlite")),
-            ("feat".into(), json!(["a", "c"])),
-        ]);
-        let r = submit(&core, r.id, &answers, &HashMap::new()).unwrap();
-        assert_eq!(r.status, "answered");
-        assert_eq!(r.items[1].answer.as_deref(), Some(r#"["a","c"]"#));
-        assert!(
-            submit(&core, r.id, &answers, &HashMap::new())
-                .unwrap_err()
-                .to_string()
-                .contains("already answered")
-        );
-        assert!(open_counts(&core).unwrap().is_empty());
-
-        eventually(|| inputs(&core, bot.thread_id).len() == 1).await;
-        let got = &inputs(&core, bot.thread_id)[0];
-        assert!(
-            got.contains(&format!("report #{} \"DB choice\"", r.id))
-                && got.contains("- [db] db? → sqlite")
-                && got.contains("- [feat] feat? → a, c")
-                && got.contains("- [note] note? → (no answer)"),
-            "{got}"
-        );
-    }
-
-    /// Free text next to the options: alone it is an "other" answer that satisfies a required item, with an
-    /// option it is a note; the delivered text keeps the two apart.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn free_text_notes_alone_and_with_options() {
-        let (core, _llm, _dir) = testutil::core(
-            vec![ScriptedLlm::text("noted"), ScriptedLlm::text(NOOP)],
-            200_000,
-        );
-        let bot = new_bot(&core);
-        let mut text = item("why", "text", &[]);
-        text.required = false;
-        let r = create(
-            &core,
-            bot_w(&bot),
-            "Notes",
-            "body",
-            &[
-                item("db", "choice", &["sqlite", "postgres"]),
-                item("feat", "multi_choice", &["a", "b"]),
-                item("go", "yes_no", &[]),
-                text,
-            ],
-        )
-        .unwrap();
-        let note = |k: &str, v: &str| (k.to_string(), v.to_string());
-
-        // A blank note does not count; a required item still needs an option or real text.
-        let err = submit(
-            &core,
-            r.id,
-            &HashMap::from([("feat".into(), json!(["a"])), ("go".into(), json!("yes"))]),
-            &HashMap::from([note("db", "  ")]),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("\"db?\" needs an answer"), "{err}");
-        // A text item's answer already is free text.
-        let err = submit(
-            &core,
-            r.id,
-            &HashMap::from([
-                ("db".into(), json!("sqlite")),
-                ("feat".into(), json!(["a"])),
-                ("go".into(), json!("yes")),
-            ]),
-            &HashMap::from([note("why", "x")]),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("text item"), "{err}");
-
-        let r = submit(
-            &core,
-            r.id,
-            &HashMap::from([
-                ("feat".into(), json!(["a", "b"])),
-                ("go".into(), json!("no")),
-            ]),
-            &HashMap::from([
-                note("db", " duckdb, it is embedded \n and columnar "),
-                note("feat", "b only later"),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(r.status, "answered");
-        assert_eq!(r.items[0].answer, None);
-        assert_eq!(
-            r.items[0].note.as_deref(),
-            Some("duckdb, it is embedded \n and columnar")
-        );
-        assert_eq!(r.items[1].note.as_deref(), Some("b only later"));
-        assert_eq!(r.items[2].note, None);
-
-        eventually(|| inputs(&core, bot.thread_id).len() == 1).await;
-        let got = &inputs(&core, bot.thread_id)[0];
-        assert!(
-            got.contains("- [db] db? → other: duckdb, it is embedded \n     and columnar")
-                && got.contains("- [feat] feat? → a, b (note: b only later)")
-                && got.contains("- [go] go? → no\n")
-                && got.contains("- [why] why? → (no answer)"),
-            "{got}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn report_without_items_and_dismissal() {
-        let (core, _llm, _dir) = testutil::core(
-            vec![ScriptedLlm::text("ok"), ScriptedLlm::text(NOOP)],
-            200_000,
-        );
-        let bot = new_bot(&core);
-        let w = bot_w(&bot);
-        let pure = create(&core, w, "Status", "All good.", &[]).unwrap();
-        assert_eq!(
-            submit(&core, pure.id, &HashMap::new(), &HashMap::new())
-                .unwrap()
-                .status,
-            "answered"
-        );
-        let own = create(&core, w, "A", "", &[item("a", "yes_no", &[])]).unwrap();
-        dismiss(&core, own.id, false).unwrap();
-        let by_user = create(&core, w, "B", "", &[item("a", "yes_no", &[])]).unwrap();
-        assert_eq!(
-            dismiss(&core, by_user.id, true).unwrap().status,
-            "dismissed"
-        );
-        assert!(dismiss(&core, by_user.id, true).is_err());
-
-        eventually(|| inputs(&core, bot.thread_id).len() == 1).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let got = inputs(&core, bot.thread_id);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert!(
-            got[0].contains(&format!("dismissed report #{}", by_user.id)),
-            "{got:?}"
-        );
-        assert_eq!(list(&core, Some(bot.id), 10).unwrap().len(), 3);
-    }
-
-    /// A task writes a report during its turn (the bot then gets a one-line pointer), the bot appends its own
-    /// item, and on submit each asking thread gets only its own answers; the finished task reopens.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn answers_route_to_each_asking_thread() {
-        let mut turns = vec![
-            ScriptedLlm::tool_call(
-                "c1",
-                "report_to_user",
-                json!({"action": "create", "title": "Storage", "body": "A found two options.",
-                       "items": [{"id": "db", "question": "DB?", "options": ["sqlite", "pg"], "recommended": "sqlite"}]}),
-            ),
-            ScriptedLlm::text("A waits"),
-            ScriptedLlm::text("bot relays A"),
-            ScriptedLlm::text(NOOP),
-        ];
-        // After the submit the reopened task and the bot run concurrently; NOOP serves both as a reply and a memory pass.
-        turns.extend((0..10).map(|_| ScriptedLlm::text(NOOP)));
-        let (core, llm, _dir) = testutil::core(turns, 200_000);
-        let bot = new_bot(&core);
-        let a = tasks::create(
-            &core,
-            bot.id,
-            &TaskInput {
-                title: "A".into(),
-                instruction: "do A".into(),
+    fn validate_trims_numbers_and_rejects() {
+        let b = validate(&Body {
+            outcome: "  done ".into(),
+            files: vec![" a.rs ".into(), " ".into()],
+            decisions: vec![Decision {
+                question: " Go? ".into(),
                 ..Default::default()
-            },
-        )
+            }],
+            ..Default::default()
+        })
         .unwrap();
-        eventually(|| inputs(&core, bot.thread_id).len() == 1).await;
-        let rid = list(&core, Some(bot.id), 0).unwrap()[0].id;
-        let pointer = &inputs(&core, bot.thread_id)[0];
-        assert!(
-            pointer.contains(&format!(
-                "Task #{} \"A\" done → report #{rid} \"Storage\" (1 open decisions)",
-                a.id
-            )) && !pointer.contains("A waits"),
-            "{pointer}"
-        );
-        eventually(|| llm.seen.lock().unwrap().len() == 4).await;
-
-        // The bot lists the open report and appends its own decision.
-        let tool_bot = crate::tools::task_tools(&core, bot.id)
-            .into_iter()
-            .find(|t| t.def().name == "report_to_user")
-            .unwrap();
-        let listed = text(&tool_bot.call(json!({"action": "list"}), &cx(&core)).await);
-        assert!(
-            listed.contains(&format!("#{rid} Storage (1 sections, 1 open decisions"))
-                && listed.contains("A found two options."),
-            "{listed}"
-        );
-        let out = tool_bot
-            .call(json!({"action": "append", "report_id": rid, "body": "Also:", "items": [{"id": "ui", "question": "Theme?", "kind": "text"}]}), &cx(&core))
-            .await;
-        assert!(!out.is_error, "{}", text(&out));
-        let r = get(&core, rid).unwrap();
+        assert_eq!((b.outcome.as_str(), b.files.len()), ("done", 1));
         assert_eq!(
-            (r.sections[0].task_id, r.sections[1].task_id),
-            (Some(a.id), None)
+            (b.decisions[0].id.as_str(), b.decisions[0].question.as_str()),
+            ("1", "Go?")
         );
-        assert_eq!(
-            (r.items[0].thread_id, r.items[1].thread_id),
-            (a.thread_id, bot.thread_id)
-        );
-        let tool_a = crate::tools::sub_agent_tools(&core, bot.id, a.id)
-            .into_iter()
-            .find(|t| t.def().name == "report_to_user")
-            .unwrap();
+        let bad = |d: Value| {
+            validate(&Body {
+                decisions: serde_json::from_value(d).unwrap(),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(bad(json!([{"question": " "}])).contains("question is empty"));
         assert!(
-            tool_a
-                .call(json!({"action": "dismiss", "report_id": rid}), &cx(&core))
-                .await
-                .is_error
+            bad(json!([{"question": "q", "options": ["a"], "recommended": "z"}]))
+                .contains("not one of its options")
         );
+        assert!(
+            bad(json!([{"id": "x", "question": "q"}, {"id": "x", "question": "r"}]))
+                .contains("used twice")
+        );
+    }
 
-        submit(
-            &core,
-            rid,
-            &HashMap::from([("db".into(), json!("pg")), ("ui".into(), json!("dark"))]),
-            &HashMap::new(),
-        )
-        .unwrap();
-        eventually(|| inputs(&core, a.thread_id).len() == 2).await;
-        let to_a = &inputs(&core, a.thread_id)[1];
-        assert!(
-            to_a.starts_with("<system-input>")
-                && to_a.contains("- [db] DB? → pg")
-                && !to_a.contains("Theme"),
-            "{to_a}"
-        );
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ask_queues_and_the_bot_takes_resolves_and_dismisses() {
+        // Each task turn: a final text and two unanswered report-step reminders, then the owner's turn and
+        // memory pass. Plain text only, so the order does not matter.
+        let (core, _llm, _dir) =
+            testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let new_bot = |name: &str| {
+            let input = BotInput {
+                name: name.into(),
+                model: "test/m".into(),
+                ..Default::default()
+            };
+            bots::create(&core, &input).unwrap()
+        };
+        let (bot, other) = (new_bot("Ann"), new_bot("Bob"));
+        let new_task = |title: &str| {
+            let input = TaskInput {
+                title: title.into(),
+                instruction: "go".into(),
+                ..Default::default()
+            };
+            tasks::create(&core, bot.id, &input).unwrap()
+        };
+        let (a, b) = (new_task("A"), new_task("B"));
         eventually(|| {
-            inputs(&core, bot.thread_id)
-                .iter()
-                .any(|i| i.contains("- [ui] Theme? → dark"))
+            tasks::get(&core, a.id).unwrap().status == "done"
+                && tasks::get(&core, b.id).unwrap().status == "done"
         })
         .await;
-        let to_bot = inputs(&core, bot.thread_id)
-            .into_iter()
-            .find(|i| i.contains("Theme"))
-            .unwrap();
-        assert!(!to_bot.contains("DB?"), "{to_bot}");
-        // The reopened task finishes again; this turn wrote no report, so the bot gets its full result.
-        eventually(|| {
-            inputs(&core, bot.thread_id)
-                .iter()
-                .filter(|i| i.contains(&format!("Task #{}", a.id)))
-                .count()
-                == 2
-        })
-        .await;
-        let second = inputs(&core, bot.thread_id)
-            .into_iter()
-            .rfind(|i| i.contains(&format!("Task #{}", a.id)))
-            .unwrap();
+        let sub_a = tools::sub_agent_tools(&core, bot.id, a.id);
+        let sub_b = tools::sub_agent_tools(&core, bot.id, b.id);
+        let main = tools::task_tools(&core, bot.id);
+        let theirs = tools::task_tools(&core, other.id);
+
+        let (out, err) = call(&main, "queue", json!({"action": "take"})).await;
+        assert!(!err && out == "Nothing is queued.", "{out}");
+        let (out, err) = call(&sub_a, "ask", json!({"context": "c", "decisions": []})).await;
+        assert!(err && out.contains("nothing to decide"), "{out}");
+
+        let mut events = core.events.subscribe();
+        let ask = |ctx: &str, ids: &[&str]| json!({"context": ctx, "decisions": ids.iter().map(|i| decision(i)).collect::<Vec<_>>()});
+        let (out, err) = call(&sub_a, "ask", ask("first", &["x"])).await;
+        assert!(!err && out.starts_with("Queued as #1 (1 open"), "{out}");
+        // A second ask of the same task joins its queued entry; the same id is replaced.
+        let (out, _) = call(&sub_a, "ask", ask("second", &["x", "y"])).await;
+        assert!(out.starts_with("Queued as #1 (2 open"), "{out}");
+        call(&sub_b, "ask", ask("other task", &["z"])).await;
+        let mut notified = 0;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, CoreEvent::Notification(n) if n.kind == NotificationKind::NeedsInput) {
+                notified += 1;
+            }
+        }
+        assert!(notified <= 2, "one notification per new entry");
+
+        let (out, _) = call(&main, "queue", json!({"action": "list"})).await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
         assert!(
-            second.contains("Result:") && !second.contains("→ report"),
-            "{second}"
+            lines[0].starts_with("#1 queued ask from task #1 \"A\", 2 decision(s): second"),
+            "{out}"
         );
+        // Another bot sees and takes nothing.
+        let (out, _) = call(&theirs, "queue", json!({"action": "list"})).await;
+        assert_eq!(out, "The report queue is empty.");
+        let (out, err) = call(&theirs, "queue", json!({"action": "take", "id": 1})).await;
+        assert!(err && out.contains("not found"), "{out}");
+        let (out, err) = call(&theirs, "queue", json!({"action": "resolve", "id": 1})).await;
+        assert!(err, "{out}");
+        assert_eq!(get(&core, 1).unwrap().status, "queued");
+
+        // Oldest first, one at a time.
+        let (out, _) = call(&main, "queue", json!({"action": "take"})).await;
+        assert!(
+            out.starts_with(
+                "Queue entry #1 (ask) from task #1 \"A\".\noutcome: second\ndecisions:\n- [x] x?"
+            ) && out.contains("- [y] y?")
+                && out.contains("\"action\": \"resolve\", \"id\": 1"),
+            "{out}"
+        );
+        assert_eq!(queued_counts(&core).unwrap()[&bot.id], 1);
+        // An ask after the take opens a new entry instead of changing what the bot already read.
+        call(&sub_a, "ask", ask("third", &["w"])).await;
+        assert_eq!(get(&core, 1).unwrap().body.decisions.len(), 2);
+        assert_eq!(get(&core, 3).unwrap().status, "queued");
+
+        let (out, err) = call(&main, "queue", json!({"action": "resolve"})).await;
+        assert!(err && out.contains("needs `id`"), "{out}");
+        let resolve = json!({"action": "resolve", "id": 1, "note": "x: a, y: b"});
+        let (out, _) = call(&main, "queue", resolve.clone()).await;
+        assert_eq!(out, "Resolved #1. 2 queued.");
+        let e = get(&core, 1).unwrap();
+        assert_eq!(
+            (e.status.as_str(), e.note.as_str()),
+            ("resolved", "x: a, y: b")
+        );
+        assert!(e.closed_at.is_some() && e.taken_at.is_some());
+        let (out, err) = call(&main, "queue", resolve).await;
+        assert!(err && out.contains("already resolved"), "{out}");
+        let (out, _) = call(&main, "queue", json!({"action": "dismiss", "id": 2})).await;
+        assert_eq!(out, "Dismissed #2.");
+        let (out, err) = call(&main, "queue", json!({"action": "take", "id": 2})).await;
+        assert!(err && out.contains("already dismissed"), "{out}");
+
+        let all = list(&core, Some(bot.id), 1).unwrap();
+        let ids: Vec<i64> = all.iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 2, "the open entry and the newest closed one");
+        assert_eq!(ids[0], 3);
     }
 }

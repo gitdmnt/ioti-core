@@ -90,8 +90,8 @@ impl Orchestrate {
         match self.name {
             "task_create" => {
                 "Start a sub-agent task that does the work (code, files, shell, research). Returns its id; \
-                 its report arrives as <system-input> when a turn finishes. Sub-agents put user-facing findings and \
-                 decisions into `report_to_user` reports themselves; then the report is a one-line pointer."
+                 when a turn finishes, its structured report arrives as <system-input>, or, when it carries \
+                 decisions for the user, waits in the report queue (`queue`)."
             }
             "task_list" => "List your tasks: `#id [status] title`, progress note and percent.",
             "task_get" => {

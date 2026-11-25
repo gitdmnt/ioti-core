@@ -1033,7 +1033,7 @@ mod tests {
         "memory_get",
         "memory_search",
         "memory_write",
-        "report_to_user",
+        "queue",
         "task_cancel",
         "task_create",
         "task_get",

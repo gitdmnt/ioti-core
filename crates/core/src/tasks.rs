@@ -3,7 +3,9 @@
 //! Each task has one `task` thread (`threads.bot_id` = owner) and one queue. Messages (from the human in the
 //! UI or from the orchestrator) interrupt the running turn and run next, reopening a finished task. At most
 //! `max_concurrent_tasks` (default 4) turns run at once; the rest stay `queued`. When a turn ends (done or
-//! failed, not cancelled or interrupted), the owner bot gets a report as system input.
+//! failed, not cancelled or interrupted), the report step asks the sub-agent for a structured report
+//! (`task_report`). A report without decisions goes to the owner bot as system input and starts its turn; one
+//! with decisions goes into the report queue (`reports.rs`) and starts nothing.
 //!
 //! Status: `queued` → `thinking` (request streaming) / `working` (tools running) → `done` | `failed` | `cancelled`.
 
@@ -27,6 +29,10 @@ const MAX_STEPS: usize = 200;
 const DEFAULT_CONCURRENCY: usize = 4;
 /// Longer results are cut in the owner's report (the full text stays readable via `task_get`).
 const REPORT_CHARS: usize = 4_000;
+/// How often the report step asks for `task_report` before the turn's final message is passed on as it is.
+const REPORT_REMINDERS: usize = 2;
+/// First line of the report step's input; `hydrate` skips the replies to it when it looks for the result.
+const REPORT_STEP: &str = "<system-input>\n[report step]";
 const ACTIVE: &str = "('queued','thinking','working')";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,19 +118,35 @@ fn hydrate(core: &Core, c: &Connection, mut t: Task) -> anyhow::Result<Task> {
             "SELECT body FROM events WHERE thread_id = ?1 AND kind = 'message' ORDER BY id DESC LIMIT 50",
         )?;
         let mut rows = stmt.query([t.thread_id])?;
+        // The newest assistant message, unless it answers the report step: then the one before that step.
+        // ponytail: looks 8 messages past a candidate for the step's input (a step is 4 messages).
+        let mut past = None;
         while let Some(r) = rows.next()? {
-            let msg = serde_json::from_str::<Message>(&r.get::<_, String>(0)?);
-            if let Ok(m @ Message::Assistant { .. }) = msg {
-                let text = thread::visible_text(&m);
-                let Message::Assistant { error, .. } = m else {
-                    unreachable!()
-                };
-                t.result = if text.trim().is_empty() {
-                    error.map(|e| format!("error: {e}"))
-                } else {
-                    Some(text)
-                };
-                break;
+            match serde_json::from_str::<Message>(&r.get::<_, String>(0)?) {
+                Ok(m @ Message::Assistant { .. }) if past.is_none() => {
+                    let text = thread::visible_text(&m);
+                    let Message::Assistant { error, .. } = m else {
+                        unreachable!()
+                    };
+                    t.result = if text.trim().is_empty() {
+                        error.map(|e| format!("error: {e}"))
+                    } else {
+                        Some(text)
+                    };
+                    past = Some(0);
+                }
+                Ok(m @ Message::User { .. }) if past.is_some() => {
+                    if !thread::visible_text(&m).starts_with(REPORT_STEP) {
+                        break;
+                    }
+                    (t.result, past) = (None, None);
+                }
+                _ => {}
+            }
+            match &mut past {
+                Some(n) if *n >= 8 => break,
+                Some(n) => *n += 1,
+                None => {}
             }
         }
     }
@@ -229,36 +251,11 @@ pub(crate) fn send_as(core: &Arc<Core>, id: i64, text: String, human: bool) -> a
     h.send(Input::Message { text, origin })
 }
 
-/// System input (the user's answers from a `report_to_user` report): interrupts the running turn and reopens a
-/// finished task, like `send`.
-pub(crate) fn send_system(core: &Arc<Core>, id: i64, text: &str) -> anyhow::Result<()> {
-    let t = get(core, id)?;
-    let h = handle(core, id, t.bot_id);
-    let turn = h.turn.lock().unwrap();
-    turn.cancel();
-    h.send(Input::Message {
-        text: format!("<system-input>\n{}\n</system-input>", text.trim()),
-        origin: "system",
-    })
-}
-
-/// Like `send_system`, but only to a task whose turn is still queued or running. Returns false, delivering
-/// nothing, once the task has finished.
-pub(crate) fn deliver_system(core: &Arc<Core>, id: i64, text: &str) -> anyhow::Result<bool> {
-    let t = get(core, id)?;
-    let h = handle(core, id, t.bot_id);
-    let turn = h.turn.lock().unwrap();
-    // Under the turn lock: the running turn cannot write its final status in between.
-    if !is_active(&status(core, id)?) {
-        return Ok(false);
-    }
-    turn.cancel();
-    let text = format!("<system-input>\n{}\n</system-input>", text.trim());
-    h.send(Input::Message {
-        text,
-        origin: "system",
-    })?;
-    Ok(true)
+/// `task_report`: keeps the structured report of the running turn until the turn ends (`report`).
+pub(crate) fn file_report(core: &Core, id: i64, body: reports::Body) -> anyhow::Result<()> {
+    let h = lookup(core, id).ok_or_else(|| anyhow::anyhow!("task {id} is not running"))?;
+    *h.filed.lock().unwrap() = Some(body);
+    Ok(())
 }
 
 /// Stops the running (or queued) turn and marks the task cancelled. No-op on a finished task.
@@ -379,7 +376,7 @@ fn emit(core: &Core, task_id: i64, bot_id: i64, status: &str) {
 enum Input {
     Message {
         text: String,
-        /// human (UI) | bot (orchestrator) | system (answers to `report_to_user`)
+        /// human (UI) | bot (orchestrator)
         origin: &'static str,
     },
     /// Run the thread as it is (new task, or a turn interrupted by an app restart).
@@ -396,6 +393,8 @@ struct Handle {
     activity: Mutex<Option<String>>,
     /// The latest message came from the human (UI), not the orchestrator.
     human: AtomicBool,
+    /// What `task_report` filed in the running turn (memory only: a restart makes the report step ask again).
+    filed: Mutex<Option<reports::Body>>,
 }
 
 impl Handle {
@@ -452,6 +451,7 @@ fn handle(core: &Arc<Core>, id: i64, bot_id: i64) -> Arc<Handle> {
                 turn: Mutex::new(CancellationToken::new()),
                 activity: Mutex::default(),
                 human: AtomicBool::new(false),
+                filed: Mutex::default(),
             });
             tokio::spawn(queue(Arc::downgrade(core), id, h.clone(), slots, rx));
             h
@@ -530,7 +530,11 @@ async fn run_turn(
             let result = if needs_model {
                 set_turn_status(core, h, &cancel, "thinking", None)?;
                 let watcher = watch_status(core, h, task.thread_id, &cancel);
+                *h.filed.lock().unwrap() = None;
                 let r = agent::run(core, task.thread_id, &mut ctx, &params).await;
+                if matches!(r, Ok(StopReason::Stop | StopReason::Length)) {
+                    report_step(core, h, &task, &mut ctx, &params).await;
+                }
                 watcher.abort();
                 let _ = watcher.await;
                 r
@@ -565,7 +569,8 @@ async fn run_turn(
         set_status(core, id, h.bot_id, status)?;
     }
     if ran.is_some() || result.is_err() {
-        report(core, id, h.human.load(Ordering::SeqCst))?;
+        let filed = h.filed.lock().unwrap().take();
+        report(core, id, h.human.load(Ordering::SeqCst), filed)?;
     }
     if let Some((ctx, p)) = ran {
         compaction::maybe_compact(core, task.thread_id, &p.model, &ctx, &p.attribution).await?;
@@ -697,47 +702,82 @@ fn watch_status(
     })
 }
 
-/// Queues `Task #id "title" status` + the (truncated) result into the owner bot. When the turn wrote to reports,
-/// only a one-line pointer to them: the user reads those directly, and the result stays available via `task_get`.
-fn report(core: &Arc<Core>, id: i64, human: bool) -> anyhow::Result<()> {
+/// The hook after a work turn (omp's yield reminder ladder): asks, in the same thread, for `task_report` until
+/// the sub-agent has filed one, at most `REPORT_REMINDERS` times. Same model, effort and tools as the work turn,
+/// so the request reads the turn from the prompt cache. A failing step never fails the task: `report` then
+/// passes the final message on as it is.
+/// ponytail: no forced `tool_choice` (the router has none, and Anthropic rejects it with thinking on); the
+/// reminder plus the fallback cover a model that does not call the tool.
+async fn report_step(
+    core: &Arc<Core>,
+    h: &Handle,
+    task: &Task,
+    ctx: &mut Context,
+    params: &LoopParams,
+) {
+    for n in 1..=REPORT_REMINDERS {
+        if params.tool_cx.cancel.is_cancelled() || h.filed.lock().unwrap().is_some() {
+            return;
+        }
+        let ask = if n == 1 {
+            "Your work turn has ended. Now file its report: call `task_report` with what this turn did (outcome, \
+             commits, files, checks, risks) and every decision only the user can make that is still open. Do no \
+             further work and do not repeat the report as text."
+        } else {
+            "`task_report` was not called. Call it now; without it your final message is passed on unstructured."
+        };
+        let msg = user(format!("{REPORT_STEP} {ask}\n</system-input>"));
+        if let Err(e) = thread::append_input(core, task.thread_id, &msg, "system") {
+            return tracing::warn!("task {} report step: {e:#}", task.id);
+        }
+        ctx.messages.push(msg);
+        match agent::run(core, task.thread_id, ctx, params).await {
+            Ok(StopReason::Stop | StopReason::Length) => {}
+            Ok(_) => return,
+            Err(e) => return tracing::warn!("task {} report step: {e:#}", task.id),
+        }
+    }
+}
+
+/// Passes the ended turn on. A filed report with decisions goes into the report queue: the owner bot gets
+/// nothing and no turn starts. Otherwise the owner bot gets `Task #id "title" status` plus the structured report
+/// (or, when none was filed, the truncated final message) as system input.
+fn report(
+    core: &Arc<Core>,
+    id: i64,
+    human: bool,
+    filed: Option<reports::Body>,
+) -> anyhow::Result<()> {
     let t = get(core, id)?;
     let mut text = format!("Task #{} \"{}\" {}", t.id, t.title, t.status);
-    let wrote = reports::touched_by_task(core, id, turn_start(core, t.thread_id)?)?;
-    if !wrote.is_empty() {
-        let refs: Vec<String> = wrote
-            .iter()
-            .map(|(rid, title, open)| format!("report #{rid} \"{title}\" ({open} open decisions)"))
-            .collect();
-        text = format!("{text} → {}", refs.join(", "));
-    }
     if human {
         text.push_str(" (this turn followed a direct instruction from the human)");
     }
-    if !wrote.is_empty() {
-        text.push_str(&format!(". Full result: task_get {{\"id\": {id}}}."));
-        return bots::enqueue_system_input(core, t.bot_id, text);
-    }
     let result = t.result.unwrap_or_else(|| "(no result text)".into());
-    if result.chars().count() > REPORT_CHARS {
-        let cut: String = result.chars().take(REPORT_CHARS).collect();
-        text.push_str(&format!(
-            ".\nResult (truncated; call task_get {{\"id\": {id}}} for the full text):\n{cut}…"
-        ));
-    } else {
-        text.push_str(&format!(".\nResult:\n{result}"));
+    match filed {
+        Some(mut body) if !body.decisions.is_empty() => {
+            if human {
+                body.outcome = format!(
+                    "(this turn followed a direct instruction from the human) {}",
+                    body.outcome
+                );
+            }
+            reports::enqueue(core, id, "report", &body, &result)?;
+            return Ok(());
+        }
+        Some(body) => text.push_str(&format!(
+            ".\n{}\nFull final message: task_get {{\"id\": {id}}}.",
+            reports::render_body(&body)
+        )),
+        None if result.chars().count() > REPORT_CHARS => {
+            let cut: String = result.chars().take(REPORT_CHARS).collect();
+            text.push_str(&format!(
+                ".\nResult (truncated; call task_get {{\"id\": {id}}} for the full text):\n{cut}…"
+            ));
+        }
+        None => text.push_str(&format!(".\nResult:\n{result}")),
     }
     bots::enqueue_system_input(core, t.bot_id, text)
-}
-
-/// When the latest turn began: the time of the thread's last input (instruction, message or answer).
-fn turn_start(core: &Core, thread_id: i64) -> anyhow::Result<i64> {
-    core.db.with(|c| {
-        Ok(c.query_row(
-            "SELECT COALESCE(MAX(created_at), 0) FROM events WHERE thread_id = ?1 AND kind = 'message' AND origin IS NOT NULL",
-            [thread_id],
-            |r| r.get(0),
-        )?)
-    })
 }
 
 fn user(text: String) -> Message {
@@ -779,6 +819,15 @@ mod tests {
             ..Default::default()
         };
         create(core, bot.id, &input).unwrap()
+    }
+
+    /// The report step's `task_report` call without decisions; the script needs a closing text after it.
+    fn filed(outcome: &str) -> Vec<Content> {
+        ScriptedLlm::tool_call(
+            "report",
+            "task_report",
+            json!({"outcome": outcome, "decisions": []}),
+        )
     }
 
     fn status_is(core: &Core, id: i64, want: &str) -> bool {
@@ -890,6 +939,13 @@ mod tests {
                     json!({"note": "halfway", "percent": 50}),
                 ),
                 ScriptedLlm::text("Did it"),
+                // The report step.
+                ScriptedLlm::tool_call(
+                    "c2",
+                    "task_report",
+                    json!({"outcome": "Wrote it", "checks": ["tests: 3 passed"], "decisions": []}),
+                ),
+                ScriptedLlm::text("Reported."),
                 ScriptedLlm::text("Relayed"), // owner bot turn
                 ScriptedLlm::text(NOOP),      // its memory pass
             ],
@@ -912,11 +968,12 @@ mod tests {
         let report = &bot_inputs(&core, &bot)[0];
         assert!(
             report.contains(&format!("Task #{} \"Write\" done", t.id))
-                && report.contains("Did it")
+                && report.contains("outcome: Wrote it\nchecks:\n- tests: 3 passed")
+                && !report.contains("Did it")
                 && !report.contains("human"),
             "{report}"
         );
-        eventually(|| llm.seen.lock().unwrap().len() == 4).await;
+        eventually(|| llm.seen.lock().unwrap().len() == 6).await;
 
         let seen = llm.seen.lock().unwrap();
         let system: String = seen[0].system.iter().map(|b| b.text.as_str()).collect();
@@ -925,6 +982,7 @@ mod tests {
         assert_eq!(
             tools,
             [
+                "ask",
                 "bash",
                 "edit",
                 "glob",
@@ -933,8 +991,8 @@ mod tests {
                 "memory_get",
                 "memory_search",
                 "read",
-                "report_to_user",
                 "task_progress",
+                "task_report",
                 "web_fetch",
                 "web_search",
                 "write"
@@ -955,9 +1013,13 @@ mod tests {
         let (core, llm, _dir) = testutil::core_hanging(
             vec![
                 ScriptedLlm::text("second answer"),
+                filed("second report"),
+                ScriptedLlm::text("Reported."),
                 ScriptedLlm::text("ok"),
                 ScriptedLlm::text(NOOP),
                 ScriptedLlm::text("third answer"),
+                filed("third report"),
+                ScriptedLlm::text("Reported."),
                 ScriptedLlm::text("ok"),
                 ScriptedLlm::text(NOOP),
             ],
@@ -978,8 +1040,14 @@ mod tests {
             .iter()
             .map(thread::visible_text)
             .collect();
-        assert_eq!(texts, ["instruction for Fix", "second", "second answer"]);
-        eventually(|| llm.seen.lock().unwrap().len() == 3).await;
+        // Then the report step: its input, the `task_report` call, the tool result and the closing text.
+        assert_eq!(
+            texts[..3],
+            ["instruction for Fix", "second", "second answer"]
+        );
+        assert!(texts[3].starts_with(REPORT_STEP), "{}", texts[3]);
+        assert_eq!((texts.len(), texts[6].as_str()), (7, "Reported."));
+        eventually(|| llm.seen.lock().unwrap().len() == 5).await;
         assert!(bot_inputs(&core, &bot)[0].contains("direct instruction from the human"));
 
         // The orchestrator reopens the finished task.
@@ -992,10 +1060,114 @@ mod tests {
         );
         let report = &bot_inputs(&core, &bot)[1];
         assert!(
-            report.contains("third answer") && !report.contains("human"),
+            report.contains("outcome: third report") && !report.contains("human"),
             "{report}"
         );
-        eventually(|| llm.seen.lock().unwrap().len() == 6).await;
+        eventually(|| llm.seen.lock().unwrap().len() == 10).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn report_with_decisions_waits_in_the_queue() {
+        let decide = |call: &str, outcome: &str| {
+            ScriptedLlm::tool_call(
+                call,
+                "task_report",
+                json!({"outcome": outcome, "decisions": [
+                    {"id": "db", "question": "Which DB?", "options": ["sqlite", "pg"], "recommended": "sqlite", "reason": "one file"}
+                ]}),
+            )
+        };
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text("Need a decision"),
+                decide("r1", "Compared stores"),
+                ScriptedLlm::text("Reported."),
+                // Handed over by the user: the owner bot's turn and its memory pass.
+                ScriptedLlm::text("Explained"),
+                ScriptedLlm::text(NOOP),
+                // The answer reopens the task; it reports again with a decision.
+                ScriptedLlm::text("Half done"),
+                decide("r2", "Used sqlite"),
+                ScriptedLlm::text("Reported."),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let t = new_task(&core, &bot, "Store");
+        eventually(|| status_is(&core, t.id, "done")).await;
+        let queue = reports::list(&core, Some(bot.id), 0).unwrap();
+        assert_eq!(queue.len(), 1);
+        let e = &queue[0];
+        assert_eq!(
+            (
+                e.status.as_str(),
+                e.kind.as_str(),
+                e.task_id,
+                e.raw.as_str()
+            ),
+            ("queued", "report", Some(t.id), "Need a decision")
+        );
+        assert_eq!(reports::queued_counts(&core).unwrap()[&bot.id], 1);
+        // Queuing tells the owner bot nothing and starts no turn.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(bot_inputs(&core, &bot).is_empty());
+        assert_eq!(llm.seen.lock().unwrap().len(), 3);
+
+        let taken = reports::hand_over(&core, bot.id, None).unwrap().unwrap();
+        assert_eq!((taken.id, taken.status.as_str()), (e.id, "taken"));
+        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        let input = &bot_inputs(&core, &bot)[0];
+        assert!(
+            input.contains("outcome: Compared stores")
+                && input.contains("- [db] Which DB?\n  options: sqlite | pg\n  recommended: sqlite\n  reason: one file")
+                && input.contains(&format!("task_message {{\"id\": {}", t.id)),
+            "{input}"
+        );
+        assert!(reports::queued_counts(&core).unwrap().is_empty());
+        assert!(reports::hand_over(&core, bot.id, None).unwrap().is_none());
+        eventually(|| llm.seen.lock().unwrap().len() == 5).await;
+
+        // The task's next report supersedes the taken entry.
+        send_as(&core, t.id, "[db] sqlite".into(), false).unwrap();
+        eventually(|| reports::queued_counts(&core).unwrap().get(&bot.id) == Some(&1)).await;
+        let all = reports::list(&core, Some(bot.id), 5).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            (all[0].status.as_str(), all[0].raw.as_str()),
+            ("queued", "Half done")
+        );
+        assert_eq!(
+            (all[1].id, all[1].status.as_str(), all[1].note.as_str()),
+            (
+                e.id,
+                "resolved",
+                format!("superseded by #{}", all[0].id).as_str()
+            )
+        );
+        assert_eq!(bot_inputs(&core, &bot).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turn_without_task_report_passes_the_final_message_on() {
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text("Did it"),
+                // Both reminders of the report step go unanswered.
+                ScriptedLlm::text("It is done."),
+                ScriptedLlm::text("As I said."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let t = new_task(&core, &bot, "Write");
+        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        let report = &bot_inputs(&core, &bot)[0];
+        assert!(report.contains("done.\nResult:\nDid it\n"), "{report}");
+        assert_eq!(get(&core, t.id).unwrap().result.as_deref(), Some("Did it"));
+        assert!(reports::list(&core, None, 5).unwrap().is_empty());
+        eventually(|| llm.seen.lock().unwrap().len() == 5).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1017,6 +1189,8 @@ mod tests {
         let (core, _llm, _dir) = testutil::core_hanging(
             vec![
                 ScriptedLlm::text("B done"),
+                filed("B"),
+                ScriptedLlm::text("Reported."),
                 ScriptedLlm::text("ok"),
                 ScriptedLlm::text(NOOP),
             ],
@@ -1040,6 +1214,8 @@ mod tests {
         let (core, _llm, _dir) = testutil::core(
             vec![
                 ScriptedLlm::text("resumed"),
+                filed("resumed"),
+                ScriptedLlm::text("Reported."),
                 ScriptedLlm::text("ok"),
                 ScriptedLlm::text(NOOP),
             ],

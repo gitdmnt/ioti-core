@@ -1,6 +1,5 @@
 -- OWNER: CoreBots. Content-bearing tables (forget scope): threads/events/events_fts, prefix_snapshots, memories/memories_fts,
--- tasks (title, note), reports (title), report_sections (body), report_items (question, context, options, recommended,
--- default_value, answer, answer_note).
+-- tasks (title, note), task_reports (body, raw, note).
 CREATE TABLE IF NOT EXISTS bots (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -48,54 +47,27 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, id);
 
--- Reports to the user (`report_to_user`, reports.rs), one per topic: Markdown sections appended by the bot or its
--- sub-agent tasks, plus decision items answered in one form. Each section and item records the thread that wrote it;
--- on submit every answer goes back to the thread that asked (a finished task reopens).
--- Content-bearing columns (forget scope): reports.title, report_sections.body, report_items (question, context,
--- options, recommended, default_value, answer, answer_note).
-CREATE TABLE IF NOT EXISTS reports (
+-- The report queue (reports.rs): reports of sub-agent tasks that carry decisions for the user, taken one at a time by
+-- the bot's main thread. kind: report (end of a turn, `task_report`) | ask (while working, `ask`).
+-- body: JSON {outcome, commits, files, checks, risks, decisions[{id, question, options, recommended, reason}]}.
+-- task_id NULL: migrated from a report the bot itself wrote (M12).
+-- Content-bearing columns (forget scope): body, raw, note.
+CREATE TABLE IF NOT EXISTS task_reports (
   id INTEGER PRIMARY KEY,
   bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-  title TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','dismissed')),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,          -- last append
-  answered_at INTEGER                   -- answered (submitted, or read when it has no items) or dismissed
-);
-CREATE INDEX IF NOT EXISTS idx_reports_bot ON reports(bot_id, status, id);
-
-CREATE TABLE IF NOT EXISTS report_sections (
-  id INTEGER PRIMARY KEY,
-  report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
-  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE, -- the writing thread (bot or task)
-  task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,              -- set when a sub-agent wrote it
-  body TEXT NOT NULL DEFAULT '',        -- Markdown
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_report_sections ON report_sections(report_id, id);
-CREATE INDEX IF NOT EXISTS idx_report_sections_task ON report_sections(task_id);
-
--- kind: choice | multi_choice | text | yes_no. answer: the option / text; multi_choice = JSON array; NULL = no option.
--- answer_note: the user's free text beside the options (option kinds); alone it is an "other" answer.
-CREATE TABLE IF NOT EXISTS report_items (
-  id INTEGER PRIMARY KEY,
-  report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
-  section_id INTEGER NOT NULL REFERENCES report_sections(id) ON DELETE CASCADE,
-  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE, -- the asking thread; gets the answer
   task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
-  key TEXT NOT NULL,                    -- the asker's item id, unique per report
-  question TEXT NOT NULL,
-  context TEXT NOT NULL DEFAULT '',
-  kind TEXT NOT NULL CHECK (kind IN ('choice','multi_choice','text','yes_no')),
-  options TEXT NOT NULL DEFAULT '[]',   -- JSON array
-  recommended TEXT,
-  default_value TEXT,
-  required INTEGER NOT NULL DEFAULT 1,
-  answer TEXT,
-  answer_note TEXT,
-  answered_at INTEGER
+  kind TEXT NOT NULL DEFAULT 'report' CHECK (kind IN ('report','ask')),
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','taken','resolved','dismissed')),
+  body TEXT NOT NULL DEFAULT '{}',
+  raw TEXT NOT NULL DEFAULT '',         -- the task's final message of that turn, verbatim
+  note TEXT NOT NULL DEFAULT '',        -- the bot's note on resolve
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,          -- last replace or merge while queued
+  taken_at INTEGER,
+  closed_at INTEGER                     -- resolved or dismissed
 );
-CREATE INDEX IF NOT EXISTS idx_report_items ON report_items(report_id, id);
+CREATE INDEX IF NOT EXISTS idx_task_reports_bot ON task_reports(bot_id, status, id);
+CREATE INDEX IF NOT EXISTS idx_task_reports_task ON task_reports(task_id, status);
 
 -- Append-only transcript. kind: 'message' (body = router::Message JSON) | 'summary' (body = {"text": ...}, starts an epoch)
 CREATE TABLE IF NOT EXISTS events (

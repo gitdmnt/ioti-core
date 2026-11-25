@@ -79,7 +79,7 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
 }
 
 /// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator),
-/// and report_to_user.
+/// and queue (the report queue).
 pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     let mut all: Vec<Arc<dyn Tool>> = tasks::NAMES
         .into_iter()
@@ -91,15 +91,14 @@ pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
             }) as Arc<dyn Tool>
         })
         .collect();
-    all.push(Arc::new(reports::ReportToUser {
+    all.push(Arc::new(reports::Queue {
         core: core.clone(),
         bot_id,
-        task_id: None,
     }));
     all
 }
 
-/// memory_search, memory_get over the owner bot's memories, task_progress and report_to_user for its task (sub-agents).
+/// memory_search, memory_get over the owner bot's memories, task_progress, ask and task_report for its task (sub-agents).
 pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(memory::Search {
@@ -114,10 +113,13 @@ pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<d
             core: core.clone(),
             task_id,
         }),
-        Arc::new(reports::ReportToUser {
+        Arc::new(reports::Ask {
             core: core.clone(),
-            bot_id,
-            task_id: Some(task_id),
+            task_id,
+        }),
+        Arc::new(reports::TaskReport {
+            core: core.clone(),
+            task_id,
         }),
     ]
 }

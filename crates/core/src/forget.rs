@@ -55,7 +55,7 @@ const VERIFY_TOOLS: &[&str] = &["report_residual"];
 
 const SEARCH_PROMPT: &str = "You are the forget agent. The user wants something permanently erased from an assistant's \
 memories and history. Find every place the target appears or is implied: memories, conversation events, issues and \
-their comments, sub-agent task titles and notes, reports to the user (with their decision items and answers), and tool \
+their comments, sub-agent task titles and notes, the report queue (task reports with their decisions), and tool \
 output files referenced by events. search_memories and search_events take SQLite FTS5 \
 queries; try names, synonyms, related terms and prefixes (word*). Read candidates before proposing. Delete items that \
 are entirely about the target; rewrite items that mix the target with other useful information so the target is gone \
@@ -65,8 +65,8 @@ that does not repeat the forgotten content. You only propose; the user reviews a
 one-line summary that does not repeat the forgotten content.";
 
 const VERIFY_PROMPT: &str = "You verify that a forget operation succeeded. Search thoroughly for anything that still \
-contains or implies the target: memories, conversation events, issues and comments, task titles and notes, reports and \
-their answers, and referenced tool output files. \
+contains or implies the target: memories, conversation events, issues and comments, task titles and notes, the report \
+queue, and referenced tool output files. \
 search_memories and search_events take SQLite FTS5 queries; try names, synonyms, related terms and prefixes (word*). \
 Call report_residual once for every remaining item. Never repeat the forgotten content. When done, reply DONE.";
 
@@ -853,41 +853,23 @@ fn task_column(field: &str) -> anyhow::Result<&'static str> {
     })
 }
 
-/// Every text column of a report and its items, for search results and the preview.
+/// Every text column of a report queue entry, for search results and the preview.
 fn report_text(c: &Connection, id: i64) -> anyhow::Result<String> {
-    let Some(title) = c
-        .query_row("SELECT title FROM reports WHERE id = ?1", [id], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?
-    else {
+    let row: Option<(String, String, String)> = c
+        .query_row(
+            "SELECT body, raw, note FROM task_reports WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((body, raw, note)) = row else {
         return Ok(String::new());
     };
-    let mut s = format!("  title: {title}");
-    let mut st = c.prepare("SELECT body FROM report_sections WHERE report_id = ?1 ORDER BY id")?;
-    for body in st.query_map([id], |r| r.get::<_, String>(0))? {
-        s.push_str(&format!("\n  section: {}", clip(&body?, 2000)));
-    }
-    let mut st = c.prepare(
-        "SELECT key, question, context, options, recommended, default_value, answer, answer_note FROM report_items WHERE report_id = ?1 ORDER BY id",
-    )?;
-    let rows = st.query_map([id], |r| {
-        Ok(format!(
-            "\n  item {}: {}\n    context: {}\n    options: {} (recommended {}, default {})\n    answer: {}\n    note: {}",
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-            r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-            r.get::<_, Option<String>>(7)?.unwrap_or_default(),
-        ))
-    })?;
-    for row in rows {
-        s.push_str(&row?);
-    }
-    Ok(s)
+    Ok(format!(
+        "  body: {}\n  raw: {}\n  note: {note}",
+        clip(&body, 2000),
+        clip(&raw, 2000)
+    ))
 }
 
 /// Text plus the title and invalidate note when set (all three can carry the forgotten content).
@@ -1021,8 +1003,9 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
                 threads.extend(thread);
             }
             PlanItem::DeleteReport { id, .. } => {
-                // report_items cascade. Reports are not in any prefix, so no thread is reset.
-                rewritten_other += tx.execute("DELETE FROM reports WHERE id = ?1", [id])? as i64;
+                // Queue entries are not in any prefix, so no thread is reset.
+                rewritten_other +=
+                    tx.execute("DELETE FROM task_reports WHERE id = ?1", [id])? as i64;
             }
             PlanItem::DeleteEvent { .. }
             | PlanItem::RewriteEvent { .. }
@@ -1400,15 +1383,8 @@ impl Sx {
             }
             "search_reports" => {
                 let mut st = c.prepare(&format!(
-                    "SELECT r.id FROM reports r WHERE {REPORT_SCOPE} AND \
-                     (instr(lower(r.title), lower(?2)) \
-                      OR EXISTS (SELECT 1 FROM report_sections s WHERE s.report_id = r.id AND instr(lower(s.body), lower(?2))) \
-                      OR EXISTS ( \
-                       SELECT 1 FROM report_items i WHERE i.report_id = r.id AND ( \
-                         instr(lower(i.question), lower(?2)) OR instr(lower(i.context), lower(?2)) \
-                         OR instr(lower(i.options), lower(?2)) OR instr(lower(coalesce(i.recommended, '')), lower(?2)) \
-                         OR instr(lower(coalesce(i.default_value, '')), lower(?2)) OR instr(lower(coalesce(i.answer, '')), lower(?2)) \
-                         OR instr(lower(coalesce(i.answer_note, '')), lower(?2))))) \
+                    "SELECT r.id FROM task_reports r WHERE {REPORT_SCOPE} AND \
+                     (instr(lower(r.body), lower(?2)) OR instr(lower(r.raw), lower(?2)) OR instr(lower(r.note), lower(?2))) \
                      ORDER BY r.id LIMIT 20"
                 ))?;
                 let ids = st
@@ -1480,7 +1456,7 @@ impl Sx {
                         ok.ok_or_else(|| anyhow!("task {id} not found"))?;
                     }
                     PlanItem::DeleteReport { id, .. } => {
-                        let ok = c.query_row(&format!("SELECT 1 FROM reports r WHERE r.id = ?2 AND {REPORT_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
+                        let ok = c.query_row(&format!("SELECT 1 FROM task_reports r WHERE r.id = ?2 AND {REPORT_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
                         ok.ok_or_else(|| anyhow!("report {id} not found"))?;
                     }
                     PlanItem::DeleteToolOutputFile { path, .. } => {
@@ -1611,7 +1587,7 @@ fn tool_def(name: &str) -> ToolDef {
             &["query"],
         ),
         "search_reports" => (
-            "Case-insensitive substring search over reports to the user: title, sections, and each decision item's question, context, options, recommendation, default, answer and the user's free-text note.",
+            "Case-insensitive substring search over the report queue (reports of sub-agent tasks): the structured body (outcome, commits, files, checks, risks, decisions; stored as JSON), the task's final message and the resolve note.",
             json!({ "query": query }),
             &["query"],
         ),
@@ -1651,7 +1627,7 @@ fn tool_def(name: &str) -> ToolDef {
             &["id", "field", "text", "reason"],
         ),
         "delete_report" => (
-            "Propose deleting a report to the user with all its sections, decision items and answers.",
+            "Propose deleting a report queue entry with its body, final message and note.",
             json!({ "id": id("Report"), "reason": reason }),
             &["id", "reason"],
         ),
@@ -2283,7 +2259,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn forget_reports_with_sections_and_answers() {
+    async fn forget_report_queue_entries() {
         let core = core(vec![
             ScriptedLlm::tool_call("r1", "search_reports", json!({ "query": "zebra" })),
             ScriptedLlm::tool_call(
@@ -2305,15 +2281,14 @@ mod tests {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
                      INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0), (2, 'bot', 2, 0);
-                     INSERT INTO reports(id, bot_id, title, created_at, updated_at) VALUES (1, 1, 'Animals', 0, 0), (2, 2, 'Zebra', 0, 0);
-                     INSERT INTO report_sections(id, report_id, thread_id, body, created_at) VALUES (1, 1, 1, 'findings', 0), (2, 2, 2, 'zebra', 0);
-                     INSERT INTO report_items(report_id, section_id, thread_id, key, question, kind, answer, answer_note)
-                       VALUES (1, 1, 1, 'a', 'Which animal?', 'choice', 'horse', 'the zebra'), (2, 2, 2, 'a', 'q', 'text', 'zebra', 'zebra too');",
+                     INSERT INTO task_reports(id, bot_id, body, raw, note, created_at, updated_at)
+                       VALUES (1, 1, '{\"outcome\":\"Animals\"}', 'findings', 'horse; the zebra', 0, 0),
+                              (2, 2, '{\"outcome\":\"Zebra\"}', 'zebra', 'zebra too', 0, 0);",
                 )?;
                 Ok(())
             })
             .unwrap();
-        // Report 1 has "the zebra" only in the user's free-text note.
+        // Entry 1 has "the zebra" only in the resolve note.
         let sx = Sx {
             core: core.clone(),
             job_id: 0,
@@ -2343,39 +2318,18 @@ mod tests {
         assert!(
             items[0]
                 .before
-                .contains("answer: horse\n    note: the zebra"),
+                .contains("raw: findings\n  note: horse; the zebra"),
             "{}",
             items[0].before
         );
 
         apply(core.clone(), job).await.unwrap();
-        assert_eq!(count(&core, "SELECT count(*) FROM reports"), 1);
-        assert_eq!(
-            count(
-                &core,
-                "SELECT count(*) FROM report_sections WHERE report_id = 1"
-            ),
-            0
-        );
-        assert_eq!(
-            count(
-                &core,
-                "SELECT count(*) FROM report_items WHERE report_id = 1"
-            ),
-            0
-        );
-        assert_eq!(
-            count(
-                &core,
-                "SELECT count(*) FROM report_items WHERE report_id = 2"
-            ),
-            1
-        );
+        assert_eq!(count(&core, "SELECT count(*) FROM task_reports"), 1);
         // The out-of-scope report keeps every text column.
         let seen = core.db.with(|c| report_text(c, 2)).unwrap();
         assert!(
-            seen.contains("section: zebra")
-                && seen.contains("answer: zebra")
+            seen.contains("Zebra")
+                && seen.contains("raw: zebra")
                 && seen.contains("note: zebra too"),
             "{seen}"
         );
