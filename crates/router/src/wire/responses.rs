@@ -180,7 +180,9 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         if let Some(reasoning) = reasoning {
             body.insert("reasoning".into(), reasoning);
         }
-        body.insert("include".into(), json!(["reasoning.encrypted_content"]));
+        if !compat.no_encrypted_reasoning {
+            body.insert("include".into(), json!(["reasoning.encrypted_content"]));
+        }
     }
     if let Some(session) = &opts.session_id {
         body.insert("prompt_cache_key".into(), json!(session));

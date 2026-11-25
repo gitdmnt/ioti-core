@@ -79,6 +79,10 @@ pub struct Compat {
     /// Responses host rejects `reasoning.summary` (xAI; pi-catalog `compat.supportsReasoningSummary`).
     #[serde(default)]
     pub no_reasoning_summary: bool,
+    /// Responses host takes no `include: ["reasoning.encrypted_content"]` (pi-catalog
+    /// `compat.includeEncryptedReasoning: false`: Abliteration, Sakana, Muse Spark on OpenCode Zen).
+    #[serde(default)]
+    pub no_encrypted_reasoning: bool,
     /// Responses `reasoning.mode` (pi-catalog `reasoningMode`): "pro" on GPT-5.6 Pro, which is sent as
     /// the base model.
     #[serde(default)]

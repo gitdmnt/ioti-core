@@ -290,6 +290,20 @@ fn responses_and_codex_effort() {
         assert!(b.get("reasoning").is_none(), "{b}");
     }
     assert!(body(&c, "xai/grok-3-mini", None).get("reasoning").is_none());
+    // Hosts that return no encrypted reasoning are not asked for it; the rest are.
+    for r in [
+        "abliteration/abliterated-model",
+        "sakana/fugu",
+        "opencode-zen/muse-spark-1.3",
+    ] {
+        for e in [None, Some(Off), Some(High)] {
+            assert!(body(&c, r, e).get("include").is_none(), "{r} {e:?}");
+        }
+    }
+    assert_eq!(
+        body(&c, "opencode-zen/gpt-5.5", Some(High))["include"],
+        json!(["reasoning.encrypted_content"])
+    );
     // Other hosts keep the summary.
     assert_eq!(
         body(&c, "openai/gpt-5.4", Some(High))["reasoning"],
