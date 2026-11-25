@@ -788,18 +788,6 @@ pub fn in_discord(core: &Core, bot_id: i64) -> bool {
     live(core, bot_id).is_some() && reply_channel(core, bot_id).is_some()
 }
 
-/// The system note when the conversation moves to Discord: how the reply goes there (final text, images)
-/// and the unanswered forms, if any (`forms::discord_hint`).
-pub fn moved_note(core: &Core, bot_id: i64) -> String {
-    let head = forms::discord_hint(core, bot_id)
-        .unwrap_or_else(|| "The user now writes from Discord.".into());
-    format!(
-        "{head}\nYour final text is sent to Discord as the reply (tool calls stay in the app). Images image_generate \
-         saves in the turn are attached to it. To attach another image file from your working directory, \
-         write it in the text as a Markdown image with its absolute path: ![what it shows](/absolute/path.png)."
-    )
-}
-
 /// A turn of the bot ended (`None`: it failed before running; `turn` = its messages, for the images
 /// `image_generate` saved). Sends its final text, with the images it shows, to Discord when the
 /// conversation is there; an aborted turn sends nothing (the next one answers).

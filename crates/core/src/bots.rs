@@ -21,8 +21,8 @@ use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::i18n::Msg;
 use crate::memory;
 use crate::{
-    Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, now_ms, prefix,
-    roles, thread, tools,
+    Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, forms, now_ms,
+    prefix, roles, thread, tools,
 };
 
 const MAX_STEPS: usize = 100;
@@ -696,10 +696,12 @@ async fn run_turn(
             Input::Resume | Input::Consolidate(_) => {}
         }
     }
-    // When the conversation moves to Discord, the bot is told how its reply goes there (images) and which
-    // forms are unanswered (Discord has no answer form; it fetches them with `ask_user` list when needed).
-    if from_discord && before.as_deref() != Some("discord") {
-        let note = crate::discord::moved_note(core, bot_id);
+    // Discord has no answer form: when the conversation moves there, the bot is told which forms are
+    // unanswered; it fetches them with `ask_user` list when it needs them.
+    if from_discord
+        && before.as_deref() != Some("discord")
+        && let Some(note) = forms::discord_hint(core, bot_id)
+    {
         system.push(format!("<system-input>\n{note}\n</system-input>"));
     }
     if !system.is_empty() {
