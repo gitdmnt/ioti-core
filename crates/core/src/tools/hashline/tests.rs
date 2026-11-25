@@ -58,6 +58,11 @@ impl Ctx {
     }
 
     fn edit(&self, patch: &str) -> Result<String, String> {
+        self.edit_in(&self.store, patch)
+    }
+
+    /// `edit` with another conversation's store (a task beside the main thread).
+    fn edit_in(&self, store: &EditStore, patch: &str) -> Result<String, String> {
         let root = self.root.clone();
         let resolve = move |path: &str| -> Result<PathBuf, String> {
             let joined = root.join(path);
@@ -83,7 +88,7 @@ impl Ctx {
                 cwd: &self.root,
                 resolve: &resolve,
             },
-            &self.store,
+            store,
         )
     }
 
@@ -754,7 +759,140 @@ fn malformed_input_says_what_a_patch_looks_like() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A tag whose 4 hex digits match other content by chance
+// Safety of the write itself: the final check, the per-file lock, chance tag matches, rollback
+
+#[test]
+fn a_change_after_validation_is_refused_like_a_stale_tag() {
+    let ctx = Ctx::numbered("a.rs", 3);
+    ctx.write("b.rs", "b\n");
+    let tag_a = ctx.read("a.rs");
+    let tag_b = ctx.read("b.rs");
+    let changed_on_disk = ctx.path("b.rs");
+    commit::faults::before_commit(move || std::fs::write(changed_on_disk, "B\n").unwrap());
+    let err = ctx
+        .edit(&format!(
+            "[a.rs#{tag_a}]\nPUT 1.=1:\n+let a = 1;\n[b.rs#{tag_b}]\nPUT 1.=1:\n+b2\n"
+        ))
+        .unwrap_err();
+    let new_tag = ctx.head_tag("b.rs");
+    assert!(
+        err.starts_with("Edit rejected for b.rs: file changed between read and edit.")
+            && err.contains(&format!(
+                "bound to #{tag_b}, but the current file hashes to #{new_tag}"
+            ))
+            && err.contains("*1:B"),
+        "{err}"
+    );
+    // Nothing of the call was written, not even the file that had not changed.
+    assert_eq!(ctx.text("a.rs").lines().next(), Some("let v0001 = 1;"));
+    assert_eq!(ctx.text("b.rs"), "B\n");
+
+    // A change that keeps the tag (trailing whitespace only) is caught by the bytes.
+    let tag = ctx.read("a.rs");
+    let changed_on_disk = ctx.path("a.rs");
+    let spaced = ctx.text("a.rs").replacen(";\n", "; \n", 1);
+    commit::faults::before_commit(move || std::fs::write(changed_on_disk, spaced).unwrap());
+    let err = ctx
+        .edit(&format!("[a.rs#{tag}]\nPUT 2.=2:\n+let two = 2;\n"))
+        .unwrap_err();
+    assert!(
+        err.contains(&format!("the current file still hashes to #{tag}")),
+        "{err}"
+    );
+    assert_eq!(ctx.text("a.rs").lines().nth(1), Some("let v0002 = 2;"));
+    // The rejection showed the current rows, so the same edit now goes through.
+    ctx.edit(&format!("[a.rs#{tag}]\nPUT 2.=2:\n+let two = 2;\n"))
+        .unwrap();
+    assert_eq!(
+        ctx.text("a.rs"),
+        "let v0001 = 1; \nlet two = 2;\nlet v0003 = 3;\n"
+    );
+
+    // A deleted file, and an MV destination that appeared meanwhile.
+    let tag = ctx.read("a.rs");
+    let gone = ctx.path("a.rs");
+    commit::faults::before_commit(move || std::fs::remove_file(gone).unwrap());
+    let err = ctx.edit(&format!("[a.rs#{tag}]\nREM\n")).unwrap_err();
+    assert_eq!(err, messages::file_not_found("a.rs"));
+    let tag = ctx.read("b.rs");
+    let taken = ctx.path("c.rs");
+    commit::faults::before_commit(move || std::fs::write(taken, "c\n").unwrap());
+    let err = ctx.edit(&format!("[b.rs#{tag}]\nMV c.rs\n")).unwrap_err();
+    assert!(err.contains("MV destination c.rs already exists"), "{err}");
+    assert_eq!(
+        (ctx.text("b.rs"), ctx.text("c.rs")),
+        ("B\n".into(), "c\n".into())
+    );
+}
+
+#[test]
+fn concurrent_edits_of_one_file_never_lose_an_update() {
+    let ctx = Ctx::numbered("a.rs", 5);
+    // The main thread and a task: separate stores, one file, the same tag.
+    let main = EditStore::new();
+    let task = EditStore::new();
+    let text = FileText::new(&ctx.text("a.rs")).text;
+    let tag = main.record(&ctx.path("a.rs"), &text, None);
+    assert_eq!(task.record(&ctx.path("a.rs"), &text, None), tag);
+    // Both validate against the same content before either writes.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let results: Vec<Result<String, String>> = std::thread::scope(|scope| {
+        let runs = [(&main, 1, "let main = 1;"), (&task, 5, "let task = 5;")].map(
+            |(store, line, body)| {
+                let barrier = barrier.clone();
+                let ctx = &ctx;
+                let tag = &tag;
+                scope.spawn(move || {
+                    commit::faults::before_commit(move || {
+                        barrier.wait();
+                    });
+                    ctx.edit_in(
+                        store,
+                        &format!("[a.rs#{tag}]\nPUT {line}.={line}:\n+{body}\n"),
+                    )
+                })
+            },
+        );
+        runs.map(|run| run.join().unwrap()).into()
+    });
+    let won: Vec<usize> = (0..2).filter(|i| results[*i].is_ok()).collect();
+    assert_eq!(won.len(), 1, "{results:?}");
+    let lost = 1 - won[0];
+    let err = results[lost].as_ref().unwrap_err();
+    assert!(err.contains("file changed between read and edit"), "{err}");
+    let final_text = ctx.text("a.rs");
+    let (winner, loser) = if won[0] == 0 {
+        ("let main = 1;", "let task = 5;")
+    } else {
+        ("let task = 5;", "let main = 1;")
+    };
+    assert!(
+        final_text.contains(winner) && !final_text.contains(loser),
+        "{final_text}"
+    );
+}
+
+#[test]
+fn the_file_lock_makes_holders_of_a_path_take_turns() {
+    let ctx = Ctx::new();
+    let (a, b) = (ctx.path("a"), ctx.path("b"));
+    let held = lock_files([a.clone()]);
+    let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waiter = {
+        let acquired = acquired.clone();
+        std::thread::spawn(move || {
+            let _lock = lock_files([b, a]);
+            acquired.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!acquired.load(std::sync::atomic::Ordering::SeqCst));
+    // Other paths are not blocked meanwhile.
+    drop(lock_files([ctx.path("c")]));
+    drop(held);
+    waiter.join().unwrap();
+    assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+}
 
 /// Two different contents whose 4-hex tags are equal (about 300 tries by the birthday bound).
 fn colliding_texts() -> (String, String) {
@@ -814,4 +952,118 @@ fn files_too_large_to_snapshot_still_catch_a_chance_tag_match() {
     assert!(ctx.text("big.txt").starts_with("second\n0123"));
     ctx.edit("[big.txt#ABCD]\nPUT 2.=2:\n+changed\n").unwrap();
     assert!(ctx.text("big.txt").starts_with("second\nchanged\n0123"));
+}
+
+/// a.txt (CRLF, rewritten), b.txt (REM), c.txt (MV into a new directory), e.txt (rewritten).
+fn four_file_call(ctx: &Ctx) -> String {
+    ctx.write("a.txt", "one\r\ntwo\r\n");
+    ctx.write("b.txt", "bee\n");
+    ctx.write("c.txt", "sea\n");
+    ctx.write("e.txt", "eel\n");
+    let tags: Vec<String> = ["a.txt", "b.txt", "c.txt", "e.txt"]
+        .iter()
+        .map(|name| ctx.read(name))
+        .collect();
+    format!(
+        "[a.txt#{}]\nPUT 1.=1:\n+ONE\n[b.txt#{}]\nREM\n[c.txt#{}]\nPUT 1.=1:\n+SEA\nMV d/c2.txt\n\
+         [e.txt#{}]\nPUT 1.=1:\n+EEL\n",
+        tags[0], tags[1], tags[2], tags[3]
+    )
+}
+
+fn assert_untouched(ctx: &Ctx) {
+    assert_eq!(std::fs::read(ctx.path("a.txt")).unwrap(), b"one\r\ntwo\r\n");
+    assert_eq!(ctx.text("b.txt"), "bee\n");
+    assert_eq!(ctx.text("c.txt"), "sea\n");
+    assert!(!ctx.path("d/c2.txt").exists());
+    assert_eq!(ctx.text("e.txt"), "eel\n");
+}
+
+#[test]
+fn a_failed_write_puts_back_the_files_already_written() {
+    let ctx = Ctx::new();
+    let patch = four_file_call(&ctx);
+    commit::faults::fail(commit::faults::Kind::Write, &ctx.path("e.txt"), 0);
+    let err = ctx.edit(&patch).unwrap_err();
+    assert_eq!(
+        err,
+        "Cannot write `e.txt`: injected failure. The files this call had already changed were \
+         put back, so no file was changed:\n\
+         - `a.txt`: restored to its content before this call\n\
+         - `b.txt`: restored (this call had deleted it)\n\
+         - `d/c2.txt`: removed again (it was the MV destination)\n\
+         - `c.txt`: restored (this call had moved it away)"
+    );
+    assert_untouched(&ctx);
+    // The store did not move on: the tags from the reads still work.
+    ctx.edit(&patch).unwrap();
+    assert_eq!(ctx.text("a.txt"), "ONE\r\ntwo\r\n");
+    assert!(!ctx.path("b.txt").exists() && !ctx.path("c.txt").exists());
+    assert_eq!(ctx.text("d/c2.txt"), "SEA\n");
+    assert_eq!(ctx.text("e.txt"), "EEL\n");
+}
+
+#[test]
+fn a_failed_rem_or_mv_is_rolled_back_too() {
+    // The REM fails: only a.txt had been written.
+    let ctx = Ctx::new();
+    let patch = four_file_call(&ctx);
+    commit::faults::fail(commit::faults::Kind::Remove, &ctx.path("b.txt"), 0);
+    let err = ctx.edit(&patch).unwrap_err();
+    assert!(
+        err.starts_with("Cannot write `b.txt`: injected failure. The files this call")
+            && err.ends_with("- `a.txt`: restored to its content before this call"),
+        "{err}"
+    );
+    assert_untouched(&ctx);
+
+    // The MV wrote its destination but cannot remove the source.
+    let ctx = Ctx::new();
+    let patch = four_file_call(&ctx);
+    commit::faults::fail(commit::faults::Kind::Remove, &ctx.path("c.txt"), 0);
+    let err = ctx.edit(&patch).unwrap_err();
+    assert!(
+        err.starts_with("Cannot write `c.txt`: injected failure.")
+            && err.contains("- `d/c2.txt`: removed again (it was the MV destination)"),
+        "{err}"
+    );
+    assert_untouched(&ctx);
+
+    // The first file fails: nothing had been changed.
+    let ctx = Ctx::new();
+    let patch = four_file_call(&ctx);
+    commit::faults::fail(commit::faults::Kind::Write, &ctx.path("a.txt"), 0);
+    let err = ctx.edit(&patch).unwrap_err();
+    assert!(err.ends_with("No file was changed."), "{err}");
+}
+
+#[test]
+fn a_failed_rollback_says_what_state_each_file_is_in() {
+    let ctx = Ctx::new();
+    let patch = four_file_call(&ctx);
+    // a.txt takes the edit, then refuses its restore; the MV source cannot come back either;
+    // e.txt refuses both its write and its restore.
+    commit::faults::fail(commit::faults::Kind::Write, &ctx.path("a.txt"), 1);
+    commit::faults::fail(commit::faults::Kind::Write, &ctx.path("c.txt"), 0);
+    commit::faults::fail(commit::faults::Kind::Write, &ctx.path("e.txt"), 0);
+    commit::faults::fail(commit::faults::Kind::Write, &ctx.path("e.txt"), 0);
+    let err = ctx.edit(&patch).unwrap_err();
+    assert_eq!(
+        err,
+        "Cannot write `e.txt`: injected failure. Putting this call's changes back failed too, \
+         so the files are left in this state; files of later sections were not touched:\n\
+         - `a.txt`: keeps the new content written by this call (undoing failed: injected \
+         failure)\n\
+         - `b.txt`: restored (this call had deleted it)\n\
+         - `d/c2.txt`: kept with the edited content, because `c.txt` could not be restored\n\
+         - `c.txt`: stays deleted; its edited content is at the MV destination (undoing \
+         failed: injected failure)\n\
+         - `e.txt`: its write failed and so did restoring it; its content may be incomplete, \
+         check it (undoing failed: injected failure)"
+    );
+    assert_eq!(std::fs::read(ctx.path("a.txt")).unwrap(), b"ONE\r\ntwo\r\n");
+    assert_eq!(ctx.text("b.txt"), "bee\n");
+    assert!(!ctx.path("c.txt").exists());
+    assert_eq!(ctx.text("d/c2.txt"), "SEA\n");
+    assert_eq!(ctx.text("e.txt"), "eel\n");
 }

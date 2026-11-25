@@ -8,6 +8,7 @@
 //! backed body repairs, LSP diagnostics, notebooks and internal URLs.
 
 mod apply;
+mod commit;
 mod diff;
 mod messages;
 mod parse;
@@ -20,6 +21,7 @@ use apply::{EditError, apply_with_recovery, mismatch};
 use parse::{FileOp, Section};
 use store::{Clipboard, payload_hash, seen_lines_from_body};
 
+pub use commit::lock_files;
 pub use store::{EditStore, MAX_TAGGED_FILE_BYTES, file_hash, for_thread};
 
 /// omp `prompts/hashline.md`, minus the block (`N*`) operations.
@@ -132,8 +134,10 @@ impl Fs<'_> {
     }
 }
 
-/// `None`: no such file. `Some(Err(valid_up_to))`: not UTF-8.
-fn read_file(absolute: &Path, display: &str) -> Result<Option<Result<FileText, usize>>, EditError> {
+/// The bytes and their decoding. `None`: no such file. `Err(valid_up_to)`: not UTF-8.
+type ReadFile = Option<(Vec<u8>, Result<FileText, usize>)>;
+
+fn read_file(absolute: &Path, display: &str) -> Result<ReadFile, EditError> {
     match std::fs::metadata(absolute) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(EditError::Other(format!("Cannot read `{display}`: {e}."))),
@@ -146,7 +150,8 @@ fn read_file(absolute: &Path, display: &str) -> Result<Option<Result<FileText, u
     }
     let bytes = std::fs::read(absolute)
         .map_err(|e| EditError::Other(format!("Cannot read `{display}`: {e}.")))?;
-    Ok(Some(FileText::decode(&bytes)))
+    let decoded = FileText::decode(&bytes);
+    Ok(Some((bytes, decoded)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +165,13 @@ enum Op {
 struct Staged {
     display: String,
     absolute: PathBuf,
+    /// The tag the section was bound to and its anchored lines, for the stale-tag rejection
+    /// when the file changes before it is written.
+    tag: String,
+    anchor_lines: Vec<u32>,
+    /// The file's bytes when validated: checked again right before writing, and written back
+    /// when a later file of the call fails.
+    original: Vec<u8>,
     op: Op,
     move_to: Option<(String, PathBuf)>,
     before: String,
@@ -215,14 +227,17 @@ fn stage_section(
         None => Ok(()),
     };
     let is_rem = parsed.file_op == Some(FileOp::Rem);
-    let read = match read_file(&absolute, &display)? {
+    let (original, read) = match read_file(&absolute, &display)? {
         None => return Err(EditError::Rejected(messages::file_not_found(&display))),
         // A file that cannot be decoded can still be deleted.
-        Some(Err(_)) if is_rem && tag.is_some() => {
+        Some((original, Err(_))) if is_rem && tag.is_some() => {
             duplicate(staged_paths)?;
             return Ok(Staged {
                 display,
                 absolute,
+                tag: tag.unwrap_or_default().to_owned(),
+                anchor_lines: Vec::new(),
+                original,
                 op: Op::Delete,
                 move_to: None,
                 before: String::new(),
@@ -234,12 +249,12 @@ fn stage_section(
                 text_override: None,
             });
         }
-        Some(Err(valid_up_to)) => {
+        Some((_, Err(valid_up_to))) => {
             return Err(EditError::Other(format!(
                 "{display} is not valid UTF-8 at byte {valid_up_to}; refusing to edit"
             )));
         }
-        Some(Ok(read)) => read,
+        Some((original, Ok(read))) => (original, read),
     };
     let Some(tag) = tag else {
         return Err(mismatch(
@@ -295,6 +310,9 @@ fn stage_section(
         persisted: (op == Op::Update).then(|| read.persist(&applied.text)),
         display,
         absolute,
+        tag: tag.to_owned(),
+        anchor_lines: parsed.anchor_lines(),
+        original,
         op,
         move_to,
         before: read.text,
@@ -381,24 +399,6 @@ fn format_file_text(file: &Staged, header: &str) -> String {
     }
 }
 
-fn write_staged(file: &Staged) -> std::io::Result<()> {
-    match file.op {
-        Op::Noop => Ok(()),
-        Op::Delete => std::fs::remove_file(&file.absolute),
-        Op::Update => {
-            let target = file.move_to.as_ref().map_or(&file.absolute, |(_, p)| p);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(target, file.persisted.as_deref().unwrap_or_default())?;
-            if file.move_to.is_some() {
-                std::fs::remove_file(&file.absolute)?;
-            }
-            Ok(())
-        }
-    }
-}
-
 /// Run one `edit` call: parse `input`, validate every section, then write the files. `Ok` is
 /// the reply for the model; `Err` is a rejection that says how to recover.
 pub fn edit(input: &str, fs: &Fs<'_>, store: &EditStore) -> Result<String, String> {
@@ -409,10 +409,10 @@ pub fn edit(input: &str, fs: &Fs<'_>, store: &EditStore) -> Result<String, Strin
         };
         let absolute = (fs.resolve)(&path)?;
         return Err(match read_file(&absolute, &path) {
-            Ok(Some(Ok(read))) => {
+            Ok(Some((_, Ok(read)))) => {
                 messages::format_header_only_message(&path, &file_hash(&read.text))
             }
-            Ok(Some(Err(valid_up_to))) => {
+            Ok(Some((_, Err(valid_up_to)))) => {
                 format!("{path} is not valid UTF-8 at byte {valid_up_to}; refusing to edit")
             }
             Ok(None) => messages::file_not_found(&path),
@@ -420,17 +420,9 @@ pub fn edit(input: &str, fs: &Fs<'_>, store: &EditStore) -> Result<String, Strin
         });
     }
     let staged = stage_patch(&sections, input, fs, store).map_err(|e| e.message().to_owned())?;
+    commit::commit(&staged, store)?;
     let mut replies = Vec::with_capacity(staged.len());
-    let mut applied: Vec<&str> = Vec::new();
     for file in &staged {
-        if let Err(e) = write_staged(file) {
-            let done = if applied.is_empty() {
-                String::new()
-            } else {
-                format!(" Already applied in this call: {}.", applied.join(", "))
-            };
-            return Err(format!("Cannot write `{}`: {e}.{done}", file.display));
-        }
         let key = file.move_to.as_ref().map_or(&file.absolute, |(_, p)| p);
         let tag = match file.op {
             Op::Delete => {
@@ -455,7 +447,6 @@ pub fn edit(input: &str, fs: &Fs<'_>, store: &EditStore) -> Result<String, Strin
                 store.record_seen_lines(key, &tag, &seen);
             }
         }
-        applied.push(&file.display);
         replies.push(text);
     }
     Ok(replies.join("\n\n"))

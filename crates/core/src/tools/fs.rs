@@ -451,7 +451,13 @@ impl Tool for Write {
                     a.path
                 ));
             }
-            if let Err(e) = tokio::fs::write(&path, &a.content).await {
+            // Under the same per-file lock as `edit`, so an edit's final check and its write
+            // are never split by this write.
+            let written = {
+                let _lock = hashline::lock_files([path.clone()]);
+                std::fs::write(&path, &a.content)
+            };
+            if let Err(e) = written {
                 return ToolOutput::error(format!("Cannot write `{}`: {e}.", a.path));
             }
             let shown = display(cx, &path);
