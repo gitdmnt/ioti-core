@@ -1715,9 +1715,9 @@ fn otlp_payload(
     let n = spans.len();
     let payload = json!({
         "resourceSpans": [{
-            "resource": { "attributes": otlp_attrs(vec![("service.name", json!("my-harness"))]) },
+            "resource": { "attributes": otlp_attrs(vec![("service.name", json!("ioti"))]) },
             "scopeSpans": [{
-                "scope": { "name": "my-harness", "version": env!("CARGO_PKG_VERSION") },
+                "scope": { "name": "ioti", "version": env!("CARGO_PKG_VERSION") },
                 "spans": spans,
             }],
         }],
@@ -2501,10 +2501,7 @@ mod tests {
         assert_eq!(path, "/v1/traces");
 
         let rs = &body["resourceSpans"][0];
-        assert_eq!(
-            attr(&rs["resource"], "service.name")["stringValue"],
-            "my-harness"
-        );
+        assert_eq!(attr(&rs["resource"], "service.name")["stringValue"], "ioti");
         let spans = rs["scopeSpans"][0]["spans"].as_array().unwrap();
         assert_eq!(spans.len(), 4);
         let (req, err, tools) = (&spans[0], &spans[1], &spans[2..]);
