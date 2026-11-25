@@ -1,0 +1,904 @@
+//! OWNER: TaskCore. Sub-agent tasks a bot (the orchestrator) delegates, and their runtime.
+//!
+//! Each task has one `task` thread (`threads.bot_id` = owner) and one queue. Messages (from the human in the
+//! UI or from the orchestrator) interrupt the running turn and run next, reopening a finished task. At most
+//! `max_concurrent_tasks` (default 4) turns run at once; the rest stay `queued`. When a turn ends (done or
+//! failed, not cancelled or interrupted), the owner bot gets a report as system input.
+//!
+//! Status: `queued` → `thinking` (request streaming) / `working` (tools running) → `done` | `failed` | `cancelled`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+use router::{Content, Context, Event, Message, StopReason, StreamOptions};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
+use crate::{Core, CoreEvent, bots, compaction, now_ms, prefix, projects, thread, tools};
+
+const MAX_STEPS: usize = 200;
+const DEFAULT_CONCURRENCY: usize = 4;
+/// Longer results are cut in the owner's report (the full text stays readable via `task_get`).
+const REPORT_CHARS: usize = 4_000;
+const ACTIVE: &str = "('queued','thinking','working')";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Task {
+    pub id: i64,
+    pub bot_id: i64,
+    pub thread_id: i64,
+    pub project_id: Option<i64>,
+    pub title: String,
+    pub model: String,
+    /// queued|thinking|working|done|failed|cancelled
+    pub status: String,
+    pub note: String,
+    pub percent: Option<i64>,
+    /// First user message text of the thread.
+    pub instruction: String,
+    /// Last assistant visible text, once a turn has ended (status done|failed|cancelled).
+    pub result: Option<String>,
+    /// Tool the sub-agent is running right now (None unless status == "working").
+    pub activity: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskInput {
+    pub title: String,
+    pub instruction: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<i64>,
+}
+
+const SELECT: &str = "SELECT id, bot_id, thread_id, project_id, title, model, status, note, percent, created_at, updated_at, finished_at FROM tasks";
+
+fn row(r: &Row) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: r.get(0)?,
+        bot_id: r.get(1)?,
+        thread_id: r.get(2)?,
+        project_id: r.get(3)?,
+        title: r.get(4)?,
+        model: r.get(5)?,
+        status: r.get(6)?,
+        note: r.get(7)?,
+        percent: r.get(8)?,
+        instruction: String::new(),
+        result: None,
+        activity: None,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        finished_at: r.get(11)?,
+    })
+}
+
+fn is_active(status: &str) -> bool {
+    matches!(status, "queued" | "thinking" | "working")
+}
+
+/// Fills `instruction`, `result` and `activity`.
+fn hydrate(core: &Core, c: &Connection, mut t: Task) -> anyhow::Result<Task> {
+    let mut stmt = c.prepare_cached(
+        "SELECT body FROM events WHERE thread_id = ?1 AND kind = 'message' ORDER BY id LIMIT 1",
+    )?;
+    let first: Option<String> = stmt.query_row([t.thread_id], |r| r.get(0)).optional()?;
+    t.instruction = first
+        .and_then(|b| serde_json::from_str::<Message>(&b).ok())
+        .map(|m| thread::visible_text(&m))
+        .unwrap_or_default();
+    if !is_active(&t.status) {
+        let mut stmt = c.prepare_cached(
+            "SELECT body FROM events WHERE thread_id = ?1 AND kind = 'message' ORDER BY id DESC LIMIT 50",
+        )?;
+        let mut rows = stmt.query([t.thread_id])?;
+        while let Some(r) = rows.next()? {
+            let msg = serde_json::from_str::<Message>(&r.get::<_, String>(0)?);
+            if let Ok(m @ Message::Assistant { .. }) = msg {
+                let text = thread::visible_text(&m);
+                let Message::Assistant { error, .. } = m else {
+                    unreachable!()
+                };
+                t.result = if text.trim().is_empty() {
+                    error.map(|e| format!("error: {e}"))
+                } else {
+                    Some(text)
+                };
+                break;
+            }
+        }
+    }
+    if t.status == "working" {
+        t.activity = lookup(core, t.id).and_then(|h| h.activity.lock().unwrap().clone());
+    }
+    Ok(t)
+}
+
+/// Creates the task (thread + instruction as its first message) and starts its sub-agent.
+pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Result<Task> {
+    let bot = bots::get(core, bot_id)?;
+    let title = input.title.trim();
+    anyhow::ensure!(!title.is_empty(), "task title is empty");
+    anyhow::ensure!(
+        !input.instruction.trim().is_empty(),
+        "task instruction is empty"
+    );
+    let model = input.model.clone().unwrap_or(bot.model);
+    anyhow::ensure!(
+        core.catalog.get(&model).is_some(),
+        "unknown model `{model}`"
+    );
+    if let Some(pid) = input.project_id {
+        projects::get(core, pid)?;
+    }
+    let (id, thread_id) = core.db.with(|c| {
+        let tx = c.transaction()?;
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO threads(kind, bot_id, created_at) VALUES ('task', ?1, ?2)",
+            params![bot_id, now],
+        )?;
+        let thread_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO tasks(bot_id, thread_id, project_id, title, model, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![bot_id, thread_id, input.project_id, title, model, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok((id, thread_id))
+    })?;
+    thread::append_message(core, thread_id, &user(input.instruction.trim().into()))?;
+    emit(core, id, bot_id, "queued");
+    handle(core, id, bot_id).send(Input::Start)?;
+    get(core, id)
+}
+
+pub fn get(core: &Core, id: i64) -> anyhow::Result<Task> {
+    core.db.with(|c| {
+        let t = c
+            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], row)
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("task {id} does not exist"))?;
+        hydrate(core, c, t)
+    })
+}
+
+/// include_finished=false: queued/thinking/working only. true: all, active first then newest, max 200.
+pub fn list(core: &Core, bot_id: Option<i64>, include_finished: bool) -> anyhow::Result<Vec<Task>> {
+    core.db.with(|c| {
+        let sql = format!(
+            "{SELECT} WHERE (?1 IS NULL OR bot_id = ?1) AND (?2 OR status IN {ACTIVE})
+             ORDER BY status IN {ACTIVE} DESC, id DESC LIMIT 200"
+        );
+        let tasks: Vec<Task> = c
+            .prepare(&sql)?
+            .query_map(params![bot_id, include_finished], row)?
+            .collect::<rusqlite::Result<_>>()?;
+        tasks.into_iter().map(|t| hydrate(core, c, t)).collect()
+    })
+}
+
+/// Direct instruction from the human (UI): interrupts the running turn, reopens a finished task.
+pub fn send(core: &Arc<Core>, id: i64, text: String) -> anyhow::Result<()> {
+    send_as(core, id, text, true)
+}
+
+/// `send` with the source: `human` = from the UI, else from the orchestrator (`task_message`).
+pub(crate) fn send_as(core: &Arc<Core>, id: i64, text: String, human: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(!text.trim().is_empty(), "message is empty");
+    let t = get(core, id)?;
+    let h = handle(core, id, t.bot_id);
+    let turn = h.turn.lock().unwrap();
+    turn.cancel();
+    h.send(Input::Message { text, human })
+}
+
+/// Stops the running (or queued) turn and marks the task cancelled. No-op on a finished task.
+pub fn cancel(core: &Arc<Core>, id: i64) -> anyhow::Result<()> {
+    let t = get(core, id)?;
+    let h = lookup(core, id);
+    // The turn lock orders this against status writes of the running turn.
+    let _turn = h.as_ref().map(|h| {
+        let turn = h.turn.lock().unwrap();
+        turn.cancel();
+        turn
+    });
+    if is_active(&status(core, id)?) {
+        set_status(core, id, t.bot_id, "cancelled")?;
+    }
+    Ok(())
+}
+
+/// App start: resumes tasks interrupted by the last shutdown; active tasks with nothing to resume fail.
+pub fn start(core: Arc<Core>) {
+    let tasks = match list(&core, None, false) {
+        Ok(t) => t,
+        Err(e) => return tracing::error!("tasks runtime: {e:#}"),
+    };
+    let journaled: Vec<i64> = agent::journaled(&core)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for t in tasks {
+        let unfinished = thread::load_live(&core, t.thread_id)
+            .map(|(_, m)| bots::needs_model(&m))
+            .unwrap_or(false);
+        let r = if journaled.contains(&t.thread_id) || unfinished {
+            handle(&core, t.id, t.bot_id).send(Input::Start)
+        } else {
+            set_status(&core, t.id, t.bot_id, "failed").map(drop)
+        };
+        if let Err(e) = r {
+            tracing::warn!("task {} resume failed: {e:#}", t.id);
+        }
+    }
+}
+
+/// `task_progress`: the sub-agent's latest note and optional percent.
+pub(crate) fn progress(
+    core: &Core,
+    id: i64,
+    note: &str,
+    percent: Option<i64>,
+) -> anyhow::Result<()> {
+    let (bot_id, status): (i64, String) = core.db.with(|c| {
+        c.execute(
+            "UPDATE tasks SET note = ?2, percent = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, note.trim(), percent.map(|p| p.clamp(0, 100)), now_ms()],
+        )?;
+        Ok(c.query_row(
+            "SELECT bot_id, status FROM tasks WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    })?;
+    emit(core, id, bot_id, &status);
+    Ok(())
+}
+
+/// Cancels the turns of a bot's tasks and drops their queues (bot deletion).
+pub(crate) fn abort_bot(core: &Core, bot_id: i64) {
+    if let Some(rt) = runtimes().lock().unwrap().get_mut(&core_key(core)) {
+        rt.tasks.retain(|_, h| {
+            if h.bot_id == bot_id {
+                h.turn.lock().unwrap().cancel();
+            }
+            h.bot_id != bot_id
+        });
+    }
+}
+
+fn status(core: &Core, id: i64) -> anyhow::Result<String> {
+    core.db
+        .with(|c| Ok(c.query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0))?))
+}
+
+/// Writes `status` (and `finished_at`); emits TaskChanged and returns true when it changed.
+fn set_status(core: &Core, id: i64, bot_id: i64, status: &str) -> anyhow::Result<bool> {
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE tasks SET status = ?2, updated_at = ?3,
+               finished_at = CASE WHEN ?2 IN ('done','failed','cancelled') THEN ?3 END
+             WHERE id = ?1 AND status != ?2",
+            params![id, status, now_ms()],
+        )?)
+    })?;
+    if n > 0 {
+        emit(core, id, bot_id, status);
+    }
+    Ok(n > 0)
+}
+
+fn emit(core: &Core, task_id: i64, bot_id: i64, status: &str) {
+    core.emit(CoreEvent::TaskChanged {
+        task_id,
+        bot_id,
+        status: status.into(),
+    });
+}
+
+// ---- runtime -------------------------------------------------------------------------------------------
+
+enum Input {
+    Message {
+        text: String,
+        human: bool,
+    },
+    /// Run the thread as it is (new task, or a turn interrupted by an app restart).
+    Start,
+}
+
+struct Handle {
+    id: i64,
+    bot_id: i64,
+    tx: mpsc::UnboundedSender<Input>,
+    /// Token of the running (or next) turn. Held while writing turn statuses so `cancel`/`send` order with them.
+    turn: Mutex<CancellationToken>,
+    /// Tools of the current step while `working` (memory only, never in the DB).
+    activity: Mutex<Option<String>>,
+    /// The latest message came from the human (UI), not the orchestrator.
+    human: AtomicBool,
+}
+
+impl Handle {
+    fn send(&self, input: Input) -> anyhow::Result<()> {
+        self.tx
+            .send(input)
+            .map_err(|_| anyhow::anyhow!("task runtime stopped"))
+    }
+}
+
+struct Runtime {
+    core: Weak<Core>,
+    /// ponytail: sized from `max_concurrent_tasks` once per Core; a changed setting applies after restart.
+    slots: Arc<Semaphore>,
+    tasks: HashMap<i64, Arc<Handle>>,
+}
+
+/// Keyed by Core address so several Cores (tests) never share queues.
+static RUNTIMES: LazyLock<Mutex<HashMap<usize, Runtime>>> = LazyLock::new(Mutex::default);
+
+fn runtimes() -> &'static Mutex<HashMap<usize, Runtime>> {
+    &RUNTIMES
+}
+
+fn core_key(core: &Core) -> usize {
+    core as *const Core as usize
+}
+
+fn lookup(core: &Core, id: i64) -> Option<Arc<Handle>> {
+    let all = runtimes().lock().unwrap();
+    let rt = all.get(&core_key(core))?;
+    rt.core.upgrade()?;
+    rt.tasks.get(&id).cloned()
+}
+
+fn handle(core: &Arc<Core>, id: i64, bot_id: i64) -> Arc<Handle> {
+    let mut all = runtimes().lock().unwrap();
+    let rt = all
+        .entry(core_key(core))
+        .or_insert_with(|| new_runtime(core));
+    if rt.core.upgrade().is_none() {
+        // A dropped Core's address was reused.
+        *rt = new_runtime(core);
+    }
+    let slots = rt.slots.clone();
+    rt.tasks
+        .entry(id)
+        .or_insert_with(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let h = Arc::new(Handle {
+                id,
+                bot_id,
+                tx,
+                turn: Mutex::new(CancellationToken::new()),
+                activity: Mutex::default(),
+                human: AtomicBool::new(false),
+            });
+            tokio::spawn(queue(Arc::downgrade(core), id, h.clone(), slots, rx));
+            h
+        })
+        .clone()
+}
+
+fn new_runtime(core: &Arc<Core>) -> Runtime {
+    let max = core
+        .db
+        .setting::<usize>("max_concurrent_tasks")
+        .ok()
+        .flatten()
+        .unwrap_or(DEFAULT_CONCURRENCY)
+        .max(1);
+    Runtime {
+        core: Arc::downgrade(core),
+        slots: Arc::new(Semaphore::new(max)),
+        tasks: HashMap::new(),
+    }
+}
+
+async fn queue(
+    core: Weak<Core>,
+    id: i64,
+    h: Arc<Handle>,
+    slots: Arc<Semaphore>,
+    mut rx: mpsc::UnboundedReceiver<Input>,
+) {
+    while let Some(first) = rx.recv().await {
+        let Some(core) = core.upgrade() else { break };
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        if let Err(e) = run_turn(&core, id, &h, &slots, batch).await {
+            tracing::error!("task {id} turn failed: {e:#}");
+        }
+    }
+}
+
+async fn run_turn(
+    core: &Arc<Core>,
+    id: i64,
+    h: &Arc<Handle>,
+    slots: &Arc<Semaphore>,
+    batch: Vec<Input>,
+) -> anyhow::Result<()> {
+    let task = get(core, id)?;
+    let mut messages = false;
+    for input in batch {
+        if let Input::Message { text, human } = input {
+            thread::append_message(core, task.thread_id, &user(text))?;
+            h.human.store(human, Ordering::SeqCst);
+            messages = true;
+        }
+    }
+    let cancel = {
+        let mut turn = h.turn.lock().unwrap();
+        // A cancelled task only reopens on a new message.
+        if !messages && status(core, id)? == "cancelled" {
+            return Ok(());
+        }
+        *turn = CancellationToken::new();
+        set_status(core, id, h.bot_id, "queued")?;
+        turn.clone()
+    };
+    let _slot = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(()),
+        slot = slots.clone().acquire_owned() => slot?,
+    };
+
+    let (result, ran) = match prepare(core, &task, &cancel) {
+        Ok((mut ctx, params, needs_model)) => {
+            let result = if needs_model {
+                set_turn_status(core, h, &cancel, "thinking", None)?;
+                let watcher = watch_status(core, h, task.thread_id, &cancel);
+                let r = agent::run(core, task.thread_id, &mut ctx, &params).await;
+                watcher.abort();
+                let _ = watcher.await;
+                r
+            } else {
+                Ok(StopReason::Stop)
+            };
+            (result, needs_model.then_some((ctx, params)))
+        }
+        Err(e) => (Err(e), None),
+    };
+
+    let status = match &result {
+        Ok(StopReason::Error) | Err(_) => "failed",
+        Ok(_) => "done",
+    };
+    {
+        let _turn = h.turn.lock().unwrap();
+        // Interrupted (the next message owns the status) or cancelled (`cancel` set it).
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        *h.activity.lock().unwrap() = None;
+        if let Err(e) = &result {
+            core.db.with(|c| {
+                c.execute(
+                    "UPDATE tasks SET note = ?2 WHERE id = ?1",
+                    params![id, format!("error: {e:#}")],
+                )?;
+                Ok(())
+            })?;
+        }
+        set_status(core, id, h.bot_id, status)?;
+    }
+    if ran.is_some() || result.is_err() {
+        report(core, id, h.human.load(Ordering::SeqCst))?;
+    }
+    if let Some((ctx, p)) = ran {
+        compaction::maybe_compact(core, task.thread_id, &p.model, &ctx, &p.attribution).await?;
+    }
+    Ok(())
+}
+
+/// Context, loop params and whether the history needs a model turn.
+fn prepare(
+    core: &Arc<Core>,
+    task: &Task,
+    cancel: &CancellationToken,
+) -> anyhow::Result<(Context, LoopParams, bool)> {
+    let bot = bots::get(core, task.bot_id)?;
+    let model = core
+        .catalog
+        .get(&task.model)
+        .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", task.model))?;
+    let cwd = match task.project_id {
+        Some(pid) => PathBuf::from(projects::get(core, pid)?.path),
+        None => core.data_dir.join("bots").join(task.bot_id.to_string()),
+    };
+    std::fs::create_dir_all(&cwd)?;
+    let prefix = prefix::for_task(core, &bot, task, &cwd)?;
+    let (_, messages) = thread::load_live(core, task.thread_id)?;
+    let tools = task_tools(core, &bot, task.id);
+    let needs_model = bots::needs_model(&messages);
+    let ctx = Context {
+        system: prefix.blocks,
+        messages,
+        tools: agent::tool_defs(&tools),
+    };
+    let params = LoopParams {
+        llm: core.llm.clone(),
+        model,
+        tools,
+        opts: StreamOptions {
+            session_id: Some(format!("thread-{}", task.thread_id)),
+            message_cache: Some(router::CacheTtl::Short),
+            ..Default::default()
+        },
+        max_steps: MAX_STEPS,
+        tool_cx: ToolCx {
+            thread_id: task.thread_id,
+            cwd,
+            cancel: cancel.clone(),
+            spill_dir: None,
+        },
+        attribution: Attribution {
+            thread_kind: "task".into(),
+            bot_id: Some(task.bot_id),
+            project_id: task.project_id,
+            ..Default::default()
+        },
+    };
+    Ok((ctx, params, needs_model))
+}
+
+/// Coding tools (filtered by `bot.tools` when non-empty), `memory_search` and `task_progress`.
+fn task_tools(core: &Arc<Core>, bot: &bots::Bot, task_id: i64) -> Vec<Arc<dyn Tool>> {
+    let mut all = tools::coding_tools();
+    if !bot.tools.is_empty() {
+        all.retain(|t| bot.tools.contains(&t.def().name));
+    }
+    all.extend(tools::sub_agent_tools(core, bot.id, task_id));
+    all
+}
+
+/// Writes a turn status unless the turn was cancelled (an interrupt or `cancel` owns the status then).
+fn set_turn_status(
+    core: &Core,
+    h: &Handle,
+    cancel: &CancellationToken,
+    status: &str,
+    activity: Option<String>,
+) -> anyhow::Result<()> {
+    let _turn = h.turn.lock().unwrap();
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let changed = std::mem::replace(&mut *h.activity.lock().unwrap(), activity.clone()) != activity;
+    if !set_status(core, h.id, h.bot_id, status)? && changed {
+        emit(core, h.id, h.bot_id, status);
+    }
+    Ok(())
+}
+
+/// Mirrors the turn's stream into the status: `thinking` per request, `working` (+ activity) while tools run.
+fn watch_status(
+    core: &Arc<Core>,
+    h: &Arc<Handle>,
+    thread: i64,
+    cancel: &CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = core.events.subscribe();
+    let (core, h, cancel) = (core.clone(), h.clone(), cancel.clone());
+    tokio::spawn(async move {
+        loop {
+            let event = match rx.recv().await {
+                Ok(CoreEvent::Stream { thread_id, event }) if thread_id == thread => event,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let (status, activity) = match event {
+                Event::Start => ("thinking", None),
+                Event::Done {
+                    message:
+                        Message::Assistant {
+                            stop_reason: StopReason::ToolUse,
+                            content,
+                            ..
+                        },
+                    ..
+                } => {
+                    let names: Vec<&str> = content
+                        .iter()
+                        .filter_map(|c| match c {
+                            Content::ToolCall { name, .. } => Some(name.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    ("working", Some(names.join(", ")))
+                }
+                _ => continue,
+            };
+            if let Err(e) = set_turn_status(&core, &h, &cancel, status, activity) {
+                tracing::warn!("task status update failed: {e:#}");
+            }
+        }
+    })
+}
+
+/// Queues `Task #id "title" status` + the (truncated) result into the owner bot.
+fn report(core: &Arc<Core>, id: i64, human: bool) -> anyhow::Result<()> {
+    let t = get(core, id)?;
+    let mut text = format!("Task #{} \"{}\" {}", t.id, t.title, t.status);
+    if human {
+        text.push_str(" (this turn followed a direct instruction from the human)");
+    }
+    let result = t.result.unwrap_or_else(|| "(no result text)".into());
+    if result.chars().count() > REPORT_CHARS {
+        let cut: String = result.chars().take(REPORT_CHARS).collect();
+        text.push_str(&format!(
+            ".\nResult (truncated; call task_get {{\"id\": {id}}} for the full text):\n{cut}…"
+        ));
+    } else {
+        text.push_str(&format!(".\nResult:\n{result}"));
+    }
+    bots::enqueue_system_input(core, t.bot_id, text)
+}
+
+fn user(text: String) -> Message {
+    Message::User {
+        content: vec![Content::Text { text }],
+        timestamp: now_ms(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use router::ScriptedLlm;
+    use serde_json::json;
+
+    use super::*;
+    use crate::agent::testutil::{self, eventually};
+    use crate::bots::{Bot, BotInput};
+
+    const NOOP: &str = r#"{"ops":[]}"#;
+
+    fn new_bot(core: &Core) -> Bot {
+        bots::create(
+            core,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn new_task(core: &Arc<Core>, bot: &Bot, title: &str) -> Task {
+        let input = TaskInput {
+            title: title.into(),
+            instruction: format!("instruction for {title}"),
+            ..Default::default()
+        };
+        create(core, bot.id, &input).unwrap()
+    }
+
+    fn status_is(core: &Core, id: i64, want: &str) -> bool {
+        get(core, id).unwrap().status == want
+    }
+
+    fn bot_inputs(core: &Core, bot: &Bot) -> Vec<String> {
+        thread::load_live(core, bot.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .filter(|m| matches!(m, Message::User { .. }))
+            .map(thread::visible_text)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sub_agent_runs_and_reports_to_owner() {
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::tool_call(
+                    "c1",
+                    "task_progress",
+                    json!({"note": "halfway", "percent": 50}),
+                ),
+                ScriptedLlm::text("Did it"),
+                ScriptedLlm::text("Relayed"), // owner bot turn
+                ScriptedLlm::text(NOOP),      // its memory pass
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let mut events = core.events.subscribe();
+        let t = new_task(&core, &bot, "Write");
+        assert_eq!(t.instruction, "instruction for Write");
+        eventually(|| status_is(&core, t.id, "done")).await;
+
+        let t = get(&core, t.id).unwrap();
+        assert_eq!((t.note.as_str(), t.percent), ("halfway", Some(50)));
+        assert_eq!(t.result.as_deref(), Some("Did it"));
+        assert!(t.finished_at.is_some() && t.activity.is_none());
+        assert_eq!(list(&core, Some(bot.id), false).unwrap().len(), 0);
+        assert_eq!(list(&core, Some(bot.id), true).unwrap().len(), 1);
+
+        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        let report = &bot_inputs(&core, &bot)[0];
+        assert!(
+            report.contains(&format!("Task #{} \"Write\" done", t.id))
+                && report.contains("Did it")
+                && !report.contains("human"),
+            "{report}"
+        );
+        eventually(|| llm.seen.lock().unwrap().len() == 4).await;
+
+        let seen = llm.seen.lock().unwrap();
+        let system: String = seen[0].system.iter().map(|b| b.text.as_str()).collect();
+        assert!(system.contains("sub-agent of Ann"), "{system}");
+        let tools: Vec<&str> = seen[0].tools.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            tools,
+            [
+                "bash",
+                "edit",
+                "glob",
+                "grep",
+                "memory_search",
+                "read",
+                "task_progress",
+                "write"
+            ]
+        );
+        let mut changes = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::TaskChanged { status, .. } = ev {
+                changes.push(status);
+            }
+        }
+        assert_eq!(changes.first().map(String::as_str), Some("queued"));
+        assert_eq!(changes.last().map(String::as_str), Some("done"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_interrupts_and_reopens_finished_task() {
+        let (core, llm, _dir) = testutil::core_hanging(
+            vec![
+                ScriptedLlm::text("second answer"),
+                ScriptedLlm::text("ok"),
+                ScriptedLlm::text(NOOP),
+                ScriptedLlm::text("third answer"),
+                ScriptedLlm::text("ok"),
+                ScriptedLlm::text(NOOP),
+            ],
+            1,
+        );
+        let bot = new_bot(&core);
+        let t = new_task(&core, &bot, "Fix");
+        eventually(|| status_is(&core, t.id, "thinking")).await;
+        send(&core, t.id, "second".into()).unwrap();
+        eventually(|| status_is(&core, t.id, "done")).await;
+        assert_eq!(
+            get(&core, t.id).unwrap().result.as_deref(),
+            Some("second answer")
+        );
+        let texts: Vec<String> = thread::load_live(&core, t.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .map(thread::visible_text)
+            .collect();
+        assert_eq!(texts, ["instruction for Fix", "second", "second answer"]);
+        eventually(|| llm.seen.lock().unwrap().len() == 3).await;
+        assert!(bot_inputs(&core, &bot)[0].contains("direct instruction from the human"));
+
+        // The orchestrator reopens the finished task.
+        send_as(&core, t.id, "third".into(), false).unwrap();
+        eventually(|| bot_inputs(&core, &bot).len() == 2).await;
+        let t = get(&core, t.id).unwrap();
+        assert_eq!(
+            (t.status.as_str(), t.result.as_deref()),
+            ("done", Some("third answer"))
+        );
+        let report = &bot_inputs(&core, &bot)[1];
+        assert!(
+            report.contains("third answer") && !report.contains("human"),
+            "{report}"
+        );
+        eventually(|| llm.seen.lock().unwrap().len() == 6).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_stops_without_report() {
+        let (core, _llm, _dir) = testutil::core_hanging(vec![], 1);
+        let bot = new_bot(&core);
+        let t = new_task(&core, &bot, "Slow");
+        eventually(|| status_is(&core, t.id, "thinking")).await;
+        cancel(&core, t.id).unwrap();
+        eventually(|| status_is(&core, t.id, "cancelled")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let t = get(&core, t.id).unwrap();
+        assert!(t.status == "cancelled" && t.finished_at.is_some());
+        assert!(bot_inputs(&core, &bot).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrency_cap_keeps_extra_tasks_queued() {
+        let (core, _llm, _dir) = testutil::core_hanging(
+            vec![
+                ScriptedLlm::text("B done"),
+                ScriptedLlm::text("ok"),
+                ScriptedLlm::text(NOOP),
+            ],
+            1,
+        );
+        core.db.set_setting("max_concurrent_tasks", &1).unwrap();
+        let bot = new_bot(&core);
+        let a = new_task(&core, &bot, "A");
+        eventually(|| status_is(&core, a.id, "thinking")).await;
+        let b = new_task(&core, &bot, "B");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(status_is(&core, b.id, "queued"));
+        assert_eq!(list(&core, None, false).unwrap().len(), 2);
+        cancel(&core, a.id).unwrap();
+        eventually(|| status_is(&core, b.id, "done")).await;
+        assert!(status_is(&core, a.id, "cancelled"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_resumes_unfinished_and_fails_stale_tasks() {
+        let (core, _llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text("resumed"),
+                ScriptedLlm::text("ok"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        // Simulate a shutdown: one task with an unanswered instruction, one `working` with nothing to resume.
+        let insert = |status: &str, msgs: &[Message]| {
+            let thread_id = thread::create(&core, "task", Some(bot.id), None).unwrap();
+            for m in msgs {
+                thread::append_message(&core, thread_id, m).unwrap();
+            }
+            core.db
+                .with(|c| {
+                    c.execute(
+                        "INSERT INTO tasks(bot_id, thread_id, title, model, status, created_at, updated_at) VALUES (?1, ?2, 't', 'test/m', ?3, 1, 1)",
+                        params![bot.id, thread_id, status],
+                    )?;
+                    Ok(c.last_insert_rowid())
+                })
+                .unwrap()
+        };
+        let pending = insert("thinking", &[user("go".into())]);
+        let answered = Message::Assistant {
+            content: ScriptedLlm::text("partial"),
+            provider: "test".into(),
+            model: "m".into(),
+            api: "x".into(),
+            usage: Default::default(),
+            stop_reason: StopReason::Stop,
+            error: None,
+            timestamp: 1,
+        };
+        let stale = insert("working", &[user("go".into()), answered]);
+        start(core.clone());
+        eventually(|| status_is(&core, pending, "done")).await;
+        assert_eq!(
+            get(&core, pending).unwrap().result.as_deref(),
+            Some("resumed")
+        );
+        assert!(status_is(&core, stale, "failed"));
+    }
+}

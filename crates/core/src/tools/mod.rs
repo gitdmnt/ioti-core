@@ -1,9 +1,10 @@
-//! OWNER: CoreBots. Built-in tools (fs, shell, search, memory).
+//! OWNER: CoreBots. Built-in tools (fs, shell, search, memory, tasks).
 
 mod fs;
 mod memory;
 mod search;
 mod shell;
+mod tasks;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -49,10 +50,37 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// Every selectable built-in tool name, sorted.
+/// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator).
+pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
+    tasks::NAMES
+        .into_iter()
+        .map(|name| {
+            Arc::new(tasks::Orchestrate {
+                core: core.clone(),
+                bot_id,
+                name,
+            }) as Arc<dyn Tool>
+        })
+        .collect()
+}
+
+/// memory_search over the owner bot's memories and task_progress for its task (sub-agents).
+pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(memory::Search {
+            core: core.clone(),
+            bot_id,
+        }),
+        Arc::new(tasks::Progress {
+            core: core.clone(),
+            task_id,
+        }),
+    ]
+}
+
+/// Selectable sub-agent tool names (`Bot.tools`), sorted: the coding tools.
 pub fn names() -> Vec<String> {
     let mut names: Vec<String> = coding_tools().iter().map(|t| t.def().name).collect();
-    names.extend([memory::SEARCH.to_string(), memory::WRITE.to_string()]);
     names.sort();
     names
 }

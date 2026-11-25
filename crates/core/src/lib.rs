@@ -10,6 +10,7 @@ pub mod compaction;
 pub mod memory;
 pub mod prefix;
 pub mod routines;
+pub mod tasks;
 pub mod thread;
 pub mod tools;
 

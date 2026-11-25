@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS bots (
   created_at INTEGER NOT NULL
 );
 
--- kind: 'bot' (the bot's eternal thread, one per bot), 'worker' (one per issue attempt), 'forget', 'review'
+-- kind: 'bot' (the bot's eternal thread, one per bot), 'task' (one per sub-agent task, bot_id = owner),
+-- 'worker' (one per issue attempt), 'forget', 'review'
 CREATE TABLE IF NOT EXISTS threads (
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -20,6 +21,24 @@ CREATE TABLE IF NOT EXISTS threads (
   epoch INTEGER NOT NULL DEFAULT 0,   -- compaction epoch; frozen prefix is keyed by it
   created_at INTEGER NOT NULL
 );
+
+-- Sub-agent tasks delegated by a bot (the orchestrator). The instruction is the first user message of the task
+-- thread and the result its last assistant message. Content-bearing columns (forget scope): title, note.
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY,
+  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL, -- cwd = project repo; NULL = bot workspace
+  title TEXT NOT NULL,
+  model TEXT NOT NULL,                  -- provider/id
+  status TEXT NOT NULL DEFAULT 'queued', -- queued|thinking|working|done|failed|cancelled
+  note TEXT NOT NULL DEFAULT '',        -- latest progress note from the sub-agent (task_progress)
+  percent INTEGER,                      -- 0-100 when the sub-agent reports one
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, id);
 
 -- Append-only transcript. kind: 'message' (body = router::Message JSON) | 'summary' (body = {"text": ...}, starts an epoch)
 CREATE TABLE IF NOT EXISTS events (

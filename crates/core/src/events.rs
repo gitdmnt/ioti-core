@@ -18,6 +18,12 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
+    /// A task was created or its status/note/percent/activity changed.
+    TaskChanged {
+        task_id: i64,
+        bot_id: i64,
+        status: String,
+    },
     IssueChanged {
         issue_id: i64,
         project_id: i64,

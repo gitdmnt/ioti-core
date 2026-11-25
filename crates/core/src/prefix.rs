@@ -3,6 +3,7 @@
 //! Section names match the stats sections (`system`, `memory`, `history`) so `cache_break` can name them.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use router::{CacheTtl, SystemBlock, ToolDef};
 use rusqlite::{OptionalExtension, params};
@@ -10,6 +11,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::Core;
 use crate::bots::Bot;
 use crate::memory::{self, Scope};
+use crate::tasks::Task;
 use crate::thread;
 
 /// Relevant log memories rendered into the prefix.
@@ -132,13 +134,52 @@ fn role_prompt(bot: &Bot) -> String {
         ".\nYou are a persistent assistant: this conversation never resets. Older turns are summarized and \
          durable facts are kept in your memory (shown below and searchable with `memory_search`). \
          Your replies stream directly to the user's chat.\n\
-         Messages wrapped in <system-input> come from routines or project workers, not from the user.",
+         Messages wrapped in <system-input> come from routines, project workers or your tasks, not from the user.\n\n\
+         # How you work\n\n\
+         You are the user's interface and a task manager. You have no file or shell tools: delegate any multi-step \
+         work (code, files, shell, research) to a sub-agent with `task_create`, giving a clear title and a \
+         self-contained instruction (goal, context, constraints, what to report); set `project_id` to work in a \
+         project's repository. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
+         with `task_cancel`. Task reports arrive as <system-input>: relay the outcome briefly, and ask the user \
+         when a task needs a decision. Keep replies short; answer simple conversational questions directly.",
     );
     if !bot.role_prompt.trim().is_empty() {
         s.push_str("\n\n# Role\n\n");
         s.push_str(bot.role_prompt.trim());
     }
     s
+}
+
+/// Sub-agent prefix: whom it works for and how to report, the owner's role, and the epoch's summary.
+pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Result<Prefix> {
+    frozen(core, task.thread_id, || {
+        let (summary, _) = thread::load_live(core, task.thread_id)?;
+        let name = &bot.name;
+        let mut s = format!(
+            "You are a sub-agent of {name}, working on task #{} \"{}\". {name} delegated this task to you; \
+             work only on it. Your working directory is {}.\n\
+             Messages in this thread come from {name} or directly from the user; follow the latest instruction.\n\
+             Report progress with `task_progress` at meaningful milestones (a short note, optionally a percent).\n\
+             Your final message is the task result {name} reads: keep it concise (outcome, changed files, open \
+             questions). If a decision only the user can make blocks you, stop and ask it there.",
+            task.id,
+            task.title,
+            cwd.display()
+        );
+        if !bot.role_prompt.trim().is_empty() {
+            s.push_str(&format!("\n\n# {name}'s role (context)\n\n"));
+            s.push_str(bot.role_prompt.trim());
+        }
+        Ok(vec![
+            ("system".into(), s),
+            (
+                "history".into(),
+                summary
+                    .map(|s| format!("# Summary of the work so far\n\n{s}"))
+                    .unwrap_or_default(),
+            ),
+        ])
+    })
 }
 
 fn render_bot_memory(core: &Core, bot_id: i64, query: &str) -> anyhow::Result<String> {

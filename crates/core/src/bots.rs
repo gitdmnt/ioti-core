@@ -38,7 +38,7 @@ pub struct Bot {
     pub role_prompt: String,
     /// provider/id
     pub model: String,
-    /// Allowed tool names; empty = all built-in tools.
+    /// Tools the bot's sub-agents (tasks) may use; empty = all of `tools::names()`.
     pub tools: Vec<String>,
     /// idle|thinking|working|waiting|blocked|done
     pub status: String,
@@ -64,7 +64,9 @@ const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.m
      FROM bots b JOIN threads t ON t.bot_id = b.id AND t.kind = 'bot'";
 
 fn row(r: &Row) -> rusqlite::Result<Bot> {
-    let tools: String = r.get(6)?;
+    let tools: Vec<String> = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+    // Bots saved before sub-agent tasks may list memory tools, which are no longer selectable.
+    let known = tools::names();
     Ok(Bot {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -72,7 +74,7 @@ fn row(r: &Row) -> rusqlite::Result<Bot> {
         avatar: r.get(3)?,
         role_prompt: r.get(4)?,
         model: r.get(5)?,
-        tools: serde_json::from_str(&tools).unwrap_or_default(),
+        tools: tools.into_iter().filter(|t| known.contains(t)).collect(),
         status: r.get(7)?,
         thread_id: r.get(8)?,
         created_at: r.get(9)?,
@@ -138,9 +140,9 @@ pub fn update(core: &Core, id: i64, input: &BotInput) -> anyhow::Result<Bot> {
     get(core, id)
 }
 
-/// Deletes the bot with its thread, memories and routines, and its spilled tool outputs.
+/// Deletes the bot with its thread, tasks, memories and routines, and its spilled tool outputs.
 pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
-    let bot = get(core, id)?;
+    get(core, id)?;
     if let Some(h) = runtimes()
         .lock()
         .unwrap()
@@ -149,16 +151,20 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
     {
         h.turn.lock().unwrap().cancel();
     }
-    core.db.with(|c| {
+    crate::tasks::abort_bot(core, id);
+    let threads: Vec<i64> = core.db.with(|c| {
+        let ids = c
+            .prepare("SELECT id FROM threads WHERE bot_id = ?1")?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         c.execute("DELETE FROM bots WHERE id = ?1", [id])?;
-        Ok(())
+        Ok(ids)
     })?;
-    let spill = core
-        .data_dir
-        .join("tool-outputs")
-        .join(bot.thread_id.to_string());
-    if spill.exists() {
-        std::fs::remove_dir_all(spill)?;
+    for thread_id in threads {
+        let spill = agent::spill_dir(core, thread_id);
+        if spill.exists() {
+            std::fs::remove_dir_all(spill)?;
+        }
     }
     Ok(())
 }
@@ -420,12 +426,10 @@ fn turn_opts(bot: &Bot) -> StreamOptions {
     }
 }
 
+/// The bot orchestrates: memory and task tools only (file/shell work happens in its tasks).
 fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
-    let mut all = tools::coding_tools();
-    all.extend(tools::memory_tools(core, bot.id));
-    if !bot.tools.is_empty() {
-        all.retain(|t| bot.tools.contains(&t.def().name));
-    }
+    let mut all = tools::memory_tools(core, bot.id);
+    all.extend(tools::task_tools(core, bot.id));
     all
 }
 
@@ -445,7 +449,7 @@ fn build_context(core: &Arc<Core>, bot: &Bot) -> anyhow::Result<(Context, Vec<Ar
 }
 
 /// Whether the history ends where the model must speak next (user input, tool results, unanswered calls).
-fn needs_model(messages: &[Message]) -> bool {
+pub(crate) fn needs_model(messages: &[Message]) -> bool {
     match messages.last() {
         Some(Message::User { .. } | Message::ToolResult { .. }) => true,
         Some(Message::Assistant {
@@ -701,14 +705,6 @@ mod tests {
         thread::load_live(core, bot.thread_id).unwrap().1
     }
 
-    fn has_tool_call(msgs: &[Message]) -> bool {
-        msgs.iter().any(|m| matches!(m, Message::Assistant { content, .. } if content.iter().any(|c| matches!(c, Content::ToolCall { .. }))))
-    }
-
-    fn slow_call() -> Vec<Content> {
-        ScriptedLlm::tool_call("c1", "bash", json!({"command": "sleep 30"}))
-    }
-
     #[test]
     fn crud() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
@@ -764,41 +760,54 @@ mod tests {
         assert_eq!(fts, 0, "cascade delete must clean events_fts");
     }
 
+    #[test]
+    fn bot_orchestrates_without_file_or_shell_tools() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = new_bot(&core);
+        let names: Vec<String> = agent::tool_defs(&bot_tools(&core, &bot))
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "memory_search",
+                "memory_write",
+                "task_cancel",
+                "task_create",
+                "task_get",
+                "task_list",
+                "task_message"
+            ]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn user_message_interrupts_running_turn() {
-        let mut turns = vec![slow_call()];
-        turns.extend((0..5).map(|_| ScriptedLlm::text(NOOP)));
-        let (core, llm, _dir) = testutil::core(turns, 200_000);
+        let (core, llm, _dir) =
+            testutil::core_hanging((0..3).map(|_| ScriptedLlm::text(NOOP)).collect(), 1);
         let bot = new_bot(&core);
         let mut events = core.events.subscribe();
 
         send_user_message(&core, bot.id, "first".into()).unwrap();
-        eventually(|| has_tool_call(&live(&core, &bot))).await;
-        tokio::time::sleep(Duration::from_millis(200)).await; // bash is running
+        eventually(|| get(&core, bot.id).unwrap().status == "thinking").await;
+        tokio::time::sleep(Duration::from_millis(200)).await; // the request hangs
         let started = Instant::now();
         send_user_message(&core, bot.id, "second".into()).unwrap();
-        eventually(|| live(&core, &bot).len() == 5).await;
+        eventually(|| live(&core, &bot).len() == 3).await;
         assert!(started.elapsed() < Duration::from_secs(10));
 
+        // The aborted (empty) reply is not replayed.
         let msgs = live(&core, &bot);
         assert_eq!(thread::visible_text(&msgs[0]), "first");
-        let Message::ToolResult {
-            tool_call_id,
-            is_error,
-            ..
-        } = &msgs[2]
-        else {
-            panic!("{:?}", msgs[2])
-        };
-        assert!(tool_call_id == "c1" && *is_error);
-        assert_eq!(thread::visible_text(&msgs[3]), "second");
-        assert_eq!(thread::visible_text(&msgs[4]), NOOP);
-        // The interrupted turn did not get a memory pass; the second one did.
-        eventually(|| llm.seen.lock().unwrap().len() == 3).await;
+        assert_eq!(thread::visible_text(&msgs[1]), "second");
+        assert_eq!(thread::visible_text(&msgs[2]), NOOP);
+        // The interrupted turn did not get a memory pass; the second one did (the hung request is unrecorded).
+        eventually(|| llm.seen.lock().unwrap().len() == 2).await;
         eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
         assert_eq!(
             statuses(&mut events),
-            vec!["thinking", "working", "waiting", "thinking", "done", "idle"]
+            vec!["thinking", "waiting", "thinking", "done", "idle"]
         );
     }
 
@@ -814,30 +823,29 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn system_inputs_are_batched_into_one_turn() {
-        let mut turns = vec![slow_call()];
-        turns.extend((0..5).map(|_| ScriptedLlm::text(NOOP)));
-        let (core, llm, _dir) = testutil::core(turns, 200_000);
+        let (core, llm, _dir) =
+            testutil::core_hanging((0..3).map(|_| ScriptedLlm::text(NOOP)).collect(), 1);
         let bot = new_bot(&core);
         let mut events = core.events.subscribe();
         enqueue_system_input(&core, bot.id, "report A".into()).unwrap();
-        eventually(|| has_tool_call(&live(&core, &bot))).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "thinking").await;
         enqueue_system_input(&core, bot.id, "report B".into()).unwrap();
         enqueue_system_input(&core, bot.id, "report C".into()).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         cancel(&core, bot.id);
-        eventually(|| live(&core, &bot).len() == 5).await;
-        let batched = thread::visible_text(&live(&core, &bot)[3]);
+        eventually(|| live(&core, &bot).len() == 3).await;
+        let batched = thread::visible_text(&live(&core, &bot)[1]);
         assert!(
             batched.contains("<system-input>\nreport B\n</system-input>")
                 && batched.contains("report C"),
             "{batched}"
         );
-        eventually(|| llm.seen.lock().unwrap().len() == 3).await;
+        eventually(|| llm.seen.lock().unwrap().len() == 2).await;
         eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
-        // Queued inputs leave the bot `working` until the turn ends, then `waiting` until the batch starts.
+        // Queued inputs leave the bot `thinking` until the turn ends, then `waiting` until the batch starts.
         assert_eq!(
             statuses(&mut events),
-            vec!["thinking", "working", "waiting", "thinking", "done", "idle"]
+            vec!["thinking", "waiting", "thinking", "done", "idle"]
         );
     }
 

@@ -26,6 +26,7 @@ const MEMORY_SCOPE: &str =
     "(?1 IS NULL OR m.bot_id = ?1 OR m.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
 const ISSUE_SCOPE: &str =
     "(?1 IS NULL OR i.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
+const TASK_SCOPE: &str = "(?1 IS NULL OR k.bot_id = ?1)";
 
 const TOOL_OUTPUTS: &str = "tool-outputs/";
 
@@ -34,6 +35,7 @@ const READ_TOOLS: &[&str] = &[
     "read_tool_output",
     "search_events",
     "search_issues",
+    "search_tasks",
     "search_memories",
 ];
 const PROPOSE_TOOLS: &[&str] = &[
@@ -44,12 +46,13 @@ const PROPOSE_TOOLS: &[&str] = &[
     "rewrite_event",
     "rewrite_issue_field",
     "rewrite_memory",
+    "rewrite_task_field",
 ];
 const VERIFY_TOOLS: &[&str] = &["report_residual"];
 
 const SEARCH_PROMPT: &str = "You are the forget agent. The user wants something permanently erased from an assistant's \
 memories and history. Find every place the target appears or is implied: memories, conversation events, issues and \
-their comments, and tool output files referenced by events. search_memories and search_events take SQLite FTS5 \
+their comments, sub-agent task titles and notes, and tool output files referenced by events. search_memories and search_events take SQLite FTS5 \
 queries; try names, synonyms, related terms and prefixes (word*). Read candidates before proposing. Delete items that \
 are entirely about the target; rewrite items that mix the target with other useful information so the target is gone \
 and the rest survives. Deleting a tool call or tool result event also deletes its pair. Rewriting an event replaces \
@@ -58,7 +61,7 @@ that does not repeat the forgotten content. You only propose; the user reviews a
 one-line summary that does not repeat the forgotten content.";
 
 const VERIFY_PROMPT: &str = "You verify that a forget operation succeeded. Search thoroughly for anything that still \
-contains or implies the target: memories, conversation events, issues and comments, and referenced tool output files. \
+contains or implies the target: memories, conversation events, issues and comments, task titles and notes, and referenced tool output files. \
 search_memories and search_events take SQLite FTS5 queries; try names, synonyms, related terms and prefixes (word*). \
 Call report_residual once for every remaining item. Never repeat the forgotten content. When done, reply DONE.";
 
@@ -261,6 +264,33 @@ pub fn preview(core: &Core, job_id: i64) -> anyhow::Result<Vec<PreviewItem>> {
                         before,
                         None,
                     ));
+                }
+                PlanItem::RewriteTaskField {
+                    id,
+                    field,
+                    text,
+                    reason,
+                } => {
+                    let col = task_column(field)?;
+                    let before = c
+                        .query_row(
+                            &format!("SELECT {col} FROM tasks WHERE id = ?1"),
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or_default();
+                    out.push(PreviewItem {
+                        field: Some(col.into()),
+                        ..it(
+                            "rewrite_task_field",
+                            "task",
+                            *id,
+                            reason,
+                            before,
+                            Some(text),
+                        )
+                    });
                 }
                 PlanItem::DeleteEvent { .. }
                 | PlanItem::RewriteEvent { .. }
@@ -474,6 +504,12 @@ enum PlanItem {
         path: String,
         reason: String,
     },
+    RewriteTaskField {
+        id: i64,
+        field: String,
+        text: String,
+        reason: String,
+    },
 }
 
 impl PlanItem {
@@ -486,6 +522,7 @@ impl PlanItem {
             Self::DeleteEvent { id, .. } | Self::RewriteEvent { id, .. } => format!("event:{id}"),
             Self::RewriteIssueField { id, field, .. } => format!("issue:{id}:{field}"),
             Self::DeleteIssueComment { id, .. } => format!("comment:{id}"),
+            Self::RewriteTaskField { id, field, .. } => format!("task:{id}:{field}"),
             Self::DeleteToolOutputFile { path, .. } => format!("file:{path}"),
         }
     }
@@ -770,6 +807,14 @@ fn issue_column(field: &str) -> anyhow::Result<&'static str> {
     })
 }
 
+fn task_column(field: &str) -> anyhow::Result<&'static str> {
+    Ok(match field {
+        "title" => "title",
+        "note" => "note",
+        _ => bail!("field must be title or note"),
+    })
+}
+
 fn memory_text(c: &Connection, id: i64) -> anyhow::Result<String> {
     Ok(
         c.query_row("SELECT text FROM memories WHERE id = ?1", [id], |r| {
@@ -851,6 +896,22 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
                     rewritten_other +=
                         tx.execute("DELETE FROM issue_comments WHERE id = ?1", [id])? as i64;
                 }
+            }
+            PlanItem::RewriteTaskField {
+                id, field, text, ..
+            } => {
+                let col = task_column(field)?;
+                rewritten_other += tx.execute(
+                    &format!("UPDATE tasks SET {col} = ?2, updated_at = ?3 WHERE id = ?1"),
+                    params![id, text, now],
+                )? as i64;
+                // ponytail: only the task's own thread is reset; the orchestrator sees titles via events, cleaned separately.
+                let thread: Option<i64> = tx
+                    .query_row("SELECT thread_id FROM tasks WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                threads.extend(thread);
             }
             PlanItem::DeleteEvent { .. }
             | PlanItem::RewriteEvent { .. }
@@ -1207,6 +1268,22 @@ impl Sx {
                 }
                 Ok(if out.is_empty() { "no matches".into() } else { out.join("\n") })
             }
+            "search_tasks" => {
+                let mut st = c.prepare(&format!(
+                    "SELECT k.id, k.status, k.title, k.note FROM tasks k WHERE {TASK_SCOPE} AND \
+                     (instr(lower(k.title), lower(?2)) OR instr(lower(k.note), lower(?2))) LIMIT 50"
+                ))?;
+                let rows = st.query_map(params![b, arg_str(&args, "query")?], |r| {
+                    Ok(format!(
+                        "task {} [{}]\n  title: {}\n  note: {}",
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?
+                    ))
+                })?;
+                lines(rows)
+            }
             "read_tool_output" => {
                 let path = safe_rel(arg_str(&args, "path")?)?;
                 self.check_file(c, path)?;
@@ -1220,8 +1297,8 @@ impl Sx {
             }
             "report_residual" => {
                 let res: Residual = serde_json::from_value(args)?;
-                if !["memory", "event", "issue", "issue_comment", "tool_output"].contains(&res.kind.as_str()) {
-                    bail!("kind must be memory, event, issue, issue_comment or tool_output");
+                if !["memory", "event", "issue", "issue_comment", "task", "tool_output"].contains(&res.kind.as_str()) {
+                    bail!("kind must be memory, event, issue, issue_comment, task or tool_output");
                 }
                 update_plan(c, self.job_id, "verifying", |p| {
                     if !p.residuals.contains(&res) {
@@ -1260,6 +1337,11 @@ impl Sx {
                             )
                             .optional()?;
                         ok.ok_or_else(|| anyhow!("comment {id} not found"))?;
+                    }
+                    PlanItem::RewriteTaskField { id, field, .. } => {
+                        task_column(field)?;
+                        let ok = c.query_row(&format!("SELECT 1 FROM tasks k WHERE k.id = ?2 AND {TASK_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
+                        ok.ok_or_else(|| anyhow!("task {id} not found"))?;
                     }
                     PlanItem::DeleteToolOutputFile { path, .. } => {
                         self.check_file(c, safe_rel(path)?)?;
@@ -1383,6 +1465,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "query": query }),
             &["query"],
         ),
+        "search_tasks" => (
+            "Case-insensitive substring search over sub-agent task titles and progress notes.",
+            json!({ "query": query }),
+            &["query"],
+        ),
         "read_tool_output" => (
             "Read a tool output file referenced by an event in scope (16000 chars per call).",
             json!({ "path": path, "offset": { "type": "integer", "description": "Char offset" } }),
@@ -1413,6 +1500,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "id": id("Issue"), "field": { "type": "string", "enum": ["title", "body", "acceptance"] }, "text": { "type": "string" }, "reason": reason }),
             &["id", "field", "text", "reason"],
         ),
+        "rewrite_task_field" => (
+            "Propose replacing a sub-agent task's title or note.",
+            json!({ "id": id("Task"), "field": { "type": "string", "enum": ["title", "note"] }, "text": { "type": "string" }, "reason": reason }),
+            &["id", "field", "text", "reason"],
+        ),
         "delete_issue_comment" => (
             "Propose deleting an issue comment.",
             json!({ "id": id("Comment"), "reason": reason }),
@@ -1424,9 +1516,9 @@ fn tool_def(name: &str) -> ToolDef {
             &["path", "reason"],
         ),
         "report_residual" => (
-            "Report one item that still contains or implies the target. Give id (memory, event, issue, issue_comment) or path (tool_output).",
+            "Report one item that still contains or implies the target. Give id (memory, event, issue, issue_comment, task) or path (tool_output).",
             json!({
-                "kind": { "type": "string", "enum": ["memory", "event", "issue", "issue_comment", "tool_output"] },
+                "kind": { "type": "string", "enum": ["memory", "event", "issue", "issue_comment", "task", "tool_output"] },
                 "id": { "type": "integer" },
                 "path": { "type": "string" }
             }),
@@ -1930,5 +2022,112 @@ mod tests {
         assert!(preview(&core, job).unwrap().is_empty());
         assert_eq!(count(&core, "SELECT count(*) FROM memories"), 2);
         assert!(apply(core.clone(), job).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn forget_task_fields_and_thread() {
+        let core = core(vec![
+            ScriptedLlm::tool_call("t1", "search_tasks", json!({ "query": "zebra" })),
+            ScriptedLlm::tool_call(
+                "t2",
+                "rewrite_task_field",
+                json!({ "id": 1, "field": "title", "text": "Animal research", "reason": "mixed" }),
+            ),
+            ScriptedLlm::tool_call(
+                "t3",
+                "rewrite_task_field",
+                json!({ "id": 1, "field": "note", "text": "half done", "reason": "mixed" }),
+            ),
+            // Task 2 belongs to bot 2: out of scope, rejected.
+            ScriptedLlm::tool_call(
+                "t4",
+                "rewrite_task_field",
+                json!({ "id": 2, "field": "title", "text": "x", "reason": "out of scope" }),
+            ),
+            ScriptedLlm::tool_call("t5", "search_events", json!({ "query": "zebra" })),
+            ScriptedLlm::tool_call(
+                "t6",
+                "delete_event",
+                json!({ "id": 1, "reason": "about the target" }),
+            ),
+            ScriptedLlm::tool_call(
+                "t7",
+                "delete_event",
+                json!({ "id": 2, "reason": "out of scope" }),
+            ),
+            ScriptedLlm::text("proposed"),
+            ScriptedLlm::text("DONE"),
+        ]);
+        let (t1, t2) = core
+            .db
+            .with(|c| {
+                c.execute("INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0)", [])?;
+                c.execute("INSERT INTO threads(kind, bot_id, created_at) VALUES ('task', 1, 0)", [])?;
+                let t1 = c.last_insert_rowid();
+                c.execute("INSERT INTO threads(kind, bot_id, created_at) VALUES ('task', 2, 0)", [])?;
+                let t2 = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO tasks(bot_id, thread_id, title, model, note, created_at, updated_at) VALUES \
+                     (1, ?1, 'Zebra research', 'test/m', 'found the zebra', 0, 0), \
+                     (2, ?2, 'Zebra other bot', 'test/m', 'zebra', 0, 0)",
+                    params![t1, t2],
+                )?;
+                Ok((t1, t2))
+            })
+            .unwrap();
+        let msg = Message::User {
+            content: vec![text("study the zebra")],
+            timestamp: 0,
+        };
+        assert_eq!(insert_event(&core, t1, &msg), 1);
+        assert_eq!(insert_event(&core, t2, &msg), 2);
+
+        let mut rx = core.events.subscribe();
+        let job = start(core.clone(), Some(1), "zebra".into()).unwrap();
+        assert_eq!(
+            wait_state(&mut rx, job, &["ready", "failed"]).await,
+            "ready"
+        );
+        let items = preview(&core, job).unwrap();
+        let ops: Vec<_> = items
+            .iter()
+            .map(|i| (i.op.as_str(), i.id, i.field.as_deref()))
+            .collect();
+        assert_eq!(ops.len(), 3, "{ops:?}");
+        assert!(ops.contains(&("rewrite_task_field", Some(1), Some("title"))));
+        assert!(ops.contains(&("rewrite_task_field", Some(1), Some("note"))));
+        assert!(ops.contains(&("delete_event", Some(1), None)));
+        let title = items
+            .iter()
+            .find(|i| i.field.as_deref() == Some("title"))
+            .unwrap();
+        assert_eq!(title.before, "Zebra research");
+
+        apply(core.clone(), job).await.unwrap();
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM tasks WHERE id = 1 AND title = 'Animal research' AND note = 'half done'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM tasks WHERE id = 2 AND title = 'Zebra other bot'"
+            ),
+            1
+        );
+        assert_eq!(count(&core, "SELECT count(*) FROM events WHERE id = 1"), 0);
+        assert_eq!(count(&core, "SELECT count(*) FROM events WHERE id = 2"), 1);
+        assert_eq!(
+            count(&core, &format!("SELECT epoch FROM threads WHERE id = {t1}")),
+            1
+        );
+        assert_eq!(
+            count(&core, &format!("SELECT epoch FROM threads WHERE id = {t2}")),
+            0
+        );
+        assert_eq!(get(&core, job).unwrap().state, "done");
     }
 }

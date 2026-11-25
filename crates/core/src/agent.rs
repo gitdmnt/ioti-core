@@ -594,8 +594,11 @@ pub async fn complete(
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use router::{Catalog, Content, Model, ModelCost, ScriptedLlm};
+    use router::{
+        Catalog, Content, Context, EventStream, Llm, Model, ModelCost, ScriptedLlm, StreamOptions,
+    };
 
     use crate::Core;
 
@@ -624,6 +627,42 @@ pub(crate) mod testutil {
         let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
         let core = Core::open_in_memory(dir.path().to_path_buf(), llm.clone(), catalog).unwrap();
         (core, llm, dir)
+    }
+
+    /// `ScriptedLlm`, except that the first `hang` requests stream nothing until cancelled (not recorded in `seen`).
+    pub struct Hanging {
+        pub inner: Arc<ScriptedLlm>,
+        pub hang: AtomicUsize,
+    }
+
+    impl Llm for Hanging {
+        fn stream(&self, model: &Model, ctx: &Context, opts: &StreamOptions) -> EventStream {
+            let hung = self
+                .hang
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if hung {
+                Box::pin(futures::stream::pending())
+            } else {
+                self.inner.stream(model, ctx, opts)
+            }
+        }
+    }
+
+    /// `core`, but the first `hang` requests hang (see `Hanging`).
+    pub fn core_hanging(
+        turns: Vec<Vec<Content>>,
+        hang: usize,
+    ) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(ScriptedLlm::new(turns));
+        let llm = Arc::new(Hanging {
+            inner: inner.clone(),
+            hang: AtomicUsize::new(hang),
+        });
+        let catalog = Arc::new(Catalog::from_models(vec![model(200_000)]));
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
+        (core, inner, dir)
     }
 
     /// Polls `f` every 20ms for up to 10s.
