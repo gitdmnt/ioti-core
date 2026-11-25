@@ -15,6 +15,11 @@ use super::{display, parse, resolve, resolve_readable};
 use crate::agent::{Tool, ToolCx, ToolOutput};
 
 const MAX_MATCHES: usize = 200;
+/// Per-file match caps (omp 18.22 `MULTI_FILE_PER_FILE_MATCHES`, `SINGLE_FILE_MATCHES`): a
+/// directory search keeps the first 10 hits of each file so one hot file cannot fill the
+/// reply; a single file has no other files to make room for and keeps 50.
+const MULTI_FILE_PER_FILE_MATCHES: usize = 10;
+const SINGLE_FILE_MATCHES: usize = 50;
 const MAX_FILES: usize = 500;
 
 fn walk(root: &Path) -> impl Iterator<Item = PathBuf> {
@@ -151,6 +156,8 @@ struct GrepOutput {
     stopped_at_matches: bool,
     cut: Option<Cut>,
     untagged: bool,
+    /// Files whose hits past the per-file cap were dropped and whose section was shown whole.
+    capped: Vec<String>,
 }
 
 impl GrepOutput {
@@ -199,7 +206,7 @@ impl Tool for Grep {
                 "Search file contents with a regex (Rust syntax), matched per line. Respects .gitignore and skips hidden and binary files.
 
 Output: one section per file, `[PATH#TAG]` then `*LINE:TEXT` per matching line (` LINE:TEXT` for context, `...` between separated rows). The tag is the file's `read` snapshot tag: `edit` can patch the shown lines directly under that `[PATH#TAG]`, no `read` needed first. Lines not shown (behind `...` or outside the section) and rows cut with `…` are unseen: `read` them before editing. A file shown as `[PATH]` with `LINE|TEXT` rows (not UTF-8, over 64 MiB, or outside the working directory) cannot be edited.
-At most {MAX_MATCHES} matches and about {} KB of rows per call.",
+At most {MULTI_FILE_PER_FILE_MATCHES} matches per file when searching a directory ({SINGLE_FILE_MATCHES} when `path` is one file), {MAX_MATCHES} in total and about {} KB of rows per call.",
                 MAX_BYTES / 1024
             ),
             parameters: grep_schema(),
@@ -234,6 +241,11 @@ At most {MAX_MATCHES} matches and about {} KB of rows per call.",
             let cx2 = cx.clone();
             let pattern = a.pattern.clone();
             let (before, after) = (self.context_before, self.context_after);
+            let per_file = if root.is_file() {
+                SINGLE_FILE_MATCHES
+            } else {
+                MULTI_FILE_PER_FILE_MATCHES
+            };
             let job = tokio::task::spawn_blocking(move || {
                 let store = hashline::for_thread(cx2.thread_id);
                 let mut out = GrepOutput::default();
@@ -259,8 +271,13 @@ At most {MAX_MATCHES} matches and about {} KB of rows per call.",
                         lines.pop();
                     }
                     let mut hits = Vec::new();
+                    let mut capped = false;
                     for (index, line) in lines.iter().enumerate() {
                         if re.is_match(line) {
+                            if hits.len() == per_file {
+                                capped = true;
+                                break;
+                            }
                             hits.push(index);
                             if out.matches + hits.len() >= MAX_MATCHES {
                                 out.stopped_at_matches = true;
@@ -301,6 +318,9 @@ At most {MAX_MATCHES} matches and about {} KB of rows per call.",
                         }
                         None => out.untagged = true,
                     }
+                    if capped && out.cut.is_none() {
+                        out.capped.push(rel);
+                    }
                     if out.cut.is_some() || out.stopped_at_matches {
                         break;
                     }
@@ -334,6 +354,24 @@ At most {MAX_MATCHES} matches and about {} KB of rows per call.",
                     "[Stopped at {MAX_MATCHES} matches. Narrow the pattern, `path` or `glob`.]"
                 )),
                 None => {}
+            }
+            if !out.capped.is_empty() {
+                notices.push(if per_file == SINGLE_FILE_MATCHES {
+                    format!(
+                        "[More than {per_file} matches; grep keeps the first {per_file} in a file. Narrow the pattern, or `read` the file for the rest.]"
+                    )
+                } else {
+                    let shown = out.capped.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                    let rest = out.capped.len().saturating_sub(5);
+                    let names = match rest {
+                        0 => shown,
+                        1 => format!("{shown} and 1 more file"),
+                        n => format!("{shown} and {n} more files"),
+                    };
+                    format!(
+                        "[More than {per_file} matches in {names}; grep keeps the first {per_file} per file when searching a directory. Search one file alone for up to {SINGLE_FILE_MATCHES}.]"
+                    )
+                });
             }
             if out.untagged {
                 notices.push(

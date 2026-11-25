@@ -657,6 +657,57 @@ async fn grep_stays_under_the_spill_threshold_and_records_only_what_it_shows() {
 }
 
 #[tokio::test]
+async fn grep_caps_matches_per_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot: String = (1..=60).map(|i| format!("needle {i}\n")).collect();
+    std::fs::write(dir.path().join("a_hot.txt"), &hot).unwrap();
+    std::fs::write(dir.path().join("b_cold.txt"), "needle cold\n").unwrap();
+    let cx = cx(dir.path());
+
+    // A directory search keeps 10 hits per file, so the file after the hot one still shows.
+    let out = call("grep", json!({"pattern": "needle"}), &cx).await;
+    let shown = text(&out);
+    assert!(shown.contains("*10:needle 10\n"), "{shown}");
+    assert!(!shown.contains("*11:"), "{shown}");
+    assert!(shown.contains("*1:needle cold"), "{shown}");
+    assert!(
+        shown.contains("[More than 10 matches in a_hot.txt; grep keeps the first 10 per file"),
+        "{shown}"
+    );
+    let head = shown.lines().next().unwrap().to_owned();
+    let out = edit_with(&head, "PUT 11.=11:\n+y", &cx).await;
+    assert!(
+        out.is_error && text(&out).contains("never displayed"),
+        "{}",
+        text(&out)
+    );
+
+    // One file alone keeps 50.
+    let out = call(
+        "grep",
+        json!({"pattern": "needle", "path": "a_hot.txt"}),
+        &cx,
+    )
+    .await;
+    let shown = text(&out);
+    assert!(shown.contains("*50:needle 50\n"), "{shown}");
+    assert!(!shown.contains("*51:"), "{shown}");
+    assert!(
+        shown.contains("[More than 50 matches; grep keeps the first 50 in a file."),
+        "{shown}"
+    );
+
+    // Exactly at the cap is complete: no notice.
+    let out = call(
+        "grep",
+        json!({"pattern": "^needle ([1-9]|10)$", "path": "."}),
+        &cx,
+    )
+    .await;
+    assert!(!text(&out).contains("More than"), "{}", text(&out));
+}
+
+#[tokio::test]
 async fn bash_runs_in_cwd_and_times_out() {
     let dir = tempfile::tempdir().unwrap();
     let cx = cx(dir.path());
