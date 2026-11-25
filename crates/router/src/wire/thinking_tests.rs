@@ -281,3 +281,262 @@ fn bedrock_budget_and_named_levels() {
         (32_000 + 32_768, format!("{:?}", Some(R::Max)))
     );
 }
+
+// Thinking-off (`Off`): omp 18.22 with `disableReasoning: true` (its `off`), per provider.
+
+#[test]
+fn anthropic_off() {
+    let c = catalog();
+    let off = |r: &str| body(&c, r, Some(Off));
+    // Budget and budget-effort Claude: `disabled`, sampling allowed again, no thinking headroom.
+    for r in ["anthropic/claude-haiku-4-5", "anthropic/claude-opus-4-5"] {
+        let b = off(r);
+        assert_eq!(b["thinking"], json!({"type": "disabled"}), "{r}");
+        assert!(b.get("output_config").is_none(), "{r}");
+        assert_eq!(b["temperature"], 0.5, "{r}");
+        assert_eq!(b["max_tokens"], 32_000, "{r}");
+    }
+    // Adaptive-only Claude cannot switch adaptive thinking off: no `thinking`, the lowest effort.
+    let b = off("anthropic/claude-opus-4-7");
+    assert!(b.get("thinking").is_none());
+    assert_eq!(b["output_config"], json!({"effort": "low"}));
+    // On Vertex rawPredict the effort field is dropped (it needs a beta the adapter cannot send).
+    let (m, compat) = row(&c, "google-vertex/claude-opus-4-6@default");
+    let b = anthropic::body(&m, &compat, &ctx(), &opts(Some(Off)), true);
+    assert!(b.get("thinking").is_none() && b.get("output_config").is_none());
+    assert_eq!(b["temperature"], 0.5);
+    // Sonnet 5.5 rejects `disabled`: `between_tools` is its lowest setting.
+    let b = off("anthropic/claude-sonnet-5-5");
+    assert_eq!(b["thinking"], json!({"type": "between_tools"}));
+    assert!(b.get("temperature").is_none());
+    // Haiku 5.5 is adaptive but takes `disabled` (`compat.disabled_thinking`).
+    assert_eq!(
+        off("anthropic/claude-haiku-5-5")["thinking"],
+        json!({"type": "disabled"})
+    );
+    // MiniMax M3 (adaptive tag only, may think less): `disabled`. M2 always reasons: its lowest level.
+    assert_eq!(
+        off("minimax/MiniMax-M3")["thinking"],
+        json!({"type": "disabled"})
+    );
+    assert_eq!(
+        off("minimax/MiniMax-M2")["thinking"],
+        json!({"type": "adaptive"})
+    );
+    // Z.AI GLM 5.3 always reasons: budget-effort at its lowest level.
+    let b = off("zai/glm-5.3");
+    assert_eq!(b["thinking"]["budget_tokens"], 4_096);
+    assert_eq!(b["output_config"], json!({"effort": "low"}));
+}
+
+#[test]
+fn completions_off() {
+    let c = catalog();
+    let off = |r: &str| body(&c, r, Some(Off));
+    let only = |b: &Value, key: &str, want: Value| {
+        assert_eq!(b[key], want, "{b}");
+        for other in [
+            "reasoning_effort",
+            "thinking",
+            "enable_thinking",
+            "chat_template_kwargs",
+            "reasoning",
+            "venice_parameters",
+        ] {
+            assert!(other == key || b.get(other).is_none(), "{other} in {b}");
+        }
+    };
+    // `lowest-effort`: the lowest served level (or the host's word for it); `none-effort`: `none`.
+    only(
+        &off("aiand/google/gemma-4-31b-it"),
+        "reasoning_effort",
+        json!("minimal"),
+    );
+    only(
+        &off("inception/mercury-2"),
+        "reasoning_effort",
+        json!("instant"),
+    );
+    only(
+        &off("cerebras/qwen-3.8-27b"),
+        "reasoning_effort",
+        json!("none"),
+    );
+    // The host switches.
+    only(
+        &off("aiand/qwen/qwen3.6-27b"),
+        "enable_thinking",
+        json!(false),
+    );
+    only(
+        &off("nvidia/qwen/qwen3.5-122b-a10b"),
+        "chat_template_kwargs",
+        json!({"enable_thinking": false}),
+    );
+    only(
+        &off("moonshot/kimi-k2.5"),
+        "thinking",
+        json!({"type": "disabled"}),
+    );
+    only(
+        &off("deepseek/deepseek-v4-flash"),
+        "thinking",
+        json!({"type": "disabled"}),
+    );
+    only(
+        &off("openrouter/aion-labs/aion-2.0"),
+        "reasoning",
+        json!({"enabled": false}),
+    );
+    // A model without an effort dial can still be switched off.
+    only(
+        &off("cline-pass/cline-free/nemotron-3.5-super-vl"),
+        "reasoning",
+        json!({"enabled": false}),
+    );
+    let venice = c
+        .all()
+        .into_iter()
+        .find(|m| c.compat(m).reasoning_disable_mode.as_deref() == Some("venice-disable-thinking"))
+        .expect("a Venice row");
+    let b = completions::body(&venice, &c.compat(&venice), &ctx(), &opts(Some(Off)));
+    only(&b, "venice_parameters", json!({"disable_thinking": true}));
+    // Kimi Code K3 always reasons: its lowest level, in the kimi dialect.
+    assert_eq!(
+        off("kimi-code/k3")["thinking"],
+        json!({"type": "enabled", "effort": "low"})
+    );
+    // Off routes to the `off` upstream id.
+    let b = off("nanogpt/xiaomi/mimo-v2-flash");
+    assert_eq!(b["model"], "xiaomi/mimo-v2-flash");
+    assert_eq!(b["reasoning_effort"], "low");
+}
+
+#[test]
+fn responses_off() {
+    let c = catalog();
+    let reasoning = |r: &str| body(&c, r, Some(Off)).get("reasoning").cloned();
+    // `lowest-effort` and `none-effort` without a summary; Codex keeps it.
+    assert_eq!(
+        reasoning("bedrock-mantle/openai.gpt-5.4"),
+        Some(json!({"effort": "low"}))
+    );
+    assert_eq!(
+        reasoning("github-copilot/gpt-5"),
+        Some(json!({"effort": "minimal"}))
+    );
+    assert_eq!(
+        reasoning("openai-codex/gpt-5.6-sol"),
+        Some(json!({"effort": "low", "summary": "auto"}))
+    );
+    // o1 always reasons: its lowest level, as a normal request.
+    assert_eq!(
+        reasoning("openai/o1"),
+        Some(json!({"effort": "minimal", "summary": "auto"}))
+    );
+    // No dial and no off switch: nothing.
+    assert_eq!(reasoning("xai/grok-4"), None);
+    let b = body(&c, "xai/grok-4", Some(Off));
+    assert_eq!(b["include"], json!(["reasoning.encrypted_content"]));
+}
+
+#[test]
+fn google_off() {
+    let c = catalog();
+    let config = |r: &str| {
+        body(&c, r, Some(Off))["generationConfig"]
+            .get("thinkingConfig")
+            .cloned()
+    };
+    // Budget models: a zero budget, no headroom.
+    assert_eq!(
+        config("google/gemini-2.5-flash"),
+        Some(json!({"includeThoughts": false, "thinkingBudget": 0}))
+    );
+    assert_eq!(
+        body(&c, "google/gemini-2.5-flash", Some(Off))["generationConfig"]["maxOutputTokens"],
+        32_000
+    );
+    // Gemma 4 must be told explicitly (`suppress_when_off`).
+    assert_eq!(
+        config("google/gemma-4-26b"),
+        Some(json!({"includeThoughts": false, "thinkingLevel": "MINIMAL"}))
+    );
+    // Gemini 3 and 2.5 Pro always reason: their lowest level.
+    assert_eq!(
+        config("google/gemini-3-pro-preview"),
+        Some(json!({"includeThoughts": true, "thinkingLevel": "LOW"}))
+    );
+    assert_eq!(
+        config("google-vertex/gemini-3-flash-preview"),
+        Some(json!({"includeThoughts": true, "thinkingLevel": "MINIMAL"}))
+    );
+    assert_eq!(
+        config("google/gemini-2.5-pro"),
+        Some(json!({"includeThoughts": true, "thinkingBudget": 128}))
+    );
+}
+
+#[test]
+fn gemini_cli_off() {
+    let c = catalog();
+    // The `off` upstream id; the Gemini CLI leaves thinkingConfig out unless suppression is required.
+    let b = body(&c, "google-gemini-cli/gemini-2.5-flash", Some(Off));
+    assert_eq!(b["model"], "gemini-2.5-flash");
+    assert!(
+        b["request"]["generationConfig"]
+            .get("thinkingConfig")
+            .is_none()
+    );
+    let b = body(&c, "google-antigravity/claude-sonnet-4-5", Some(Off));
+    assert_eq!(b["model"], "claude-sonnet-4-5");
+    // Antigravity Gemini 3 re-applies its default without a config: explicit MINIMAL, `off` id.
+    let b = body(&c, "google-antigravity/gemini-3-pro", Some(Off));
+    assert_eq!(b["model"], "gemini-3-pro-low");
+    assert_eq!(
+        b["request"]["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": false, "thinkingLevel": "MINIMAL"})
+    );
+    let b = body(&c, "google-antigravity/gemini-3.1-pro", Some(Off));
+    assert_eq!(
+        b["request"]["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": false, "thinkingBudget": 0})
+    );
+}
+
+#[test]
+fn ollama_off() {
+    let c = catalog();
+    assert_eq!(
+        body(&c, "ollama-cloud/deepseek-v3.1:671b", Some(Off))["think"],
+        false
+    );
+    // GLM 5.3 always reasons: its lowest level.
+    assert_eq!(body(&c, "ollama-cloud/glm-5.3", Some(Off))["think"], "low");
+}
+
+#[test]
+fn bedrock_off_sends_no_reasoning() {
+    use crate::thinking::Plan;
+    let c = catalog();
+    let (m, compat) = row(&c, "amazon-bedrock/anthropic.claude-opus-4-7");
+    let p = Plan::new(&m, &compat, &opts(Some(Off))).unwrap();
+    assert!(p.is_off());
+    // Kimi K3 on Bedrock always reasons: its lowest level.
+    let (m, compat) = row(&c, "amazon-bedrock/global.moonshotai.kimi-k3");
+    let p = Plan::new(&m, &compat, &opts(Some(Off))).unwrap();
+    assert_eq!(p.effort, Low);
+}
+
+#[test]
+fn unset_effort_still_sends_nothing() {
+    let c = catalog();
+    let b = body(&c, "anthropic/claude-haiku-4-5", None);
+    assert!(b.get("thinking").is_none());
+    let b = body(&c, "moonshot/kimi-k2.5", None);
+    assert!(b.get("thinking").is_none());
+    let b = body(&c, "google/gemini-2.5-flash", None);
+    assert!(b["generationConfig"].get("thinkingConfig").is_none());
+    let b = body(&c, "openrouter/aion-labs/aion-2.0", None);
+    assert!(b.get("reasoning").is_none());
+}
