@@ -5,7 +5,7 @@ mod convert;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::{Future, StreamExt, stream};
@@ -97,6 +97,7 @@ where
                 model,
                 started,
                 metrics: RequestMetrics::default(),
+                response: Arc::default(),
             };
             run.send(Event::Start);
             let cancel = opts.cancel.clone();
@@ -183,7 +184,12 @@ struct Run {
     model: Model,
     started: Instant,
     metrics: RequestMetrics,
+    /// Status and normalized rate limits of the latest HTTP response, set by genai's `on_response` hook.
+    response: Arc<Mutex<Option<ResponseHead>>>,
 }
+
+/// HTTP status and normalized rate-limit headers of one response.
+type ResponseHead = (u16, BTreeMap<String, String>);
 
 /// One streamed assistant message being assembled; indices into `content` are the event indices.
 #[derive(Default)]
@@ -237,10 +243,22 @@ impl Run {
         stop_reason: StopReason,
         error: String,
     ) {
+        self.absorb_response();
         self.metrics.duration_ms = self.started.elapsed().as_millis() as u64;
         let message = self.assistant(content, usage, stop_reason, Some(error));
         let metrics = std::mem::take(&mut self.metrics);
         self.send(Event::Error { message, metrics });
+    }
+
+    /// Moves the latest HTTP response status and rate limits into the metrics.
+    fn absorb_response(&mut self) {
+        let Some((status, limits)) = self.response.lock().unwrap().take() else {
+            return;
+        };
+        self.metrics.http_status = Some(status);
+        if !limits.is_empty() {
+            self.metrics.rate_limit = limits;
+        }
     }
 
     async fn genai(
@@ -261,6 +279,7 @@ impl Run {
         };
         let kind = target.service.model.adapter_kind;
         let req = convert::chat_request(&self.model, compat, kind, &ctx, opts);
+        let response = self.response.clone();
         let options = convert::chat_options(
             &self.model,
             compat,
@@ -268,7 +287,11 @@ impl Run {
             &req,
             opts,
             target.extra_headers.clone(),
-        );
+        )
+        .with_on_response(move |status, headers| {
+            let limits = rate_limit_headers(&header_map(headers), now_ms());
+            *response.lock().unwrap() = Some((status.as_u16(), limits));
+        });
         let tool_prefix = auth.tool_prefix.as_deref().unwrap_or("");
 
         loop {
@@ -378,12 +401,10 @@ impl Run {
 
     /// Errors before any content are retryable when transient; later ones end the stream with what we have.
     fn on_error(&mut self, e: &genai::Error, acc: Acc) -> Attempt {
+        self.absorb_response();
         let (status, headers) = http_failure(e);
+        // Mid-stream failures after a 200 carry no status: they count as transport errors.
         self.metrics.http_status = status;
-        let limits = rate_limit_headers(&headers);
-        if !limits.is_empty() {
-            self.metrics.rate_limit = limits;
-        }
         let error = e.to_string();
         if acc.content.is_empty() && is_transient(e, status) {
             return Attempt::Retry {
@@ -553,7 +574,7 @@ impl Run {
             _ if has_tools => StopReason::ToolUse,
             _ => StopReason::Stop,
         };
-        self.metrics.http_status = Some(200);
+        self.absorb_response();
         self.metrics.duration_ms = self.started.elapsed().as_millis() as u64;
         let message = self.assistant(acc.content, usage, stop_reason, None);
         let metrics = std::mem::take(&mut self.metrics);
@@ -645,20 +666,15 @@ fn http_failure(e: &genai::Error) -> (Option<u16>, BTreeMap<String, String>) {
         _ => None,
     };
     let e = inner.unwrap_or(e);
-    let headers = e
-        .headers()
-        .map(|h| {
-            h.iter()
-                .filter_map(|(k, v)| {
-                    Some((
-                        k.as_str().to_ascii_lowercase(),
-                        v.to_str().ok()?.to_string(),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let headers = e.headers().map(header_map).unwrap_or_default();
     (e.status().map(|s| s.as_u16()), headers)
+}
+
+/// Header names are lowercase in `HeaderMap`; non-UTF-8 values are dropped.
+fn header_map(h: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {
+    h.iter()
+        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+        .collect()
 }
 
 fn is_transient(e: &genai::Error, status: Option<u16>) -> bool {
@@ -683,30 +699,119 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
     Some(Duration::from_millis((secs.max(0.0) * 1000.0) as u64))
 }
 
-/// Normalizes provider rate-limit headers to `<resource>-<field>` (e.g. "requests-remaining", "tokens-reset").
-fn rate_limit_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+/// Normalizes provider rate-limit headers to `<resource>-<field>`: resource is `requests`, `tokens`,
+/// `input-tokens` or `output-tokens`; field is `limit`/`remaining` (integers) or `reset` (unix ms).
+/// Anthropic is `anthropic-ratelimit-<resource>-<field>`, OpenAI/Groq/xAI `x-ratelimit-<field>-<resource>`,
+/// OpenRouter `x-ratelimit-<field>` (requests). Other keys (e.g. Anthropic `unified-*`) are dropped.
+fn rate_limit_headers(headers: &BTreeMap<String, String>, now: i64) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in headers {
-        if k == "retry-after" {
-            out.insert(k.clone(), v.clone());
-            continue;
-        }
         let Some(rest) = ["x-ratelimit-", "anthropic-ratelimit-", "ratelimit-"]
             .iter()
             .find_map(|p| k.strip_prefix(p))
         else {
             continue;
         };
-        // OpenAI style is `<field>-<resource>`; Anthropic is `<resource>-<field>`.
-        let key = match rest.split_once('-') {
-            Some((field @ ("limit" | "remaining" | "reset"), resource)) => {
-                format!("{resource}-{field}")
-            }
-            _ => rest.to_string(),
+        let (resource, field) = match rest.split_once('-') {
+            Some((field @ ("limit" | "remaining" | "reset"), resource)) => (resource, field),
+            Some(_) => match rest.rsplit_once('-') {
+                Some(pair) => pair,
+                None => continue,
+            },
+            None => ("requests", rest),
         };
-        out.insert(key, v.clone());
+        if !matches!(
+            resource,
+            "requests" | "tokens" | "input-tokens" | "output-tokens"
+        ) {
+            continue;
+        }
+        let v = v.trim();
+        let value = match field {
+            "limit" | "remaining" => v
+                .parse::<u64>()
+                .ok()
+                .or_else(|| {
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|n| *n >= 0.0)
+                        .map(|n| n as u64)
+                })
+                .map(|n| n.to_string()),
+            "reset" => reset_ms(v, now).map(|ms| ms.to_string()),
+            _ => None,
+        };
+        if let Some(value) = value {
+            out.insert(format!("{resource}-{field}"), value);
+        }
     }
     out
+}
+
+/// Reset time as unix ms from an RFC 3339 timestamp (Anthropic), a Go-style duration such as
+/// `6m0s` or `20ms` (OpenAI, Groq), or a bare number: epoch ms (OpenRouter), epoch seconds, or seconds from now.
+fn reset_ms(v: &str, now: i64) -> Option<i64> {
+    if let Ok(n) = v.parse::<f64>() {
+        return Some(match n {
+            n if n >= 1e12 => n as i64,
+            n if n >= 1e9 => (n * 1000.0) as i64,
+            n => now + (n.max(0.0) * 1000.0) as i64,
+        });
+    }
+    if v.contains('T') {
+        return rfc3339_ms(v);
+    }
+    let mut total = 0.0;
+    let mut rest = v;
+    while !rest.is_empty() {
+        let num_end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let unit_end = rest[num_end..]
+            .find(|c: char| c.is_ascii_digit())
+            .map_or(rest.len(), |i| num_end + i);
+        let n: f64 = rest[..num_end].parse().ok()?;
+        let unit_ms = match &rest[num_end..unit_end] {
+            "ms" => 1.0,
+            "s" => 1e3,
+            "m" => 60e3,
+            "h" => 3600e3,
+            _ => return None,
+        };
+        total += n * unit_ms;
+        rest = &rest[unit_end..];
+    }
+    Some(now + total as i64)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` to unix ms.
+fn rfc3339_ms(v: &str) -> Option<i64> {
+    let (date, time) = v.split_once(['T', 't'])?;
+    let mut d = date.splitn(3, '-').map(str::parse::<i64>);
+    let (y, mo, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let (clock, offset_min) = match time.strip_suffix(['Z', 'z']) {
+        Some(clock) => (clock, 0),
+        None => {
+            let (clock, off) = time.split_at(time.rfind(['+', '-'])?);
+            let (h, m) = off[1..].split_once(':')?;
+            let min = h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?;
+            (clock, if off.starts_with('-') { -min } else { min })
+        }
+    };
+    let mut t = clock.splitn(3, ':');
+    let (h, mi) = (
+        t.next()?.parse::<i64>().ok()?,
+        t.next()?.parse::<i64>().ok()?,
+    );
+    let secs: f64 = t.next()?.parse().ok()?;
+    // Days since the epoch (Howard Hinnant's days_from_civil).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(
+        (days * 86_400 + h * 3600 + mi * 60 - offset_min * 60) * 1000
+            + (secs * 1000.0).round() as i64,
+    )
 }
 
 fn now_ms() -> i64 {

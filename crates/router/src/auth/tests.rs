@@ -484,11 +484,15 @@ async fn secrets_live_in_keychain_not_file() {
         "{file}"
     );
     let kc = secrets.0.lock().unwrap().clone();
-    assert_eq!(kc["openai:api_key"], "sk-secret");
-    assert!(
-        kc["anthropic:oauth"].contains("acc-secret")
-            && kc["anthropic:oauth"].contains("ref-secret")
+    assert_eq!(
+        kc.keys().collect::<Vec<_>>(),
+        ["credentials"],
+        "one Keychain item"
     );
+    let blob: Value = serde_json::from_str(&kc["credentials"]).unwrap();
+    assert_eq!(blob["api_keys"]["openai"], "sk-secret");
+    assert_eq!(blob["oauth"]["anthropic"]["access"], "acc-secret");
+    assert_eq!(blob["oauth"]["anthropic"]["refresh"], "ref-secret");
 
     let reopened = AuthStore::open_with(&path, Some(secrets.clone()))
         .unwrap()
@@ -520,15 +524,19 @@ fn open_migrates_file_secrets_into_keychain() {
     let file = std::fs::read_to_string(&path).unwrap();
     assert!(!file.contains("legacy"), "{file}");
     assert!(file.contains("me@example.com"), "{file}");
-    assert_eq!(secrets.0.lock().unwrap()["openai:api_key"], "sk-legacy");
+    let blob: Value = serde_json::from_str(&secrets.0.lock().unwrap()["credentials"]).unwrap();
+    assert_eq!(blob["api_keys"]["openai"], "sk-legacy");
     let cred = store.oauth_cred("anthropic").unwrap();
     assert_eq!(
         (cred.access.as_str(), cred.refresh.as_str(), cred.expires),
         ("acc-legacy", "ref-legacy", 1)
     );
 
-    // Entries whose Keychain item vanished are dropped.
-    secrets.0.lock().unwrap().remove("openai:api_key");
+    // Entries missing from the Keychain item are dropped.
+    secrets.0.lock().unwrap().insert(
+        "credentials".into(),
+        json!({ "oauth": blob["oauth"] }).to_string(),
+    );
     let reopened = AuthStore::open_with(&path, Some(secrets.clone())).unwrap();
     assert!(
         reopened
@@ -537,6 +545,75 @@ fn open_migrates_file_secrets_into_keychain() {
             .all(|s| s.source != CredentialSource::ApiKey || s.provider != "openai")
     );
     assert!(reopened.oauth_cred("anthropic").is_some());
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("openai"));
+}
+
+#[test]
+fn open_merges_per_provider_items_into_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials.json");
+    let file = json!({
+        "api_keys": { "openai": "" },
+        "oauth": { "anthropic": { "expires": 1, "email": "me@example.com" } },
+    });
+    std::fs::write(&path, file.to_string()).unwrap();
+    let secrets = Arc::new(secrets::MemSecrets::default());
+    {
+        let mut kc = secrets.0.lock().unwrap();
+        kc.insert("openai:api_key".into(), "sk-old".into());
+        kc.insert(
+            "anthropic:oauth".into(),
+            json!({ "access": "a", "refresh": "r" }).to_string(),
+        );
+    }
+    let store = AuthStore::open_with(&path, Some(secrets.clone())).unwrap();
+
+    let kc = secrets.0.lock().unwrap().clone();
+    assert_eq!(
+        kc.keys().collect::<Vec<_>>(),
+        ["credentials"],
+        "old items deleted"
+    );
+    let blob: Value = serde_json::from_str(&kc["credentials"]).unwrap();
+    assert_eq!(blob["api_keys"]["openai"], "sk-old");
+    assert_eq!(
+        blob["oauth"]["anthropic"],
+        json!({ "access": "a", "refresh": "r" })
+    );
+    let cred = store.oauth_cred("anthropic").unwrap();
+    assert_eq!((cred.access.as_str(), cred.refresh.as_str()), ("a", "r"));
+    assert!(
+        store
+            .status()
+            .iter()
+            .any(|s| s.source == CredentialSource::ApiKey && s.provider == "openai")
+    );
+}
+
+#[test]
+fn file_backend_keeps_secrets_in_file_and_drops_stripped_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials.json");
+    std::fs::write(&path, json!({ "api_keys": { "openai": "" } }).to_string()).unwrap();
+    let store = AuthStore::open_with(&path, None).unwrap();
+    assert!(
+        store
+            .status()
+            .iter()
+            .all(|s| s.source != CredentialSource::ApiKey)
+    );
+    store.set_api_key("xai", "xai-key").unwrap();
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains("xai-key"), "{file}");
+}
+
+#[test]
+fn keychain_is_release_only_unless_forced() {
+    use secrets::use_keychain;
+    assert!(use_keychain(None, false));
+    assert!(!use_keychain(None, true));
+    assert!(use_keychain(Some("1"), true));
+    assert!(!use_keychain(Some("0"), false));
 }
 
 struct NoUi;

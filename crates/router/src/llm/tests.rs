@@ -582,20 +582,171 @@ fn cost_uses_per_million_rates_and_1h_write_premium() {
 #[test]
 fn rate_limit_headers_normalize() {
     let h: BTreeMap<String, String> = [
+        // OpenAI / Groq / xAI
+        ("x-ratelimit-limit-requests", "500"),
         ("x-ratelimit-remaining-requests", "9"),
-        ("anthropic-ratelimit-tokens-remaining", "100"),
+        ("x-ratelimit-reset-requests", "1h2m3.5s"),
+        ("x-ratelimit-reset-tokens", "20ms"),
+        // Anthropic
+        ("anthropic-ratelimit-input-tokens-remaining", "100"),
+        (
+            "anthropic-ratelimit-output-tokens-reset",
+            "2024-02-29T23:59:59-05:30",
+        ),
+        ("anthropic-ratelimit-unified-5h-utilization", "0.1"),
+        ("anthropic-ratelimit-tokens-limit", "not-a-number"),
         ("retry-after", "2"),
         ("content-type", "json"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    let out = rate_limit_headers(&h);
-    assert_eq!(out["requests-remaining"], "9");
-    assert_eq!(out["tokens-remaining"], "100");
-    assert_eq!(out["retry-after"], "2");
-    assert_eq!(out.len(), 3);
+    let now = 1_000_000;
+    let out = rate_limit_headers(&h, now);
+    let expected: BTreeMap<String, String> = [
+        ("requests-limit", "500".to_string()),
+        ("requests-remaining", "9".into()),
+        ("requests-reset", (now + 3_723_500).to_string()),
+        ("tokens-reset", (now + 20).to_string()),
+        ("input-tokens-remaining", "100".into()),
+        ("output-tokens-reset", "1709270999000".into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(out, expected);
     assert_eq!(retry_after(&h), Some(std::time::Duration::from_secs(2)));
+
+    // OpenRouter: bare `x-ratelimit-<field>` for requests, reset in epoch ms; IETF draft reset in seconds.
+    let h: BTreeMap<String, String> = [
+        ("x-ratelimit-limit", "20"),
+        ("x-ratelimit-reset", "1795608030000"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let out = rate_limit_headers(&h, now);
+    assert_eq!(out["requests-limit"], "20");
+    assert_eq!(out["requests-reset"], "1795608030000");
+    let h = BTreeMap::from([("ratelimit-reset".to_string(), "30".to_string())]);
+    assert_eq!(
+        rate_limit_headers(&h, now)["requests-reset"],
+        (now + 30_000).to_string()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn anthropic_rate_limit_headers_on_success() {
+    let body = named_sse(&[
+        json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5", "content": [], "stop_reason": null, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        json!({"type": "message_stop"}),
+    ]);
+    let headers = vec![
+        ("anthropic-ratelimit-requests-limit", "50"),
+        ("anthropic-ratelimit-requests-remaining", "49"),
+        ("anthropic-ratelimit-requests-reset", "2026-11-25T12:00:30Z"),
+        ("anthropic-ratelimit-input-tokens-limit", "30000"),
+        ("anthropic-ratelimit-input-tokens-remaining", "29000"),
+        (
+            "anthropic-ratelimit-output-tokens-reset",
+            "2026-11-25T12:00:00.500+09:00",
+        ),
+        ("anthropic-ratelimit-unified-status", "allowed"),
+    ];
+    let (base, _) = serve(vec![(200, headers, body)]).await;
+    let m = model(
+        "anthropic",
+        "claude-sonnet-4-5",
+        "anthropic-messages",
+        &base,
+    );
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("sk-ant"),
+    ))
+    .await;
+    let (content, _, stop, metrics) = done(&events);
+    assert_eq!((text_of(&content).as_str(), stop), ("hi", StopReason::Stop));
+    assert_eq!(metrics.http_status, Some(200));
+    let expected: BTreeMap<String, String> = [
+        ("requests-limit", "50"),
+        ("requests-remaining", "49"),
+        ("requests-reset", "1795608030000"),
+        ("input-tokens-limit", "30000"),
+        ("input-tokens-remaining", "29000"),
+        ("output-tokens-reset", "1795575600500"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(metrics.rate_limit, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn openai_rate_limit_headers_on_success() {
+    let body = sse(&[
+        json!({"id": "c", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]}),
+    ]) + "data: [DONE]\n\n";
+    let headers = vec![
+        ("x-ratelimit-limit-requests", "500"),
+        ("x-ratelimit-remaining-requests", "499"),
+        ("x-ratelimit-reset-requests", "120ms"),
+        ("x-ratelimit-limit-tokens", "30000"),
+        ("x-ratelimit-remaining-tokens", "29000"),
+        ("x-ratelimit-reset-tokens", "6m0s"),
+    ];
+    let (base, _) = serve(vec![(200, headers, body)]).await;
+    let m = model(
+        "openai",
+        "gpt-4.1",
+        "openai-completions",
+        &format!("{base}/v1"),
+    );
+    let before = now_ms();
+    let events = collect(run_stream(
+        &m,
+        &weather_ctx(),
+        &StreamOptions::default(),
+        key("k"),
+    ))
+    .await;
+    let after = now_ms();
+    let (content, _, _, metrics) = done(&events);
+    assert_eq!(text_of(&content), "hi");
+    assert_eq!(metrics.http_status, Some(200));
+    let rl = &metrics.rate_limit;
+    let keys: Vec<&str> = rl.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "requests-limit",
+            "requests-remaining",
+            "requests-reset",
+            "tokens-limit",
+            "tokens-remaining",
+            "tokens-reset"
+        ]
+    );
+    assert_eq!(
+        (
+            rl["requests-limit"].as_str(),
+            rl["requests-remaining"].as_str()
+        ),
+        ("500", "499")
+    );
+    assert_eq!(
+        (rl["tokens-limit"].as_str(), rl["tokens-remaining"].as_str()),
+        ("30000", "29000")
+    );
+    let reset = |k: &str| rl[k].parse::<i64>().unwrap();
+    assert!((before + 120..=after + 120).contains(&reset("requests-reset")));
+    assert!((before + 360_000..=after + 360_000).contains(&reset("tokens-reset")));
 }
 
 fn anthropic_sse() -> String {

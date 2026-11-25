@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-/// Keychain-style secret store keyed by account name (`<provider>:<kind>`).
+/// Keychain-style secret store keyed by account name.
 pub(crate) trait Secrets: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<String>>;
     fn set(&self, account: &str, secret: &str) -> Result<()>;
@@ -10,12 +10,27 @@ pub(crate) trait Secrets: Send + Sync {
     fn delete(&self, account: &str) -> Result<()>;
 }
 
-/// The OS secret store, or `None` where secrets stay in the credentials file.
+/// The macOS Keychain, or `None` to keep secrets in the 0600 credentials file. Debug builds skip
+/// the Keychain (each rebuild changes the code signature, so access prompts never stick);
+/// `HERNESS_KEYCHAIN=1`/`0` forces it on/off.
 pub(crate) fn system() -> Option<std::sync::Arc<dyn Secrets>> {
     #[cfg(target_os = "macos")]
-    return Some(std::sync::Arc::new(Keychain));
-    #[cfg(not(target_os = "macos"))]
+    if use_keychain(
+        std::env::var("HERNESS_KEYCHAIN").ok().as_deref(),
+        cfg!(debug_assertions),
+    ) {
+        return Some(std::sync::Arc::new(Keychain));
+    }
     None
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn use_keychain(env: Option<&str>, debug: bool) -> bool {
+    match env {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !debug,
+    }
 }
 
 #[cfg(target_os = "macos")]

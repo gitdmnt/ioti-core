@@ -9,7 +9,7 @@ pub(crate) mod oauth;
 pub(crate) mod secrets;
 mod xai;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -164,82 +164,102 @@ struct Stored {
     oauth: BTreeMap<String, OAuthCred>,
 }
 
-/// Keychain payload of one OAuth login.
-#[derive(Serialize, Deserialize)]
+/// All secrets, stored as one Keychain item so a signed build prompts at most once.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct SecretBlob {
+    #[serde(default)]
+    api_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    oauth: BTreeMap<String, Tokens>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Tokens {
     access: String,
     refresh: String,
 }
 
-fn api_key_account(provider: &str) -> String {
-    format!("{provider}:api_key")
+/// Account of the single Keychain item holding `SecretBlob` JSON.
+const SECRETS_ACCOUNT: &str = "credentials";
+
+/// Per-provider items written by earlier versions; migrated into `SECRETS_ACCOUNT`.
+fn legacy_accounts(provider: &str) -> [String; 2] {
+    [format!("{provider}:api_key"), format!("{provider}:oauth")]
 }
 
-fn oauth_account(provider: &str) -> String {
-    format!("{provider}:oauth")
-}
-
-fn tokens_json(c: &OAuthCred) -> Result<String> {
-    Ok(serde_json::to_string(&Tokens {
-        access: c.access.clone(),
-        refresh: c.refresh.clone(),
-    })?)
+fn save_blob(secrets: &dyn Secrets, blob: &SecretBlob) -> Result<()> {
+    if blob == &SecretBlob::default() {
+        secrets.delete(SECRETS_ACCOUNT)
+    } else {
+        secrets.set(SECRETS_ACCOUNT, &serde_json::to_string(blob)?)
+    }
 }
 
 impl Stored {
-    /// Fills secrets from `secrets`, moving any found in the file there. Entries whose secret is
-    /// missing are dropped. Returns whether the file needs rewriting.
+    /// Fills secrets from `secrets`, moving any found in the file or in legacy per-provider items
+    /// into the single item. Entries without a secret are dropped. Returns whether the file needs rewriting.
     fn load_secrets(&mut self, secrets: &dyn Secrets) -> Result<bool> {
+        let saved: SecretBlob = match secrets.get(SECRETS_ACCOUNT)? {
+            Some(json) => {
+                serde_json::from_str(&json).context("Keychain credentials item is corrupt")?
+            }
+            None => SecretBlob::default(),
+        };
+        // Legacy items are best-effort: unreadable ones count as missing.
+        let legacy = |account: &str| secrets.get(account).ok().flatten();
+        let mut legacy_found = Vec::new();
         let mut dirty = false;
         for (p, key) in &mut self.api_keys {
-            if key.is_empty() {
-                *key = secrets.get(&api_key_account(p))?.unwrap_or_default();
-            } else {
-                secrets.set(&api_key_account(p), key)?;
+            if !key.is_empty() {
                 dirty = true;
+            } else if let Some(k) = saved.api_keys.get(p) {
+                key.clone_from(k);
+            } else if let Some(k) = legacy(&legacy_accounts(p)[0]) {
+                *key = k;
+                legacy_found.push(legacy_accounts(p)[0].clone());
             }
         }
         for (p, c) in &mut self.oauth {
-            if c.access.is_empty() && c.refresh.is_empty() {
-                if let Some(json) = secrets.get(&oauth_account(p))? {
-                    let t: Tokens = serde_json::from_str(&json)
-                        .with_context(|| format!("Keychain item {p}:oauth is corrupt"))?;
-                    (c.access, c.refresh) = (t.access, t.refresh);
-                }
-            } else {
-                secrets.set(&oauth_account(p), &tokens_json(c)?)?;
+            if !c.access.is_empty() || !c.refresh.is_empty() {
                 dirty = true;
+            } else if let Some(t) = saved.oauth.get(p) {
+                (c.access, c.refresh) = (t.access.clone(), t.refresh.clone());
+            } else if let Some(t) = legacy(&legacy_accounts(p)[1])
+                .and_then(|json| serde_json::from_str::<Tokens>(&json).ok())
+            {
+                (c.access, c.refresh) = (t.access, t.refresh);
+                legacy_found.push(legacy_accounts(p)[1].clone());
             }
         }
         let n = self.api_keys.len() + self.oauth.len();
         self.api_keys.retain(|_, k| !k.is_empty());
         self.oauth
             .retain(|_, c| !(c.access.is_empty() && c.refresh.is_empty()));
+        let blob = self.secret_blob();
+        if blob != saved {
+            save_blob(secrets, &blob)?;
+        }
+        for account in legacy_found {
+            let _ = secrets.delete(&account);
+        }
         Ok(dirty || n != self.api_keys.len() + self.oauth.len())
     }
 
-    /// Writes secrets that differ from `before` to `secrets`.
-    fn sync_secrets(&self, before: &Stored, secrets: &dyn Secrets) -> Result<()> {
-        fn providers<V>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> BTreeSet<String> {
-            a.keys().chain(b.keys()).cloned().collect()
+    fn secret_blob(&self) -> SecretBlob {
+        SecretBlob {
+            api_keys: self.api_keys.clone(),
+            oauth: (self.oauth.iter())
+                .map(|(p, c)| {
+                    (
+                        p.clone(),
+                        Tokens {
+                            access: c.access.clone(),
+                            refresh: c.refresh.clone(),
+                        },
+                    )
+                })
+                .collect(),
         }
-        for p in &providers(&before.api_keys, &self.api_keys) {
-            match (before.api_keys.get(p), self.api_keys.get(p)) {
-                (old, Some(new)) if old != Some(new) => secrets.set(&api_key_account(p), new)?,
-                (Some(_), None) => secrets.delete(&api_key_account(p))?,
-                _ => {}
-            }
-        }
-        let same = |a: &OAuthCred, b: &OAuthCred| a.access == b.access && a.refresh == b.refresh;
-        for p in &providers(&before.oauth, &self.oauth) {
-            match (before.oauth.get(p), self.oauth.get(p)) {
-                (Some(old), Some(new)) if same(old, new) => {}
-                (_, Some(new)) => secrets.set(&oauth_account(p), &tokens_json(new)?)?,
-                (Some(_), None) => secrets.delete(&oauth_account(p))?,
-                (None, None) => {}
-            }
-        }
-        Ok(())
     }
 
     fn without_secrets(&self) -> Stored {
@@ -266,7 +286,8 @@ pub struct AuthStore {
 }
 
 impl AuthStore {
-    /// Credentials file inside the app data dir (0600); secrets go to the macOS Keychain.
+    /// Credentials file inside the app data dir (0600); secrets go to the macOS Keychain in
+    /// release builds (see `secrets::system`).
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, secrets::system())
     }
@@ -282,11 +303,20 @@ impl AuthStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        if let Some(sec) = &secrets
-            && stored.load_secrets(&**sec)?
-        {
-            write_private(path, &serde_json::to_vec_pretty(&stored.without_secrets())?)
-                .with_context(|| format!("saving credentials to {}", path.display()))?;
+        match &secrets {
+            Some(sec) => {
+                if stored.load_secrets(&**sec)? {
+                    write_private(path, &serde_json::to_vec_pretty(&stored.without_secrets())?)
+                        .with_context(|| format!("saving credentials to {}", path.display()))?;
+                }
+            }
+            // Entries stripped by a Keychain-backed build are unusable without the Keychain.
+            None => {
+                stored.api_keys.retain(|_, k| !k.is_empty());
+                stored
+                    .oauth
+                    .retain(|_, c| !(c.access.is_empty() && c.refresh.is_empty()));
+            }
         }
         Ok(Self::new(Some(path.to_path_buf()), secrets, stored))
     }
@@ -475,14 +505,17 @@ impl AuthStore {
 
     fn update(&self, f: impl FnOnce(&mut Stored)) -> Result<()> {
         let mut s = self.stored.lock().unwrap();
-        let before = (self.path.is_some() && self.secrets.is_some()).then(|| s.clone());
+        let before = (self.path.is_some() && self.secrets.is_some()).then(|| s.secret_blob());
         f(&mut s);
         let Some(path) = &self.path else {
             return Ok(());
         };
         let on_disk = match (&self.secrets, before) {
             (Some(sec), Some(before)) => {
-                s.sync_secrets(&before, &**sec)?;
+                let blob = s.secret_blob();
+                if blob != before {
+                    save_blob(&**sec, &blob)?;
+                }
                 s.without_secrets()
             }
             _ => s.clone(),
