@@ -23,6 +23,8 @@ pub struct Routine {
     pub prompt: String,
     pub enabled: bool,
     pub last_run_at: Option<i64>,
+    /// What the last run reported (the notification body), so a run that never started is still visible in the app.
+    pub last_result: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,10 +61,12 @@ fn row(r: &Row) -> rusqlite::Result<Routine> {
         prompt: r.get(3)?,
         enabled: r.get(4)?,
         last_run_at: r.get(5)?,
+        last_result: r.get(6)?,
     })
 }
 
-const SELECT: &str = "SELECT id, bot_id, cron, prompt, enabled, last_run_at FROM routines";
+const SELECT: &str =
+    "SELECT id, bot_id, cron, prompt, enabled, last_run_at, last_result FROM routines";
 
 fn validate(input: &RoutineInput) -> anyhow::Result<()> {
     schedule(&input.cron)?;
@@ -185,6 +189,13 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
         Ok(Ok(Err(_))) => Msg::RoutineEndedEarly.text(lang),
         Ok(Err(_)) => Msg::RoutineStillRunning.text(lang),
     };
+    let _ = core.db.with(|c| {
+        c.execute(
+            "UPDATE routines SET last_result = ?1 WHERE id = ?2",
+            params![body, r.id],
+        )?;
+        Ok(())
+    });
     let name = bots::get(&core, r.bot_id)
         .map(|b| b.name)
         .unwrap_or_else(|_| Msg::BotFallbackName { id: r.bot_id }.text(lang));

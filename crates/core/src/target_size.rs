@@ -18,10 +18,26 @@ use crate::i18n::{self, Msg};
 use crate::{Core, Notification, NotificationKind, notify};
 
 pub const WARN_KEY: &str = "target_size_warn_gb";
+/// Setting holding the targets found over the limit by the last check (what the UI shows as an alert).
+const OVER_KEY: &str = "target_size_over";
 pub const DEFAULT_WARN_GB: f64 = 20.0;
 const CHECK_EVERY: Duration = Duration::from_secs(3 * 3600);
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(120);
 const GB: f64 = 1_073_741_824.0;
+
+/// A `target` found over the limit by the last check.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Over {
+    pub name: String,
+    pub path: String,
+    pub gb: f64,
+    pub limit_gb: f64,
+}
+
+/// Targets over the limit at the last check; empty when none, or when the check is off.
+pub fn over(core: &Core) -> anyhow::Result<Vec<Over>> {
+    Ok(core.db.setting(OVER_KEY)?.unwrap_or_default())
+}
 
 /// A repo whose `target` is watched.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,16 +113,24 @@ pub async fn check(core: &Core) -> anyhow::Result<Vec<(Watched, u64)>> {
 async fn check_targets(core: &Core, targets: Vec<Watched>) -> anyhow::Result<Vec<(Watched, u64)>> {
     let limit_gb = core.db.setting::<f64>(WARN_KEY)?.unwrap_or(DEFAULT_WARN_GB);
     if limit_gb <= 0.0 {
+        core.db.set_setting(OVER_KEY, &Vec::<Over>::new())?;
         return Ok(Vec::new());
     }
     let limit = (limit_gb * GB) as u64;
     let lang = i18n::lang(core);
     let mut out = Vec::new();
+    let mut over = Vec::new();
     for w in targets {
         let dir = w.target.clone();
         let size = tokio::task::spawn_blocking(move || dir_size(&dir)).await?;
         let key = dedupe_key(&w);
         if size > limit {
+            over.push(Over {
+                name: w.name.clone(),
+                path: w.target.display().to_string(),
+                gb: size as f64 / GB,
+                limit_gb,
+            });
             let n = Notification {
                 kind: NotificationKind::DiskLow,
                 title: Msg::TargetSizeTitle { repo: &w.name }.text(lang),
@@ -128,6 +152,7 @@ async fn check_targets(core: &Core, targets: Vec<Watched>) -> anyhow::Result<Vec
         }
         out.push((w, size));
     }
+    core.db.set_setting(OVER_KEY, &over)?;
     Ok(out)
 }
 
@@ -209,8 +234,10 @@ mod tests {
         core.db.set_setting(WARN_KEY, &(100_000.0 / GB)).unwrap();
         check_targets(&core, vec![w.clone()]).await.unwrap();
         assert_eq!(count(&mut rx), 1);
+        assert_eq!(over(&core).unwrap().len(), 1);
         // 0 turns it off.
         core.db.set_setting(WARN_KEY, &0.0).unwrap();
         assert!(check_targets(&core, vec![w]).await.unwrap().is_empty());
+        assert!(over(&core).unwrap().is_empty());
     }
 }

@@ -83,6 +83,7 @@ impl Db {
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("bots", "tools_tasks_only", "INTEGER NOT NULL DEFAULT 0"),
     ("events", "origin", "TEXT"),
+    ("routines", "last_result", "TEXT"),
     (
         "bots",
         "memory_consolidate_pending",
