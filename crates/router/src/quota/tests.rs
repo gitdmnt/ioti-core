@@ -66,6 +66,76 @@ fn claude_usage() {
     );
 }
 
+/// The live `/api/oauth/usage` shape (2026-11) while no 5-hour window runs: `five_hour` is null,
+/// the shared weekly cap also arrives as `limits[]` `weekly_all`, many legacy buckets are null,
+/// and `extra_usage` is enabled without a monthly limit. Values are made up.
+#[test]
+fn claude_usage_without_a_running_five_hour_window() {
+    let v = json!({
+        "five_hour": null,
+        "seven_day": {
+            "utilization": 15.0, "resets_at": "2026-12-02T09:00:00.123456+00:00",
+            "limit_dollars": null, "used_dollars": null, "remaining_dollars": null, "locked_reason": null,
+        },
+        "seven_day_oauth_apps": null,
+        "seven_day_opus": null,
+        "seven_day_sonnet": null,
+        "seven_day_cowork": null,
+        "pace": null,
+        "extra_usage": {
+            "is_enabled": true, "monthly_limit": null, "used_credits": null, "utilization": null,
+            "currency": null, "decimal_places": null, "disabled_reason": null, "user_disabled": false,
+            "spend_limit_reached": false, "credits_can_pay": "no", "credits_ever_enabled": false,
+            "daily": null, "weekly": null,
+        },
+        "limits": [
+            { "kind": "weekly_all", "group": "weekly", "percent": 15, "severity": "normal",
+              "resets_at": "2026-12-02T09:00:00.123456+00:00", "scope": null, "is_active": false },
+            { "kind": "weekly_scoped", "group": "weekly", "percent": 6, "severity": "normal",
+              "resets_at": "2026-12-02T09:00:00.123456+00:00",
+              "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null },
+              "is_active": false },
+        ],
+        "spend": { "used": { "amount_minor": 0, "currency": "USD", "exponent": 2 }, "limit": null,
+                   "percent": 0, "severity": "normal", "enabled": true },
+    });
+    let reset = parse_iso("2026-12-02T09:00:00.123456Z");
+    assert_eq!(
+        parse_claude(&v),
+        vec![
+            w("anthropic", "5h", 0.0, None),
+            w("anthropic", "weekly", 0.15, reset),
+            w("anthropic", "weekly-fable", 0.06, reset),
+        ]
+    );
+}
+
+#[test]
+fn claude_usage_shared_gates_from_limits() {
+    // Legacy buckets missing: the `session` and `weekly_all` rows stand in for them.
+    let v = json!({
+        "five_hour": null,
+        "limits": [
+            { "kind": "session", "percent": 30, "resets_at": "2026-11-25T15:00:00Z" },
+            { "kind": "weekly_all", "percent": "12", "resets_at": "2026-11-30T00:00:00Z" },
+        ],
+    });
+    assert_eq!(
+        parse_claude(&v),
+        vec![
+            w("anthropic", "5h", 0.3, parse_iso("2026-11-25T15:00:00Z")),
+            w(
+                "anthropic",
+                "weekly",
+                0.12,
+                parse_iso("2026-11-30T00:00:00Z")
+            ),
+        ]
+    );
+    // Without `limits[]` a null bucket proves nothing: no row.
+    assert!(parse_claude(&json!({ "five_hour": null })).is_empty());
+}
+
 #[test]
 fn codex_usage() {
     let v = json!({

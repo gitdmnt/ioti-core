@@ -125,24 +125,43 @@ pub(crate) fn parse_claude(v: &Value) -> Vec<QuotaWindow> {
                 .and_then(parse_iso),
         ))
     };
+    let limits: Option<&Vec<Value>> = v.get("limits").and_then(Value::as_array);
+    let limit_row = |kind: &str| {
+        limits?
+            .iter()
+            .find(|e| e.get("kind").and_then(Value::as_str) == Some(kind))
+    };
     let mut out = Vec::new();
-    for (field, name) in [
-        ("five_hour", "5h"),
-        ("seven_day", "weekly"),
-        ("seven_day_opus", "weekly-opus"),
-        ("seven_day_sonnet", "weekly-sonnet"),
+    // The shared gates fall back to their `limits[]` row (omp `CLAUDE_SHARED_GATES`).
+    for (field, kind, name) in [
+        ("five_hour", Some("session"), "5h"),
+        ("seven_day", Some("weekly_all"), "weekly"),
+        ("seven_day_opus", None, "weekly-opus"),
+        ("seven_day_sonnet", None, "weekly-sonnet"),
     ] {
-        if let Some((used, resets)) = v.get(field).and_then(bucket) {
+        let row = kind.and_then(limit_row);
+        let found = v.get(field).and_then(bucket).or_else(|| {
+            let row = row?;
+            Some((
+                num(row.get("percent")?)? / 100.0,
+                row.get("resets_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso),
+            ))
+        });
+        if let Some((used, resets)) = found {
             out.push(window(P, name, used, resets));
+        } else if field == "five_hour"
+            && limits.is_some()
+            && v.get(field).is_some_and(Value::is_null)
+        {
+            // `five_hour: null` with no `session` row: no 5-hour window is running (omp
+            // `declaredInactiveSharedGates`), so nothing of it is used yet and it has no reset.
+            out.push(window(P, name, 0.0, None));
         }
     }
     // Model-scoped weekly caps arrive only through `limits[]`.
-    for entry in v
-        .get("limits")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for entry in limits.into_iter().flatten() {
         if entry.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
             continue;
         }
