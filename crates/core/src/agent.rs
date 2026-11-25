@@ -99,3 +99,523 @@ pub async fn run(core: &Core, thread_id: i64, ctx: &mut Context, p: &LoopParams)
     })?;
     result
 }
+
+/// Threads with a turn in flight when the app last stopped: (thread_id, journal state).
+pub fn journaled(core: &Core) -> anyhow::Result<Vec<(i64, Value)>> {
+    core.db.with(|c| {
+        let mut stmt = c.prepare("SELECT thread_id, state FROM journal ORDER BY thread_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|r| {
+            let (id, state) = r?;
+            Ok((id, serde_json::from_str(&state).unwrap_or(Value::Null)))
+        })
+        .collect()
+    })
+}
+
+async fn run_steps(core: &Core, thread_id: i64, ctx: &mut Context, p: &LoopParams) -> anyhow::Result<StopReason> {
+    let cancel = &p.tool_cx.cancel;
+    let mut opts = p.opts.clone();
+    opts.cancel.get_or_insert_with(|| cancel.clone());
+
+    let pending = unanswered_calls(&ctx.messages);
+    if !pending.is_empty() {
+        write_journal(core, thread_id, 0, p)?;
+        execute_calls(core, thread_id, ctx, p, pending, None).await?;
+    }
+
+    let mut last = StopReason::Stop;
+    for step in 0..p.max_steps {
+        if cancel.is_cancelled() {
+            return Ok(StopReason::Aborted);
+        }
+        write_journal(core, thread_id, step, p)?;
+        let (msg, metrics) = stream_step(core, thread_id, ctx, p, &opts, cancel).await;
+        thread::append_message(core, thread_id, &msg)?;
+        ctx.messages.push(msg.clone());
+        let request_id = record_request(core, thread_id, ctx, p, &msg, &metrics);
+
+        let Message::Assistant { content, stop_reason, .. } = &msg else { unreachable!() };
+        if matches!(stop_reason, StopReason::Error | StopReason::Aborted) {
+            return Ok(*stop_reason);
+        }
+        let calls = tool_calls(content);
+        if calls.is_empty() {
+            return Ok(*stop_reason);
+        }
+        execute_calls(core, thread_id, ctx, p, calls, request_id).await?;
+        if cancel.is_cancelled() {
+            return Ok(StopReason::Aborted);
+        }
+        last = *stop_reason;
+    }
+    Ok(last)
+}
+
+/// One model request. Always yields an assistant message: failures and cancellation become
+/// Error/Aborted messages (tool calls stripped, so call/result pairing never breaks).
+async fn stream_step(
+    core: &Core,
+    thread_id: i64,
+    ctx: &Context,
+    p: &LoopParams,
+    opts: &StreamOptions,
+    cancel: &CancellationToken,
+) -> (Message, RequestMetrics) {
+    let started = Instant::now();
+    let mut stream = p.llm.stream(&p.model, ctx, opts);
+    let mut partial = String::new();
+    let (mut msg, metrics) = loop {
+        let ev = tokio::select! {
+            biased;
+            ev = stream.next() => ev,
+            _ = cancel.cancelled() => {
+                let metrics = RequestMetrics { duration_ms: started.elapsed().as_millis() as u64, ..Default::default() };
+                let msg = failed(&p.model, StopReason::Aborted, "cancelled", partial);
+                core.emit(CoreEvent::Stream { thread_id, event: Event::Error { message: msg.clone(), metrics: metrics.clone() } });
+                break (msg, metrics);
+            }
+        };
+        let Some(ev) = ev else {
+            let metrics = RequestMetrics { duration_ms: started.elapsed().as_millis() as u64, ..Default::default() };
+            let msg = failed(&p.model, StopReason::Error, "stream ended without a terminal event", partial);
+            core.emit(CoreEvent::Stream { thread_id, event: Event::Error { message: msg.clone(), metrics: metrics.clone() } });
+            break (msg, metrics);
+        };
+        if let Event::TextDelta { delta, .. } = &ev {
+            partial.push_str(delta);
+        }
+        let terminal = match &ev {
+            Event::Done { message, metrics } | Event::Error { message, metrics } => Some((message.clone(), metrics.clone())),
+            _ => None,
+        };
+        core.emit(CoreEvent::Stream { thread_id, event: ev });
+        if let Some(t) = terminal {
+            break t;
+        }
+    };
+    if let Message::Assistant { content, stop_reason, timestamp, .. } = &mut msg {
+        if *timestamp == 0 {
+            *timestamp = now_ms();
+        }
+        if matches!(stop_reason, StopReason::Error | StopReason::Aborted) {
+            content.retain(|c| !matches!(c, Content::ToolCall { .. }));
+        }
+    }
+    (msg, metrics)
+}
+
+fn failed(model: &Model, stop_reason: StopReason, error: &str, partial: String) -> Message {
+    let content = if partial.is_empty() { vec![] } else { vec![Content::Text { text: partial }] };
+    Message::Assistant {
+        content,
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        api: model.api.clone(),
+        usage: Usage::default(),
+        stop_reason,
+        error: Some(error.into()),
+        timestamp: now_ms(),
+    }
+}
+
+fn tool_calls(content: &[Content]) -> Vec<(String, String, Value)> {
+    content
+        .iter()
+        .filter_map(|c| match c {
+            Content::ToolCall { id, name, arguments } => Some((id.clone(), name.clone(), arguments.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Tool calls of the last assistant message that have no ToolResult after it.
+fn unanswered_calls(messages: &[Message]) -> Vec<(String, String, Value)> {
+    let Some(pos) = messages.iter().rposition(|m| matches!(m, Message::Assistant { .. })) else {
+        return vec![];
+    };
+    let Message::Assistant { content, .. } = &messages[pos] else { unreachable!() };
+    let answered: Vec<&str> = messages[pos + 1..]
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    tool_calls(content).into_iter().filter(|(id, _, _)| !answered.contains(&id.as_str())).collect()
+}
+
+async fn execute_calls(
+    core: &Core,
+    thread_id: i64,
+    ctx: &mut Context,
+    p: &LoopParams,
+    calls: Vec<(String, String, Value)>,
+    request_id: Option<i64>,
+) -> anyhow::Result<()> {
+    let cancel = &p.tool_cx.cancel;
+    let tool_cx = ToolCx { spill_dir: Some(spill_dir(core, thread_id)), ..p.tool_cx.clone() };
+    for (id, name, args) in calls {
+        let started = Instant::now();
+        let tool = p.tools.iter().find(|t| t.def().name == name);
+        let out = if cancel.is_cancelled() {
+            ToolOutput::error("Cancelled before this tool ran. Wait for the next instruction.")
+        } else if let Some(tool) = tool {
+            tokio::select! {
+                biased;
+                out = tool.call(args.clone(), &tool_cx) => out,
+                _ = cancel.cancelled() => ToolOutput::error("Cancelled while running. Wait for the next instruction."),
+            }
+        } else {
+            let names: Vec<String> = tool_defs(&p.tools).into_iter().map(|d| d.name).collect();
+            ToolOutput::error(format!("Unknown tool `{name}`. Valid tools: {}. Call one of these instead.", names.join(", ")))
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (content, result_chars, truncated) = spill(core, thread_id, &id, out.content)?;
+        let rec = stats::ToolRecord {
+            request_id,
+            thread_id,
+            issue_id: p.attribution.issue_id,
+            tool: &name,
+            duration_ms,
+            is_error: out.is_error,
+            args_chars: args.to_string().len(),
+            result_chars,
+            truncated,
+        };
+        if let Err(e) = stats::record_tool(core, &rec) {
+            tracing::warn!("record_tool failed: {e:#}");
+        }
+        let msg = Message::ToolResult { tool_call_id: id, tool_name: name, content, is_error: out.is_error, timestamp: now_ms() };
+        thread::append_message(core, thread_id, &msg)?;
+        ctx.messages.push(msg);
+    }
+    Ok(())
+}
+
+/// Writes oversized text results to disk and keeps the head inline. Returns (content, total chars, truncated).
+fn spill(core: &Core, thread_id: i64, call_id: &str, content: Vec<Content>) -> anyhow::Result<(Vec<Content>, usize, bool)> {
+    let text: String = content
+        .iter()
+        .filter_map(|c| match c {
+            Content::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let total = text.chars().count();
+    if text.len() <= SPILL_BYTES {
+        return Ok((content, total, false));
+    }
+    let dir = spill_dir(core, thread_id);
+    std::fs::create_dir_all(&dir)?;
+    let safe_id: String = call_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let path = dir.join(format!("{safe_id}.txt"));
+    std::fs::write(&path, &text)?;
+    let mut cut = SPILL_HEAD;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut kept = vec![Content::Text {
+        text: format!(
+            "{}\n\n[Output truncated: {} bytes total, first {cut} shown. Full output saved to {}. \
+             Page through it with `read` (offset/limit) or search it with `grep` (path = that file) instead of re-running.]",
+            &text[..cut],
+            text.len(),
+            path.display()
+        ),
+    }];
+    kept.extend(content.into_iter().filter(|c| !matches!(c, Content::Text { .. })));
+    Ok((kept, total, true))
+}
+
+fn write_journal(core: &Core, thread_id: i64, step: usize, p: &LoopParams) -> anyhow::Result<()> {
+    let a = &p.attribution;
+    let state = json!({
+        "step": step,
+        "thread_kind": a.thread_kind,
+        "bot_id": a.bot_id,
+        "project_id": a.project_id,
+        "issue_id": a.issue_id,
+    })
+    .to_string();
+    core.db.with(|c| {
+        c.execute(
+            "INSERT INTO journal(thread_id, state, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at",
+            params![thread_id, state, now_ms()],
+        )?;
+        Ok(())
+    })
+}
+
+/// Estimated tokens (chars / 4) per context section.
+pub fn sections(core: &Core, thread_id: Option<i64>, ctx: &Context) -> BTreeMap<String, u64> {
+    let snapshot = thread_id.and_then(|id| prefix::load(core, id, None).ok().flatten());
+    let mut s: BTreeMap<String, u64> =
+        ["system", "tools", "memory", "history", "tool_results"].iter().map(|k| (k.to_string(), 0)).collect();
+    for block in &ctx.system {
+        let h = prefix::hash(&block.text);
+        let section = snapshot
+            .as_ref()
+            .and_then(|p| p.hashes.iter().find(|(_, v)| **v == h).map(|(k, _)| k.as_str()))
+            .unwrap_or("system");
+        *s.entry(section.to_string()).or_default() += block.text.len() as u64 / 4;
+    }
+    *s.get_mut("tools").unwrap() = serde_json::to_string(&ctx.tools).map_or(0, |t| t.len() as u64 / 4);
+    for m in &ctx.messages {
+        let key = if matches!(m, Message::ToolResult { .. }) { "tool_results" } else { "history" };
+        *s.get_mut(key).unwrap() += thread::plain_text(m).len() as u64 / 4;
+    }
+    s
+}
+
+/// Prefix section hashes for stats: the thread's snapshot plus the tool definitions.
+pub fn prefix_hashes(core: &Core, thread_id: Option<i64>, ctx: &Context) -> BTreeMap<String, String> {
+    let mut h = thread_id.and_then(|id| prefix::load(core, id, None).ok().flatten()).map(|p| p.hashes).unwrap_or_default();
+    if h.is_empty() && !ctx.system.is_empty() {
+        let joined: Vec<&str> = ctx.system.iter().map(|b| b.text.as_str()).collect();
+        h.insert("system".into(), prefix::hash(&joined.join("\n")));
+    }
+    h.insert("tools".into(), prefix::tools_hash(&ctx.tools));
+    h
+}
+
+/// Records one request in stats; failures are logged, never fatal to the turn.
+pub fn record_request(
+    core: &Core,
+    thread_id: i64,
+    ctx: &Context,
+    p: &LoopParams,
+    msg: &Message,
+    metrics: &RequestMetrics,
+) -> Option<i64> {
+    record_request_for(core, Some(thread_id), ctx, &p.model, &p.attribution, msg, metrics)
+}
+
+/// `record_request` for one-off calls outside the loop (memory pass, compaction, prewarm).
+pub fn record_request_for(
+    core: &Core,
+    thread_id: Option<i64>,
+    ctx: &Context,
+    model: &Model,
+    attribution: &Attribution,
+    msg: &Message,
+    metrics: &RequestMetrics,
+) -> Option<i64> {
+    let sections = sections(core, thread_id, ctx);
+    let prefix_hashes = prefix_hashes(core, thread_id, ctx);
+    let rec = stats::RequestRecord {
+        thread_id,
+        attribution,
+        model,
+        message: msg,
+        metrics,
+        sections: &sections,
+        prefix_hashes: &prefix_hashes,
+    };
+    stats::record_request(core, &rec).inspect_err(|e| tracing::warn!("record_request failed: {e:#}")).ok()
+}
+
+/// One request outside the loop: streams to completion (no events forwarded) and records stats.
+/// Returns the assistant message; Error/Aborted are returned as `Err` with the provider's error text.
+pub async fn complete(
+    core: &Core,
+    llm: &dyn Llm,
+    thread_id: Option<i64>,
+    model: &Model,
+    ctx: &Context,
+    opts: &StreamOptions,
+    attribution: &Attribution,
+) -> anyhow::Result<Message> {
+    let mut stream = llm.stream(model, ctx, opts);
+    let mut result = None;
+    while let Some(ev) = stream.next().await {
+        if let Event::Done { message, metrics } | Event::Error { message, metrics } = ev {
+            result = Some((message, metrics));
+            break;
+        }
+    }
+    let (msg, metrics) = result.unwrap_or_else(|| {
+        (failed(model, StopReason::Error, "stream ended without a terminal event", String::new()), RequestMetrics::default())
+    });
+    record_request_for(core, thread_id, ctx, model, attribution, &msg, &metrics);
+    match &msg {
+        Message::Assistant { stop_reason: StopReason::Error | StopReason::Aborted, error, .. } => {
+            anyhow::bail!("{}", error.clone().unwrap_or_else(|| "request failed".into()))
+        }
+        _ => Ok(msg),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::sync::Arc;
+
+    use router::{Catalog, Content, Model, ModelCost, ScriptedLlm};
+
+    use crate::Core;
+
+    pub fn model(context_window: u64) -> Model {
+        Model {
+            provider: "test".into(),
+            id: "m".into(),
+            name: "Test".into(),
+            api: "anthropic-messages".into(),
+            base_url: String::new(),
+            reasoning: false,
+            input: vec!["text".into()],
+            cost: ModelCost::default(),
+            context_window,
+            max_tokens: 4096,
+            headers: Default::default(),
+        }
+    }
+
+    pub fn core(turns: Vec<Vec<Content>>, context_window: u64) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(turns));
+        let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm.clone(), catalog).unwrap();
+        (core, llm, dir)
+    }
+
+    /// Polls `f` every 20ms for up to 10s.
+    pub async fn eventually(mut f: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("condition not reached within 10s");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use router::ScriptedLlm;
+
+    use super::*;
+    use crate::tools;
+
+    fn params(core: &Core, thread_id: i64, cwd: PathBuf) -> LoopParams {
+        LoopParams {
+            llm: core.llm.clone(),
+            model: testutil::model(200_000),
+            tools: tools::coding_tools(),
+            opts: StreamOptions::default(),
+            max_steps: 10,
+            tool_cx: ToolCx { thread_id, cwd, cancel: CancellationToken::new(), spill_dir: None },
+            attribution: Attribution { thread_kind: "worker".into(), ..Default::default() },
+        }
+    }
+
+    fn user(text: &str) -> Message {
+        Message::User { content: vec![Content::Text { text: text.into() }], timestamp: now_ms() }
+    }
+
+    async fn run_one(core: &Core, cwd: PathBuf, prompt: &str) -> (i64, StopReason, Context) {
+        let thread_id = thread::create(core, "worker", None, None).unwrap();
+        let msg = user(prompt);
+        thread::append_message(core, thread_id, &msg).unwrap();
+        let p = params(core, thread_id, cwd);
+        let mut ctx = Context { system: vec![], messages: vec![msg], tools: tool_defs(&p.tools) };
+        let stop = run(core, thread_id, &mut ctx, &p).await.unwrap();
+        (thread_id, stop, ctx)
+    }
+
+    #[tokio::test]
+    async fn executes_tool_call_then_stops_and_persists() {
+        let (core, llm, dir) = testutil::core(
+            vec![ScriptedLlm::tool_call("c1", "read", json!({"path": "a.txt"})), ScriptedLlm::text("done")],
+            200_000,
+        );
+        std::fs::write(dir.path().join("a.txt"), "hello file").unwrap();
+        let (thread_id, stop, ctx) = run_one(&core, dir.path().to_path_buf(), "read a.txt").await;
+        assert_eq!(stop, StopReason::Stop);
+
+        let (summary, live) = thread::load_live(&core, thread_id).unwrap();
+        assert!(summary.is_none());
+        assert_eq!(live, ctx.messages);
+        assert_eq!(live.len(), 4);
+        assert!(matches!(&live[1], Message::Assistant { stop_reason: StopReason::ToolUse, .. }));
+        let Message::ToolResult { tool_call_id, is_error, .. } = &live[2] else { panic!("{:?}", live[2]) };
+        assert_eq!((tool_call_id.as_str(), *is_error), ("c1", false));
+        assert!(thread::visible_text(&live[2]).contains("hello file"));
+        assert_eq!(thread::visible_text(&live[3]), "done");
+        // The second request saw the tool result.
+        assert_eq!(llm.seen.lock().unwrap()[1].messages.len(), 3);
+        // Journal is cleared and events are indexed.
+        assert!(journaled(&core).unwrap().is_empty());
+        let hits: i64 = core
+            .db
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'hello'", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(hits, 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_lists_valid_names() {
+        let (core, _llm, dir) =
+            testutil::core(vec![ScriptedLlm::tool_call("c1", "nope", json!({})), ScriptedLlm::text("ok")], 200_000);
+        let (_, stop, ctx) = run_one(&core, dir.path().to_path_buf(), "x").await;
+        assert_eq!(stop, StopReason::Stop);
+        let Message::ToolResult { is_error, .. } = &ctx.messages[2] else { panic!() };
+        assert!(is_error);
+        let text = thread::visible_text(&ctx.messages[2]);
+        assert!(text.contains("Unknown tool `nope`") && text.contains("bash, edit, glob, grep, read, write"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn large_output_is_spilled_and_readable_by_read_and_grep() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let lines: Vec<String> = (1..=3000).map(|i| format!("line {i}")).collect();
+        std::fs::write(work.join("big.txt"), lines.join("\n")).unwrap();
+        // Fresh DB: the thread is #1.
+        let spilled = dir.path().join("tool-outputs/1/c1.txt");
+        let path = spilled.display().to_string();
+        let llm = Arc::new(ScriptedLlm::new([
+            ScriptedLlm::tool_call("c1", "read", json!({"path": "big.txt"})),
+            ScriptedLlm::tool_call("c2", "read", json!({"path": path, "offset": 1500, "limit": 1})),
+            ScriptedLlm::tool_call("c3", "grep", json!({"pattern": "\tline 1999$", "path": path})),
+            ScriptedLlm::text("ok"),
+        ]));
+        let catalog = Arc::new(router::Catalog::from_models(vec![testutil::model(200_000)]));
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
+        let (thread_id, stop, ctx) = run_one(&core, work, "x").await;
+        assert_eq!((thread_id, stop), (1, StopReason::Stop));
+
+        let text = thread::visible_text(&ctx.messages[2]);
+        assert!(text.contains("[Output truncated") && text.contains(&format!("tool-outputs/{thread_id}/c1.txt")), "{text}");
+        assert!(text.len() < 5 * 1024);
+        assert!(std::fs::read_to_string(&spilled).unwrap().len() > 12 * 1024);
+        // The spilled file holds the first read's numbered output (2000 lines + footer).
+        assert!(thread::visible_text(&ctx.messages[4]).starts_with("1500\t1500\tline 1500\n"), "{:?}", ctx.messages[4]);
+        assert!(thread::visible_text(&ctx.messages[6]).ends_with(":1999: 1999\tline 1999"), "{:?}", ctx.messages[6]);
+    }
+
+    #[tokio::test]
+    async fn resumes_unanswered_tool_calls() {
+        let (core, _llm, dir) = testutil::core(vec![ScriptedLlm::text("resumed")], 200_000);
+        std::fs::write(dir.path().join("a.txt"), "abc").unwrap();
+        let thread_id = thread::create(&core, "worker", None, None).unwrap();
+        let p = params(&core, thread_id, dir.path().to_path_buf());
+        let call = Message::Assistant {
+            content: ScriptedLlm::tool_call("c9", "read", json!({"path": "a.txt"})),
+            provider: "test".into(),
+            model: "m".into(),
+            api: "x".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error: None,
+            timestamp: 1,
+        };
+        let mut ctx = Context { system: vec![], messages: vec![user("go"), call], tools: tool_defs(&p.tools) };
+        assert_eq!(run(&core, thread_id, &mut ctx, &p).await.unwrap(), StopReason::Stop);
+        assert!(matches!(&ctx.messages[2], Message::ToolResult { tool_call_id, .. } if tool_call_id == "c9"));
+        assert_eq!(thread::visible_text(&ctx.messages[3]), "resumed");
+    }
+}

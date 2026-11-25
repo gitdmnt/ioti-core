@@ -5,3 +5,648 @@
 //!
 //! Status: `thinking` while a request streams, `working` while tools run, `waiting` while input is queued
 //! behind an interrupt or the current turn, `blocked` on error, `done` briefly after a turn that replied, then `idle`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use router::{Content, Context, Event, Message, StopReason, StreamOptions};
+use rusqlite::{OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
+use crate::memory;
+use crate::{Core, CoreEvent, compaction, now_ms, prefix, thread, tools};
+
+const MAX_STEPS: usize = 100;
+/// Skip a prewarm when the cache was touched this recently (Anthropic short TTL is 5 minutes).
+const PREWARM_INTERVAL: Duration = Duration::from_secs(240);
+/// How long `done` shows before falling back to `idle`.
+const DONE_HOLD: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Bot {
+    pub id: i64,
+    pub name: String,
+    pub title: String,
+    pub avatar: String,
+    pub role_prompt: String,
+    /// provider/id
+    pub model: String,
+    /// Allowed tool names; empty = all built-in tools.
+    pub tools: Vec<String>,
+    /// idle|thinking|working|waiting|blocked|done
+    pub status: String,
+    pub thread_id: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BotInput {
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub role_prompt: String,
+    pub model: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
+const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at
+     FROM bots b JOIN threads t ON t.bot_id = b.id AND t.kind = 'bot'";
+
+fn row(r: &Row) -> rusqlite::Result<Bot> {
+    let tools: String = r.get(6)?;
+    Ok(Bot {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        title: r.get(2)?,
+        avatar: r.get(3)?,
+        role_prompt: r.get(4)?,
+        model: r.get(5)?,
+        tools: serde_json::from_str(&tools).unwrap_or_default(),
+        status: r.get(7)?,
+        thread_id: r.get(8)?,
+        created_at: r.get(9)?,
+    })
+}
+
+fn validate(input: &BotInput) -> anyhow::Result<String> {
+    anyhow::ensure!(!input.name.trim().is_empty(), "bot name is empty");
+    anyhow::ensure!(input.model.contains('/'), "model must be `provider/id`, got `{}`", input.model);
+    let known = tools::names();
+    if let Some(bad) = input.tools.iter().find(|t| !known.contains(t)) {
+        anyhow::bail!("unknown tool `{bad}`; valid: {}", known.join(", "));
+    }
+    Ok(serde_json::to_string(&input.tools)?)
+}
+
+pub fn create(core: &Core, input: &BotInput) -> anyhow::Result<Bot> {
+    let tools = validate(input)?;
+    let id = core.db.with(|c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![input.name.trim(), input.title, input.avatar, input.role_prompt, input.model, tools, now_ms()],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO threads(kind, bot_id, created_at) VALUES ('bot', ?1, ?2)", params![id, now_ms()])?;
+        tx.commit()?;
+        Ok(id)
+    })?;
+    get(core, id)
+}
+
+pub fn get(core: &Core, id: i64) -> anyhow::Result<Bot> {
+    core.db
+        .with(|c| Ok(c.query_row(&format!("{SELECT} WHERE b.id = ?1"), [id], row).optional()?))?
+        .ok_or_else(|| anyhow::anyhow!("bot {id} does not exist"))
+}
+
+pub fn list(core: &Core) -> anyhow::Result<Vec<Bot>> {
+    core.db.with(|c| {
+        let mut stmt = c.prepare(&format!("{SELECT} ORDER BY b.id"))?;
+        Ok(stmt.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Role prompt and tool changes take effect at the next compaction epoch (the prefix is frozen).
+pub fn update(core: &Core, id: i64, input: &BotInput) -> anyhow::Result<Bot> {
+    let tools = validate(input)?;
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE bots SET name = ?1, title = ?2, avatar = ?3, role_prompt = ?4, model = ?5, tools = ?6 WHERE id = ?7",
+            params![input.name.trim(), input.title, input.avatar, input.role_prompt, input.model, tools, id],
+        )?)
+    })?;
+    anyhow::ensure!(n == 1, "bot {id} does not exist");
+    get(core, id)
+}
+
+/// Deletes the bot with its thread, memories and routines, and its spilled tool outputs.
+pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
+    let bot = get(core, id)?;
+    if let Some(h) = runtimes().lock().unwrap().get_mut(&core_key(core)).and_then(|r| r.bots.remove(&id)) {
+        h.turn.lock().unwrap().cancel();
+    }
+    core.db.with(|c| {
+        c.execute("DELETE FROM bots WHERE id = ?1", [id])?;
+        Ok(())
+    })?;
+    let spill = core.data_dir.join("tool-outputs").join(bot.thread_id.to_string());
+    if spill.exists() {
+        std::fs::remove_dir_all(spill)?;
+    }
+    Ok(())
+}
+
+fn set_status(core: &Core, bot_id: i64, status: &str) {
+    let r = core.db.with(|c| {
+        c.execute("UPDATE bots SET status = ?1 WHERE id = ?2", params![status, bot_id])?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        tracing::warn!("bot {bot_id} status update failed: {e:#}");
+    }
+    core.emit(CoreEvent::BotStatus { bot_id, status: status.into() });
+}
+
+// ---- runtime -------------------------------------------------------------------------------------------
+
+enum Input {
+    User(String),
+    System { text: String, reply: Option<oneshot::Sender<String>> },
+    /// Continue a turn interrupted by an app restart.
+    Resume,
+}
+
+struct Handle {
+    tx: mpsc::UnboundedSender<Input>,
+    /// Inputs sent but not yet taken into a turn.
+    pending: AtomicUsize,
+    /// Token of the running (or next) turn.
+    turn: Mutex<CancellationToken>,
+    busy: AtomicBool,
+    last_request: Mutex<Option<Instant>>,
+    /// Last status written; the lock orders concurrent updates.
+    status: Mutex<String>,
+}
+
+impl Handle {
+    fn send(&self, input: Input) -> anyhow::Result<()> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.tx.send(input).map_err(|_| anyhow::anyhow!("bot runtime stopped"))
+    }
+
+    /// Writes `status` when it differs from the current one and `when(current)` holds.
+    fn set_status_if(&self, core: &Core, bot_id: i64, status: &str, when: impl FnOnce(&str) -> bool) {
+        let mut cur = self.status.lock().unwrap();
+        if *cur != status && when(&cur) {
+            *cur = status.to_string();
+            set_status(core, bot_id, status);
+        }
+    }
+
+    fn set_status(&self, core: &Core, bot_id: i64, status: &str) {
+        self.set_status_if(core, bot_id, status, |_| true);
+    }
+}
+
+struct Runtime {
+    core: Weak<Core>,
+    bots: HashMap<i64, Arc<Handle>>,
+}
+
+/// Keyed by Core address so several Cores (tests) never share queues.
+static RUNTIMES: LazyLock<Mutex<HashMap<usize, Runtime>>> = LazyLock::new(Mutex::default);
+
+fn runtimes() -> &'static Mutex<HashMap<usize, Runtime>> {
+    &RUNTIMES
+}
+
+fn core_key(core: &Core) -> usize {
+    core as *const Core as usize
+}
+
+fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
+    let mut all = runtimes().lock().unwrap();
+    let rt = all.entry(core_key(core)).or_insert_with(|| Runtime { core: Arc::downgrade(core), bots: HashMap::new() });
+    if rt.core.upgrade().is_none() {
+        // A dropped Core's address was reused.
+        *rt = Runtime { core: Arc::downgrade(core), bots: HashMap::new() };
+    }
+    rt.bots
+        .entry(bot_id)
+        .or_insert_with(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let status = get(core, bot_id).map_or_else(|_| "idle".to_string(), |b| b.status);
+            let h = Arc::new(Handle {
+                tx,
+                pending: AtomicUsize::new(0),
+                turn: Mutex::new(CancellationToken::new()),
+                busy: AtomicBool::new(false),
+                last_request: Mutex::new(None),
+                status: Mutex::new(status),
+            });
+            tokio::spawn(queue(Arc::downgrade(core), bot_id, h.clone(), rx));
+            h
+        })
+        .clone()
+}
+
+/// Resets stale statuses, purges expired notes and resumes turns interrupted by the last shutdown.
+pub fn start(core: Arc<Core>) {
+    if let Err(e) = memory::purge_expired(&core) {
+        tracing::warn!("purge_expired failed: {e:#}");
+    }
+    let bots = match list(&core) {
+        Ok(b) => b,
+        Err(e) => return tracing::error!("bots runtime: {e:#}"),
+    };
+    let journaled: Vec<i64> = agent::journaled(&core).unwrap_or_default().into_iter().map(|(id, _)| id).collect();
+    for bot in bots {
+        if bot.status != "idle" {
+            set_status(&core, bot.id, "idle");
+        }
+        let unfinished = thread::load_live(&core, bot.thread_id).map(|(_, m)| needs_model(&m)).unwrap_or(false);
+        if journaled.contains(&bot.thread_id) || unfinished {
+            let _ = handle(&core, bot.id).send(Input::Resume);
+        }
+    }
+}
+
+/// Interrupts the running turn (if any); the message runs in the next turn. Output arrives as CoreEvents.
+pub fn send_user_message(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<()> {
+    get(core, bot_id)?;
+    let h = handle(core, bot_id);
+    h.turn.lock().unwrap().cancel();
+    if h.busy.load(Ordering::SeqCst) {
+        h.set_status(core, bot_id, "waiting");
+    }
+    h.send(Input::User(text))
+}
+
+/// Queues a non-user input (routine prompt, worker report). Pending inputs are batched into one turn.
+pub fn enqueue_system_input(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<()> {
+    enqueue(core, bot_id, text, None)
+}
+
+/// Like `enqueue_system_input`; `reply` receives the turn's final assistant text.
+pub(crate) fn enqueue(core: &Arc<Core>, bot_id: i64, text: String, reply: Option<oneshot::Sender<String>>) -> anyhow::Result<()> {
+    get(core, bot_id)?;
+    handle(core, bot_id).send(Input::System { text, reply })
+}
+
+/// Stops the running turn (UI stop button).
+pub fn cancel(core: &Arc<Core>, bot_id: i64) {
+    handle(core, bot_id).turn.lock().unwrap().cancel();
+}
+
+/// Warms the provider cache for the bot's next request: same prefix, tools and history, `max_tokens` 1.
+/// No-op while a turn runs or when the cache was touched within the last 4 minutes.
+pub async fn prewarm(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<()> {
+    let h = handle(core, bot_id);
+    {
+        let mut last = h.last_request.lock().unwrap();
+        if h.busy.load(Ordering::SeqCst) || last.is_some_and(|t| t.elapsed() < PREWARM_INTERVAL) {
+            return Ok(());
+        }
+        *last = Some(Instant::now());
+    }
+    let bot = get(core, bot_id)?;
+    let model = core.catalog.get(&bot.model).ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
+    let (ctx, _) = build_context(core, &bot)?;
+    let mut ctx = ctx;
+    if !matches!(ctx.messages.last(), Some(Message::User { .. })) {
+        ctx.messages.push(Message::User { content: vec![Content::Text { text: "(cache warm-up, reply with one word)".into() }], timestamp: now_ms() });
+    }
+    let opts = StreamOptions { max_tokens: Some(1), ..turn_opts(&bot) };
+    let attribution = Attribution { thread_kind: "bot".into(), bot_id: Some(bot_id), ..Default::default() };
+    agent::complete(core, core.llm.as_ref(), Some(bot.thread_id), &model, &ctx, &opts, &attribution).await?;
+    Ok(())
+}
+
+async fn queue(core: Weak<Core>, bot_id: i64, h: Arc<Handle>, mut rx: mpsc::UnboundedReceiver<Input>) {
+    while let Some(first) = rx.recv().await {
+        let Some(core) = core.upgrade() else { break };
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        h.pending.fetch_sub(batch.len(), Ordering::SeqCst);
+        let cancel = CancellationToken::new();
+        *h.turn.lock().unwrap() = cancel.clone();
+        h.busy.store(true, Ordering::SeqCst);
+        if let Err(e) = run_turn(&core, &h, bot_id, batch, cancel).await {
+            tracing::error!("bot {bot_id} turn failed: {e:#}");
+            h.set_status(&core, bot_id, "blocked");
+        }
+        *h.last_request.lock().unwrap() = Some(Instant::now());
+        h.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+fn turn_opts(bot: &Bot) -> StreamOptions {
+    StreamOptions {
+        session_id: Some(format!("thread-{}", bot.thread_id)),
+        message_cache: Some(router::CacheTtl::Short),
+        ..Default::default()
+    }
+}
+
+fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
+    let mut all = tools::coding_tools();
+    all.extend(tools::memory_tools(core, bot.id));
+    if !bot.tools.is_empty() {
+        all.retain(|t| bot.tools.contains(&t.def().name));
+    }
+    all
+}
+
+/// Frozen prefix + live history. Returns the context and the tools it was built with.
+fn build_context(core: &Arc<Core>, bot: &Bot) -> anyhow::Result<(Context, Vec<Arc<dyn Tool>>)> {
+    let prefix = prefix::for_bot(core, bot)?;
+    let (_, messages) = thread::load_live(core, bot.thread_id)?;
+    let tools = bot_tools(core, bot);
+    Ok((Context { system: prefix.blocks, messages, tools: agent::tool_defs(&tools) }, tools))
+}
+
+/// Whether the history ends where the model must speak next (user input, tool results, unanswered calls).
+fn needs_model(messages: &[Message]) -> bool {
+    match messages.last() {
+        Some(Message::User { .. } | Message::ToolResult { .. }) => true,
+        Some(Message::Assistant { content, stop_reason, .. }) => {
+            *stop_reason == StopReason::ToolUse && content.iter().any(|c| matches!(c, Content::ToolCall { .. }))
+        }
+        None => false,
+    }
+}
+
+/// Mirrors the turn's stream into the status: `thinking` per request, `working` while tools run.
+/// Updates stop once the turn is cancelled (an interrupt has already set `waiting`).
+fn watch_status(core: &Arc<Core>, h: &Arc<Handle>, bot: &Bot, cancel: &CancellationToken) -> tokio::task::JoinHandle<()> {
+    let mut rx = core.events.subscribe();
+    let (core, h, cancel, bot_id, thread) = (core.clone(), h.clone(), cancel.clone(), bot.id, bot.thread_id);
+    tokio::spawn(async move {
+        loop {
+            let event = match rx.recv().await {
+                Ok(CoreEvent::Stream { thread_id, event }) if thread_id == thread => event,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let status = match event {
+                Event::Start => "thinking",
+                Event::Done { message: Message::Assistant { stop_reason: StopReason::ToolUse, .. }, .. } => "working",
+                _ => continue,
+            };
+            h.set_status_if(&core, bot_id, status, |_| !cancel.is_cancelled());
+        }
+    })
+}
+
+async fn run_turn(core: &Arc<Core>, h: &Arc<Handle>, bot_id: i64, batch: Vec<Input>, cancel: CancellationToken) -> anyhow::Result<()> {
+    let bot = get(core, bot_id)?;
+
+    let mut replies = Vec::new();
+    let mut system = Vec::new();
+    for input in batch {
+        match input {
+            Input::User(text) => {
+                thread::append_message(core, bot.thread_id, &user(text))?;
+            }
+            Input::System { text, reply } => {
+                system.push(format!("<system-input>\n{}\n</system-input>", text.trim()));
+                replies.extend(reply);
+            }
+            Input::Resume => {}
+        }
+    }
+    if !system.is_empty() {
+        thread::append_message(core, bot.thread_id, &user(system.join("\n\n")))?;
+    }
+    // Inputs are stored first so a misconfigured model never loses them.
+    let model = core.catalog.get(&bot.model).ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
+
+    let (mut ctx, tools) = build_context(core, &bot)?;
+    if !needs_model(&ctx.messages) {
+        return Ok(());
+    }
+    // The turn = the trailing user inputs plus everything the loop appends.
+    let turn_start = ctx.messages.iter().rposition(|m| !matches!(m, Message::User { .. })).map_or(0, |i| i + 1);
+    h.set_status(core, bot_id, "thinking");
+
+    let cwd = core.data_dir.join("bots").join(bot_id.to_string());
+    std::fs::create_dir_all(&cwd)?;
+    let attribution = Attribution { thread_kind: "bot".into(), bot_id: Some(bot_id), ..Default::default() };
+    let params = LoopParams {
+        llm: core.llm.clone(),
+        model: model.clone(),
+        tools,
+        opts: turn_opts(&bot),
+        max_steps: MAX_STEPS,
+        tool_cx: ToolCx { thread_id: bot.thread_id, cwd, cancel: cancel.clone(), spill_dir: None },
+        attribution: attribution.clone(),
+    };
+    let watcher = watch_status(core, h, &bot, &cancel);
+    let result = agent::run(core, bot.thread_id, &mut ctx, &params).await;
+    watcher.abort();
+    let _ = watcher.await;
+    let stop = result?;
+
+    let turn: Vec<Message> = ctx.messages[turn_start.min(ctx.messages.len())..].to_vec();
+    let answer = turn.iter().rev().find(|m| matches!(m, Message::Assistant { .. })).map(thread::visible_text).unwrap_or_default();
+    for r in replies {
+        let _ = r.send(answer.clone());
+    }
+    let status = if h.pending.load(Ordering::SeqCst) > 0 {
+        "waiting"
+    } else if stop == StopReason::Error {
+        "blocked"
+    } else if stop != StopReason::Aborted && !answer.trim().is_empty() {
+        "done"
+    } else {
+        "idle"
+    };
+    h.set_status(core, bot_id, status);
+    if status == "done" {
+        let (core, h) = (core.clone(), h.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(DONE_HOLD).await;
+            h.set_status_if(&core, bot_id, "idle", |cur| cur == "done");
+        });
+    }
+
+    if matches!(stop, StopReason::Stop | StopReason::Length | StopReason::ToolUse) {
+        let (core2, model2) = (core.clone(), model.clone());
+        tokio::spawn(async move {
+            if let Err(e) = memory::update_pass(&core2, bot_id, &model2, &turn).await {
+                tracing::warn!("bot {bot_id} memory update failed: {e:#}");
+            }
+        });
+    }
+    if let Err(e) = compaction::maybe_compact(core, bot.thread_id, &model, &ctx, &attribution).await {
+        tracing::warn!("bot {bot_id} compaction failed: {e:#}");
+    }
+    if let Err(e) = memory::purge_expired(core) {
+        tracing::warn!("purge_expired failed: {e:#}");
+    }
+    Ok(())
+}
+
+fn user(text: String) -> Message {
+    Message::User { content: vec![Content::Text { text }], timestamp: now_ms() }
+}
+
+#[cfg(test)]
+mod tests {
+    use router::ScriptedLlm;
+    use serde_json::json;
+
+    use super::*;
+    use crate::agent::testutil::{self, eventually};
+
+    const NOOP: &str = r#"{"ops":[]}"#;
+
+    fn new_bot(core: &Core) -> Bot {
+        create(core, &BotInput { name: "Ann".into(), model: "test/m".into(), ..Default::default() }).unwrap()
+    }
+
+    fn live(core: &Core, bot: &Bot) -> Vec<Message> {
+        thread::load_live(core, bot.thread_id).unwrap().1
+    }
+
+    fn has_tool_call(msgs: &[Message]) -> bool {
+        msgs.iter().any(|m| matches!(m, Message::Assistant { content, .. } if content.iter().any(|c| matches!(c, Content::ToolCall { .. }))))
+    }
+
+    fn slow_call() -> Vec<Content> {
+        ScriptedLlm::tool_call("c1", "bash", json!({"command": "sleep 30"}))
+    }
+
+    #[test]
+    fn crud() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = new_bot(&core);
+        assert_eq!((bot.status.as_str(), bot.tools.len()), ("idle", 0));
+        let input = BotInput { name: "Bo".into(), model: "test/m".into(), tools: vec!["read".into()], ..Default::default() };
+        let bot = update(&core, bot.id, &input).unwrap();
+        assert_eq!((bot.name.as_str(), bot.tools.clone()), ("Bo", vec!["read".to_string()]));
+        assert!(update(&core, bot.id, &BotInput { tools: vec!["nope".into()], ..input.clone() }).is_err());
+        assert!(create(&core, &BotInput { name: "x".into(), model: "nomodel".into(), ..Default::default() }).is_err());
+        thread::append_message(&core, bot.thread_id, &user("searchable words".into())).unwrap();
+        assert_eq!(list(&core).unwrap().len(), 1);
+        delete(&core, bot.id).unwrap();
+        assert!(get(&core, bot.id).is_err());
+        let fts: i64 = core.db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'searchable'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(fts, 0, "cascade delete must clean events_fts");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn user_message_interrupts_running_turn() {
+        let mut turns = vec![slow_call()];
+        turns.extend((0..5).map(|_| ScriptedLlm::text(NOOP)));
+        let (core, llm, _dir) = testutil::core(turns, 200_000);
+        let bot = new_bot(&core);
+        let mut events = core.events.subscribe();
+
+        send_user_message(&core, bot.id, "first".into()).unwrap();
+        eventually(|| has_tool_call(&live(&core, &bot))).await;
+        tokio::time::sleep(Duration::from_millis(200)).await; // bash is running
+        let started = Instant::now();
+        send_user_message(&core, bot.id, "second".into()).unwrap();
+        eventually(|| live(&core, &bot).len() == 5).await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let msgs = live(&core, &bot);
+        assert_eq!(thread::visible_text(&msgs[0]), "first");
+        let Message::ToolResult { tool_call_id, is_error, .. } = &msgs[2] else { panic!("{:?}", msgs[2]) };
+        assert!(tool_call_id == "c1" && *is_error);
+        assert_eq!(thread::visible_text(&msgs[3]), "second");
+        assert_eq!(thread::visible_text(&msgs[4]), NOOP);
+        // The interrupted turn did not get a memory pass; the second one did.
+        eventually(|| llm.seen.lock().unwrap().len() == 3).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        assert_eq!(statuses(&mut events), vec!["thinking", "working", "waiting", "thinking", "done", "idle"]);
+    }
+
+    fn statuses(events: &mut broadcast::Receiver<CoreEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::BotStatus { status, .. } = ev {
+                out.push(status);
+            }
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn system_inputs_are_batched_into_one_turn() {
+        let mut turns = vec![slow_call()];
+        turns.extend((0..5).map(|_| ScriptedLlm::text(NOOP)));
+        let (core, llm, _dir) = testutil::core(turns, 200_000);
+        let bot = new_bot(&core);
+        let mut events = core.events.subscribe();
+        enqueue_system_input(&core, bot.id, "report A".into()).unwrap();
+        eventually(|| has_tool_call(&live(&core, &bot))).await;
+        enqueue_system_input(&core, bot.id, "report B".into()).unwrap();
+        enqueue_system_input(&core, bot.id, "report C".into()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel(&core, bot.id);
+        eventually(|| live(&core, &bot).len() == 5).await;
+        let batched = thread::visible_text(&live(&core, &bot)[3]);
+        assert!(batched.contains("<system-input>\nreport B\n</system-input>") && batched.contains("report C"), "{batched}");
+        eventually(|| llm.seen.lock().unwrap().len() == 3).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        // Queued inputs leave the bot `working` until the turn ends, then `waiting` until the batch starts.
+        assert_eq!(statuses(&mut events), vec!["thinking", "working", "waiting", "thinking", "done", "idle"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_reports_to_lead_bot_and_project_log() {
+        use crate::issues::{self, IssueInput};
+        use crate::memory::{self, Scope};
+        use crate::projects::{self, tests::{core_with, temp_repo, test_project}};
+
+        let llm = Arc::new(ScriptedLlm::new([
+            ScriptedLlm::tool_call("c1", "write", json!({"path": "hello.txt", "content": "hello\n"})),
+            ScriptedLlm::tool_call("c2", "finish", json!({"summary": "Added hello.txt"})),
+            ScriptedLlm::tool_call("r1", "approve", json!({"notes": "LGTM"})),
+            ScriptedLlm::text("Noted: hello.txt is ready for review."), // lead bot turn
+            ScriptedLlm::text(NOOP),                                    // its memory pass
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = temp_repo();
+        let core = core_with(llm.clone(), tmp.path());
+        let bot = new_bot(&core);
+        let project = projects::update(&core, &projects::Project { bot_id: Some(bot.id), ..test_project(&core, repo.path()) }).unwrap();
+        let issue = issues::create(
+            &core,
+            &IssueInput { project_id: project.id, title: "Add hello".into(), body: "Create hello.txt".into(), ..Default::default() },
+        )
+        .unwrap();
+        issues::queue(&core, issue.id).unwrap();
+        assert!(issues::transition(&core, issue.id, Some("queued"), "running").unwrap());
+
+        crate::worker::run_issue(core.clone(), issue.id).await.unwrap();
+        assert_eq!(issues::get(&core, issue.id).unwrap().state, "review");
+
+        let log = memory::list(&core, Scope::Project(project.id), Some("log")).unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].text.contains(&format!("Issue #{}", issue.id)) && log[0].text.contains("ready for review"), "{}", log[0].text);
+
+        eventually(|| live(&core, &bot).len() == 2).await;
+        let msgs = live(&core, &bot);
+        let report = thread::visible_text(&msgs[0]);
+        assert!(report.starts_with("<system-input>") && report.contains("Add hello") && report.contains("ready for review"), "{report}");
+        assert_eq!(thread::visible_text(&msgs[1]), "Noted: hello.txt is ready for review.");
+        // The lead bot's prompt carries the project memory.
+        eventually(|| llm.seen.lock().unwrap().len() == 5).await;
+        let seen = llm.seen.lock().unwrap();
+        let system: String = seen[3].system.iter().map(|b| b.text.as_str()).collect();
+        assert!(system.contains("Project memory: p") && system.contains("ready for review"), "{system}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_resumes_journaled_turn_and_prewarm_reuses_prefix() {
+        let (core, llm, _dir) = testutil::core((0..4).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let bot = new_bot(&core);
+        // Simulate a crash right after the user message was stored.
+        thread::append_message(&core, bot.thread_id, &user("pending".into())).unwrap();
+        start(core.clone());
+        eventually(|| live(&core, &bot).len() == 2).await;
+        eventually(|| llm.seen.lock().unwrap().len() == 2).await; // turn + memory pass
+        *handle(&core, bot.id).last_request.lock().unwrap() = None;
+        prewarm(&core, bot.id).await.unwrap();
+        let seen = llm.seen.lock().unwrap();
+        let (turn, warm) = (&seen[0], seen.last().unwrap());
+        assert_eq!(turn.system, warm.system);
+        assert_eq!(turn.tools, warm.tools);
+        assert_eq!(live(&core, &bot).len(), 2, "prewarm must not write to the thread");
+    }
+}

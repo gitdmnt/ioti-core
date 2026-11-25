@@ -175,3 +175,49 @@ fn summarize(text: &str) -> String {
     let s = lines.join("\n");
     if s.chars().count() > 300 { format!("{}…", s.chars().take(300).collect::<String>()) } else { s }
 }
+
+#[cfg(test)]
+mod tests {
+    use router::ScriptedLlm;
+
+    use super::*;
+    use crate::CoreEvent;
+    use crate::agent::testutil;
+    use crate::bots::BotInput;
+
+    #[test]
+    fn crud_and_due() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = bots::create(&core, &BotInput { name: "A".into(), model: "test/m".into(), ..Default::default() }).unwrap();
+        let input = RoutineInput { bot_id: bot.id, cron: "*/5 * * * *".into(), prompt: "check".into(), enabled: true };
+        let r = create(&core, &input).unwrap();
+        assert!(create(&core, &RoutineInput { cron: "every day".into(), ..input.clone() }).is_err());
+
+        let at = |h: u32, m: u32| chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 11, 25, h, m, 0).unwrap();
+        assert_eq!(due(&core, at(9, 0), at(9, 5)).unwrap().len(), 1);
+        assert!(due(&core, at(9, 1), at(9, 4)).unwrap().is_empty());
+        update(&core, r.id, &RoutineInput { enabled: false, ..input }).unwrap();
+        assert!(due(&core, at(9, 0), at(9, 5)).unwrap().is_empty());
+        assert_eq!(list(&core, Some(bot.id)).unwrap().len(), 1);
+        delete(&core, r.id).unwrap();
+        assert!(list(&core, None).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fire_notifies_with_summary() {
+        let turns = vec![ScriptedLlm::text("All green.\n\nDetails follow."), ScriptedLlm::text(r#"{"ops":[]}"#)];
+        let (core, _llm, _dir) = testutil::core(turns, 200_000);
+        let bot = bots::create(&core, &BotInput { name: "A".into(), model: "test/m".into(), ..Default::default() }).unwrap();
+        let r = create(&core, &RoutineInput { bot_id: bot.id, cron: "0 9 * * *".into(), prompt: "status?".into(), enabled: true }).unwrap();
+        let mut events = core.events.subscribe();
+        fire(core.clone(), r.clone()).await;
+        let n = loop {
+            if let CoreEvent::Notification(n) = events.recv().await.unwrap() {
+                break n;
+            }
+        };
+        assert_eq!(n.kind, NotificationKind::RoutineResult);
+        assert_eq!(n.body, "All green.\nDetails follow.");
+        assert!(get(&core, r.id).unwrap().last_run_at.is_some());
+    }
+}

@@ -16,3 +16,12 @@ tokio-util.workspace = true
 tracing.workspace = true
 router.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version = "0.13", features = ["json"] }
+ignore = "0.4.35"
+regex = "1.13.2"
+globset = "0.4.22"
+cron = "0.17.0"
+chrono = "0.4.45"
+
+[dev-dependencies]
+tempfile = "3.27.0"
