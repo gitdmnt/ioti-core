@@ -179,29 +179,6 @@ fn copilot_usage() {
 }
 
 #[test]
-fn gemini_usage() {
-    let v = json!({ "buckets": [
-        { "modelId": "gemini-2.5-pro", "tokenType": "REQUESTS", "remainingFraction": 0.8, "resetTime": "2026-11-26T00:00:00Z" },
-        { "modelId": "gemini-2.5-pro", "tokenType": "TOKENS", "remainingFraction": 0.5, "resetTime": "2026-11-26T00:00:00Z" },
-        { "modelId": "gemini-2.5-flash", "remainingFraction": 1 },
-        { "modelId": "broken" },
-    ] });
-    let out = parse_gemini(&v);
-    assert_eq!(out.len(), 2);
-    assert_eq!(
-        out[0],
-        w(
-            "google-gemini-cli",
-            "gemini-2.5-pro",
-            0.5,
-            parse_iso("2026-11-26T00:00:00Z")
-        )
-    );
-    assert_eq!(out[1].window, "gemini-2.5-flash");
-    assert!(out[1].used_fraction.abs() < 1e-9);
-}
-
-#[test]
 fn xai_usage() {
     let now = parse_iso("2026-11-25T00:00:00Z").unwrap();
     let credits = json!({ "config": {
@@ -249,11 +226,6 @@ async fn fetch_all_queries_logged_in_providers() {
             json!({ "five_hour": { "utilization": 50, "resets_at": "2026-11-25T15:00:00Z" } })
                 .to_string(),
         ),
-        "/v1internal:retrieveUserQuota" => (
-            200,
-            json!({ "buckets": [{ "modelId": "gemini-2.5-pro", "remainingFraction": 0.9 }] })
-                .to_string(),
-        ),
         _ => (404, "{}".into()),
     }))
     .await;
@@ -262,6 +234,9 @@ async fn fetch_all_queries_logged_in_providers() {
     store
         .net
         .redirect("https://cloudcode-pa.googleapis.com", &base);
+    store
+        .net
+        .redirect("https://daily-cloudcode-pa.googleapis.com", &base);
     let cred = |project: Option<&str>| crate::auth::OAuthCred {
         access: "a".into(),
         refresh: "r".into(),
@@ -270,26 +245,17 @@ async fn fetch_all_queries_logged_in_providers() {
         ..Default::default()
     };
     store.insert_oauth("anthropic", cred(None));
-    store.insert_oauth("google-gemini-cli", cred(Some("proj-9")));
+    // Logins without a quota API here (Antigravity) are skipped.
+    store.insert_oauth("google-antigravity", cred(Some("proj-9")));
 
-    let mut out = fetch_all(&store).await;
-    out.sort_by(|a, b| a.provider.cmp(&b.provider));
-    assert_eq!(out.len(), 2);
+    let out = fetch_all(&store).await;
+    assert_eq!(out.len(), 1);
     assert_eq!(out[0].provider, "anthropic");
     assert_eq!(out[0].window, "5h");
-    assert_eq!(out[1].provider, "google-gemini-cli");
     let log = log.lock().unwrap();
-    assert_eq!(log.len(), 2);
-    let gemini = log
-        .iter()
-        .find(|r| r.path.starts_with("/v1internal"))
-        .unwrap();
-    assert_eq!(gemini.method, "POST");
-    assert!(gemini.body.contains("proj-9"));
-    assert!(
-        log.iter()
-            .all(|r| r.headers.contains("authorization: bearer a"))
-    );
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].path, "/api/oauth/usage");
+    assert!(log[0].headers.contains("authorization: bearer a"));
 }
 
 fn hmap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {

@@ -1,15 +1,15 @@
-//! OWNER: RouterAuth. Subscription quota windows (Claude, Codex, Copilot, Gemini, xAI).
-//! Ported from omp `pi-ai/src/usage/{claude,openai-codex,github-copilot,gemini,xai-oauth}.ts`.
+//! OWNER: RouterAuth. Subscription quota windows (Claude, Codex, Copilot, xAI).
+//! Ported from omp `pi-ai/src/usage/{claude,openai-codex,github-copilot,xai-oauth}.ts`.
 
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::AuthStore;
 use crate::auth::oauth::{Net, now_ms};
-use crate::auth::{OAuthCred, anthropic_user_agent, copilot_user_agent, gemini_cli_headers};
+use crate::auth::{OAuthCred, anthropic_user_agent, copilot_user_agent};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct QuotaWindow {
@@ -27,19 +27,17 @@ pub struct QuotaWindow {
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
-const GEMINI_QUOTA_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
 const XAI_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
 
 /// Windows for every logged-in subscription; providers without a quota API are skipped.
 pub async fn fetch_all(auth: &AuthStore) -> Vec<QuotaWindow> {
-    let (a, b, c, d, e) = futures::join!(
+    let (a, b, c, d) = futures::join!(
         fetch_one(auth, "anthropic"),
         fetch_one(auth, "openai-codex"),
         fetch_one(auth, "github-copilot"),
-        fetch_one(auth, "google-gemini-cli"),
         fetch_one(auth, "xai-oauth"),
     );
-    [a, b, c, d, e].into_iter().flatten().collect()
+    [a, b, c, d].into_iter().flatten().collect()
 }
 
 async fn fetch_one(auth: &AuthStore, provider: &str) -> Vec<QuotaWindow> {
@@ -56,7 +54,6 @@ async fn fetch_one(auth: &AuthStore, provider: &str) -> Vec<QuotaWindow> {
         "anthropic" => fetch_claude(net, &cred).await,
         "openai-codex" => fetch_codex(net, &cred).await,
         "github-copilot" => fetch_copilot(net, &cred).await,
-        "google-gemini-cli" => fetch_gemini(net, &cred).await,
         _ => fetch_xai(net, &cred).await,
     };
     result.unwrap_or_else(|e| {
@@ -478,52 +475,6 @@ pub(crate) fn parse_copilot(v: &Value) -> Vec<QuotaWindow> {
             },
         };
         out.push(window(P, name, used, resets));
-    }
-    out
-}
-
-// ---- Gemini CLI ----
-
-async fn fetch_gemini(net: &Net, cred: &OAuthCred) -> Result<Vec<QuotaWindow>> {
-    let mut headers = vec![bearer(&cred.access)];
-    let cli = gemini_cli_headers("gemini-3.1-pro-preview");
-    headers.extend(cli.iter().map(|(k, v)| (k.as_str(), v.clone())));
-    let body = match &cred.project_id {
-        Some(p) => json!({ "project": p }),
-        None => json!({}),
-    };
-    Ok(parse_gemini(
-        &net.post_json(GEMINI_QUOTA_URL, &headers, &body).await?,
-    ))
-}
-
-pub(crate) fn parse_gemini(v: &Value) -> Vec<QuotaWindow> {
-    let mut out: Vec<QuotaWindow> = Vec::new();
-    for b in v
-        .get("buckets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(remaining) = b.get("remainingFraction").and_then(num) else {
-            continue;
-        };
-        let name = b
-            .get("modelId")
-            .and_then(Value::as_str)
-            .unwrap_or("quota")
-            .to_string();
-        let resets = b
-            .get("resetTime")
-            .and_then(Value::as_str)
-            .and_then(parse_iso);
-        let w = window("google-gemini-cli", name, 1.0 - remaining, resets);
-        // Buckets repeat per token type; keep the most used one per model.
-        match out.iter_mut().find(|o| o.window == w.window) {
-            Some(o) if o.used_fraction < w.used_fraction => *o = w,
-            Some(_) => {}
-            None => out.push(w),
-        }
     }
     out
 }

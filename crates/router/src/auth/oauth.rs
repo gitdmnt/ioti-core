@@ -55,23 +55,6 @@ impl Net {
         read_json(req.send().await.with_context(|| format!("GET {url}"))?, url).await
     }
 
-    /// POST returning the status and JSON body (`Null` when unparsable) without failing on HTTP errors.
-    pub async fn post_json_status(
-        &self,
-        url: &str,
-        headers: &[(&str, String)],
-        body: &Value,
-    ) -> Result<(u16, Value)> {
-        let mut req = self.client.post(self.url(url)).json(body);
-        for (k, v) in headers {
-            req = req.header(*k, v);
-        }
-        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
-        let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
-    }
-
     pub async fn post_json(
         &self,
         url: &str,

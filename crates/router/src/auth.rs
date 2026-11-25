@@ -24,7 +24,6 @@ use crate::{Content, Context, Message, Model, StreamOptions};
 pub(crate) use anthropic::user_agent as anthropic_user_agent;
 pub(crate) use codex::{account_id as codex_account_id, user_agent as codex_user_agent};
 pub(crate) use copilot::cli_user_agent as copilot_user_agent;
-pub(crate) use google::gemini_cli_headers;
 pub(crate) use oauth::Net;
 
 /// Refresh OAuth access tokens expiring within this window.
@@ -56,15 +55,10 @@ pub const OAUTH_PROVIDERS: &[OAuthProviderInfo] = &[
         warning: None,
     },
     OAuthProviderInfo {
-        id: "google-gemini-cli",
-        name: "Gemini CLI (Cloud Code Assist)",
-        warning: None,
-    },
-    OAuthProviderInfo {
         id: "google-antigravity",
         name: "Google Antigravity",
         warning: Some(
-            "Google's Antigravity terms do not allow third-party sign-in and Google has suspended accounts that used it. Prefer a Gemini API key or Gemini CLI.",
+            "Google's Antigravity terms do not allow third-party sign-in and Google has suspended accounts that used it. Prefer a Gemini API key.",
         ),
     },
     OAuthProviderInfo {
@@ -73,6 +67,9 @@ pub const OAUTH_PROVIDERS: &[OAuthProviderInfo] = &[
         warning: None,
     },
 ];
+
+/// Logins omp dropped (Gemini CLI, omp 19.1.0). Their stored credentials are ignored on load.
+const RETIRED_PROVIDERS: &[&str] = &["google-gemini-cli"];
 
 fn display_name(provider: &str) -> &str {
     OAUTH_PROVIDERS
@@ -104,7 +101,7 @@ pub struct ResolvedAuth {
     /// Endpoint override required by the credential (e.g. Copilot enterprise host, Codex backend).
     /// Replaces `Model::base_url`; the wire path (`/responses`, `/chat/completions`, `/v1/messages`) is appended as usual.
     pub base_url: Option<String>,
-    /// Google Cloud project for cloudcode-pa (`google-gemini-cli`, `google-antigravity`).
+    /// Google Cloud project for cloudcode-pa (`google-antigravity`).
     pub project_id: Option<String>,
     /// Claude Pro/Max OAuth: must be sent as its own first system block, before the caller's system blocks.
     pub system_prefix: Option<String>,
@@ -304,6 +301,13 @@ impl AuthStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        // Credentials of retired providers have no models left; the next save drops them from disk too.
+        stored
+            .oauth
+            .retain(|p, _| !RETIRED_PROVIDERS.contains(&p.as_str()));
+        stored
+            .api_keys
+            .retain(|p, _| !RETIRED_PROVIDERS.contains(&p.as_str()));
         match &secrets {
             Some(sec) => {
                 if stored.load_secrets(&**sec)? {
@@ -410,12 +414,7 @@ impl AuthStore {
             "anthropic" => anthropic::login(net, ui).await,
             "openai-codex" => codex::login(net, ui).await,
             "github-copilot" => copilot::login(net, ui).await,
-            "google-gemini-cli" | "google-antigravity" => {
-                let env_project = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
-                    .iter()
-                    .find_map(|k| (self.env)(k).filter(|v| !v.is_empty()));
-                google::login(net, provider, ui, env_project).await
-            }
+            "google-antigravity" => google::login(net, ui).await,
             "xai-oauth" => xai::login(net, ui).await,
             _ => bail!("{provider} has no subscription login; add an API key instead"),
         }
@@ -442,14 +441,14 @@ impl AuthStore {
     pub async fn resolve(&self, model: &Model) -> Result<ResolvedAuth> {
         let p = model.provider.as_str();
         if let Some(cred) = self.oauth_fresh(p).await? {
-            return Ok(from_oauth(p, &cred, model));
+            return Ok(from_oauth(p, &cred));
         }
         let stored = self.stored.lock().unwrap().api_keys.get(p).cloned();
         if let Some(key) = stored {
-            return Ok(from_key(p, key, model));
+            return Ok(from_key(p, key));
         }
         if let Some((_, key)) = env::lookup(p, &*self.env) {
-            return Ok(from_key(p, key, model));
+            return Ok(from_key(p, key));
         }
         if is_local(&model.base_url) {
             return Ok(ResolvedAuth::default());
@@ -512,9 +511,7 @@ impl AuthStore {
             "anthropic" => anthropic::refresh(net, &cred).await,
             "openai-codex" => codex::refresh(net, &cred).await,
             "github-copilot" => Ok(copilot::refresh(&cred)),
-            "google-gemini-cli" | "google-antigravity" => {
-                google::refresh(net, provider, &cred).await
-            }
+            "google-antigravity" => google::refresh(net, &cred).await,
             "xai-oauth" => xai::refresh(net, &cred).await,
             _ => Err(anyhow!("unknown OAuth provider")),
         }
@@ -609,7 +606,7 @@ fn is_local(base_url: &str) -> bool {
         })
 }
 
-fn from_oauth(provider: &str, cred: &OAuthCred, model: &Model) -> ResolvedAuth {
+fn from_oauth(provider: &str, cred: &OAuthCred) -> ResolvedAuth {
     match provider {
         "anthropic" => anthropic::resolved(&cred.access),
         "openai-codex" => codex::resolved(&cred.access, cred.account_id.as_deref()),
@@ -618,9 +615,7 @@ fn from_oauth(provider: &str, cred: &OAuthCred, model: &Model) -> ResolvedAuth {
             cred.enterprise_url.as_deref(),
             cred.api_endpoint.as_deref(),
         ),
-        "google-gemini-cli" | "google-antigravity" => {
-            google::resolved(provider, &cred.access, cred.project_id.clone(), model)
-        }
+        "google-antigravity" => google::resolved(&cred.access, cred.project_id.clone()),
         _ => ResolvedAuth {
             bearer: Some(cred.access.clone()),
             ..Default::default()
@@ -629,12 +624,12 @@ fn from_oauth(provider: &str, cred: &OAuthCred, model: &Model) -> ResolvedAuth {
 }
 
 /// A stored or env key; subscription tokens pasted as keys get the same shaping as OAuth logins.
-fn from_key(provider: &str, key: String, model: &Model) -> ResolvedAuth {
+fn from_key(provider: &str, key: String) -> ResolvedAuth {
     match provider {
         "anthropic" if key.contains("sk-ant-oat") => anthropic::resolved(&key),
         "openai-codex" => codex::resolved(&key, None),
         "github-copilot" => copilot::resolved(&key, None, None),
-        "google-gemini-cli" | "google-antigravity" => google::resolved(provider, &key, None, model),
+        "google-antigravity" => google::resolved(&key, None),
         "xai-oauth" => ResolvedAuth {
             bearer: Some(key),
             ..Default::default()
