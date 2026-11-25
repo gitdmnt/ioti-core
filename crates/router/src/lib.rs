@@ -17,6 +17,15 @@ pub use types::*;
 
 use futures::stream::BoxStream;
 
+/// `HARNESS_*` variable, falling back to the misspelled `HERNESS_*` name of earlier releases.
+/// ponytail: drop the fallback after one release.
+pub fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().or_else(|| {
+        let old = name.strip_prefix("HARNESS_")?;
+        std::env::var(format!("HERNESS_{old}")).ok()
+    })
+}
+
 pub type EventStream = BoxStream<'static, Event>;
 
 /// Everything core needs from a model. `Router` is the real one; `ScriptedLlm` replays canned turns in tests.

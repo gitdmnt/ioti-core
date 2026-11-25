@@ -12,16 +12,60 @@ pub(crate) trait Secrets: Send + Sync {
 
 /// The macOS Keychain, or `None` to keep secrets in the 0600 credentials file. Debug builds skip
 /// the Keychain (each rebuild changes the code signature, so access prompts never stick);
-/// `HERNESS_KEYCHAIN=1`/`0` forces it on/off.
+/// `HARNESS_KEYCHAIN=1`/`0` forces it on/off.
 pub(crate) fn system() -> Option<std::sync::Arc<dyn Secrets>> {
     #[cfg(target_os = "macos")]
     if use_keychain(
-        std::env::var("HERNESS_KEYCHAIN").ok().as_deref(),
+        crate::env_var("HARNESS_KEYCHAIN").as_deref(),
         cfg!(debug_assertions),
     ) {
-        return Some(std::sync::Arc::new(Keychain));
+        return Some(std::sync::Arc::new(Renamed {
+            new: Keychain(Keychain::SERVICE),
+            old: Keychain(Keychain::OLD_SERVICE),
+        }));
     }
     None
+}
+
+/// Items under a renamed service: read from `old` when `new` lacks them, copy them over, and
+/// delete the old item only after the copy was written. ponytail: drop after one release.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct Renamed<N, O> {
+    pub new: N,
+    pub old: O,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<N: Secrets, O: Secrets> Secrets for Renamed<N, O> {
+    fn get(&self, account: &str) -> Result<Option<String>> {
+        if let Some(s) = self.new.get(account)? {
+            return Ok(Some(s));
+        }
+        // The old item is best-effort: an unreadable one counts as missing.
+        let Some(s) = self.old.get(account).ok().flatten() else {
+            return Ok(None);
+        };
+        match self.new.set(account, &s) {
+            Ok(()) => {
+                if let Err(e) = self.old.delete(account) {
+                    tracing::warn!("{e:#}");
+                }
+            }
+            Err(e) => tracing::warn!("keeping the old Keychain item: {e:#}"),
+        }
+        Ok(Some(s))
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<()> {
+        self.new.set(account, secret)
+    }
+
+    /// Both, so a deleted secret does not come back from the old service.
+    fn delete(&self, account: &str) -> Result<()> {
+        self.new.delete(account)?;
+        let _ = self.old.delete(account);
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -34,21 +78,23 @@ pub(crate) fn use_keychain(env: Option<&str>, debug: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-struct Keychain;
+struct Keychain(&'static str);
 
 #[cfg(target_os = "macos")]
 impl Keychain {
-    const SERVICE: &str = "com.naot.myherness";
+    const SERVICE: &str = "com.naot.myharness";
+    /// Service of the misspelled identifier, read by `Renamed`.
+    const OLD_SERVICE: &str = "com.naot.myherness";
 
-    fn entry(account: &str) -> Result<keyring::Entry> {
-        Ok(keyring::Entry::new(Self::SERVICE, account)?)
+    fn entry(&self, account: &str) -> Result<keyring::Entry> {
+        Ok(keyring::Entry::new(self.0, account)?)
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Secrets for Keychain {
     fn get(&self, account: &str) -> Result<Option<String>> {
-        match Self::entry(account)?.get_password() {
+        match self.entry(account)?.get_password() {
             Ok(s) => Ok(Some(s)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(anyhow::anyhow!("reading {account} from the Keychain: {e}")),
@@ -56,13 +102,13 @@ impl Secrets for Keychain {
     }
 
     fn set(&self, account: &str, secret: &str) -> Result<()> {
-        Self::entry(account)?
+        self.entry(account)?
             .set_password(secret)
             .map_err(|e| anyhow::anyhow!("saving {account} to the Keychain: {e}"))
     }
 
     fn delete(&self, account: &str) -> Result<()> {
-        match Self::entry(account)?.delete_credential() {
+        match self.entry(account)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(anyhow::anyhow!("deleting {account} from the Keychain: {e}")),
         }
@@ -90,6 +136,40 @@ impl Secrets for MemSecrets {
 
     fn delete(&self, account: &str) -> Result<()> {
         self.0.lock().unwrap().remove(account);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl<T: Secrets> Secrets for std::sync::Arc<T> {
+    fn get(&self, account: &str) -> Result<Option<String>> {
+        (**self).get(account)
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<()> {
+        (**self).set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        (**self).delete(account)
+    }
+}
+
+/// Store whose writes fail, for tests.
+#[cfg(test)]
+pub(crate) struct ReadOnly;
+
+#[cfg(test)]
+impl Secrets for ReadOnly {
+    fn get(&self, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn set(&self, account: &str, _: &str) -> Result<()> {
+        anyhow::bail!("saving {account}: denied")
+    }
+
+    fn delete(&self, _: &str) -> Result<()> {
         Ok(())
     }
 }

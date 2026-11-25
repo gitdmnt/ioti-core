@@ -330,7 +330,7 @@ async fn claude_refresh_is_single_flight_and_persisted() {
         )
     }))
     .await;
-    let dir = std::env::temp_dir().join(format!("herness-auth-{}", oauth::random_state()));
+    let dir = std::env::temp_dir().join(format!("harness-auth-{}", oauth::random_state()));
     let path = dir.join("credentials.json");
     let secrets = Arc::new(secrets::MemSecrets::default());
     let mut store = AuthStore::open_with(&path, Some(secrets.clone()))
@@ -653,4 +653,88 @@ fn has_credentials_covers_every_source() {
     // OAuth login
     store.insert_oauth("anthropic", expired("r1"));
     assert!(store.has_credentials(&anthropic));
+}
+
+#[test]
+fn renamed_service_moves_items_and_deletes_old_only_after_write() {
+    use secrets::{MemSecrets, ReadOnly, Renamed, Secrets};
+    let (new, old) = (
+        Arc::new(MemSecrets::default()),
+        Arc::new(MemSecrets::default()),
+    );
+    old.set("credentials", "blob").unwrap();
+    let s = Renamed {
+        new: new.clone(),
+        old: old.clone(),
+    };
+    assert_eq!(s.get("credentials").unwrap().as_deref(), Some("blob"));
+    assert_eq!(new.get("credentials").unwrap().as_deref(), Some("blob"));
+    assert_eq!(old.get("credentials").unwrap(), None);
+    assert_eq!(s.get("missing").unwrap(), None);
+
+    // The new item wins; delete clears both so nothing comes back.
+    old.set("credentials", "stale").unwrap();
+    assert_eq!(s.get("credentials").unwrap().as_deref(), Some("blob"));
+    s.delete("credentials").unwrap();
+    assert_eq!(s.get("credentials").unwrap(), None);
+    assert_eq!(old.get("credentials").unwrap(), None);
+
+    // A failed write keeps the old item.
+    old.set("credentials", "blob").unwrap();
+    let s = Renamed {
+        new: ReadOnly,
+        old: old.clone(),
+    };
+    assert_eq!(s.get("credentials").unwrap().as_deref(), Some("blob"));
+    assert_eq!(old.get("credentials").unwrap().as_deref(), Some("blob"));
+}
+
+#[test]
+fn open_reads_credentials_from_the_old_keychain_service() {
+    use secrets::{MemSecrets, Renamed, Secrets};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials.json");
+    let file = json!({ "api_keys": { "openai": "" } });
+    std::fs::write(&path, file.to_string()).unwrap();
+    let (new, old) = (
+        Arc::new(MemSecrets::default()),
+        Arc::new(MemSecrets::default()),
+    );
+    old.set(
+        "credentials",
+        &json!({ "api_keys": { "openai": "sk-old" } }).to_string(),
+    )
+    .unwrap();
+    let s: Arc<dyn Secrets> = Arc::new(Renamed {
+        new: new.clone(),
+        old: old.clone(),
+    });
+    let store = AuthStore::open_with(&path, Some(s)).unwrap();
+    assert!(
+        store
+            .status()
+            .iter()
+            .any(|s| s.source == CredentialSource::ApiKey && s.provider == "openai")
+    );
+    assert!(new.get("credentials").unwrap().unwrap().contains("sk-old"));
+    assert!(old.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn env_var_falls_back_to_the_old_prefix() {
+    // Unique names: tests run in parallel in one process.
+    unsafe { std::env::set_var("HERNESS_TEST_FALLBACK_ONLY", "old") };
+    assert_eq!(
+        crate::env_var("HARNESS_TEST_FALLBACK_ONLY").as_deref(),
+        Some("old")
+    );
+    unsafe {
+        std::env::set_var("HERNESS_TEST_FALLBACK_BOTH", "old");
+        std::env::set_var("HARNESS_TEST_FALLBACK_BOTH", "new");
+    }
+    assert_eq!(
+        crate::env_var("HARNESS_TEST_FALLBACK_BOTH").as_deref(),
+        Some("new")
+    );
+    assert_eq!(crate::env_var("HARNESS_TEST_FALLBACK_NONE"), None);
 }
