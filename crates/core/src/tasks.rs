@@ -19,7 +19,9 @@ use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
-use crate::{Core, CoreEvent, bots, compaction, now_ms, prefix, projects, roles, thread, tools};
+use crate::{
+    Core, CoreEvent, bots, compaction, now_ms, prefix, projects, reports, roles, thread, tools,
+};
 
 const MAX_STEPS: usize = 200;
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -223,7 +225,40 @@ pub(crate) fn send_as(core: &Arc<Core>, id: i64, text: String, human: bool) -> a
     let h = handle(core, id, t.bot_id);
     let turn = h.turn.lock().unwrap();
     turn.cancel();
-    h.send(Input::Message { text, human })
+    let origin = if human { "human" } else { "bot" };
+    h.send(Input::Message { text, origin })
+}
+
+/// System input (the user's answers from a `report_to_user` report): interrupts the running turn and reopens a
+/// finished task, like `send`.
+pub(crate) fn send_system(core: &Arc<Core>, id: i64, text: &str) -> anyhow::Result<()> {
+    let t = get(core, id)?;
+    let h = handle(core, id, t.bot_id);
+    let turn = h.turn.lock().unwrap();
+    turn.cancel();
+    h.send(Input::Message {
+        text: format!("<system-input>\n{}\n</system-input>", text.trim()),
+        origin: "system",
+    })
+}
+
+/// Like `send_system`, but only to a task whose turn is still queued or running. Returns false, delivering
+/// nothing, once the task has finished.
+pub(crate) fn deliver_system(core: &Arc<Core>, id: i64, text: &str) -> anyhow::Result<bool> {
+    let t = get(core, id)?;
+    let h = handle(core, id, t.bot_id);
+    let turn = h.turn.lock().unwrap();
+    // Under the turn lock: the running turn cannot write its final status in between.
+    if !is_active(&status(core, id)?) {
+        return Ok(false);
+    }
+    turn.cancel();
+    let text = format!("<system-input>\n{}\n</system-input>", text.trim());
+    h.send(Input::Message {
+        text,
+        origin: "system",
+    })?;
+    Ok(true)
 }
 
 /// Stops the running (or queued) turn and marks the task cancelled. No-op on a finished task.
@@ -344,7 +379,8 @@ fn emit(core: &Core, task_id: i64, bot_id: i64, status: &str) {
 enum Input {
     Message {
         text: String,
-        human: bool,
+        /// human (UI) | bot (orchestrator) | system (answers to `report_to_user`)
+        origin: &'static str,
     },
     /// Run the thread as it is (new task, or a turn interrupted by an app restart).
     Start,
@@ -467,10 +503,9 @@ async fn run_turn(
     let task = get(core, id)?;
     let mut messages = false;
     for input in batch {
-        if let Input::Message { text, human } = input {
-            let origin = if human { "human" } else { "bot" };
+        if let Input::Message { text, origin } = input {
             thread::append_input(core, task.thread_id, &user(text), origin)?;
-            h.human.store(human, Ordering::SeqCst);
+            h.human.store(origin == "human", Ordering::SeqCst);
             messages = true;
         }
     }
@@ -662,12 +697,25 @@ fn watch_status(
     })
 }
 
-/// Queues `Task #id "title" status` + the (truncated) result into the owner bot.
+/// Queues `Task #id "title" status` + the (truncated) result into the owner bot. When the turn wrote to reports,
+/// only a one-line pointer to them: the user reads those directly, and the result stays available via `task_get`.
 fn report(core: &Arc<Core>, id: i64, human: bool) -> anyhow::Result<()> {
     let t = get(core, id)?;
     let mut text = format!("Task #{} \"{}\" {}", t.id, t.title, t.status);
+    let wrote = reports::touched_by_task(core, id, turn_start(core, t.thread_id)?)?;
+    if !wrote.is_empty() {
+        let refs: Vec<String> = wrote
+            .iter()
+            .map(|(rid, title, open)| format!("report #{rid} \"{title}\" ({open} open decisions)"))
+            .collect();
+        text = format!("{text} → {}", refs.join(", "));
+    }
     if human {
         text.push_str(" (this turn followed a direct instruction from the human)");
+    }
+    if !wrote.is_empty() {
+        text.push_str(&format!(". Full result: task_get {{\"id\": {id}}}."));
+        return bots::enqueue_system_input(core, t.bot_id, text);
     }
     let result = t.result.unwrap_or_else(|| "(no result text)".into());
     if result.chars().count() > REPORT_CHARS {
@@ -679,6 +727,17 @@ fn report(core: &Arc<Core>, id: i64, human: bool) -> anyhow::Result<()> {
         text.push_str(&format!(".\nResult:\n{result}"));
     }
     bots::enqueue_system_input(core, t.bot_id, text)
+}
+
+/// When the latest turn began: the time of the thread's last input (instruction, message or answer).
+fn turn_start(core: &Core, thread_id: i64) -> anyhow::Result<i64> {
+    core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT COALESCE(MAX(created_at), 0) FROM events WHERE thread_id = ?1 AND kind = 'message' AND origin IS NOT NULL",
+            [thread_id],
+            |r| r.get(0),
+        )?)
+    })
 }
 
 fn user(text: String) -> Message {
@@ -874,6 +933,7 @@ mod tests {
                 "memory_get",
                 "memory_search",
                 "read",
+                "report_to_user",
                 "task_progress",
                 "web_fetch",
                 "web_search",

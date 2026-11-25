@@ -33,6 +33,7 @@ impl Db {
         // One transaction: a crash mid-migration leaves the old schema intact.
         let tx = conn.unchecked_transaction()?;
         let memories_v1 = memories_v2_prepare(&tx)?;
+        drop_draft_reports(&tx)?;
         for sql in SCHEMA {
             tx.execute_batch(sql)?;
         }
@@ -90,6 +91,22 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("bots", "model_roles", "TEXT"),
     ("tasks", "started_at", "INTEGER"),
 ];
+
+/// Drops tables of unreleased drafts of the reports feature (a `questions` table, and `reports` with a `body`
+/// column) so the schema creates the current ones. They only ever held development data.
+/// ponytail: remove after the next release.
+fn drop_draft_reports(conn: &Connection) -> anyhow::Result<()> {
+    let draft: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('reports') WHERE name = 'body'",
+        [],
+        |r| r.get(0),
+    )?;
+    if draft {
+        conn.execute_batch("DROP TABLE IF EXISTS report_items; DROP TABLE reports;")?;
+    }
+    conn.execute_batch("DROP TABLE IF EXISTS questions;")?;
+    Ok(())
+}
 
 /// M10: `memories.layer` became `visibility` plus new columns, and the FTS index gained `title` and
 /// `invalidate_note`. When the old table is present it is renamed to `memories_v1` (its FTS table and

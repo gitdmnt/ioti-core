@@ -3,6 +3,7 @@
 mod fs;
 pub mod image;
 mod memory;
+mod reports;
 mod search;
 mod shell;
 mod tasks;
@@ -76,9 +77,10 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator).
+/// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator),
+/// and report_to_user.
 pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
-    tasks::NAMES
+    let mut all: Vec<Arc<dyn Tool>> = tasks::NAMES
         .into_iter()
         .map(|name| {
             Arc::new(tasks::Orchestrate {
@@ -87,10 +89,16 @@ pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
                 name,
             }) as Arc<dyn Tool>
         })
-        .collect()
+        .collect();
+    all.push(Arc::new(reports::ReportToUser {
+        core: core.clone(),
+        bot_id,
+        task_id: None,
+    }));
+    all
 }
 
-/// memory_search, memory_get over the owner bot's memories and task_progress for its task (sub-agents).
+/// memory_search, memory_get over the owner bot's memories, task_progress and report_to_user for its task (sub-agents).
 pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(memory::Search {
@@ -104,6 +112,11 @@ pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<d
         Arc::new(tasks::Progress {
             core: core.clone(),
             task_id,
+        }),
+        Arc::new(reports::ReportToUser {
+            core: core.clone(),
+            bot_id,
+            task_id: Some(task_id),
         }),
     ]
 }

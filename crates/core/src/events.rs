@@ -24,6 +24,12 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
+    /// A report (`report_to_user`) was raised, answered or dismissed.
+    ReportChanged {
+        report_id: i64,
+        bot_id: i64,
+        status: String,
+    },
     IssueChanged {
         issue_id: i64,
         project_id: i64,
@@ -31,7 +37,7 @@ pub enum CoreEvent {
     },
     /// Show as an OS notification (src-tauri suppresses it while the window is focused).
     Notification(Notification),
-    /// Dock badge: items waiting on the user (needs_input + review).
+    /// Dock badge: items waiting on the user (needs_input + review issues, open reports).
     Badge {
         count: u32,
     },

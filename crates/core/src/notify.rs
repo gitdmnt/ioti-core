@@ -26,11 +26,12 @@ pub async fn send(core: &Core, n: Notification) -> anyhow::Result<()> {
     deliver(core, &n, kind_str(n.kind), &channels, None).await
 }
 
-/// Recomputes needs_input + review count and emits CoreEvent::Badge.
+/// Recomputes the needs_input + review issues and open reports count and emits CoreEvent::Badge.
 pub fn refresh_badge(core: &Core) -> anyhow::Result<()> {
     let count: i64 = core.db.with(|c| {
         Ok(c.query_row(
-            "SELECT COUNT(*) FROM issues WHERE state IN ('needs_input', 'review')",
+            "SELECT (SELECT COUNT(*) FROM issues WHERE state IN ('needs_input', 'review'))
+                  + (SELECT COUNT(*) FROM reports WHERE status = 'open')",
             [],
             |r| r.get(0),
         )?)

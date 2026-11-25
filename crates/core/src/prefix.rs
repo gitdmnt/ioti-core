@@ -151,8 +151,13 @@ fn role_prompt(bot: &Bot) -> String {
         " with `task_create`, giving a clear title and a \
          self-contained instruction (goal, context, constraints, what to report); set `project_id` to work in a \
          project's repository. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
-         with `task_cancel`. Task reports arrive as <system-input>: relay the outcome briefly, and ask the user \
-         when a task needs a decision. Keep replies short; answer simple conversational questions directly.",
+         with `task_cancel`. Task reports arrive as <system-input>: relay the outcome briefly. Tasks write \
+         user-facing findings and decisions into reports (`report_to_user`) themselves; then you only get a \
+         one-line pointer, and the user reads the report in the Reports tab, so do not repeat it. When you need a \
+         decision yourself, do not ask in prose: put it in a report (an explanation first, then one decision item \
+         per choice with options and your recommendation), appending to an open report on a related topic. You \
+         may consolidate overlapping open reports into one and dismiss the rest. Answers arrive later as \
+         <system-input>. Keep replies short; answer simple conversational questions directly.",
     );
     if !bot.role_prompt.trim().is_empty() {
         s.push_str("\n\n# Role\n\n");
@@ -172,7 +177,13 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
              Messages in this thread come from {name} or directly from the user; follow the latest instruction.\n\
              Report progress with `task_progress` at meaningful milestones (a short note, optionally a percent).\n\
              Your final message is the task result {name} reads: keep it concise (outcome, changed files, open \
-             questions). If a decision only the user can make blocks you, stop and ask it there.",
+             questions).\n\
+             Put findings the user should read and every decision only the user can make into a report with \
+             `report_to_user` instead of prose: call `list` first and append to an open report on a related topic, \
+             else create one (explain the situation, then one decision item per choice with options and your \
+             recommendation). When you wrote a report, {name} only gets a pointer to it, so your final message can \
+             stay short. Answers come back to you as <system-input> (this task is reopened if it has finished); \
+             continue with what you can do meanwhile, or end your turn if nothing is left.",
             task.id,
             task.title,
             cwd.display()
