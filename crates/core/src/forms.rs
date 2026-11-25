@@ -5,8 +5,11 @@
 //! bot: the tool returns at once and the turn ends. The user's submission arrives in the bot's main thread as
 //! system input, which starts a turn; the bot then passes the answers on (`task_message`, `queue` resolve).
 //!
-//! `open` → `answered`; `dismissed` closes without an answer (the user, a newer form for the same queue
-//! entry, or the entry being closed). Open forms survive a restart and count on the Dock badge.
+//! `open` → `answered`; `dismissed` closes without an answer: the user's 「破棄」 button, the bot's
+//! `ask_user` withdraw, a newer form for the same queue entry, an answer to another form of that entry, or
+//! the entry being closed or released. Withdrawing a form never moves its entry. The first close wins: an
+//! answer to a form that is no longer open is refused and nothing reaches the bot. Open forms survive a
+//! restart and count on the Dock badge.
 
 use std::sync::Arc;
 
@@ -348,11 +351,26 @@ pub fn render_explain(f: &Form, asks: &[Ask]) -> String {
     out
 }
 
+/// Why a closed form takes no answer, as the caller (UI or bot) reads it.
+fn closed_error(f: &Form) -> anyhow::Error {
+    match f.status.as_str() {
+        "answered" => anyhow::anyhow!(
+            "form #{} was already answered; this answer was not sent",
+            f.id
+        ),
+        _ => anyhow::anyhow!("form #{} was withdrawn; this answer was not sent", f.id),
+    }
+}
+
 /// The user's submission: stores the answers and hands them to the bot's main thread as system input, which
 /// starts a bot turn. Answers to unknown questions are dropped; a single-choice question keeps one option.
+/// The first answer wins: a form that is no longer open (answered, withdrawn) refuses it. Other open forms
+/// for the same queue entry are withdrawn in the same transaction, so they cannot be answered as well.
 pub fn answer(core: &Arc<Core>, id: i64, answers: &[Answer]) -> anyhow::Result<Form> {
     let f = get(core, id)?;
-    anyhow::ensure!(f.status == "open", "form #{id} is already {}", f.status);
+    if f.status != "open" {
+        return Err(closed_error(&f));
+    }
     let mut kept = Vec::new();
     for q in &f.questions {
         let Some(a) = answers.iter().find(|a| a.id == q.id) else {
@@ -373,22 +391,51 @@ pub fn answer(core: &Arc<Core>, id: i64, answers: &[Answer]) -> anyhow::Result<F
             other: a.other.trim().into(),
         });
     }
-    let n = core.db.with(|c| {
-        Ok(c.execute(
+    let now = now_ms();
+    let siblings = core.db.with(|c| {
+        let tx = c.transaction()?;
+        let n = tx.execute(
             "UPDATE user_forms SET status = 'answered', answers = ?2, closed_at = ?3 WHERE id = ?1 AND status = 'open'",
-            params![id, serde_json::to_string(&kept)?, now_ms()],
-        )?)
+            params![id, serde_json::to_string(&kept)?, now],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let siblings: Vec<i64> = match f.entry_id {
+            Some(e) => tx
+                .prepare("UPDATE user_forms SET status = 'dismissed', closed_at = ?3 WHERE entry_id = ?1 AND id != ?2 AND status = 'open' RETURNING id")?
+                .query_map(params![e, id, now], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+            None => Vec::new(),
+        };
+        tx.commit()?;
+        Ok(Some(siblings))
     })?;
-    anyhow::ensure!(n == 1, "form #{id} is already closed");
     let f = get(core, id)?;
+    let Some(siblings) = siblings else {
+        return Err(closed_error(&f));
+    };
+    for s in &siblings {
+        changed(core, *s, f.bot_id, "dismissed");
+    }
     changed(core, f.id, f.bot_id, &f.status);
-    bots::enqueue_system_input(core, f.bot_id, render_answers(&f))?;
+    let mut text = render_answers(&f);
+    if !siblings.is_empty() {
+        let ids: Vec<String> = siblings.iter().map(|s| format!("#{s}")).collect();
+        text.push_str(&format!(
+            "\nThe other open form(s) for this queue entry ({}) were withdrawn: do not ask these questions again.",
+            ids.join(", ")
+        ));
+    }
+    bots::enqueue_system_input(core, f.bot_id, text)?;
     Ok(f)
 }
 
-/// Closes an open form without an answer (the user's button). The bot is not told. A form of a taken queue
-/// entry puts the entry back to queued, like `reports::release`: closing means "later".
-pub fn dismiss(core: &Core, id: i64) -> anyhow::Result<Form> {
+/// Withdraws an open form without an answer: the user's 「破棄」 button (`bot_id` None) or the bot's
+/// `ask_user` withdraw (only its own forms). The queue entry stays as it is; nobody is told.
+pub fn withdraw(core: &Core, bot_id: Option<i64>, id: i64) -> anyhow::Result<Form> {
+    let f = get(core, id)?;
+    anyhow::ensure!(bot_id.is_none_or(|b| b == f.bot_id), "form #{id} not found");
     let n = core.db.with(|c| {
         Ok(c.execute(
             "UPDATE user_forms SET status = 'dismissed', closed_at = ?2 WHERE id = ?1 AND status = 'open'",
@@ -398,12 +445,20 @@ pub fn dismiss(core: &Core, id: i64) -> anyhow::Result<Form> {
     let f = get(core, id)?;
     anyhow::ensure!(n == 1, "form #{id} is already {}", f.status);
     changed(core, f.id, f.bot_id, &f.status);
-    if let Some(e) = f.entry_id
-        && reports::get(core, e)?.status == "taken"
-    {
-        reports::release(core, Some(f.bot_id), e)?;
-    }
     Ok(f)
+}
+
+/// Forms of the entry the user answered since it was last taken (all of them when it is not taken). A new
+/// form for the entry then most likely repeats one of them.
+pub fn answered_for_entry(core: &Core, entry_id: i64) -> anyhow::Result<Vec<i64>> {
+    let since = reports::get(core, entry_id)?.taken_at.unwrap_or(0);
+    core.db.with(|c| {
+        Ok(c.prepare(
+            "SELECT id FROM user_forms WHERE entry_id = ?1 AND status = 'answered' AND closed_at >= ?2 ORDER BY id",
+        )?
+        .query_map(params![entry_id, since], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+    })
 }
 
 /// The queue entry was resolved or dismissed: its open forms are moot.
@@ -586,14 +641,55 @@ mod tests {
             text.ends_with("queue {\"action\": \"resolve\", \"id\": 1}."),
             "{text}"
         );
-        assert!(answer(&core, 2, &answers).is_err(), "answered once");
-        assert!(dismiss(&core, 2).is_err());
+        // The first answer wins: a second one is refused and says why.
+        let err = format!("{:#}", answer(&core, 2, &answers).unwrap_err());
+        assert!(
+            err.contains("already answered") && err.contains("not sent"),
+            "{err}"
+        );
+        assert!(withdraw(&core, None, 2).is_err());
         assert!(
             explain(&core, 2, &[ask("x", "")]).is_err(),
             "closed forms explain nothing"
         );
 
-        // Closing a form without an answer puts its taken entry back to queued.
+        // A new form for an entry whose form was answered is shown, with a hint to withdraw a repeat.
+        let (out, err) = call(
+            &main,
+            "ask_user",
+            json!({"entry_id": 1, "questions": [q("x")]}),
+        )
+        .await;
+        assert!(
+            !err && out.starts_with("Form #3 is shown")
+                && out.contains("already answered form #2 for queue entry #1")
+                && out.contains("{\"action\": \"withdraw\", \"id\": 3}"),
+            "{out}"
+        );
+        // The bot withdraws it; another bot cannot, and the entry does not move.
+        let (out, err) = call(&theirs, "ask_user", json!({"action": "withdraw", "id": 3})).await;
+        assert!(err && out.contains("not found"), "{out}");
+        let (out, err) = call(&main, "ask_user", json!({"action": "withdraw"})).await;
+        assert!(err && out.contains("needs `id`"), "{out}");
+        let (out, err) = call(&main, "ask_user", json!({"action": "withdraw", "id": 3})).await;
+        assert!(
+            !err && out
+                == "Withdrew form #3: the user no longer sees it. Queue entry #1 is unchanged.",
+            "{out}"
+        );
+        assert_eq!(get(&core, 3).unwrap().status, "dismissed");
+        assert_eq!(reports::get(&core, 1).unwrap().status, "queued");
+        let (out, err) = call(&main, "ask_user", json!({"action": "withdraw", "id": 3})).await;
+        assert!(err && out.contains("already dismissed"), "{out}");
+        let err = format!("{:#}", answer(&core, 3, &answers).unwrap_err());
+        assert!(
+            err.contains("was withdrawn") && err.contains("not sent"),
+            "{err}"
+        );
+        let (out, err) = call(&main, "ask_user", json!({"action": "nope"})).await;
+        assert!(err && out.contains("Unknown action"), "{out}");
+
+        // The user's 破棄 withdraws a form of a taken entry; the entry stays taken.
         call(&main, "queue", json!({"action": "take", "id": 1})).await;
         call(
             &main,
@@ -601,12 +697,40 @@ mod tests {
             json!({"entry_id": 1, "questions": [q("x")]}),
         )
         .await;
-        dismiss(&core, 3).unwrap();
+        assert_eq!(withdraw(&core, None, 4).unwrap().status, "dismissed");
         let e = reports::get(&core, 1).unwrap();
-        assert!(e.status == "queued" && e.taken_at.is_none());
+        assert!(e.status == "taken" && e.taken_at.is_some());
         // A form without an entry is only closed.
         call(&main, "ask_user", json!({"questions": [q("x")]})).await;
-        assert_eq!(dismiss(&core, 4).unwrap().status, "dismissed");
+        assert_eq!(withdraw(&core, None, 5).unwrap().status, "dismissed");
+
+        // An answer withdraws the entry's other open forms (here one left over from before forms replaced
+        // each other), so they cannot be answered as well.
+        call(
+            &main,
+            "ask_user",
+            json!({"entry_id": 1, "questions": [q("x")]}),
+        )
+        .await;
+        let dup = serde_json::to_string(&[Question {
+            id: "x".into(),
+            question: "x?".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+        core.db
+            .with(|c| {
+                Ok(c.execute(
+                    "INSERT INTO user_forms(id, bot_id, entry_id, questions, created_at) VALUES (7, ?1, 1, ?2, 0)",
+                    params![bot.id, dup],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(list(&core, Some(bot.id)).unwrap().len(), 2);
+        assert_eq!(answer(&core, 6, &answers).unwrap().status, "answered");
+        assert_eq!(get(&core, 7).unwrap().status, "dismissed");
+        let err = format!("{:#}", answer(&core, 7, &answers).unwrap_err());
+        assert!(err.contains("was withdrawn"), "{err}");
 
         // Resolving the entry closes a form that is still open for it.
         call(
@@ -615,9 +739,8 @@ mod tests {
             json!({"entry_id": 1, "questions": [q("x")]}),
         )
         .await;
-        call(&main, "queue", json!({"action": "take", "id": 1})).await;
         call(&main, "queue", json!({"action": "resolve", "id": 1})).await;
-        assert_eq!(get(&core, 5).unwrap().status, "dismissed");
+        assert_eq!(get(&core, 8).unwrap().status, "dismissed");
         assert!(list(&core, None).unwrap().is_empty());
     }
 }

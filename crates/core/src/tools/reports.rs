@@ -1,6 +1,6 @@
 //! The report queue's tools. Sub-agent tasks: `task_report` (the structured report of a turn, asked for by
 //! the report step in `tasks.rs`) and `ask` (decisions needed while the work goes on). The bot: `queue`
-//! (list, take, release, resolve, dismiss, history, show) and `ask_user` (a form for the user's decisions, `forms.rs`).
+//! (list, take, release, resolve, dismiss, history, show) and `ask_user` (show or withdraw a form for the user's decisions, `forms.rs`).
 
 use std::sync::Arc;
 
@@ -299,11 +299,16 @@ impl Tool for Queue {
 #[derive(Deserialize)]
 struct AskUserArgs {
     #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
     title: String,
     #[serde(default)]
     entry_id: Option<i64>,
     #[serde(default)]
     task_id: Option<i64>,
+    #[serde(default)]
     questions: Vec<Question>,
 }
 
@@ -311,12 +316,14 @@ fn ask_user_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "action": { "type": "string", "enum": ["show", "withdraw"], "description": "show (default): show a new form. withdraw: close the open form `id` without an answer; its queue entry stays as it is." },
+            "id": { "type": "integer", "description": "withdraw: the form." },
             "title": { "type": "string", "description": "A short heading: what is being decided." },
             "entry_id": { "type": "integer", "description": "The report queue entry the questions come from, when there is one." },
             "task_id": { "type": "integer", "description": "The task the answers are for, when there is no queue entry." },
             "questions": {
                 "type": "array",
-                "description": "The questions, at least one. Keep forms short: a few questions, 2 to 5 options each.",
+                "description": "show: the questions, at least one. Keep forms short: a few questions, 2 to 5 options each.",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -330,15 +337,73 @@ fn ask_user_schema() -> Value {
                     "required": ["id", "question"]
                 }
             }
-        },
-        "required": ["questions"]
+        }
     })
 }
 
-/// `ask_user`: the bot puts decisions to the user as a form (`forms.rs`). Never blocks.
+/// `ask_user`: the bot puts decisions to the user as a form (`forms.rs`), or withdraws one. Never blocks.
 pub struct AskUser {
     pub core: Arc<Core>,
     pub bot_id: i64,
+}
+
+impl AskUser {
+    fn run(&self, args: Value) -> Result<String, ToolOutput> {
+        let a: AskUserArgs = parse(ASK_USER, args, &ask_user_schema())?;
+        let fail = |e: anyhow::Error| ToolOutput::error(format!("{ASK_USER} failed: {e:#}"));
+        match a.action.as_deref().unwrap_or("show") {
+            "show" => {
+                // Answers given since the entry was taken: a new form most likely repeats one of them.
+                let answered = match a.entry_id {
+                    Some(e) => forms::answered_for_entry(&self.core, e).unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let f = forms::create(
+                    &self.core,
+                    self.bot_id,
+                    &a.title,
+                    a.entry_id,
+                    a.task_id,
+                    &a.questions,
+                )
+                .map_err(fail)?;
+                let mut out = format!(
+                    "Form #{} is shown to the user ({} question(s)). It does not block: end your turn now; the \
+                     answers arrive later as <system-input>.",
+                    f.id,
+                    f.questions.len()
+                );
+                if !answered.is_empty() {
+                    let ids: Vec<String> = answered.iter().map(|i| format!("#{i}")).collect();
+                    out.push_str(&format!(
+                        "\nNote: the user already answered form {} for queue entry #{}; those answers are in your \
+                         thread or arrive as <system-input>. If form #{} only repeats it, withdraw it now: \
+                         ask_user {{\"action\": \"withdraw\", \"id\": {}}}.",
+                        ids.join(", "),
+                        a.entry_id.unwrap_or_default(),
+                        f.id,
+                        f.id
+                    ));
+                }
+                Ok(out)
+            }
+            "withdraw" => {
+                let id =
+                    a.id.ok_or_else(|| ToolOutput::error("withdraw needs `id` (the form)."))?;
+                let f = forms::withdraw(&self.core, Some(self.bot_id), id).map_err(fail)?;
+                Ok(match f.entry_id {
+                    Some(e) => format!(
+                        "Withdrew form #{}: the user no longer sees it. Queue entry #{e} is unchanged.",
+                        f.id
+                    ),
+                    None => format!("Withdrew form #{}: the user no longer sees it.", f.id),
+                })
+            }
+            other => Err(ToolOutput::error(format!(
+                "Unknown action `{other}`: use show or withdraw."
+            ))),
+        }
+    }
 }
 
 impl Tool for AskUser {
@@ -351,8 +416,12 @@ impl Tool for AskUser {
                           the chat text carries the explanation, the form carries the questions, so do not repeat \
                           the options in prose. Every question automatically gets an \"Other\" free-text field: \
                           NEVER add your own \"Other\" option. It does not block: the tool returns at once, so end \
-                          your turn. The user's answers arrive later as <system-input>. A new form for the same \
-                          queue entry replaces the open one."
+                          your turn. The user's answers arrive later as <system-input>. One form per entry: a new \
+                          form for the same queue entry replaces the open one, an answer withdraws the entry's \
+                          other open forms, and resolving or dismissing the entry withdraws its open forms. \
+                          `action: \"withdraw\"` with the form `id` closes a form you no longer need (a duplicate, \
+                          a question that became moot) without touching its queue entry; use `queue` release only \
+                          when the entry itself should wait for later."
                 .into(),
             parameters: ask_user_schema(),
         }
@@ -360,25 +429,9 @@ impl Tool for AskUser {
 
     fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let a: AskUserArgs = match parse(ASK_USER, args, &ask_user_schema()) {
-                Ok(a) => a,
-                Err(e) => return e,
-            };
-            match forms::create(
-                &self.core,
-                self.bot_id,
-                &a.title,
-                a.entry_id,
-                a.task_id,
-                &a.questions,
-            ) {
-                Ok(f) => ToolOutput::text(format!(
-                    "Form #{} is shown to the user ({} question(s)). It does not block: end your turn now; the \
-                     answers arrive later as <system-input>.",
-                    f.id,
-                    f.questions.len()
-                )),
-                Err(e) => ToolOutput::error(format!("{ASK_USER} failed: {e:#}")),
+            match self.run(args) {
+                Ok(text) => ToolOutput::text(text),
+                Err(e) => e,
             }
         })
     }
