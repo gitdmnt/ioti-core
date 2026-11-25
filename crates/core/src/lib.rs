@@ -17,6 +17,7 @@ pub mod prefix;
 pub mod reports;
 pub mod roles;
 pub mod routines;
+pub mod slots;
 pub mod tasks;
 pub mod thread;
 pub mod tools;

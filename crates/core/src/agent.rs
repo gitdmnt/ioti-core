@@ -96,6 +96,8 @@ pub struct LoopParams {
     pub max_steps: usize,
     pub tool_cx: ToolCx,
     pub attribution: Attribution,
+    /// The concurrency slot of the turn (tasks), given back while a usage limit wait sleeps. None elsewhere.
+    pub slot: Option<Arc<crate::slots::TurnSlot>>,
 }
 
 /// Streams model turns and executes tool calls until the model stops, `max_steps` is hit, or cancelled.
@@ -202,6 +204,7 @@ async fn run_steps(
 /// `stream_step`, but a request refused by a usage limit waits for the reset and is sent again (`limits.rs`)
 /// instead of ending the turn. A wait left by the last run (the app stopped while waiting) is served first.
 /// The refused requests are recorded in stats, never appended to the thread. None when cancelled while waiting.
+/// With `p.slot`, the wait gives the turn's concurrency slot back and takes one again before the request.
 async fn limited_step(
     core: &Core,
     thread_id: i64,
@@ -212,10 +215,20 @@ async fn limited_step(
 ) -> anyhow::Result<Option<(Message, RequestMetrics)>> {
     let mut wait = crate::limits::get(core, thread_id)?;
     loop {
-        if let Some(w) = &wait
-            && !crate::limits::sleep(core, w, cancel).await?
-        {
-            return Ok(None);
+        if let Some(w) = &wait {
+            // The slot goes back for the wait and is taken again (maybe queued) before the request.
+            if let Some(slot) = &p.slot {
+                slot.release();
+            }
+            if !crate::limits::sleep(core, w, cancel).await? {
+                return Ok(None);
+            }
+            if let Some(slot) = &p.slot
+                && !slot.take(cancel).await
+            {
+                crate::limits::clear(core, thread_id)?;
+                return Ok(None);
+            }
         }
         let (msg, metrics) = stream_step(core, thread_id, ctx, p, opts, cancel).await;
         let Some(window) = crate::limits::hit(&msg, &metrics) else {
@@ -816,6 +829,7 @@ mod tests {
                 thread_kind: "worker".into(),
                 ..Default::default()
             },
+            slot: None,
         }
     }
 

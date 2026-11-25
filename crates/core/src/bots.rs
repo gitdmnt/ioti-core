@@ -687,6 +687,7 @@ async fn run_turn(
             web: None,
         },
         attribution: attribution.clone(),
+        slot: None,
     };
     let (started, started_ms) = (Instant::now(), now_ms());
     let watcher = watch_status(core, h, &bot, &cancel);

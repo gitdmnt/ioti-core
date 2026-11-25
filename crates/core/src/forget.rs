@@ -1259,6 +1259,7 @@ async fn run_pass(
                 bot_id,
                 ..Default::default()
             },
+            slot: None,
         };
         agent::run(core, thread_id, &mut ctx, &p).await
     }

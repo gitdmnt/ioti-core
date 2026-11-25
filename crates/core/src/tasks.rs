@@ -9,6 +9,8 @@
 //!
 //! Status: `queued` → `thinking` (request streaming) / `working` (tools running) → `done` | `failed` | `cancelled`.
 //! A turn refused by a usage limit stays `thinking` with `limit_wait` set until the window resets (`limits.rs`).
+//! It gives its concurrency slot back while it waits and takes one again before the request (`queued` while all
+//! slots are in use). `max_concurrent_tasks` applies when saved (`apply_concurrency`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,10 +20,11 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use router::{Content, Context, Event, Message, StopReason, StreamOptions};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
+use crate::slots::{Slots, TurnSlot};
 use crate::{
     Core, CoreEvent, bots, compaction, now_ms, prefix, projects, reports, roles, thread, tools,
 };
@@ -157,7 +160,8 @@ fn hydrate(core: &Core, c: &Connection, mut t: Task) -> anyhow::Result<Task> {
     if t.status == "working" {
         t.activity = lookup(core, t.id).and_then(|h| h.activity.lock().unwrap().clone());
     }
-    if is_active(&t.status) {
+    // A turn whose wait has passed and that queues for a slot shows as queued, not as waiting for the limit.
+    if is_active(&t.status) && t.status != "queued" {
         t.limit_wait = crate::limits::get_in(c, t.thread_id)?;
     }
     Ok(t)
@@ -414,8 +418,8 @@ impl Handle {
 
 struct Runtime {
     core: Weak<Core>,
-    /// ponytail: sized from `max_concurrent_tasks` once per Core; a changed setting applies after restart.
-    slots: Arc<Semaphore>,
+    /// Sized from `max_concurrent_tasks`; `apply_concurrency` resizes it when the setting changes.
+    slots: Arc<Slots>,
     tasks: HashMap<i64, Arc<Handle>>,
 }
 
@@ -466,18 +470,32 @@ fn handle(core: &Arc<Core>, id: i64, bot_id: i64) -> Arc<Handle> {
         .clone()
 }
 
-fn new_runtime(core: &Arc<Core>) -> Runtime {
-    let max = core
-        .db
+fn max_concurrent(core: &Core) -> usize {
+    core.db
         .setting::<usize>("max_concurrent_tasks")
         .ok()
         .flatten()
         .unwrap_or(DEFAULT_CONCURRENCY)
-        .max(1);
+        .max(1)
+}
+
+fn new_runtime(core: &Arc<Core>) -> Runtime {
     Runtime {
         core: Arc::downgrade(core),
-        slots: Arc::new(Semaphore::new(max)),
+        slots: Slots::new(max_concurrent(core)),
         tasks: HashMap::new(),
+    }
+}
+
+/// Applies a changed `max_concurrent_tasks` at once: more slots start queued turns now; fewer let the running
+/// turns finish and hold back new ones until the running count is under the new size.
+pub fn apply_concurrency(core: &Core) {
+    let max = max_concurrent(core);
+    let all = runtimes().lock().unwrap();
+    if let Some(rt) = all.get(&core_key(core))
+        && rt.core.upgrade().is_some()
+    {
+        rt.slots.resize(max);
     }
 }
 
@@ -485,7 +503,7 @@ async fn queue(
     core: Weak<Core>,
     id: i64,
     h: Arc<Handle>,
-    slots: Arc<Semaphore>,
+    slots: Arc<Slots>,
     mut rx: mpsc::UnboundedReceiver<Input>,
 ) {
     while let Some(first) = rx.recv().await {
@@ -504,7 +522,7 @@ async fn run_turn(
     core: &Arc<Core>,
     id: i64,
     h: &Arc<Handle>,
-    slots: &Arc<Semaphore>,
+    slots: &Arc<Slots>,
     batch: Vec<Input>,
 ) -> anyhow::Result<()> {
     let task = get(core, id)?;
@@ -516,6 +534,8 @@ async fn run_turn(
             messages = true;
         }
     }
+    // A usage limit wait left by the last run (restart): the turn waits without a slot and takes one after.
+    let limited = crate::limits::get(core, task.thread_id)?.is_some();
     let cancel = {
         let mut turn = h.turn.lock().unwrap();
         // A cancelled task only reopens on a new message.
@@ -523,17 +543,39 @@ async fn run_turn(
             return Ok(());
         }
         *turn = CancellationToken::new();
-        set_status(core, id, h.bot_id, "queued")?;
+        set_status(
+            core,
+            id,
+            h.bot_id,
+            if limited { "thinking" } else { "queued" },
+        )?;
         turn.clone()
     };
-    let _slot = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Ok(()),
-        slot = slots.clone().acquire_owned() => slot?,
+    let held = if limited {
+        None
+    } else {
+        let Some(p) = slots.acquire(&cancel).await else {
+            return Ok(());
+        };
+        Some(p)
+    };
+    let slot = {
+        let (core, h, cancel) = (core.clone(), h.clone(), cancel.clone());
+        Arc::new(TurnSlot::new(
+            slots.clone(),
+            held,
+            Box::new(move |queued| {
+                let status = if queued { "queued" } else { "thinking" };
+                if let Err(e) = set_turn_status(&core, &h, &cancel, status, None) {
+                    tracing::warn!("task status update failed: {e:#}");
+                }
+            }),
+        ))
     };
 
     let (result, ran) = match prepare(core, &task, &cancel) {
-        Ok((mut ctx, params, needs_model)) => {
+        Ok((mut ctx, mut params, needs_model)) => {
+            params.slot = Some(slot.clone());
             let result = if needs_model {
                 set_turn_status(core, h, &cancel, "thinking", None)?;
                 let watcher = watch_status(core, h, task.thread_id, &cancel);
@@ -634,6 +676,7 @@ fn prepare(
             project_id: task.project_id,
             ..Default::default()
         },
+        slot: None,
     };
     Ok((ctx, params, needs_model))
 }
@@ -966,6 +1009,148 @@ mod tests {
         eventually(|| status_is(&core, t.id, "done")).await;
         let t = get(&core, t.id).unwrap();
         assert_eq!((t.result.as_deref(), t.limit_wait), (Some("Did it"), None));
+    }
+
+    fn slots_of(core: &Core) -> Arc<Slots> {
+        runtimes().lock().unwrap()[&core_key(core)].slots.clone()
+    }
+
+    fn noops(n: usize) -> Vec<Vec<Content>> {
+        (0..n).map(|_| ScriptedLlm::text(NOOP)).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_wait_gives_the_slot_back() {
+        let (core, _llm, _dir) = testutil::core_limited(noops(40), 1, Some(now_ms() + 1_500));
+        core.db.set_setting("max_concurrent_tasks", &1).unwrap();
+        let bot = new_bot(&core);
+        let a = new_task(&core, &bot, "A");
+        eventually(|| get(&core, a.id).unwrap().limit_wait.is_some()).await;
+        // A waits without its slot, so B runs meanwhile.
+        let b = new_task(&core, &bot, "B");
+        eventually(|| status_is(&core, b.id, "done")).await;
+        assert!(get(&core, a.id).unwrap().limit_wait.is_some());
+        eventually(|| status_is(&core, a.id, "done")).await;
+        assert_eq!(get(&core, a.id).unwrap().limit_wait, None);
+        eventually(|| slots_of(&core).available() == 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_wait_queues_for_a_slot_after_the_reset() {
+        let (core, _llm, _dir) = testutil::core_limited(noops(20), 1, Some(now_ms() + 300));
+        core.db.set_setting("max_concurrent_tasks", &1).unwrap();
+        let bot = new_bot(&core);
+        let a = new_task(&core, &bot, "A");
+        eventually(|| get(&core, a.id).unwrap().limit_wait.is_some()).await;
+        let slots = slots_of(&core);
+        let none = CancellationToken::new();
+        let held = slots.acquire(&none).await.unwrap();
+        // The reset passed and every slot is taken: queued, the wait no longer shown.
+        eventually(|| status_is(&core, a.id, "queued")).await;
+        assert_eq!(get(&core, a.id).unwrap().limit_wait, None);
+        assert!(crate::limits::get(&core, a.thread_id).unwrap().is_some());
+        drop(held);
+        eventually(|| status_is(&core, a.id, "done")).await;
+        assert!(crate::limits::get(&core, a.thread_id).unwrap().is_none());
+        eventually(|| slots.available() == 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_while_limited_or_requeued_frees_the_slot() {
+        // Cancelled during the wait.
+        let (core, _llm, _dir) = testutil::core_limited(noops(10), 1, Some(now_ms() + 60_000));
+        core.db.set_setting("max_concurrent_tasks", &1).unwrap();
+        let bot = new_bot(&core);
+        let a = new_task(&core, &bot, "A");
+        eventually(|| get(&core, a.id).unwrap().limit_wait.is_some()).await;
+        let slots = slots_of(&core);
+        assert_eq!(slots.available(), 1);
+        cancel(&core, a.id).unwrap();
+        eventually(|| status_is(&core, a.id, "cancelled")).await;
+        eventually(|| crate::limits::get(&core, a.thread_id).unwrap().is_none()).await;
+        assert_eq!(slots.available(), 1);
+
+        // Cancelled while queued for the slot after the reset.
+        let (core, _llm, _dir) = testutil::core_limited(noops(10), 1, Some(now_ms() + 300));
+        core.db.set_setting("max_concurrent_tasks", &1).unwrap();
+        let bot = new_bot(&core);
+        let a = new_task(&core, &bot, "A");
+        eventually(|| get(&core, a.id).unwrap().limit_wait.is_some()).await;
+        let slots = slots_of(&core);
+        let held = slots.acquire(&CancellationToken::new()).await.unwrap();
+        eventually(|| status_is(&core, a.id, "queued")).await;
+        cancel(&core, a.id).unwrap();
+        eventually(|| status_is(&core, a.id, "cancelled")).await;
+        eventually(|| crate::limits::get(&core, a.thread_id).unwrap().is_none()).await;
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(slots.available(), 1);
+        assert!(status_is(&core, a.id, "cancelled"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_limit_wait_holds_no_slot() {
+        let (core, _llm, _dir) = testutil::core(noops(10), 200_000);
+        core.db.set_setting("max_concurrent_tasks", &1).unwrap();
+        let bot = new_bot(&core);
+        // Simulate a shutdown while the turn waited for a usage limit.
+        let thread_id = thread::create(&core, "task", Some(bot.id), None).unwrap();
+        thread::append_message(&core, thread_id, &user("go".into())).unwrap();
+        let until = now_ms() + 500;
+        let id = core
+            .db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO tasks(bot_id, thread_id, title, model, status, created_at, updated_at) VALUES (?1, ?2, 't', 'test/m', 'thinking', 1, 1)",
+                    params![bot.id, thread_id],
+                )?;
+                let id = c.last_insert_rowid();
+                c.execute(
+                    "INSERT INTO journal(thread_id, state, updated_at) VALUES (?1, '{}', 1)",
+                    [thread_id],
+                )?;
+                c.execute(
+                    "INSERT INTO limit_waits(thread_id, provider, window, resets_at, until, since, error) VALUES (?1, 'test', '5h', ?2, ?2, 1, '')",
+                    params![thread_id, until],
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+        start(core.clone());
+        eventually(|| get(&core, id).unwrap().limit_wait.is_some()).await;
+        assert!(status_is(&core, id, "thinking"));
+        assert_eq!(slots_of(&core).available(), 1);
+        eventually(|| status_is(&core, id, "done")).await;
+        assert!(crate::limits::get(&core, thread_id).unwrap().is_none());
+        eventually(|| slots_of(&core).available() == 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrency_setting_applies_when_saved() {
+        let (core, _llm, _dir) = testutil::core_hanging(noops(20), 2);
+        core.db.set_setting("max_concurrent_tasks", &1).unwrap();
+        let bot = new_bot(&core);
+        let a = new_task(&core, &bot, "A");
+        eventually(|| status_is(&core, a.id, "thinking")).await;
+        let b = new_task(&core, &bot, "B");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(status_is(&core, b.id, "queued"));
+        // Raised: B starts without a restart.
+        core.db.set_setting("max_concurrent_tasks", &2).unwrap();
+        apply_concurrency(&core);
+        eventually(|| status_is(&core, b.id, "thinking")).await;
+        // Lowered below the running count: both keep running, a third one waits for both to end.
+        core.db.set_setting("max_concurrent_tasks", &1).unwrap();
+        apply_concurrency(&core);
+        let c = new_task(&core, &bot, "C");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(status_is(&core, c.id, "queued"));
+        cancel(&core, a.id).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(status_is(&core, c.id, "queued"));
+        cancel(&core, b.id).unwrap();
+        eventually(|| status_is(&core, c.id, "done")).await;
+        assert_eq!(slots_of(&core).max(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

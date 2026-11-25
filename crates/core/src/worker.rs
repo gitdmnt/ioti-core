@@ -448,6 +448,7 @@ impl Run {
                 thread_kind: kind.into(),
                 ..self.attribution.clone()
             },
+            slot: None,
         }
     }
 }
