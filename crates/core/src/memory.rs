@@ -227,6 +227,42 @@ pub fn triggers(core: &Core, memory_id: i64) -> anyhow::Result<Vec<Trigger>> {
     })
 }
 
+/// Every trigger of a scope's memories (the memory view).
+pub fn triggers_in(core: &Core, scope: Scope) -> anyhow::Result<Vec<Trigger>> {
+    let (bot_id, project_id) = scope.ids();
+    core.db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "SELECT t.id, t.memory_id, t.target_kind, t.target_id, t.event, t.action
+             FROM memory_triggers t JOIN memories m ON m.id = t.memory_id WHERE {SCOPE} ORDER BY t.id"
+        ))?;
+        let rows = st.query_map(params![bot_id, project_id], |r| {
+            Ok(Trigger {
+                id: r.get(0)?,
+                memory_id: r.get(1)?,
+                target_kind: r.get(2)?,
+                target_id: r.get(3)?,
+                event: r.get(4)?,
+                action: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Adds one trigger without otherwise touching the memory (unlike `update`, it keeps `stale`).
+pub fn add_trigger(core: &Core, memory_id: i64, t: &TriggerSpec) -> anyhow::Result<()> {
+    get(core, memory_id)?;
+    core.db
+        .with(|c| insert_triggers(c, memory_id, std::slice::from_ref(t)))
+}
+
+pub fn delete_trigger(core: &Core, id: i64) -> anyhow::Result<()> {
+    core.db.with(|c| {
+        c.execute("DELETE FROM memory_triggers WHERE id = ?1", [id])?;
+        Ok(())
+    })
+}
+
 /// Fires the triggers waiting on `(kind, target_id)` for any of `events`: `expire` demotes the memory to
 /// `search`, `review` marks it stale. Fired triggers are deleted. Returns the number fired.
 /// ponytail: a demotion or stale flag does not itself emit `memory changed` (no cascades); only text edits and deletes do.
@@ -765,14 +801,105 @@ fn more_line(n: usize) -> String {
 /// the other indexed memories, and project memory (the `project_full` most recently active led projects
 /// in full, the rest as index lines).
 pub fn render_bot(core: &Core, bot_id: i64, query: &str, b: &Budget) -> anyhow::Result<String> {
+    Ok(render_bot_measured(core, bot_id, query, b)?.0)
+}
+
+/// One section of the memory prompt: estimated tokens rendered, its budget, and what showing every
+/// memory of the section would take (`wanted > used` means some were cut to index lines or left out).
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Meter {
+    pub used: usize,
+    pub budget: usize,
+    pub wanted: usize,
+}
+
+/// Budget use of a scope's memory prompt (the memory view's meter).
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Usage {
+    pub total: Meter,
+    pub pinned: Meter,
+    /// Bodies of relevant indexed memories (ranked with an empty query, i.e. newest first).
+    pub ranked: Meter,
+    pub index: Meter,
+    pub project: Meter,
+    /// Pinned or indexed memories that neither render nor have an index line.
+    pub hidden: usize,
+}
+
+fn sum(items: &[Memory], line: fn(&Memory) -> String) -> usize {
+    items.iter().map(|m| tokens(&line(m))).sum()
+}
+
+/// Bot scope: the sections of `render_bot` with an empty query. Project scope: the lead bot's view of
+/// the project (`project`, as a fully shown project) and the worker prompt (`pinned` and `index`).
+pub fn usage(core: &Core, scope: Scope) -> anyhow::Result<Usage> {
+    let b = budget(core);
+    match scope {
+        Scope::Bot(bot_id) => Ok(render_bot_measured(core, bot_id, "", &b)?.1),
+        Scope::Project(_) => {
+            demote_expired(core)?;
+            let mut pinned = list(core, scope, Some("pinned"))?;
+            let mut indexed = list(core, scope, Some("indexed"))?;
+            by_priority(&mut pinned);
+            by_priority(&mut indexed);
+            let wanted_p = sum(&pinned, line_full);
+            let (_, overflow, used_p) = fit(pinned.clone(), b.pinned, line_full);
+            let mut candidates = overflow;
+            candidates.extend(indexed.iter().cloned());
+            let wanted_i = sum(&candidates, line_index);
+            let (_, rest, used_i) = fit(candidates, b.index, line_index);
+            let (_, overflow, lead_p) = fit(pinned, b.project, line_full);
+            let mut lead = overflow;
+            lead.extend(indexed);
+            let wanted_lead = wanted_p + sum(&lead, line_index);
+            let (_, _, lead_i) = fit(lead, b.project - lead_p, line_index);
+            let used = used_p + used_i;
+            Ok(Usage {
+                total: Meter {
+                    used,
+                    budget: b.pinned + b.index,
+                    wanted: wanted_p + wanted_i,
+                },
+                pinned: Meter {
+                    used: used_p,
+                    budget: b.pinned,
+                    wanted: wanted_p,
+                },
+                index: Meter {
+                    used: used_i,
+                    budget: b.index,
+                    wanted: wanted_i,
+                },
+                project: Meter {
+                    used: lead_p + lead_i,
+                    budget: b.project,
+                    wanted: wanted_lead,
+                },
+                ranked: Meter::default(),
+                hidden: rest.len(),
+            })
+        }
+    }
+}
+
+fn render_bot_measured(
+    core: &Core,
+    bot_id: i64,
+    query: &str,
+    b: &Budget,
+) -> anyhow::Result<(String, Usage)> {
     demote_expired(core)?;
     let scope = Scope::Bot(bot_id);
     let mut left = b.total;
     let mut out = String::new();
+    let mut u = Usage::default();
 
     let mut pinned = list(core, scope, Some("pinned"))?;
     by_priority(&mut pinned);
+    u.pinned.wanted = sum(&pinned, line_full);
+    u.pinned.budget = b.pinned;
     let (kept, overflow, used) = fit(pinned, b.pinned.min(left), line_full);
+    u.pinned.used = used;
     left -= used;
     if !kept.is_empty() {
         out.push_str("# Pinned memory\n\n");
@@ -780,7 +907,10 @@ pub fn render_bot(core: &Core, bot_id: i64, query: &str, b: &Budget) -> anyhow::
     }
 
     let ranked = relevant(core, scope, "indexed", query, RELEVANT_LIMIT)?;
+    u.ranked.wanted = sum(&ranked, line_dated);
+    u.ranked.budget = b.ranked;
     let (shown, _, used) = fit(ranked, b.ranked.min(left), line_dated);
+    u.ranked.used = used;
     left -= used;
     let shown_ids: HashSet<i64> = shown.iter().map(|m| m.id).collect();
     if !shown.is_empty() {
@@ -795,7 +925,11 @@ pub fn render_bot(core: &Core, bot_id: i64, query: &str, b: &Budget) -> anyhow::
     by_priority(&mut indexed);
     let mut candidates = overflow;
     candidates.extend(indexed);
+    u.index.wanted = sum(&candidates, line_index);
+    u.index.budget = b.index;
     let (lines, rest, used) = fit(candidates, b.index.min(left), line_index);
+    u.index.used = used;
+    u.hidden = rest.len();
     left -= used;
     if !lines.is_empty() || !rest.is_empty() {
         out.push('\n');
@@ -806,8 +940,38 @@ pub fn render_bot(core: &Core, bot_id: i64, query: &str, b: &Budget) -> anyhow::
         }
     }
 
-    out.push_str(&render_projects(core, bot_id, b, b.project.min(left))?);
-    Ok(out.trim().to_string())
+    let projects = render_projects(core, bot_id, b, b.project.min(left))?;
+    u.project = Meter {
+        used: tokens(&projects),
+        budget: b.project,
+        wanted: project_wanted(core, bot_id)?,
+    };
+    out.push_str(&projects);
+    let out = out.trim().to_string();
+    u.total = Meter {
+        used: tokens(&out),
+        budget: b.total,
+        wanted: u.pinned.wanted + u.ranked.wanted + u.index.wanted + u.project.wanted,
+    };
+    Ok((out, u))
+}
+
+/// Tokens of every led project's header, pinned bodies and index lines.
+fn project_wanted(core: &Core, bot_id: i64) -> anyhow::Result<usize> {
+    let mut n = 0;
+    for (pid, name) in led_projects(core, bot_id)? {
+        let scope = Scope::Project(pid);
+        let pinned = list(core, scope, Some("pinned"))?;
+        let indexed = list(core, scope, Some("indexed"))?;
+        if pinned.is_empty() && indexed.is_empty() {
+            continue;
+        }
+        n += tokens(&format!(
+            "\n# Project memory: {name} (project_id {pid})\n\n"
+        )) + sum(&pinned, line_full)
+            + sum(&indexed, line_index);
+    }
+    Ok(n)
 }
 
 /// Led projects, most recently active first (issue activity or memory updates).
@@ -1578,5 +1742,49 @@ mod tests {
                 && !prompt.contains(&format!("(#{unseen},")),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn usage_meters_and_trigger_admin() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let a = bot(&core);
+        let p1 = put(&core, Scope::Bot(a), "pinned", "Likes green tea");
+        put(&core, Scope::Bot(a), "indexed", "Visited Kyoto");
+        put(&core, Scope::Bot(a), "search", "Not in the prompt");
+        let u = usage(&core, Scope::Bot(a)).unwrap();
+        let b = Budget::default();
+        assert_eq!(
+            (u.pinned.budget, u.index.budget, u.total.budget),
+            (b.pinned, b.index, b.total)
+        );
+        assert_eq!(u.pinned.used, tokens(&line_full(&get(&core, p1).unwrap())));
+        assert_eq!(u.pinned.used, u.pinned.wanted);
+        // The indexed one renders as a relevant body (empty query = newest), not as an index line.
+        assert!(u.ranked.used > 0 && u.index.used == 0, "{u:?}");
+        assert!(u.total.used >= u.pinned.used + u.ranked.used && u.hidden == 0);
+
+        let t = TriggerSpec {
+            target: format!("memory:{p1}"),
+            event: "changed".into(),
+            action: "review".into(),
+        };
+        let other = put(&core, Scope::Bot(a), "pinned", "Depends on tea");
+        add_trigger(&core, other, &t).unwrap();
+        assert!(
+            add_trigger(
+                &core,
+                other,
+                &TriggerSpec {
+                    event: "done".into(),
+                    ..t.clone()
+                }
+            )
+            .is_err()
+        );
+        let ts = triggers_in(&core, Scope::Bot(a)).unwrap();
+        assert_eq!(ts.len(), 1);
+        assert_eq!((ts[0].memory_id, ts[0].target_id), (other, p1));
+        delete_trigger(&core, ts[0].id).unwrap();
+        assert!(triggers_in(&core, Scope::Bot(a)).unwrap().is_empty());
     }
 }
