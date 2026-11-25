@@ -27,6 +27,7 @@ const MEMORY_SCOPE: &str =
 const ISSUE_SCOPE: &str =
     "(?1 IS NULL OR i.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
 const TASK_SCOPE: &str = "(?1 IS NULL OR k.bot_id = ?1)";
+const REPORT_SCOPE: &str = "(?1 IS NULL OR r.bot_id = ?1)";
 
 const TOOL_OUTPUTS: &str = "tool-outputs/";
 
@@ -36,12 +37,14 @@ const READ_TOOLS: &[&str] = &[
     "search_events",
     "search_issues",
     "search_tasks",
+    "search_reports",
     "search_memories",
 ];
 const PROPOSE_TOOLS: &[&str] = &[
     "delete_event",
     "delete_issue_comment",
     "delete_memory",
+    "delete_report",
     "delete_tool_output_file",
     "rewrite_event",
     "rewrite_issue_field",
@@ -52,7 +55,8 @@ const VERIFY_TOOLS: &[&str] = &["report_residual"];
 
 const SEARCH_PROMPT: &str = "You are the forget agent. The user wants something permanently erased from an assistant's \
 memories and history. Find every place the target appears or is implied: memories, conversation events, issues and \
-their comments, sub-agent task titles and notes, and tool output files referenced by events. search_memories and search_events take SQLite FTS5 \
+their comments, sub-agent task titles and notes, reports to the user (with their decision items and answers), and tool \
+output files referenced by events. search_memories and search_events take SQLite FTS5 \
 queries; try names, synonyms, related terms and prefixes (word*). Read candidates before proposing. Delete items that \
 are entirely about the target; rewrite items that mix the target with other useful information so the target is gone \
 and the rest survives. Deleting a tool call or tool result event also deletes its pair. Rewriting an event replaces \
@@ -61,7 +65,8 @@ that does not repeat the forgotten content. You only propose; the user reviews a
 one-line summary that does not repeat the forgotten content.";
 
 const VERIFY_PROMPT: &str = "You verify that a forget operation succeeded. Search thoroughly for anything that still \
-contains or implies the target: memories, conversation events, issues and comments, task titles and notes, and referenced tool output files. \
+contains or implies the target: memories, conversation events, issues and comments, task titles and notes, reports and \
+their answers, and referenced tool output files. \
 search_memories and search_events take SQLite FTS5 queries; try names, synonyms, related terms and prefixes (word*). \
 Call report_residual once for every remaining item. Never repeat the forgotten content. When done, reply DONE.";
 
@@ -302,6 +307,14 @@ pub fn preview(core: &Core, job_id: i64) -> anyhow::Result<Vec<PreviewItem>> {
                         )
                     });
                 }
+                PlanItem::DeleteReport { id, reason } => out.push(it(
+                    "delete_report",
+                    "report",
+                    *id,
+                    reason,
+                    report_text(c, *id)?,
+                    None,
+                )),
                 PlanItem::DeleteEvent { .. }
                 | PlanItem::RewriteEvent { .. }
                 | PlanItem::DeleteToolOutputFile { .. } => {}
@@ -529,6 +542,11 @@ enum PlanItem {
         text: String,
         reason: String,
     },
+    /// The whole report with its decision items and answers.
+    DeleteReport {
+        id: i64,
+        reason: String,
+    },
 }
 
 impl PlanItem {
@@ -542,6 +560,7 @@ impl PlanItem {
             Self::RewriteIssueField { id, field, .. } => format!("issue:{id}:{field}"),
             Self::DeleteIssueComment { id, .. } => format!("comment:{id}"),
             Self::RewriteTaskField { id, field, .. } => format!("task:{id}:{field}"),
+            Self::DeleteReport { id, .. } => format!("report:{id}"),
             Self::DeleteToolOutputFile { path, .. } => format!("file:{path}"),
         }
     }
@@ -834,6 +853,42 @@ fn task_column(field: &str) -> anyhow::Result<&'static str> {
     })
 }
 
+/// Every text column of a report and its items, for search results and the preview.
+fn report_text(c: &Connection, id: i64) -> anyhow::Result<String> {
+    let Some(title) = c
+        .query_row("SELECT title FROM reports WHERE id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        return Ok(String::new());
+    };
+    let mut s = format!("  title: {title}");
+    let mut st = c.prepare("SELECT body FROM report_sections WHERE report_id = ?1 ORDER BY id")?;
+    for body in st.query_map([id], |r| r.get::<_, String>(0))? {
+        s.push_str(&format!("\n  section: {}", clip(&body?, 2000)));
+    }
+    let mut st = c.prepare(
+        "SELECT key, question, context, options, recommended, default_value, answer FROM report_items WHERE report_id = ?1 ORDER BY id",
+    )?;
+    let rows = st.query_map([id], |r| {
+        Ok(format!(
+            "\n  item {}: {}\n    context: {}\n    options: {} (recommended {}, default {})\n    answer: {}",
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+        ))
+    })?;
+    for row in rows {
+        s.push_str(&row?);
+    }
+    Ok(s)
+}
+
 /// Text plus the title and invalidate note when set (all three can carry the forgotten content).
 fn memory_text(c: &Connection, id: i64) -> anyhow::Result<String> {
     let row: Option<(String, String, String)> = c
@@ -963,6 +1018,10 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
                     })
                     .optional()?;
                 threads.extend(thread);
+            }
+            PlanItem::DeleteReport { id, .. } => {
+                // report_items cascade. Reports are not in any prefix, so no thread is reset.
+                rewritten_other += tx.execute("DELETE FROM reports WHERE id = ?1", [id])? as i64;
             }
             PlanItem::DeleteEvent { .. }
             | PlanItem::RewriteEvent { .. }
@@ -1338,6 +1397,27 @@ impl Sx {
                 })?;
                 lines(rows)
             }
+            "search_reports" => {
+                let mut st = c.prepare(&format!(
+                    "SELECT r.id FROM reports r WHERE {REPORT_SCOPE} AND \
+                     (instr(lower(r.title), lower(?2)) \
+                      OR EXISTS (SELECT 1 FROM report_sections s WHERE s.report_id = r.id AND instr(lower(s.body), lower(?2))) \
+                      OR EXISTS ( \
+                       SELECT 1 FROM report_items i WHERE i.report_id = r.id AND ( \
+                         instr(lower(i.question), lower(?2)) OR instr(lower(i.context), lower(?2)) \
+                         OR instr(lower(i.options), lower(?2)) OR instr(lower(coalesce(i.recommended, '')), lower(?2)) \
+                         OR instr(lower(coalesce(i.default_value, '')), lower(?2)) OR instr(lower(coalesce(i.answer, '')), lower(?2))))) \
+                     ORDER BY r.id LIMIT 20"
+                ))?;
+                let ids = st
+                    .query_map(params![b, arg_str(&args, "query")?], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let out = ids
+                    .into_iter()
+                    .map(|id| Ok(format!("report {id}\n{}", report_text(c, id)?)))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(if out.is_empty() { "no matches".into() } else { out.join("\n") })
+            }
             "read_tool_output" => {
                 let path = safe_rel(arg_str(&args, "path")?)?;
                 self.check_file(c, path)?;
@@ -1351,8 +1431,8 @@ impl Sx {
             }
             "report_residual" => {
                 let res: Residual = serde_json::from_value(args)?;
-                if !["memory", "event", "issue", "issue_comment", "task", "tool_output"].contains(&res.kind.as_str()) {
-                    bail!("kind must be memory, event, issue, issue_comment, task or tool_output");
+                if !["memory", "event", "issue", "issue_comment", "task", "report", "tool_output"].contains(&res.kind.as_str()) {
+                    bail!("kind must be memory, event, issue, issue_comment, task, report or tool_output");
                 }
                 update_plan(c, self.job_id, "verifying", |p| {
                     if !p.residuals.contains(&res) {
@@ -1396,6 +1476,10 @@ impl Sx {
                         task_column(field)?;
                         let ok = c.query_row(&format!("SELECT 1 FROM tasks k WHERE k.id = ?2 AND {TASK_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
                         ok.ok_or_else(|| anyhow!("task {id} not found"))?;
+                    }
+                    PlanItem::DeleteReport { id, .. } => {
+                        let ok = c.query_row(&format!("SELECT 1 FROM reports r WHERE r.id = ?2 AND {REPORT_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
+                        ok.ok_or_else(|| anyhow!("report {id} not found"))?;
                     }
                     PlanItem::DeleteToolOutputFile { path, .. } => {
                         self.check_file(c, safe_rel(path)?)?;
@@ -1524,6 +1608,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "query": query }),
             &["query"],
         ),
+        "search_reports" => (
+            "Case-insensitive substring search over reports to the user: title, sections, and each decision item's question, context, options, recommendation, default and answer.",
+            json!({ "query": query }),
+            &["query"],
+        ),
         "read_tool_output" => (
             "Read a tool output file referenced by an event in scope (16000 chars per call).",
             json!({ "path": path, "offset": { "type": "integer", "description": "Char offset" } }),
@@ -1559,6 +1648,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "id": id("Task"), "field": { "type": "string", "enum": ["title", "note"] }, "text": { "type": "string" }, "reason": reason }),
             &["id", "field", "text", "reason"],
         ),
+        "delete_report" => (
+            "Propose deleting a report to the user with all its sections, decision items and answers.",
+            json!({ "id": id("Report"), "reason": reason }),
+            &["id", "reason"],
+        ),
         "delete_issue_comment" => (
             "Propose deleting an issue comment.",
             json!({ "id": id("Comment"), "reason": reason }),
@@ -1570,9 +1664,9 @@ fn tool_def(name: &str) -> ToolDef {
             &["path", "reason"],
         ),
         "report_residual" => (
-            "Report one item that still contains or implies the target. Give id (memory, event, issue, issue_comment, task) or path (tool_output).",
+            "Report one item that still contains or implies the target. Give id (memory, event, issue, issue_comment, task, report) or path (tool_output).",
             json!({
-                "kind": { "type": "string", "enum": ["memory", "event", "issue", "issue_comment", "task", "tool_output"] },
+                "kind": { "type": "string", "enum": ["memory", "event", "issue", "issue_comment", "task", "report", "tool_output"] },
                 "id": { "type": "integer" },
                 "path": { "type": "string" }
             }),
@@ -2184,6 +2278,91 @@ mod tests {
             0
         );
         assert_eq!(get(&core, job).unwrap().state, "done");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_reports_with_sections_and_answers() {
+        let core = core(vec![
+            ScriptedLlm::tool_call("r1", "search_reports", json!({ "query": "zebra" })),
+            ScriptedLlm::tool_call(
+                "r2",
+                "delete_report",
+                json!({ "id": 1, "reason": "about the target" }),
+            ),
+            // Report 2 belongs to bot 2: out of scope, rejected.
+            ScriptedLlm::tool_call(
+                "r3",
+                "delete_report",
+                json!({ "id": 2, "reason": "out of scope" }),
+            ),
+            ScriptedLlm::text("proposed"),
+            ScriptedLlm::text("DONE"),
+        ]);
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
+                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0), (2, 'bot', 2, 0);
+                     INSERT INTO reports(id, bot_id, title, created_at, updated_at) VALUES (1, 1, 'Animals', 0, 0), (2, 2, 'Zebra', 0, 0);
+                     INSERT INTO report_sections(id, report_id, thread_id, body, created_at) VALUES (1, 1, 1, 'findings', 0), (2, 2, 2, 'zebra', 0);
+                     INSERT INTO report_items(report_id, section_id, thread_id, key, question, kind, answer)
+                       VALUES (1, 1, 1, 'a', 'Which animal?', 'text', 'the zebra'), (2, 2, 2, 'a', 'q', 'text', 'zebra');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut rx = core.events.subscribe();
+        let job = start(core.clone(), Some(1), "zebra".into()).unwrap();
+        assert_eq!(
+            wait_state(&mut rx, job, &["ready", "failed"]).await,
+            "ready"
+        );
+        let items = preview(&core, job).unwrap();
+        assert_eq!(
+            items.len(),
+            1,
+            "{:?}",
+            items.iter().map(|i| &i.op).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (items[0].op.as_str(), items[0].id),
+            ("delete_report", Some(1))
+        );
+        assert!(
+            items[0].before.contains("answer: the zebra"),
+            "{}",
+            items[0].before
+        );
+
+        apply(core.clone(), job).await.unwrap();
+        assert_eq!(count(&core, "SELECT count(*) FROM reports"), 1);
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM report_sections WHERE report_id = 1"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM report_items WHERE report_id = 1"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM report_items WHERE report_id = 2"
+            ),
+            1
+        );
+        // The out-of-scope report keeps every text column.
+        let seen = core.db.with(|c| report_text(c, 2)).unwrap();
+        assert!(
+            seen.contains("section: zebra") && seen.contains("answer: zebra"),
+            "{seen}"
+        );
     }
 
     #[test]
