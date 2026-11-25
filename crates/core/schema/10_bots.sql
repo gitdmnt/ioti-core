@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS events (
   epoch INTEGER NOT NULL,
   kind TEXT NOT NULL,
   body TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  origin TEXT -- user-role messages: human | bot (orchestrator → task) | system (routines, reports, workers); NULL = infer
 );
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(thread_id, id);
 -- rowid = events.id; text = plain text extracted from body. Inserts are maintained by thread.rs (extraction needs Rust);

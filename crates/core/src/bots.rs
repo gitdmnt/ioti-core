@@ -532,7 +532,7 @@ async fn run_turn(
     for input in batch {
         match input {
             Input::User(text) => {
-                thread::append_message(core, bot.thread_id, &user(text))?;
+                thread::append_input(core, bot.thread_id, &user(text), "human")?;
             }
             Input::System { text, reply } => {
                 system.push(format!("<system-input>\n{}\n</system-input>", text.trim()));
@@ -542,7 +542,7 @@ async fn run_turn(
         }
     }
     if !system.is_empty() {
-        thread::append_message(core, bot.thread_id, &user(system.join("\n\n")))?;
+        thread::append_input(core, bot.thread_id, &user(system.join("\n\n")), "system")?;
     }
     // Inputs are stored first so a misconfigured model never loses them.
     let model = core

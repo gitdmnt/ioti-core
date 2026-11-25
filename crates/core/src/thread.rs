@@ -11,6 +11,9 @@ pub struct EventRow {
     pub id: i64,
     pub epoch: i64,
     pub created_at: i64,
+    /// Who sent a user-role message: human|bot (orchestrator → task)|system (routines, reports, workers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(flatten)]
     pub item: EventItem,
 }
@@ -40,12 +43,26 @@ pub fn create(
 
 /// Appends a message at the thread's current epoch, indexes its text in events_fts, emits ThreadChanged.
 pub fn append_message(core: &Core, thread_id: i64, msg: &Message) -> anyhow::Result<i64> {
+    append(core, thread_id, msg, None)
+}
+
+/// `append_message` for a user-role input, recording its origin: human|bot|system.
+pub fn append_input(
+    core: &Core,
+    thread_id: i64,
+    msg: &Message,
+    origin: &str,
+) -> anyhow::Result<i64> {
+    append(core, thread_id, msg, Some(origin))
+}
+
+fn append(core: &Core, thread_id: i64, msg: &Message, origin: Option<&str>) -> anyhow::Result<i64> {
     let body = serde_json::to_string(msg)?;
     let text = plain_text(msg);
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         let epoch = epoch_of(&tx, thread_id)?;
-        let id = insert_event(&tx, thread_id, epoch, "message", &body, &text)?;
+        let id = insert_event(&tx, thread_id, epoch, "message", &body, &text, origin)?;
         tx.commit()?;
         Ok(id)
     })?;
@@ -87,21 +104,33 @@ pub fn events(
     limit: usize,
 ) -> anyhow::Result<Vec<EventRow>> {
     core.db.with(|c| {
+        let thread_kind: String =
+            c.query_row("SELECT kind FROM threads WHERE id = ?1", [thread_id], |r| r.get(0))?;
         let mut stmt = c.prepare(
-            "SELECT id, epoch, kind, body, created_at FROM events WHERE thread_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+            "SELECT id, epoch, kind, body, created_at, origin FROM events WHERE thread_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![thread_id, before_id.unwrap_or(i64::MAX), limit as i64], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, epoch, kind, body, created_at) = row?;
+            let (id, epoch, kind, body, created_at, mut origin) = row?;
             let item = if kind == "summary" {
                 EventItem::Summary { text: summary_text(&body)? }
             } else {
                 EventItem::Message { message: serde_json::from_str(&body)? }
             };
-            out.push(EventRow { id, epoch, created_at, item });
+            if let EventItem::Message { message: msg @ Message::User { .. } } = &item {
+                origin = origin.or_else(|| Some(infer_origin(&thread_kind, msg).into()));
+            }
+            out.push(EventRow { id, epoch, created_at, origin, item });
         }
         out.reverse();
         Ok(out)
@@ -138,15 +167,36 @@ pub fn commit_compaction(
     let epoch = core.db.with(|c| {
         let tx = c.transaction()?;
         let epoch = next_epoch(&tx, thread_id)?;
-        insert_event(&tx, thread_id, epoch, "summary", &summary_body, summary)?;
+        insert_event(
+            &tx,
+            thread_id,
+            epoch,
+            "summary",
+            &summary_body,
+            summary,
+            None,
+        )?;
         for (body, text) in &tail {
-            insert_event(&tx, thread_id, epoch, "message", body, text)?;
+            // ponytail: the re-appended tail loses `origin`; `events` falls back to inferring it.
+            insert_event(&tx, thread_id, epoch, "message", body, text, None)?;
         }
         tx.commit()?;
         Ok(epoch)
     })?;
     core.emit(CoreEvent::ThreadChanged { thread_id });
     Ok(epoch)
+}
+
+/// Origin of a user-role row stored without one (older rows, compaction tails).
+fn infer_origin(thread_kind: &str, msg: &Message) -> &'static str {
+    if visible_text(msg).starts_with("<system-input>") {
+        return "system";
+    }
+    match thread_kind {
+        "bot" => "human",
+        "task" => "bot",
+        _ => "system",
+    }
 }
 
 /// Plain text used for events_fts (text, thinking, tool args, tool results).
@@ -224,10 +274,11 @@ fn insert_event(
     kind: &str,
     body: &str,
     text: &str,
+    origin: Option<&str>,
 ) -> anyhow::Result<i64> {
     c.execute(
-        "INSERT INTO events(thread_id, epoch, kind, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![thread_id, epoch, kind, body, now_ms()],
+        "INSERT INTO events(thread_id, epoch, kind, body, created_at, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![thread_id, epoch, kind, body, now_ms(), origin],
     )?;
     let id = c.last_insert_rowid();
     c.execute(
@@ -243,4 +294,31 @@ fn summary_text(body: &str) -> anyhow::Result<String> {
         text: String,
     }
     Ok(serde_json::from_str::<Body>(body)?.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use router::{Content, Message};
+
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: vec![Content::Text { text: text.into() }],
+            timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn events_carry_stored_or_inferred_origin() {
+        let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
+        let t = super::create(&core, "bot", None, None).unwrap();
+        super::append_input(&core, t, &user("hi"), "human").unwrap();
+        super::append_message(&core, t, &user("<system-input>\nTask #1\n</system-input>")).unwrap();
+        super::append_message(&core, t, &user("legacy")).unwrap();
+        let origins: Vec<_> = super::events(&core, t, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.origin.unwrap())
+            .collect();
+        assert_eq!(origins, ["human", "system", "human"]);
+    }
 }

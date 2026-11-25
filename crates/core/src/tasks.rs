@@ -156,7 +156,12 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         tx.commit()?;
         Ok((id, thread_id))
     })?;
-    thread::append_message(core, thread_id, &user(input.instruction.trim().into()))?;
+    thread::append_input(
+        core,
+        thread_id,
+        &user(input.instruction.trim().into()),
+        "bot",
+    )?;
     emit(core, id, bot_id, "queued");
     handle(core, id, bot_id).send(Input::Start)?;
     get(core, id)
@@ -436,7 +441,8 @@ async fn run_turn(
     let mut messages = false;
     for input in batch {
         if let Input::Message { text, human } = input {
-            thread::append_message(core, task.thread_id, &user(text))?;
+            let origin = if human { "human" } else { "bot" };
+            thread::append_input(core, task.thread_id, &user(text), origin)?;
             h.human.store(human, Ordering::SeqCst);
             messages = true;
         }

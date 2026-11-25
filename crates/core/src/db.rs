@@ -69,8 +69,10 @@ impl Db {
 }
 
 /// Columns added after a table first shipped (`CREATE TABLE IF NOT EXISTS` leaves existing tables as they are).
-const ADDED_COLUMNS: &[(&str, &str, &str)] =
-    &[("bots", "tools_tasks_only", "INTEGER NOT NULL DEFAULT 0")];
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("bots", "tools_tasks_only", "INTEGER NOT NULL DEFAULT 0"),
+    ("events", "origin", "TEXT"),
+];
 
 fn migrate(conn: &Connection) -> anyhow::Result<()> {
     for (table, column, decl) in ADDED_COLUMNS {
