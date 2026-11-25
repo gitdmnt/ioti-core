@@ -17,7 +17,10 @@ const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const JWT_PROFILE_CLAIM: &str = "https://api.openai.com/profile";
 /// Responses endpoint prefix; RouterCore appends `/responses`.
 pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-pub const CLIENT_VERSION: &str = "0.159.0";
+/// The backend gates models on it (`/models?client_version=`, `/responses`): an old pin silently hides
+/// new SKUs. ponytail: pinned to omp 19.2.1's floor; omp also tracks the latest `@openai/codex` npm
+/// release at runtime.
+pub const CLIENT_VERSION: &str = "0.169.0";
 const ORIGINATOR: &str = "codex_cli_rs";
 
 pub(crate) fn user_agent() -> String {
@@ -70,6 +73,9 @@ pub(super) async fn refresh(net: &Net, cred: &OAuthCred) -> Result<OAuthCred> {
         ("grant_type", "refresh_token"),
         ("client_id", CLIENT_ID),
         ("refresh_token", cred.refresh.as_str()),
+        // AuthAPI refresh diagnostics, as codex-rs sends them (openai/codex#53991). The router only
+        // refreshes ahead of expiry.
+        ("refresh_reason", "proactive_expiry"),
     ];
     let resp = net.post_form(TOKEN_URL, &[], &form).await?;
     to_cred(&resp, Some(cred))

@@ -675,9 +675,10 @@ pub fn request_headers(
             }
         }
         "openai-codex" => {
+            // Only `session-id`, as codex-rs: proxies that reject underscore header names (Envoy, nginx
+            // defaults) dropped `session_id`/`conversation_id` (omp 19.1.0).
             if let Some(id) = &opts.session_id {
-                h.insert("session_id".into(), id.clone());
-                h.insert("conversation_id".into(), id.clone());
+                h.insert("session-id".into(), id.clone());
             }
         }
         _ => {}

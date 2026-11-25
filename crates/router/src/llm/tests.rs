@@ -1367,7 +1367,23 @@ async fn codex_encrypted_reasoning_round_trip() {
     assert_eq!(req.path, "/backend-api/codex/responses");
     assert_eq!(req.headers["authorization"], "Bearer tok");
     assert_eq!(req.body["store"], false);
-    assert_eq!(req.body["instructions"], "You are helpful.");
+    // codex-rs 0.162+: the system prompt is a leading developer message, not `instructions`, with the
+    // id omp derives from the thread (`msg_<uuidv5(uuidv5(OID, "sess"), text)>`).
+    assert!(req.body.get("instructions").is_none());
+    assert_eq!(
+        req.body["input"][0],
+        json!({
+            "id": "msg_489a910d-983e-511e-b3eb-99e76731e169",
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "You are helpful."}],
+            "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["model.base_instructions"]},
+        })
+    );
+    assert_eq!(req.headers["session-id"], "sess");
+    assert!(
+        !req.headers.contains_key("session_id") && !req.headers.contains_key("conversation_id")
+    );
     assert_eq!(req.body["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(req.body["reasoning"]["effort"], "medium");
     assert_eq!(req.body["prompt_cache_key"], "sess");
@@ -1376,9 +1392,9 @@ async fn codex_encrypted_reasoning_round_trip() {
     assert!(req.body.get("temperature").is_none());
     // The encrypted reasoning item goes back verbatim, before the assistant text.
     let input = reqs[1].body["input"].as_array().unwrap();
-    assert_eq!(input[1], item);
-    assert_eq!(input[2]["type"], "message");
-    assert_eq!(input[2]["content"][0]["text"], "Done.");
+    assert_eq!(input[2], item);
+    assert_eq!(input[3]["type"], "message");
+    assert_eq!(input[3]["content"][0]["text"], "Done.");
 }
 
 #[tokio::test(flavor = "multi_thread")]

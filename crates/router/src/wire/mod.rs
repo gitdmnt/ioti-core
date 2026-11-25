@@ -11,6 +11,8 @@ pub(crate) mod images;
 mod ollama;
 mod responses;
 #[cfg(test)]
+mod responses_tests;
+#[cfg(test)]
 mod thinking_tests;
 mod transform;
 
@@ -463,7 +465,10 @@ pub(crate) async fn stream(
     loop {
         let acc = Acc::new(run.tx.clone(), &tool_prefix);
         let attempt = match &prepared {
-            Some(req) => http_attempt(run, req, decoder(proto), acc, &opts.cancel).await,
+            Some(req) => {
+                let decoder = decoder(proto, compat, &req.body);
+                http_attempt(run, req, decoder, acc, &opts.cancel).await
+            }
             None => bedrock::attempt(run, compat, ctx, opts, auth, acc).await,
         };
         let Attempt::Retry { error, retry_after } = attempt else {
@@ -513,11 +518,13 @@ fn build(
     })
 }
 
-fn decoder(proto: Protocol) -> Box<dyn Decoder> {
+fn decoder(proto: Protocol, compat: &Compat, body: &Value) -> Box<dyn Decoder> {
     match proto {
         Protocol::Anthropic => Box::<anthropic::Stream>::default(),
         Protocol::Completions => Box::<completions::Stream>::default(),
-        Protocol::Responses => Box::<responses::Stream>::default(),
+        Protocol::Responses => Box::new(responses::Stream::new(
+            compat.prefix_binding.then(|| responses::prefix_hash(body)),
+        )),
         Protocol::Google => Box::<google::Stream>::default(),
         Protocol::Ollama => Box::<ollama::Stream>::default(),
         Protocol::Bedrock => unreachable!("bedrock is sent through genai"),

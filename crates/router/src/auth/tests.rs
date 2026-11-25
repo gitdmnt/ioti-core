@@ -276,6 +276,8 @@ async fn codex_and_copilot_shaping() {
         .unwrap();
     assert_eq!(a.bearer.as_deref(), Some(jwt.as_str()));
     assert_eq!(a.headers["chatgpt-account-id"], "acct-1");
+    // omp 19.2.1's Codex client version floor; an older one hides new models.
+    assert_eq!(a.headers["version"], "0.169.0");
     assert_eq!(
         a.base_url.as_deref(),
         Some("https://chatgpt.com/backend-api/codex")
@@ -399,7 +401,7 @@ async fn fresh_token_is_not_refreshed() {
 
 #[tokio::test]
 async fn refresh_failure_names_provider_and_fix() {
-    let (base, _log) = serve(json_handler(|_| {
+    let (base, log) = serve(json_handler(|_| {
         (400, json!({ "error": "invalid_grant" }).to_string())
     }))
     .await;
@@ -419,6 +421,9 @@ async fn refresh_failure_names_provider_and_fix() {
         msg.contains("ChatGPT") && msg.contains("invalid_grant") && msg.contains("Log in"),
         "{msg}"
     );
+    // codex-rs refresh diagnostics (openai/codex#53991).
+    let body = &log.lock().unwrap()[0].body;
+    assert!(body.contains("refresh_reason=proactive_expiry"), "{body}");
 }
 
 #[tokio::test]

@@ -17,6 +17,111 @@ fn reasoning_item(sig: &str) -> Option<Value> {
     (v.get("type")? == "reasoning").then_some(v)
 }
 
+/// Key the router adds to a stored reasoning item of a prefix-bound model (`compat.prefix_binding`,
+/// GPT-6.2+): the hash of the request prefix the item was produced after. Never sent.
+const PREFIX_KEY: &str = "x_router_prefix";
+
+/// FNV-1a 64 over what precedes a response: top-level instructions, tools and the input items. Stored
+/// in reasoning items, so it must stay stable across app versions (no `DefaultHasher`).
+#[derive(Clone)]
+struct PrefixHash(u64);
+
+impl PrefixHash {
+    fn new(instructions: &str, tools: &[Value]) -> Self {
+        let mut h = Self(0xcbf2_9ce4_8422_2325);
+        h.bytes(instructions.as_bytes());
+        for t in tools {
+            h.feed(t);
+        }
+        h.bytes(&[0x1d]);
+        h
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 ^= u64::from(*b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn feed(&mut self, item: &Value) {
+        self.bytes(item.to_string().as_bytes());
+        self.bytes(&[0x1e]);
+    }
+
+    fn hex(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+/// Prefix hash of a built request body: what its response's reasoning items are bound to.
+pub(super) fn prefix_hash(body: &Value) -> String {
+    let tools = body["tools"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut h = PrefixHash::new(body["instructions"].as_str().unwrap_or_default(), tools);
+    for item in body["input"].as_array().into_iter().flatten() {
+        h.feed(item);
+    }
+    h.hex()
+}
+
+/// RFC 4122 version 5 UUID (SHA-1, name-based), as Bun's `randomUUIDv5(name, namespace)`.
+fn uuid_v5(namespace: &[u8; 16], name: &str) -> [u8; 16] {
+    use sha1::Digest;
+    let mut sha = sha1::Sha1::new();
+    sha.update(namespace);
+    sha.update(name.as_bytes());
+    let digest = sha.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out[6] = (out[6] & 0x0f) | 0x50;
+    out[8] = (out[8] & 0x3f) | 0x80;
+    out
+}
+
+fn uuid_string(u: &[u8; 16]) -> String {
+    let hex: String = u.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+/// RFC 4122 OID namespace.
+const OID_NAMESPACE: [u8; 16] = [
+    0x6b, 0xa7, 0xb8, 0x12, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+];
+
+/// The system prompt as a leading developer message instead of top-level `instructions`. Codex
+/// (codex-rs 0.162+, omp `moveCodexInstructionsToInput`) tags it `model.base_instructions` with id
+/// `msg_<uuidv5(uuidv5(OID, thread), text)>`, the thread being the prompt cache key.
+fn developer_message(text: &str, codex_thread: Option<&str>) -> Value {
+    let mut msg = Map::new();
+    if let Some(thread) = codex_thread.filter(|t| !t.is_empty()) {
+        let ns = uuid_v5(&OID_NAMESPACE, thread);
+        msg.insert(
+            "id".into(),
+            json!(format!("msg_{}", uuid_string(&uuid_v5(&ns, text)))),
+        );
+    }
+    msg.insert("type".into(), json!("message"));
+    msg.insert("role".into(), json!("developer"));
+    msg.insert(
+        "content".into(),
+        json!([{"type": "input_text", "text": text}]),
+    );
+    if codex_thread.is_some() {
+        msg.insert(
+            "internal_chat_message_metadata_passthrough".into(),
+            json!({"content_item_kinds": ["model.base_instructions"]}),
+        );
+    }
+    Value::Object(msg)
+}
+
 pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamOptions) -> Value {
     let codex = model.api == "openai-codex-responses";
     let images = accepts_images(model);
@@ -27,7 +132,32 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
             json!({"type": "input_text", "text": IMAGE_OMITTED})
         }
     };
+    let instructions = ctx
+        .system
+        .iter()
+        .map(|b| b.text.as_str())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let tools: Vec<Value> = super::sorted_tools(ctx)
+        .into_iter()
+        .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters, "strict": false}))
+        .collect();
+    // Codex moved the system prompt into the input (codex-rs 0.162); GPT-6.2 never caches
+    // `instructions` on any host (omp `uncachedInstructions`).
+    let developer = !instructions.is_empty() && (codex || compat.uncached_instructions);
     let mut input: Vec<Value> = Vec::new();
+    if developer {
+        let thread = codex.then(|| opts.session_id.as_deref().unwrap_or_default());
+        input.push(developer_message(&instructions, thread));
+    }
+    // Prefix-bound models (GPT-6.2+) drop a reasoning item whose preceding content changed (a
+    // consolidation re-rendered the system prompt, a history rewrite): omp replays such turns' visible
+    // reasoning as text. The hash of the prefix each assistant turn followed tells them apart here.
+    let mut prefix = compat
+        .prefix_binding
+        .then(|| PrefixHash::new(if developer { "" } else { &instructions }, &tools));
+    let mut fed = 0;
     let history = transform_messages(&ctx.messages, model, compat);
     let mut i = 0;
     while i < history.len() {
@@ -47,12 +177,38 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
                 i += 1;
             }
             Message::Assistant { content, .. } => {
+                let bound = prefix.as_mut().map(|h| {
+                    for item in &input[fed..] {
+                        h.feed(item);
+                    }
+                    fed = input.len();
+                    h.hex()
+                });
                 for c in content {
                     match c {
                         Content::Thinking {
+                            thinking,
                             signature: Some(sig),
                             ..
-                        } => input.extend(reasoning_item(sig)),
+                        } => {
+                            let Some(mut item) = reasoning_item(sig) else {
+                                continue;
+                            };
+                            let at = item.as_object_mut().and_then(|o| o.remove(PREFIX_KEY));
+                            // Untagged items (other models, older rows) replay as before.
+                            let stale = matches!((&at, &bound), (Some(Value::String(at)), Some(now)) if at != now);
+                            if !stale {
+                                input.push(item);
+                            } else if !thinking.trim().is_empty() {
+                                // omp `renderDemotedThinking` for the OpenAI (harmony) dialect.
+                                input.push(json!({
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "status": "completed",
+                                    "content": [{"type": "output_text", "text": format!("<think>\n{}\n</think>", thinking.trim()), "annotations": []}],
+                                }));
+                            }
+                        }
                         Content::Text { text } if !text.is_empty() => input.push(json!({
                             "type": "message",
                             "role": "assistant",
@@ -110,27 +266,18 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         "model".into(),
         json!(super::wire_model(model, compat, plan.as_ref())),
     );
-    let instructions = ctx
-        .system
-        .iter()
-        .map(|b| b.text.as_str())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if !instructions.is_empty() {
+    // Routing fields lead, ahead of a possibly huge `input` (codex-rs 0.161, omp
+    // `withCodexRoutingFieldsFirst`).
+    body.insert("stream".into(), json!(true));
+    if !instructions.is_empty() && !developer {
         body.insert("instructions".into(), json!(instructions));
     }
     body.insert("input".into(), Value::Array(input));
-    let tools: Vec<Value> = super::sorted_tools(ctx)
-        .into_iter()
-        .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters, "strict": false}))
-        .collect();
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
         body.insert("tool_choice".into(), json!("auto"));
         body.insert("parallel_tool_calls".into(), json!(true));
     }
-    body.insert("stream".into(), json!(true));
     body.insert("store".into(), json!(false));
     // The Codex backend refuses output caps and sampling parameters.
     if !compat.omit_max_tokens && !codex {
@@ -195,6 +342,17 @@ pub(super) struct Stream {
     /// `output_index` -> content index
     items: HashMap<u64, usize>,
     finished: bool,
+    /// Prefix hash of the request (`prefix_hash`), stored in reasoning items of prefix-bound models.
+    prefix: Option<String>,
+}
+
+impl Stream {
+    pub(super) fn new(prefix: Option<String>) -> Self {
+        Self {
+            prefix,
+            ..Default::default()
+        }
+    }
 }
 
 impl Stream {
@@ -267,6 +425,10 @@ impl Decoder for Stream {
                     }
                     Some("reasoning") => {
                         let at = self.block(acc, out, thinking_block);
+                        let mut item = item.clone();
+                        if let (Some(p), Some(o)) = (&self.prefix, item.as_object_mut()) {
+                            o.insert(PREFIX_KEY.into(), json!(p));
+                        }
                         acc.signature_at(at, &item.to_string());
                     }
                     _ => {}
