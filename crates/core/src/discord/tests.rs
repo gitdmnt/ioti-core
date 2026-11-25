@@ -194,16 +194,28 @@ fn messages_never_ping_and_invites_ask_for_the_minimal_permissions() {
 
 #[test]
 fn avatars_reach_discord_as_png_jpeg_or_gif() {
-    assert_eq!(avatar_data(""), None, "initials stay as they are on Discord");
+    assert_eq!(
+        avatar_data(""),
+        None,
+        "initials stay as they are on Discord"
+    );
     let png = "data:image/png;base64,AAAA";
     assert_eq!(avatar_data(png).as_deref(), Some(png));
     let mut webp = Vec::new();
     image::DynamicImage::new_rgb8(2, 2)
-        .write_to(&mut std::io::Cursor::new(&mut webp), image::ImageFormat::WebP)
+        .write_to(
+            &mut std::io::Cursor::new(&mut webp),
+            image::ImageFormat::WebP,
+        )
         .unwrap();
     let b64 = base64::engine::general_purpose::STANDARD;
     let uri = format!("data:image/webp;base64,{}", b64.encode(webp));
     let out = avatar_data(&uri).unwrap();
-    let bytes = b64.decode(out.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
-    assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Png);
+    let bytes = b64
+        .decode(out.strip_prefix("data:image/png;base64,").unwrap())
+        .unwrap();
+    assert_eq!(
+        image::guess_format(&bytes).unwrap(),
+        image::ImageFormat::Png
+    );
 }
