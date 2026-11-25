@@ -462,8 +462,7 @@ async fn sync_profile(core: &Arc<Core>, live: &Live) {
     let Ok(bot) = bots::get(core, live.bot_id) else {
         return;
     };
-    let avatar = (bot.avatar.starts_with("data:image/")).then_some(bot.avatar.as_str());
-    let hash = sha2::Sha256::digest(format!("{}\0{}", bot.name, avatar.unwrap_or("")));
+    let hash = sha2::Sha256::digest(format!("{}\0{}", bot.name, bot.avatar));
     let key: String = hash.iter().map(|b| format!("{b:02x}")).collect();
     if state(core, live.bot_id).profile.as_deref() == Some(key.as_str()) {
         return;
@@ -474,8 +473,9 @@ async fn sync_profile(core: &Arc<Core>, live: &Live) {
     if current.as_deref() != Some(name) {
         req = req.username(name);
     }
+    let avatar = avatar_data(&bot.avatar);
     if avatar.is_some() {
-        req = req.avatar(avatar);
+        req = req.avatar(avatar.as_deref());
     }
     match req.await {
         Ok(_) => {
@@ -489,6 +489,22 @@ async fn sync_profile(core: &Arc<Core>, live: &Live) {
             });
         }
     }
+}
+
+/// The app avatar (a data URI; empty = initials, left alone) as Discord image data: PNG, JPEG and GIF as
+/// they are, anything else (the avatar editor saves WebP) converted to PNG.
+fn avatar_data(avatar: &str) -> Option<String> {
+    let rest = avatar.strip_prefix("data:")?;
+    let (mime, data) = rest.split_once(";base64,")?;
+    if matches!(mime, "image/png" | "image/jpeg" | "image/gif") {
+        return Some(avatar.to_string());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let img = image::load_from_memory(&b64.decode(data).ok()?).ok()?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(format!("data:image/png;base64,{}", b64.encode(png)))
 }
 
 /// Sends the first DM to the first allowed user once the bot shares a server with them, so the DM is there
@@ -710,8 +726,11 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
     if content.is_empty() {
         return Ok(());
     }
-    bots::send_user_input(core, live.bot_id, content, "discord")?;
     start_typing(core, live, channel);
+    if let Err(e) = bots::send_user_input(core, live.bot_id, content, "discord") {
+        stop_typing(live);
+        return Err(e);
+    }
     Ok(())
 }
 
