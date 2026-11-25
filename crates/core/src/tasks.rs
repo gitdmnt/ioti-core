@@ -1182,8 +1182,8 @@ async fn report_step(
     }
 }
 
-/// What a new worktree could not carry over goes into the progress note; the output of a failed
-/// `post_create` hook goes into the thread, ahead of the turn.
+/// What a new worktree could not carry over goes into the progress note; where an unusable directory at its
+/// path was moved and the output of a failed `post_create` hook go into the thread, ahead of the turn.
 async fn started_in(core: &Arc<Core>, task: &Task, ready: &worktree::Ready) {
     if !ready.created {
         return;
@@ -1192,6 +1192,18 @@ async fn started_in(core: &Arc<Core>, task: &Task, ready: &worktree::Ready) {
         && let Err(e) = progress(core, task.id, &ready.notes.join("; "), None)
     {
         tracing::warn!("task {} note: {e:#}", task.id);
+    }
+    if let Some(aside) = &ready.aside {
+        let msg = user(format!(
+            "<system-input>\n[worktree] What was at your worktree's path was not a usable git worktree, so it \
+             was moved, as it was, to {} and a new worktree was made at {}. Copy from there what you still \
+             need; your commits are on your branch.\n</system-input>",
+            aside.display(),
+            ready.path.display()
+        ));
+        if let Err(e) = thread::append_input(core, task.thread_id, &msg, "system") {
+            tracing::warn!("task {} worktree note: {e:#}", task.id);
+        }
     }
     if let Some(output) = worktree::post_create(core, task.id, &ready.path).await {
         let msg = user(format!(
