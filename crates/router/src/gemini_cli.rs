@@ -736,7 +736,7 @@ pub(crate) fn build_request(
     let mut contents = convert_messages(model, ctx);
 
     let mut gen_config = Map::new();
-    if let Some(t) = opts.temperature {
+    if let (Some(t), false) = (opts.temperature, compat.no_sampling) {
         gen_config.insert("temperature".into(), json!(t));
     }
     let mut max_tokens = opts.max_tokens.map(u64::from);

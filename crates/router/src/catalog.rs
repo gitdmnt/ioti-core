@@ -34,7 +34,8 @@ pub struct Compat {
     /// Chat Completions host accepts several system messages; otherwise the blocks are joined into one.
     #[serde(default)]
     pub multi_system: bool,
-    /// Host rejects sampling parameters (`temperature`).
+    /// Model rejects sampling parameters (`temperature`) on every wire (pi-catalog
+    /// `compat.supportsSamplingParams: false`: Opus 4.7+, Fable/Mythos 5, GPT-5 class).
     #[serde(default)]
     pub no_sampling: bool,
     /// Tool-result messages must carry the tool `name` (Mistral).

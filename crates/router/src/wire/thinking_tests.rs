@@ -108,10 +108,66 @@ fn anthropic_budget_adaptive_and_budget_effort() {
     assert_eq!(b["thinking"], json!({"type": "adaptive"}));
     assert!(b.get("output_config").is_none());
 
-    // No effort: nothing is sent, sampling stays.
-    let b = body(&c, "anthropic/claude-opus-4-7", None);
+    // No effort: nothing is sent, sampling stays where the model takes it.
+    let b = body(&c, "anthropic/claude-opus-4-6", None);
     assert!(b.get("thinking").is_none() && b.get("output_config").is_none());
     assert_eq!(b["temperature"], 0.5);
+}
+
+#[test]
+fn sampling_dropped_where_the_model_rejects_it() {
+    let c = catalog();
+    // Opus 4.7+ and Fable/Mythos 5 reject `temperature` at any setting; omp drops it on every wire.
+    for r in [
+        "anthropic/claude-opus-4-7",
+        "anthropic/claude-opus-4-8",
+        "anthropic/claude-fable-5",
+        "anthropic/claude-haiku-5-5",
+    ] {
+        for e in [None, Some(Off)] {
+            assert!(body(&c, r, e).get("temperature").is_none(), "{r} {e:?}");
+        }
+    }
+    let (m, compat) = row(&c, "google-vertex/claude-opus-4-7@default");
+    let b = anthropic::body(&m, &compat, &ctx(), &opts(None), true);
+    assert!(b.get("temperature").is_none());
+    // Older Claude keeps it without thinking or with thinking `disabled`.
+    for r in [
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-sonnet-4-5",
+        "anthropic/claude-haiku-4-5",
+    ] {
+        assert_eq!(body(&c, r, None)["temperature"], 0.5, "{r}");
+    }
+    assert_eq!(
+        body(&c, "anthropic/claude-haiku-4-5", Some(Off))["temperature"],
+        0.5
+    );
+    // The same rule on the other wires: GPT-5 class on Responses and Completions, Opus 4.7 on Bedrock.
+    assert!(
+        body(&c, "openai/gpt-5.4", None)
+            .get("temperature")
+            .is_none()
+    );
+    assert_eq!(body(&c, "openai/gpt-4.1", None)["temperature"], 0.5);
+    assert!(
+        body(&c, "aimlapi/claude-opus-4-7", None)
+            .get("temperature")
+            .is_none()
+    );
+    assert!(
+        row(&c, "amazon-bedrock/anthropic.claude-opus-4-7")
+            .1
+            .no_sampling
+    );
+    assert!(
+        !row(
+            &c,
+            "amazon-bedrock/anthropic.claude-3-5-haiku-20241022-v1:0"
+        )
+        .1
+        .no_sampling
+    );
 }
 
 #[test]
