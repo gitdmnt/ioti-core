@@ -424,6 +424,19 @@ impl AuthStore {
         })
     }
 
+    /// Whether `resolve` can find credentials for `model` without a network call (OAuth login, stored or env API key,
+    /// or a local endpoint). Used to limit model pickers to what Settings has configured.
+    pub fn has_credentials(&self, model: &Model) -> bool {
+        let p = model.provider.as_str();
+        {
+            let s = self.stored.lock().unwrap();
+            if s.oauth.contains_key(p) || s.api_keys.contains_key(p) {
+                return true;
+            }
+        }
+        env::lookup(p, &*self.env).is_some() || is_local(&model.base_url)
+    }
+
     /// Refreshes expired OAuth tokens. Errors name the provider and the fix (e.g. "log in to Claude again").
     pub async fn resolve(&self, model: &Model) -> Result<ResolvedAuth> {
         let p = model.provider.as_str();

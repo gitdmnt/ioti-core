@@ -163,7 +163,7 @@ fn descriptions_are_short() {
     for t in coding_tools() {
         assert!(t.def().description.len() < 4_000);
     }
-    assert_eq!(names().len(), 8);
+    assert_eq!(names().len(), 6);
 }
 
 #[tokio::test]

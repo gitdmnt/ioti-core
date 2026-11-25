@@ -635,3 +635,22 @@ async fn login_future_is_send_and_unknown_provider_errors() {
     let err = is_send(store.login("openai", &NoUi)).await.unwrap_err();
     assert!(err.to_string().contains("API key"));
 }
+
+#[test]
+fn has_credentials_covers_every_source() {
+    let store = AuthStore::in_memory().with_env(&[("XAI_API_KEY", "xai-env")]);
+    let openai = model("openai", "gpt", "https://api.openai.com/v1");
+    let anthropic = model("anthropic", "c", "https://api.anthropic.com");
+    assert!(!store.has_credentials(&openai));
+    assert!(!store.has_credentials(&anthropic));
+    // env var
+    assert!(store.has_credentials(&model("xai", "grok", "https://api.x.ai/v1")));
+    // local endpoint needs no key
+    assert!(store.has_credentials(&model("ollama", "llama", "http://localhost:11434/v1")));
+    // stored API key
+    store.set_api_key("openai", "sk").unwrap();
+    assert!(store.has_credentials(&openai));
+    // OAuth login
+    store.insert_oauth("anthropic", expired("r1"));
+    assert!(store.has_credentials(&anthropic));
+}
