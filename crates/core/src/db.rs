@@ -33,6 +33,7 @@ impl Db {
         for sql in SCHEMA {
             conn.execute_batch(sql)?;
         }
+        migrate(&conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -67,10 +68,47 @@ impl Db {
     }
 }
 
+/// Columns added after a table first shipped (`CREATE TABLE IF NOT EXISTS` leaves existing tables as they are).
+const ADDED_COLUMNS: &[(&str, &str, &str)] =
+    &[("bots", "tools_tasks_only", "INTEGER NOT NULL DEFAULT 0")];
+
+fn migrate(conn: &Connection) -> anyhow::Result<()> {
+    for (table, column, decl) in ADDED_COLUMNS {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use rusqlite::Connection;
+
     #[test]
     fn schema_applies() {
         super::Db::open_in_memory().unwrap();
+    }
+
+    #[test]
+    fn adds_columns_to_old_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bots (id INTEGER PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+               avatar TEXT NOT NULL DEFAULT '', role_prompt TEXT NOT NULL DEFAULT '', model TEXT NOT NULL,
+               tools TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'idle', created_at INTEGER NOT NULL);
+             INSERT INTO bots(name, model, created_at) VALUES ('old', 'p/m', 0);",
+        )
+        .unwrap();
+        let db = super::Db::init(conn).unwrap();
+        let v: i64 = db
+            .with(|c| Ok(c.query_row("SELECT tools_tasks_only FROM bots", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(v, 0, "existing bots keep their tools on the main thread");
     }
 }
