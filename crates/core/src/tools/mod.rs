@@ -4,6 +4,7 @@ mod fs;
 mod hashline;
 pub mod image;
 mod memory;
+mod projects;
 mod reports;
 mod search;
 pub(crate) mod shell;
@@ -79,7 +80,7 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
 }
 
 /// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator),
-/// queue (the report queue) and ask_user (answer forms).
+/// queue (the report queue), ask_user (answer forms) and the project tools.
 pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     let mut all: Vec<Arc<dyn Tool>> = tasks::NAMES
         .into_iter()
@@ -99,7 +100,22 @@ pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
         core: core.clone(),
         bot_id,
     }));
+    all.extend(project_tools(core, bot_id));
     all
+}
+
+/// project_list, project_create, project_update (orchestrator; sub-agents get none).
+pub fn project_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
+    projects::NAMES
+        .into_iter()
+        .map(|name| {
+            Arc::new(projects::Projects {
+                core: core.clone(),
+                bot_id,
+                name,
+            }) as Arc<dyn Tool>
+        })
+        .collect()
 }
 
 /// memory_search, memory_get over the owner bot's memories, task_progress, ask and task_report for its task (sub-agents).
