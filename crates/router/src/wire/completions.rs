@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use super::transform::transform_messages;
 use super::{Acc, Decoder, Frame, IMAGE_OMITTED, StreamError, accepts_images};
 use crate::catalog::Compat;
-use crate::thinking::{Plan, wire_model_id};
+use crate::thinking::Plan;
 use crate::{Content, Context, Message, Model, StopReason, StreamOptions};
 
 /// Bridge inserted where a host forbids a user message right after tool results.
@@ -150,7 +150,7 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
     let mut body = Map::new();
     body.insert(
         "model".into(),
-        json!(wire_model_id(model, compat, plan.as_ref())),
+        json!(super::wire_model(model, compat, plan.as_ref())),
     );
     body.insert("messages".into(), Value::Array(messages));
     let tools: Vec<Value> = super::sorted_tools(ctx)

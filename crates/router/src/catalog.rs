@@ -19,6 +19,10 @@ pub struct Compat {
     /// Model id to send on the wire when it differs from `Model::id`.
     #[serde(default)]
     pub request_model_id: Option<String>,
+    /// How Chat Completions and Responses rewrite the id on the wire (pi-catalog
+    /// `compat.wireModelIdMode`): `cline-pass`, `fireworks` or `firepass`. None: sent as is.
+    #[serde(default)]
+    pub wire_model_id_mode: Option<String>,
     /// Never send an output-token cap; the upstream decides.
     #[serde(default)]
     pub omit_max_tokens: bool,

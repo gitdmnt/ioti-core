@@ -793,6 +793,39 @@ pub(crate) fn default_max_tokens(model: &Model) -> u64 {
     }
 }
 
+/// Model id a Chat Completions or Responses body sends (omp `applyWireModelIdTransform`): the level's id
+/// (`thinking::wire_model_id`) in the host's wire form. ClinePass ids take `cline-pass/`; Fireworks and Fire
+/// Pass ids take `accounts/fireworks/models/` or `accounts/fireworks/routers/`, with `p` for a dot between
+/// digits (`glm-5.2-fast` is `accounts/fireworks/routers/glm-5p2-fast`).
+pub(crate) fn wire_model(
+    model: &Model,
+    compat: &Compat,
+    plan: Option<&crate::thinking::Plan>,
+) -> String {
+    let id = crate::thinking::wire_model_id(model, compat, plan);
+    let fireworks = |prefix: &str| {
+        let bare = id.strip_prefix(prefix).unwrap_or(id);
+        let chars: Vec<char> = bare.chars().collect();
+        let dotted = |i: usize| {
+            chars[i] == '.'
+                && i > 0
+                && chars[i - 1].is_ascii_digit()
+                && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+        };
+        let bare: String = (0..chars.len())
+            .map(|i| if dotted(i) { 'p' } else { chars[i] })
+            .collect();
+        format!("{prefix}{bare}")
+    };
+    match compat.wire_model_id_mode.as_deref() {
+        Some("cline-pass") if id.starts_with("cline-pass/") => id.to_string(),
+        Some("cline-pass") => format!("cline-pass/{id}"),
+        Some("fireworks") => fireworks("accounts/fireworks/models/"),
+        Some("firepass") => fireworks("accounts/fireworks/routers/"),
+        _ => id.to_string(),
+    }
+}
+
 /// Text of a message's text blocks joined with newlines.
 pub(crate) fn joined_text(content: &[Content]) -> String {
     content

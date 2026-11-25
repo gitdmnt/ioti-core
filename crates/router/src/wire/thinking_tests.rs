@@ -915,3 +915,44 @@ fn bedrock_claude5_binding_is_not_sent() {
     let (_, compat) = row(&c, "amazon-bedrock/anthropic.claude-opus-5");
     assert!(!compat.prefix_binding);
 }
+
+#[test]
+fn hosts_rewrite_the_model_id() {
+    let c = catalog();
+    let model = |r: &str, e: Option<Effort>| body(&c, r, e)["model"].clone();
+    // ClinePass sends its own namespace, at every level and with thinking off.
+    for e in [None, Some(Off), Some(High)] {
+        assert_eq!(
+            model("cline-pass/deepseek-v4-pro", e),
+            "cline-pass/deepseek-v4-pro"
+        );
+    }
+    // Free-tier ClinePass ids go as they are.
+    assert_eq!(
+        model("cline-pass/cline-free/solar-mini4", None),
+        "cline-free/solar-mini4"
+    );
+    // Fireworks: the account path, `p` for a dot between digits; Fast ids and Fire Pass take the routers.
+    assert_eq!(
+        model("fireworks/glm-5.1", Some(High)),
+        "accounts/fireworks/models/glm-5p1"
+    );
+    assert_eq!(
+        model("fireworks/qwen3.8-2.4t-a95b", None),
+        "accounts/fireworks/models/qwen3p8-2p4t-a95b"
+    );
+    assert_eq!(
+        model("fireworks/glm-5.2-fast", None),
+        "accounts/fireworks/routers/glm-5p2-fast"
+    );
+    assert_eq!(
+        model("firepass/kimi-k3-fast", Some(Off)),
+        "accounts/fireworks/routers/kimi-k3-fast"
+    );
+    // Others are unchanged, and the Anthropic wire never rewrites.
+    assert_eq!(model("deepseek/deepseek-v4-pro", None), "deepseek-v4-pro");
+    assert_eq!(
+        model("cloudflare-ai-gateway/fireworks/ember-1", None),
+        "fireworks/ember-1"
+    );
+}
