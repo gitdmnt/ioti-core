@@ -69,6 +69,7 @@ Path suffixes:
 Output:
 - Selected file: `[foo.ts#1A2B]` snapshot+lines. Copy `[FILENAME#TAG]` for anchored edits; NEVER invent tag.
 - A page holds about 10 KB; its closing notice names the selector that continues. Lines over 512 chars are cut with `…`; read them with :raw before editing them.
+- Markdown read bare that exceeds a page: the text before the first heading, then a heading outline (`## Title :325-557 12.3KB`; not file lines, not edit anchors). Read a section by its range; :1- or :raw for the whole file.
 - Directory: one entry per line, `/` marks a subdirectory.";
 
 /// What part of the file to show.
@@ -133,6 +134,8 @@ struct Page {
     /// Lines shown in full (not column-cut).
     seen: Vec<u32>,
     notices: Vec<String>,
+    /// The first selected line the page had no room for.
+    cut_at: Option<usize>,
 }
 
 /// Render the selected lines of `lines` (the whole file). `shown` is the path the notices
@@ -142,6 +145,7 @@ fn render_page(
     selection: &Selection,
     raw: bool,
     shown: &str,
+    budget: usize,
 ) -> Result<Page, String> {
     let total = lines.len();
     let beyond = |line: usize| {
@@ -224,13 +228,13 @@ fn render_page(
             } else {
                 text
             };
-            if first_shown.is_some() && (rows.len() >= MAX_LINES || bytes + row.len() > MAX_BYTES) {
+            if first_shown.is_some() && (rows.len() >= MAX_LINES || bytes + row.len() > budget) {
                 cut_at = Some(number);
                 break 'spans;
             }
-            if row.len() > MAX_BYTES {
+            if row.len() > budget {
                 // A single line larger than a page: show its head and say so.
-                let mut head = MAX_BYTES;
+                let mut head = budget;
                 while !row.is_char_boundary(head) {
                     head -= 1;
                 }
@@ -238,7 +242,7 @@ fn render_page(
                 notices.push(format!(
                     "[Line {number} is {}, exceeds {} limit; only its first {} are shown. It cannot be displayed in full, so change it with `bash` or `write`, not `edit`.]",
                     format_bytes(line.len()),
-                    format_bytes(MAX_BYTES),
+                    format_bytes(budget),
                     format_bytes(head)
                 ));
                 first_shown.get_or_insert(number);
@@ -272,6 +276,217 @@ fn render_page(
         rows,
         seen,
         notices,
+        cut_at,
+    })
+}
+
+/// Markdown flavors whose bare reads become an outline when they do not fit one page.
+fn is_markdown(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "mdx"]
+            .iter()
+            .any(|m| e.eq_ignore_ascii_case(m))
+    })
+}
+
+/// One ATX heading: its 1-based line, level (number of `#`) and text.
+#[derive(Debug, PartialEq, Eq)]
+struct Heading {
+    line: usize,
+    level: usize,
+    text: String,
+}
+
+/// The opening fence of a fenced code block: its character and run length.
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start();
+    let c = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let run = t.chars().take_while(|x| *x == c).count();
+    // A backtick fence's info string has no backticks (CommonMark), so "```x```" is inline code.
+    (run >= 3 && !(c == '`' && t[run..].contains('`'))).then_some((c, run))
+}
+
+/// ATX headings outside fenced code blocks and front matter.
+// ponytail: no setext (`===`/`---` underlined) headings and no HTML-comment skipping; the
+// docs here use ATX headings only.
+fn markdown_headings(lines: &[&str]) -> Vec<Heading> {
+    let mut start = 0;
+    if lines.first().is_some_and(|l| l.trim_end() == "---")
+        && let Some(end) = lines[1..]
+            .iter()
+            .position(|l| matches!(l.trim_end(), "---" | "..."))
+    {
+        start = end + 2;
+    }
+    let mut fence: Option<(char, usize)> = None;
+    let mut headings = Vec::new();
+    for (index, line) in lines.iter().enumerate().skip(start) {
+        if let Some((c, run)) = fence {
+            let t = line.trim();
+            if t.len() >= run && t.chars().all(|x| x == c) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_open(line) {
+            fence = Some(open);
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let t = &line[indent..];
+        let level = t.chars().take_while(|c| *c == '#').count();
+        if indent > 3 || !(1..=6).contains(&level) {
+            continue;
+        }
+        let rest = &t[level..];
+        if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+            continue;
+        }
+        // Drop the optional closing sequence: trailing `#`s after a space.
+        let mut text = rest.trim();
+        let stripped = text.trim_end_matches('#');
+        if stripped.is_empty() || stripped.ends_with([' ', '\t']) {
+            text = stripped.trim_end();
+        }
+        headings.push(Heading {
+            line: index + 1,
+            level,
+            text: text.to_owned(),
+        });
+    }
+    headings
+}
+
+/// Longest heading text an outline row shows.
+const OUTLINE_TEXT_CHARS: usize = 200;
+
+/// The outline of a Markdown file too large for one page: the preamble before the first
+/// heading as ordinary `LINE:TEXT` rows, then one row per heading. Heading rows start with
+/// `#`, never with a line number, so they are not edit anchors and their lines stay unseen.
+/// `None` when the file has no headings.
+fn markdown_outline(lines: &[&str], shown: &str) -> Option<Page> {
+    let headings = markdown_headings(lines);
+    let first = headings.first()?.line;
+    let total = lines.len();
+    // offsets[i]: bytes of lines 1..=i, newlines included.
+    let mut offsets = Vec::with_capacity(total + 1);
+    offsets.push(0);
+    for line in lines {
+        offsets.push(offsets.last().unwrap() + line.len() + 1);
+    }
+    // A section runs to the line before the next heading of the same or a higher level.
+    let ends: Vec<usize> = headings
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            headings[i + 1..]
+                .iter()
+                .find(|n| n.level <= h.level)
+                .map_or(total, |n| n.line - 1)
+        })
+        .collect();
+    let rows_at = |depth: usize| -> Vec<String> {
+        headings
+            .iter()
+            .zip(&ends)
+            .filter(|(h, _)| h.level <= depth)
+            .map(|(h, &end)| {
+                let mut text: String = h.text.chars().take(OUTLINE_TEXT_CHARS).collect();
+                if text.len() < h.text.len() {
+                    text.push('…');
+                }
+                format!(
+                    "{} {text} :{}-{end} {}",
+                    "#".repeat(h.level),
+                    h.line,
+                    format_bytes(offsets[end] - offsets[h.line - 1])
+                )
+            })
+            .collect()
+    };
+    let size = |rows: &[String]| rows.iter().map(|r| r.len() + 1).sum::<usize>();
+    // The preamble keeps up to a quarter page; the outline gets the rest and the preamble then
+    // takes whatever the outline left, so the whole reply stays one page.
+    let preamble_full: usize = (1..first)
+        .map(|n| n.to_string().len() + 2 + lines[n - 1].len())
+        .sum();
+    let outline_budget = MAX_BYTES - preamble_full.min(MAX_BYTES / 4);
+    // Deepest heading level whose outline fits; failing that, the shallowest level, cut.
+    let max_level = headings.iter().map(|h| h.level).max().unwrap_or(1);
+    let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
+    let depth = (min_level..=max_level)
+        .rev()
+        .find(|&d| size(&rows_at(d)) <= outline_budget)
+        .unwrap_or(min_level);
+    let mut outline = rows_at(depth);
+    let listed: Vec<&Heading> = headings.iter().filter(|h| h.level <= depth).collect();
+    let mut notices = Vec::new();
+    let mut used = 0;
+    if let Some(keep) = outline.iter().position(|r| {
+        used += r.len() + 1;
+        used > outline_budget
+    }) {
+        outline.truncate(keep);
+        let next = listed[keep].line;
+        notices.push(format!(
+            "[Outline cut: {keep} of {} headings shown. Read {shown}:{next}- from the next one, or list the rest with `grep` (pattern `^#`, path {shown})]",
+            listed.len()
+        ));
+    } else if depth < max_level {
+        notices.push(format!(
+            "[{} headings deeper than {} omitted to fit the page; read a section's range to see them]",
+            headings.len() - listed.len(),
+            "#".repeat(depth)
+        ));
+    }
+    let outline_bytes = size(&outline);
+    let mut rows = Vec::new();
+    let mut seen = Vec::new();
+    if first > 1 {
+        let preamble = render_page(
+            &lines[..first - 1],
+            &Selection::All,
+            false,
+            shown,
+            MAX_BYTES - outline_bytes,
+        )
+        .ok()?;
+        rows = preamble.rows;
+        seen = preamble.seen;
+        // The page's own continue notice counts lines of the preamble, not of the file.
+        for notice in preamble.notices {
+            if !notice.starts_with("[Showing lines") {
+                notices.insert(0, notice);
+            }
+        }
+        if let Some(next) = preamble.cut_at {
+            notices.insert(
+                0,
+                format!("[Preamble cut; the rest is {shown}:{next}-{}]", first - 1),
+            );
+        }
+        rows.push(String::new());
+    }
+    rows.push(format!(
+        "[Outline of {total} lines ({}): heading, line range, size. Heading rows are not file lines; read a range before editing it]",
+        format_bytes(offsets[total])
+    ));
+    rows.extend(outline);
+    // A section that stops before the end of the file makes the better example.
+    let example = headings
+        .iter()
+        .zip(&ends)
+        .find(|(_, end)| **end < total)
+        .map_or((first, ends[0]), |(h, end)| (h.line, *end));
+    notices.push(format!(
+        "[Read a section by its range ({shown}:{}-{}); the whole file with {shown}:1- (paged) or {shown}:raw]",
+        example.0, example.1
+    ));
+    Some(Page {
+        rows,
+        seen,
+        notices,
+        cut_at: None,
     })
 }
 
@@ -361,10 +576,19 @@ impl Tool for Read {
                 lines.pop();
             }
             let shown_path = display(cx, &path);
-            let mut page = match render_page(&lines, &selection, raw, &shown_path) {
+            let mut page = match render_page(&lines, &selection, raw, &shown_path, MAX_BYTES) {
                 Ok(page) => page,
                 Err(e) => return ToolOutput::error(e),
             };
+            // A bare read of a Markdown file that does not fit one page: its headings instead.
+            if page.cut_at.is_some()
+                && selection == Selection::All
+                && !raw
+                && is_markdown(&path)
+                && let Some(outline) = markdown_outline(&lines, &shown_path)
+            {
+                page = outline;
+            }
             if let Some(at) = invalid_at {
                 page.notices.push(format!(
                     "[Not valid UTF-8 (first invalid byte at {at}); undecodable bytes are shown as \u{fffd}. `edit` refuses this file: convert it with `bash`, or replace it with `write`.]"
@@ -515,5 +739,212 @@ impl Tool for Edit {
                 Err(text) => ToolOutput::error(text),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    fn cx(dir: &Path) -> ToolCx {
+        ToolCx {
+            thread_id: 7001,
+            cwd: dir.to_path_buf(),
+            cancel: CancellationToken::new(),
+            spill_dir: None,
+            web: None,
+        }
+    }
+
+    async fn read(path: &str, cx: &ToolCx) -> String {
+        let out = Read.call(json!({ "path": path }), cx).await;
+        assert!(!out.is_error, "{}", error_text(out));
+        error_text(out)
+    }
+
+    /// A Markdown file over one page: a preamble, a fenced block with `#` lines, three levels.
+    fn big_markdown() -> String {
+        let filler = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!("Body line {i} with enough words to take some room.\n"))
+                .collect()
+        };
+        format!(
+            "Preamble line one.\nPreamble line two.\n\
+             # Title\n{}## Alpha\n{}```sh\n# not a heading\n## nor this\n```\n\
+             ### Alpha one ###\n{}~~~~\n# still code\n~~~\n# still code too\n~~~~\n\
+             ## Beta\n{}",
+            filler(2),
+            filler(80),
+            filler(80),
+            filler(80)
+        )
+    }
+
+    #[test]
+    fn headings_skip_code_front_matter_and_non_headings() {
+        let text = "---\n# yaml comment\n---\n# One #\n    # indented code\n#nospace\n\
+                    ```x```\n## Two\n```\n# code\n````\n### Three\n####### seven\n";
+        let lines: Vec<&str> = text.lines().collect();
+        let got: Vec<(usize, usize, String)> = markdown_headings(&lines)
+            .into_iter()
+            .map(|h| (h.line, h.level, h.text))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (4, 1, "One".into()),
+                (8, 2, "Two".into()),
+                (12, 3, "Three".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn small_markdown_reads_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "intro\n# T\nbody\n## S\nmore\n").unwrap();
+        let out = read("a.md", &cx(dir.path())).await;
+        let body: Vec<&str> = out.lines().skip(1).collect();
+        assert_eq!(body, ["1:intro", "2:# T", "3:body", "4:## S", "5:more"]);
+    }
+
+    #[tokio::test]
+    async fn large_markdown_reads_as_an_outline() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = big_markdown();
+        std::fs::write(dir.path().join("big.markdown"), &text).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let line_of = |s: &str| lines.iter().position(|l| *l == s).unwrap() + 1;
+        let (title, alpha, one, beta) = (
+            line_of("# Title"),
+            line_of("## Alpha"),
+            line_of("### Alpha one ###"),
+            line_of("## Beta"),
+        );
+        let cx = cx(dir.path());
+        let out = read("big.markdown", &cx).await;
+        assert!(out.len() < 12 * 1024, "{}", out.len());
+        let rows: Vec<&str> = out.lines().collect();
+        assert!(rows[0].starts_with("[big.markdown#"), "{out}");
+        assert_eq!(rows[1..3], ["1:Preamble line one.", "2:Preamble line two."]);
+        let size = |from: usize, to: usize| {
+            format_bytes(lines[from - 1..to].iter().map(|l| l.len() + 1).sum())
+        };
+        let n = lines.len();
+        let outline: Vec<&str> = rows
+            .iter()
+            .copied()
+            .filter(|r| r.starts_with('#'))
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                format!("# Title :{title}-{n} {}", size(title, n)),
+                format!("## Alpha :{alpha}-{} {}", beta - 1, size(alpha, beta - 1)),
+                format!("### Alpha one :{one}-{} {}", beta - 1, size(one, beta - 1)),
+                format!("## Beta :{beta}-{n} {}", size(beta, n)),
+            ]
+        );
+        assert_eq!(
+            rows.last().unwrap(),
+            &format!(
+                "[Read a section by its range (big.markdown:{alpha}-{}); the whole file with big.markdown:1- (paged) or big.markdown:raw]",
+                beta - 1
+            )
+        );
+        // Heading rows are not edit anchors: only the preamble counts as seen.
+        let head = rows[0];
+        let edit = |line: usize| {
+            Edit.call(
+                json!({"input": format!("{head}\nPUT {line}.={line}:\n+changed\n")}),
+                &cx,
+            )
+        };
+        let out = edit(alpha).await;
+        assert!(out.is_error && error_text(out).contains("never displayed"));
+        let out = edit(1).await;
+        assert!(!out.is_error, "{}", error_text(out));
+    }
+
+    #[tokio::test]
+    async fn selectors_on_markdown_never_outline() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big.md"), big_markdown()).unwrap();
+        let cx = cx(dir.path());
+        for selector in ["big.md:1-", "big.md:3-20", "big.md:-5", "big.md:raw"] {
+            let out = read(selector, &cx).await;
+            assert!(!out.contains("[Outline of"), "{selector}: {out}");
+        }
+        let out = read("big.md:1-", &cx).await;
+        assert!(out.lines().nth(1) == Some("1:Preamble line one."), "{out}");
+        assert!(out.contains("[Showing lines 1-"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn an_outline_too_large_drops_deep_levels_then_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = cx(dir.path());
+        // Many short sections: the level-3 rows do not fit, the level-2 rows do.
+        let deep: String = (0..300)
+            .map(|i| format!("## Part {i}\n### Detail {i} with a longer name\nText.\n"))
+            .collect();
+        std::fs::write(dir.path().join("deep.md"), &deep).unwrap();
+        let out = read("deep.md", &cx).await;
+        assert!(out.len() < 12 * 1024, "{}", out.len());
+        assert!(out.contains("\n## Part 299 :"), "{out}");
+        assert!(!out.contains("### Detail"), "{out}");
+        assert!(
+            out.contains("[300 headings deeper than ## omitted to fit the page; read a section's range to see them]"),
+            "{out}"
+        );
+        // Even the top level does not fit: cut, with the way on.
+        let wide: String = (0..900)
+            .map(|i| format!("# Chapter {i}\nText.\n"))
+            .collect();
+        std::fs::write(dir.path().join("wide.md"), &wide).unwrap();
+        let out = read("wide.md", &cx).await;
+        assert!(out.len() < 12 * 1024, "{}", out.len());
+        let shown = out.lines().filter(|l| l.starts_with("# Chapter")).count();
+        assert!(shown > 100 && shown < 900, "{shown}");
+        let next = 2 * shown + 1;
+        assert!(
+            out.contains(&format!(
+                "[Outline cut: {shown} of 900 headings shown. Read wide.md:{next}- from the next one, or list the rest with `grep` (pattern `^#`, path wide.md)]"
+            )),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_preamble_is_cut_and_headingless_markdown_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = cx(dir.path());
+        let prose: String = (0..400)
+            .map(|i| format!("Prose line {i} goes on.\n"))
+            .collect();
+        std::fs::write(
+            dir.path().join("long.md"),
+            format!("{prose}# Late\nText.\n"),
+        )
+        .unwrap();
+        let out = read("long.md", &cx).await;
+        assert!(out.len() < 12 * 1024, "{}", out.len());
+        let shown = out.lines().filter(|l| l.contains(":Prose line ")).count();
+        assert!(shown > 10 && shown < 400, "{shown}");
+        assert!(
+            out.contains(&format!(
+                "[Preamble cut; the rest is long.md:{}-400]",
+                shown + 1
+            )),
+            "{out}"
+        );
+        assert!(out.contains("\n# Late :401-402 13B"), "{out}");
+
+        std::fs::write(dir.path().join("flat.md"), &prose).unwrap();
+        let out = read("flat.md", &cx).await;
+        assert!(!out.contains("[Outline of"), "{out}");
+        assert!(out.contains("[Showing lines 1-"), "{out}");
     }
 }
