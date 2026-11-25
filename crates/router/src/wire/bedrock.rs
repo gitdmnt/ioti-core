@@ -169,6 +169,11 @@ fn options(run: &Run, compat: &Compat, opts: &StreamOptions, auth: &ResolvedAuth
 /// answer); adaptive and effort models get the named level, adaptive ones with the budget as headroom.
 /// ponytail: genai cannot send a budget and an effort together, so `anthropic-budget-effort` models
 /// (Opus 4.5) get the named level only, and a level genai has no variant for is dropped.
+/// ponytail: on prefix-bound Claude 5 lines (`compat.prefix_binding`: Opus, Sonnet and Haiku 5.5, Fable
+/// 5.1 and 5.2) omp adds `thinking.block_binding` (drop_block), the `thinking-binding-controls` beta in
+/// `additionalModelRequestFields.anthropic_beta`, and `additionalModelResponseFieldPaths`; genai writes
+/// `additionalModelRequestFields` itself and takes no extra fields there, so none of it is sent and a
+/// changed thinking prefix still fails the request as before.
 pub(super) fn reasoning(
     model: &Model,
     compat: &Compat,

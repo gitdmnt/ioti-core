@@ -152,7 +152,10 @@ pub(super) fn body(
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
     }
-    let (thinking, effort) = thinking.map_or((None, None), |t| (t.thinking, t.effort));
+    let (mut thinking, effort) = thinking.map_or((None, None), |t| (t.thinking, t.effort));
+    if compat.prefix_binding {
+        bind_thinking(&mut thinking, model, compat, plan.as_ref());
+    }
     // Vertex rawPredict takes the effort beta only in the body, so omp drops `output_config.effort`
     // there at every level (omp #5614).
     let effort = effort.filter(|_| !vertex);
@@ -172,6 +175,84 @@ pub(super) fn body(
     }
     body.insert("stream".into(), json!(true));
     Value::Object(body)
+}
+
+/// Beta that `thinking.block_binding` needs (pi-ai `THINKING_BINDING_CONTROLS_BETA`).
+pub(super) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// omp `prefixMismatchBehavior` on prefix-bound Claude 5 lines (`compat.prefix_binding`): signed thinking
+/// whose conversation prefix changed is dropped by the API (`drop_block`) instead of failing the request.
+/// Those lines think adaptively without a `thinking` field, so a request without one (the adaptive-only
+/// thinking-off, or no effort) sends the bare adaptive tag to carry the binding, unless thinking-off omits
+/// the field on purpose (`disabled_thinking: omit`). `between_tools` and `disabled` take no binding.
+/// ponytail: omp also retries a prefix-binding 400 without `drop_block` and with the bound thinking
+/// stripped (`isThinkingPrefixBindingError`), and logs the `input_transformations` the API reports; the
+/// router does neither, since `drop_block` is what keeps that 400 from happening.
+fn bind_thinking(
+    thinking: &mut Option<Value>,
+    model: &Model,
+    compat: &Compat,
+    plan: Option<&Plan>,
+) {
+    // Without an effort the router sends no thinking settings of its own (omp sends its thinking-off
+    // there); the bound tag is still added where that thinking-off is adaptive anyway, not where it is
+    // `between_tools` or `disabled`.
+    let off_disables = compat.between_tools
+        || compat
+            .disabled_thinking
+            .as_deref()
+            .is_some_and(|d| d != "adaptive" && d != "omit");
+    if plan.is_none() && off_disables {
+        return;
+    }
+    let off = plan.is_none_or(Plan::is_off);
+    let adaptive = thinking::thinking(model, compat)
+        .is_some_and(|t| t.mode == ThinkingMode::AnthropicAdaptive);
+    if thinking.is_none()
+        && adaptive
+        && !(off && compat.disabled_thinking.as_deref() == Some("omit"))
+    {
+        *thinking = Some(json!({"type": "adaptive"}));
+    }
+    if let Some(t) = thinking
+        .as_mut()
+        .filter(|t| t["type"] == "adaptive" || t["type"] == "enabled")
+    {
+        t["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+    }
+}
+
+/// The binding-controls beta rides exactly with a body whose `thinking` carries `block_binding`: in the
+/// `anthropic-beta` header, or in the body's `anthropic_beta` on Vertex rawPredict, which refuses the
+/// header (omp `carriesThinkingBinding`).
+pub(super) fn add_binding_beta(
+    body: &mut Value,
+    headers: &mut std::collections::BTreeMap<String, String>,
+    vertex: bool,
+) {
+    if body["thinking"].get("block_binding").is_none() {
+        return;
+    }
+    if vertex {
+        let betas = body
+            .as_object_mut()
+            .expect("an Anthropic body is an object")
+            .entry("anthropic_beta")
+            .or_insert_with(|| json!([]));
+        if let Some(list) = betas.as_array_mut()
+            && !list.iter().any(|b| b == THINKING_BINDING_BETA)
+        {
+            list.push(json!(THINKING_BINDING_BETA));
+        }
+        return;
+    }
+    let header = headers.entry("anthropic-beta".into()).or_default();
+    if !header.split(',').any(|b| b.trim() == THINKING_BINDING_BETA) {
+        if !header.is_empty() {
+            header.push(',');
+        }
+        header.push_str(THINKING_BINDING_BETA);
+    }
 }
 
 /// The thinking part of a request: `thinking`, optional `output_config.effort`, and `max_tokens` with the

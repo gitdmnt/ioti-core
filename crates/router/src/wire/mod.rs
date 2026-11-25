@@ -493,7 +493,7 @@ fn build(
     auth: &ResolvedAuth,
 ) -> Result<Request, String> {
     let ep = endpoint::target(model, compat, auth)?;
-    let body = match proto {
+    let mut body = match proto {
         Protocol::Anthropic => anthropic::body(model, compat, ctx, opts, ep.vertex_anthropic),
         Protocol::Completions => completions::body(model, compat, ctx, opts),
         Protocol::Responses => responses::body(model, compat, ctx, opts),
@@ -501,9 +501,13 @@ fn build(
         Protocol::Ollama => ollama::body(model, compat, ctx, opts),
         Protocol::Bedrock => unreachable!("bedrock is sent through genai"),
     };
+    let mut headers = ep.headers;
+    if proto == Protocol::Anthropic {
+        anthropic::add_binding_beta(&mut body, &mut headers, ep.vertex_anthropic);
+    }
     Ok(Request {
         url: ep.url,
-        headers: ep.headers,
+        headers,
         body,
         ndjson: proto == Protocol::Ollama,
     })

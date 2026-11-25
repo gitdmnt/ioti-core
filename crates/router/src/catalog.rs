@@ -98,6 +98,12 @@ pub struct Compat {
     /// `output_config.effort` sent with `between_tools`, when the route pins one.
     #[serde(default)]
     pub between_tools_effort: Option<String>,
+    /// Claude 5 line whose signed thinking is bound to the conversation prefix, on a route that takes
+    /// the binding controls (pi-catalog `thinking.prefixBinding` with
+    /// `compat.supportsThinkingBindingControls`): `thinking.block_binding` asks the API to drop a block
+    /// whose prefix no longer matches instead of refusing the request.
+    #[serde(default)]
+    pub prefix_binding: bool,
     /// Hosted web search backend the model grounds through: "anthropic", "gemini", "codex", "openai", "xai", "openrouter".
     #[serde(default)]
     pub web_search: Option<String>,

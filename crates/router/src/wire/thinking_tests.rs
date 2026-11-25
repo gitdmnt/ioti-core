@@ -762,3 +762,156 @@ fn unset_effort_runs_mandatory_reasoning_at_its_lowest_level() {
     assert!(b.get("reasoning_effort").is_none());
     assert_eq!(b["temperature"], 0.5);
 }
+
+#[test]
+fn claude5_thinking_binding() {
+    let c = catalog();
+    let bind = json!({"prefix_mismatch_behavior": "drop_block"});
+    // Prefix-bound Claude 5 lines carry `block_binding` at every level, as omp sends them.
+    for r in [
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-fable-5-1",
+        "anthropic/claude-fable-5-2",
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-haiku-5-5",
+        "cloudflare-ai-gateway/anthropic/claude-fable-5.1",
+    ] {
+        let b = body(&c, r, Some(High));
+        assert_eq!(
+            b["thinking"],
+            json!({"type": "adaptive", "display": "summarized", "block_binding": bind}),
+            "{r}"
+        );
+        assert_eq!(b["output_config"], json!({"effort": "high"}), "{r}");
+    }
+    // Adaptive-only thinking-off still runs adaptive thinking: the bare tag carries the binding, next to
+    // the lowest effort. Without an effort the same tag goes alone.
+    for r in [
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-fable-5-1",
+        "anthropic/claude-fable-5-2",
+    ] {
+        let b = body(&c, r, Some(Off));
+        assert_eq!(
+            b["thinking"],
+            json!({"type": "adaptive", "block_binding": bind}),
+            "{r}"
+        );
+        assert_eq!(b["output_config"], json!({"effort": "low"}), "{r}");
+        assert!(b.get("temperature").is_none(), "{r}");
+        let b = body(&c, r, None);
+        assert_eq!(
+            b["thinking"],
+            json!({"type": "adaptive", "block_binding": bind}),
+            "{r}"
+        );
+        assert!(b.get("output_config").is_none(), "{r}");
+    }
+    // `between_tools` (Sonnet 5.5) and `disabled` (Haiku 5.5) take no binding; without an effort they
+    // send no thinking, rather than an adaptive tag omp's thinking-off would not send.
+    assert_eq!(
+        body(&c, "anthropic/claude-sonnet-5-5", Some(Off))["thinking"],
+        json!({"type": "between_tools"})
+    );
+    assert_eq!(
+        body(&c, "anthropic/claude-haiku-5-5", Some(Off))["thinking"],
+        json!({"type": "disabled"})
+    );
+    for r in ["anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5"] {
+        assert!(body(&c, r, None).get("thinking").is_none(), "{r}");
+    }
+
+    // Lines without prefix binding (Opus 5, Fable 5) and routes without the controls (Copilot) are as
+    // before.
+    for r in [
+        "anthropic/claude-opus-5",
+        "anthropic/claude-fable-5",
+        "github-copilot/claude-fable-5.1",
+    ] {
+        let b = body(&c, r, Some(High));
+        assert!(b["thinking"].get("block_binding").is_none(), "{r}");
+        assert!(body(&c, r, Some(Off)).get("thinking").is_none(), "{r}");
+    }
+    // Vertex: the Fable lines bind, the others do not; the effort field stays dropped there.
+    let vertex = |r: &str, e: Option<Effort>| {
+        let (m, compat) = row(&c, r);
+        anthropic::body(&m, &compat, &ctx(), &opts(e), true)
+    };
+    let b = vertex("google-vertex/claude-fable-5-1@default", Some(Low));
+    assert_eq!(
+        b["thinking"],
+        json!({"type": "adaptive", "display": "summarized", "block_binding": bind})
+    );
+    assert!(b.get("output_config").is_none());
+    assert_eq!(
+        vertex("google-vertex/claude-fable-5-2@default", Some(Off))["thinking"],
+        json!({"type": "adaptive", "block_binding": bind})
+    );
+    assert!(
+        vertex("google-vertex/claude-opus-5-5@default", Some(Off))
+            .get("thinking")
+            .is_none()
+    );
+    assert_eq!(
+        vertex("google-vertex/claude-sonnet-5-5@default", Some(Low))["thinking"],
+        json!({"type": "adaptive", "display": "summarized"})
+    );
+}
+
+#[test]
+fn thinking_binding_beta_rides_with_the_binding() {
+    use std::collections::BTreeMap;
+    let c = catalog();
+    let beta = anthropic::THINKING_BINDING_BETA;
+    // Header: added to what the credential already sends (Claude OAuth betas), once.
+    let mut b = body(&c, "anthropic/claude-fable-5-1", Some(High));
+    let mut headers =
+        BTreeMap::from([("anthropic-beta".to_string(), "oauth-2025-04-20".to_string())]);
+    anthropic::add_binding_beta(&mut b, &mut headers, false);
+    anthropic::add_binding_beta(&mut b, &mut headers, false);
+    assert_eq!(
+        headers["anthropic-beta"],
+        format!("oauth-2025-04-20,{beta}")
+    );
+    assert!(b.get("anthropic_beta").is_none());
+    let mut headers = BTreeMap::new();
+    anthropic::add_binding_beta(&mut b, &mut headers, false);
+    assert_eq!(headers["anthropic-beta"], beta);
+    // Vertex rawPredict refuses the header: the beta goes in the body.
+    let (m, compat) = row(&c, "google-vertex/claude-fable-5-1@default");
+    let mut b = anthropic::body(&m, &compat, &ctx(), &opts(Some(Off)), true);
+    let mut headers = BTreeMap::new();
+    anthropic::add_binding_beta(&mut b, &mut headers, true);
+    assert_eq!(b["anthropic_beta"], json!([beta]));
+    assert!(headers.is_empty());
+    // No binding, no beta.
+    let mut b = body(&c, "anthropic/claude-sonnet-5-5", Some(Off));
+    let mut headers = BTreeMap::new();
+    anthropic::add_binding_beta(&mut b, &mut headers, false);
+    assert!(headers.is_empty());
+}
+
+#[test]
+fn bedrock_claude5_binding_is_not_sent() {
+    use crate::thinking::Plan;
+    let c = catalog();
+    // The catalog marks the Bedrock rows omp binds, but genai writes `additionalModelRequestFields`
+    // itself, so the router sends them as before: the named level only (see `bedrock::reasoning`).
+    for r in [
+        "amazon-bedrock/global.anthropic.claude-fable-5-1",
+        "amazon-bedrock/us.anthropic.claude-opus-5-5",
+        "amazon-bedrock/anthropic.claude-sonnet-5-5",
+        "amazon-bedrock/anthropic.claude-haiku-5-5",
+    ] {
+        let (m, compat) = row(&c, r);
+        assert!(compat.prefix_binding, "{r}");
+        let p = Plan::new(&m, &compat, &opts(Some(High))).unwrap();
+        let (_, effort) = bedrock::reasoning(&m, &compat, &p, 32_000);
+        assert!(
+            matches!(effort, Some(genai::chat::ReasoningEffort::High)),
+            "{r}"
+        );
+    }
+    let (_, compat) = row(&c, "amazon-bedrock/anthropic.claude-opus-5");
+    assert!(!compat.prefix_binding);
+}
