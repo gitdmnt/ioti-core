@@ -10,6 +10,8 @@ mod http;
 pub(crate) mod images;
 mod ollama;
 mod responses;
+#[cfg(test)]
+mod thinking_tests;
 mod transform;
 
 #[cfg(test)]
