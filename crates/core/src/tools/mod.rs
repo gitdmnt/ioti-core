@@ -27,6 +27,15 @@ pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
     ]
 }
 
+/// The coding tools named in `Bot.tools`; empty = all of them.
+pub fn configured(names: &[String]) -> Vec<Arc<dyn Tool>> {
+    let mut all = coding_tools();
+    if !names.is_empty() {
+        all.retain(|t| names.contains(&t.def().name));
+    }
+    all
+}
+
 /// read, grep, glob (reviewers, inspection-only agents).
 pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![
@@ -78,7 +87,7 @@ pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<d
     ]
 }
 
-/// Selectable sub-agent tool names (`Bot.tools`), sorted: the coding tools.
+/// Selectable tool names (`Bot.tools`), sorted: the coding tools.
 pub fn names() -> Vec<String> {
     let mut names: Vec<String> = coding_tools().iter().map(|t| t.def().name).collect();
     names.sort();

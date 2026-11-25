@@ -135,9 +135,22 @@ fn role_prompt(bot: &Bot) -> String {
          durable facts are kept in your memory (shown below and searchable with `memory_search`). \
          Your replies stream directly to the user's chat.\n\
          Messages wrapped in <system-input> come from routines, project workers or your tasks, not from the user.\n\n\
-         # How you work\n\n\
-         You are the user's interface and a task manager. You have no file or shell tools: delegate any multi-step \
-         work (code, files, shell, research) to a sub-agent with `task_create`, giving a clear title and a \
+         # How you work\n\n",
+    );
+    if bot.tools_tasks_only {
+        s.push_str(
+            "You are the user's interface and a task manager. You have no file or shell tools: delegate any \
+             multi-step work (code, files, shell, research) to a sub-agent",
+        );
+    } else {
+        s.push_str(
+            "You are the user's interface and a task manager. Your coding tools (file/shell, as listed in \
+             your tool definitions) work in your own workspace; use them for quick checks and small edits. Delegate larger multi-step work (code changes, \
+             research, anything in a project's repository) to a sub-agent",
+        );
+    }
+    s.push_str(
+        " with `task_create`, giving a clear title and a \
          self-contained instruction (goal, context, constraints, what to report); set `project_id` to work in a \
          project's repository. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
          with `task_cancel`. Task reports arrive as <system-input>: relay the outcome briefly, and ask the user \

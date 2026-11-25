@@ -558,10 +558,7 @@ fn prepare(
 
 /// Coding tools (filtered by `bot.tools` when non-empty), `memory_search` and `task_progress`.
 fn task_tools(core: &Arc<Core>, bot: &bots::Bot, task_id: i64) -> Vec<Arc<dyn Tool>> {
-    let mut all = tools::coding_tools();
-    if !bot.tools.is_empty() {
-        all.retain(|t| bot.tools.contains(&t.def().name));
-    }
+    let mut all = tools::configured(&bot.tools);
     all.extend(tools::sub_agent_tools(core, bot.id, task_id));
     all
 }

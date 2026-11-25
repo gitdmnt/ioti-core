@@ -233,3 +233,18 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
         .await;
     assert!(out.is_error);
 }
+
+#[test]
+fn configured_filters_coding_tools() {
+    let names = |v: Vec<Arc<dyn Tool>>| -> Vec<String> {
+        crate::agent::tool_defs(&v)
+            .into_iter()
+            .map(|d| d.name)
+            .collect()
+    };
+    assert_eq!(names(super::configured(&[])), super::names());
+    assert_eq!(
+        names(super::configured(&["edit".into(), "bash".into()])),
+        ["bash", "edit"]
+    );
+}

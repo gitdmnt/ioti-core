@@ -38,8 +38,12 @@ pub struct Bot {
     pub role_prompt: String,
     /// provider/id
     pub model: String,
-    /// Tools the bot's sub-agents (tasks) may use; empty = all of `tools::names()`.
+    /// Coding tools (file/shell) the bot may use; empty = all of `tools::names()`. They apply to its tasks
+    /// (sub-agents) and, unless `tools_tasks_only`, to its own thread too.
     pub tools: Vec<String>,
+    /// When set, the bot's own thread is a pure orchestrator (memory and task tools only, the M9 default
+    /// design) and `tools` apply to its tasks only.
+    pub tools_tasks_only: bool,
     /// idle|thinking|working|waiting|blocked|done
     pub status: String,
     pub thread_id: i64,
@@ -58,9 +62,11 @@ pub struct BotInput {
     pub model: String,
     #[serde(default)]
     pub tools: Vec<String>,
+    #[serde(default)]
+    pub tools_tasks_only: bool,
 }
 
-const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at
+const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only
      FROM bots b JOIN threads t ON t.bot_id = b.id AND t.kind = 'bot'";
 
 fn row(r: &Row) -> rusqlite::Result<Bot> {
@@ -78,6 +84,7 @@ fn row(r: &Row) -> rusqlite::Result<Bot> {
         status: r.get(7)?,
         thread_id: r.get(8)?,
         created_at: r.get(9)?,
+        tools_tasks_only: r.get(10)?,
     })
 }
 
@@ -100,8 +107,8 @@ pub fn create(core: &Core, input: &BotInput) -> anyhow::Result<Bot> {
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         tx.execute(
-            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![input.name.trim(), input.title, input.avatar, input.role_prompt, input.model, tools, now_ms()],
+            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, tools_tasks_only, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![input.name.trim(), input.title, input.avatar, input.role_prompt, input.model, tools, input.tools_tasks_only, now_ms()],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO threads(kind, bot_id, created_at) VALUES ('bot', ?1, ?2)", params![id, now_ms()])?;
@@ -127,13 +134,13 @@ pub fn list(core: &Core) -> anyhow::Result<Vec<Bot>> {
     })
 }
 
-/// Role prompt and tool changes take effect at the next compaction epoch (the prefix is frozen).
+/// Role prompt changes take effect at the next compaction epoch (the prefix is frozen); tools at the next turn.
 pub fn update(core: &Core, id: i64, input: &BotInput) -> anyhow::Result<Bot> {
     let tools = validate(input)?;
     let n = core.db.with(|c| {
         Ok(c.execute(
-            "UPDATE bots SET name = ?1, title = ?2, avatar = ?3, role_prompt = ?4, model = ?5, tools = ?6 WHERE id = ?7",
-            params![input.name.trim(), input.title, input.avatar, input.role_prompt, input.model, tools, id],
+            "UPDATE bots SET name = ?1, title = ?2, avatar = ?3, role_prompt = ?4, model = ?5, tools = ?6, tools_tasks_only = ?7 WHERE id = ?8",
+            params![input.name.trim(), input.title, input.avatar, input.role_prompt, input.model, tools, input.tools_tasks_only, id],
         )?)
     })?;
     anyhow::ensure!(n == 1, "bot {id} does not exist");
@@ -426,9 +433,14 @@ fn turn_opts(bot: &Bot) -> StreamOptions {
     }
 }
 
-/// The bot orchestrates: memory and task tools only (file/shell work happens in its tasks).
+/// Memory and task tools, plus the bot's configured coding tools unless they are for its tasks only.
 fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
-    let mut all = tools::memory_tools(core, bot.id);
+    let mut all = if bot.tools_tasks_only {
+        Vec::new()
+    } else {
+        tools::configured(&bot.tools)
+    };
+    all.extend(tools::memory_tools(core, bot.id));
     all.extend(tools::task_tools(core, bot.id));
     all
 }
@@ -760,25 +772,75 @@ mod tests {
         assert_eq!(fts, 0, "cascade delete must clean events_fts");
     }
 
-    #[test]
-    fn bot_orchestrates_without_file_or_shell_tools() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = new_bot(&core);
-        let names: Vec<String> = agent::tool_defs(&bot_tools(&core, &bot))
+    fn tool_names(core: &Arc<Core>, bot: &Bot) -> Vec<String> {
+        agent::tool_defs(&bot_tools(core, bot))
             .into_iter()
             .map(|d| d.name)
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "memory_search",
-                "memory_write",
-                "task_cancel",
-                "task_create",
-                "task_get",
-                "task_list",
-                "task_message"
-            ]
+            .collect()
+    }
+
+    const ORCHESTRATION: [&str; 7] = [
+        "memory_search",
+        "memory_write",
+        "task_cancel",
+        "task_create",
+        "task_get",
+        "task_list",
+        "task_message",
+    ];
+
+    #[test]
+    fn bot_thread_gets_configured_tools_with_memory_and_task_tools() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = new_bot(&core);
+        // No tools checked = all coding tools.
+        let mut want: Vec<String> = tools::names();
+        want.extend(ORCHESTRATION.map(String::from));
+        want.sort();
+        assert_eq!(tool_names(&core, &bot), want);
+
+        let bot = update(
+            &core,
+            bot.id,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                tools: vec!["bash".into(), "edit".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut want: Vec<String> = vec!["bash".into(), "edit".into()];
+        want.extend(ORCHESTRATION.map(String::from));
+        want.sort();
+        assert_eq!(tool_names(&core, &bot), want);
+        assert!(
+            !prefix::for_bot(&core, &bot).unwrap().blocks[0]
+                .text
+                .contains("no file or shell tools")
+        );
+    }
+
+    #[test]
+    fn tasks_only_bot_orchestrates_without_file_or_shell_tools() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = create(
+            &core,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                tools: vec!["bash".into()],
+                tools_tasks_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(get(&core, bot.id).unwrap().tools_tasks_only);
+        assert_eq!(tool_names(&core, &bot), ORCHESTRATION);
+        assert!(
+            prefix::for_bot(&core, &bot).unwrap().blocks[0]
+                .text
+                .contains("no file or shell tools")
         );
     }
 
