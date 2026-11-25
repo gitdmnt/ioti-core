@@ -286,40 +286,65 @@ fn origin(f: &Form) -> String {
     }
 }
 
-/// The user's "explain" button on one question: the question goes to the bot's main thread as system input,
-/// which starts a bot turn. The form stays open.
-pub fn explain(core: &Arc<Core>, id: i64, question_id: &str) -> anyhow::Result<()> {
-    let f = get(core, id)?;
-    anyhow::ensure!(f.status == "open", "form #{id} is already {}", f.status);
-    let q = f
-        .questions
-        .iter()
-        .find(|q| q.id == question_id)
-        .ok_or_else(|| anyhow::anyhow!("form #{id} has no question `{question_id}`"))?;
-    bots::enqueue_system_input(core, f.bot_id, render_explain(&f, q))
+/// One question the user ticked to ask about; `text` is what they want to know (empty: just explain it).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Ask {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
 }
 
-/// The explain request as the bot reads it: the question as the form shows it, then what is wanted.
-pub fn render_explain(f: &Form, q: &Question) -> String {
-    let mut out = format!("The user asks you to explain a question of form #{}", f.id);
+/// The user's "send questions" button: the ticked questions and what the user wrote about each go to the
+/// bot's main thread as one system input, which starts one bot turn. The form stays open.
+pub fn explain(core: &Arc<Core>, id: i64, asks: &[Ask]) -> anyhow::Result<()> {
+    let f = get(core, id)?;
+    anyhow::ensure!(f.status == "open", "form #{id} is already {}", f.status);
+    anyhow::ensure!(!asks.is_empty(), "no question was picked");
+    for a in asks {
+        anyhow::ensure!(
+            f.questions.iter().any(|q| q.id == a.id),
+            "form #{id} has no question `{}`",
+            a.id
+        );
+    }
+    bots::enqueue_system_input(core, f.bot_id, render_explain(&f, asks))
+}
+
+/// The request as the bot reads it: each asked question as the form shows it (in form order) with the
+/// user's question about it, then what is wanted.
+pub fn render_explain(f: &Form, asks: &[Ask]) -> String {
+    let mut out = format!("The user asks about form #{}", f.id);
     if !f.title.is_empty() {
         out.push_str(&format!(" \"{}\"", f.title));
     }
     out.push_str(&origin(f));
-    out.push_str(&format!(".\n- [{}] {}\n", q.id, q.question));
-    for o in &q.options {
-        out.push_str(&format!("  option: {o}\n"));
-    }
-    if let Some(r) = &q.recommended {
-        out.push_str(&format!("  recommended: {r}\n"));
-    }
-    if !q.reason.is_empty() {
-        out.push_str(&format!("  reason: {}\n", q.reason));
+    out.push_str(".\n");
+    for q in &f.questions {
+        let Some(a) = asks.iter().find(|a| a.id == q.id) else {
+            continue;
+        };
+        out.push_str(&format!("- [{}] {}\n", q.id, q.question));
+        for o in &q.options {
+            out.push_str(&format!("  option: {o}\n"));
+        }
+        if let Some(r) = &q.recommended {
+            out.push_str(&format!("  recommended: {r}\n"));
+        }
+        if !q.reason.is_empty() {
+            out.push_str(&format!("  reason: {}\n", q.reason));
+        }
+        let text = a.text.trim();
+        if text.is_empty() {
+            out.push_str("  the user asks: (nothing written) explain this question in detail\n");
+        } else {
+            out.push_str(&format!("  the user asks: {text}\n"));
+        }
     }
     out.push_str(
-        "Explain it in the chat in plain words: what is being decided, what each option means in practice and \
-         what follows from it, and why you recommend what you do. Do not answer for the user and do not call \
-         ask_user again: the form stays open and the user answers there.",
+        "Answer in the chat in plain words, question by question. Where the user wrote nothing, explain what \
+         is being decided, what each option means in practice and what follows from it, and why you recommend \
+         what you do. Do not answer the form for the user and do not call ask_user again: the form stays open \
+         and the user answers there.",
     );
     out
 }
@@ -531,15 +556,22 @@ mod tests {
                 ..Default::default()
             },
         ];
-        // "Explain this": the question goes to the bot as it stands; the form stays open.
+        // "Send questions": the ticked questions go to the bot in form order; the form stays open.
         let open = get(&core, 2).unwrap();
-        let text = render_explain(&open, &open.questions[0]);
+        let ask = |id: &str, text: &str| Ask {
+            id: id.into(),
+            text: text.into(),
+        };
+        let text = render_explain(&open, &[ask("y", " why? "), ask("x", "")]);
         assert!(
-            text.starts_with("The user asks you to explain a question of form #2 \"Pick\" (queue entry #1, task #1 \"A\").\n- [x] x?\n  option: ")
-                && text.contains("Do not answer for the user"),
+            text.starts_with("The user asks about form #2 \"Pick\" (queue entry #1, task #1 \"A\").\n- [x] x?\n  option: ")
+                && text.contains("  the user asks: (nothing written) explain this question in detail\n- [y] y?\n")
+                && text.contains("  the user asks: why?\n")
+                && text.contains("Do not answer the form for the user"),
             "{text}"
         );
-        assert!(explain(&core, 2, "nope").is_err());
+        assert!(explain(&core, 2, &[ask("x", ""), ask("nope", "")]).is_err());
+        assert!(explain(&core, 2, &[]).is_err());
         assert_eq!(get(&core, 2).unwrap().status, "open");
 
         let f = answer(&core, 2, &answers).unwrap();
@@ -558,7 +590,7 @@ mod tests {
         assert!(answer(&core, 2, &answers).is_err(), "answered once");
         assert!(dismiss(&core, 2).is_err());
         assert!(
-            explain(&core, 2, "x").is_err(),
+            explain(&core, 2, &[ask("x", "")]).is_err(),
             "closed forms explain nothing"
         );
 
