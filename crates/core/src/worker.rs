@@ -95,8 +95,10 @@ fn head(s: &str, max: usize) -> &str {
 
 // ---------- worktrees ----------
 
+/// Branch for a new attempt. Earlier releases used the misspelled `herness/` prefix; those branches
+/// stay recorded in `issues.branch`, so resumes, diffs and merges keep finding them.
 pub fn branch_name(issue_id: i64) -> String {
-    format!("herness/issue-{issue_id}")
+    format!("harness/issue-{issue_id}")
 }
 
 pub fn worktree_path(core: &Core, project_id: i64, issue_id: i64) -> PathBuf {
@@ -270,7 +272,10 @@ fn worker_system(
          After `finish`, the project's checks run and a reviewer inspects the diff; their feedback comes back to you.\n{}",
         project.name,
         wt.display(),
-        branch_name(issue.id),
+        issue
+            .branch
+            .clone()
+            .unwrap_or_else(|| branch_name(issue.id)),
         project.default_branch,
         if checks.is_empty() {
             String::new()
@@ -483,7 +488,7 @@ pub async fn run_issue(core: Arc<Core>, issue_id: i64) -> anyhow::Result<()> {
     })?;
     let issue = issues::get(&core, issue_id)?;
     let project = projects::get(&core, issue.project_id)?;
-    let link = Some(format!("herness://issue/{issue_id}"));
+    let link = Some(format!("harness://issue/{issue_id}"));
     let duration = fmt_duration(started.elapsed());
 
     match result {
@@ -678,9 +683,13 @@ async fn attempt(
     }
     let project = projects::get(core, issue.project_id)?;
     let wt = worktree_path(core, project.id, issue_id);
-    let branch = branch_name(issue_id);
-
     let resume = issue.resume_thread;
+    let branch = match (resume, &issue.branch) {
+        // A resumed run continues on its recorded branch, whatever its prefix.
+        (Some(_), Some(b)) => b.clone(),
+        _ => branch_name(issue_id),
+    };
+
     let model_ref = match resume {
         Some(_) => {
             ensure_worktree(&project, &wt, &branch)?;
@@ -705,6 +714,10 @@ async fn attempt(
                 Ok(())
             })?;
             fresh_worktree(&project, &wt, &branch)?;
+            // A fresh attempt resets the branch anyway; drop the old-prefix one it replaces.
+            if let Some(old) = issue.branch.as_ref().filter(|b| **b != branch) {
+                let _ = git(Path::new(&project.path), &["branch", "-D", old]);
+            }
             m
         }
     };
@@ -1035,9 +1048,9 @@ fn commit(run: &Run, summary: &str) -> anyhow::Result<()> {
     if git(&run.wt, &["config", "user.email"]).is_err() {
         args.extend([
             "-c",
-            "user.name=herness",
+            "user.name=harness",
             "-c",
-            "user.email=herness@localhost",
+            "user.email=harness@localhost",
         ]);
     }
     args.extend(["commit", "-q", "-m", &title, "-m", summary]);
@@ -1154,6 +1167,48 @@ mod tests {
             serde_json::to_string(&seen[1].messages)
                 .unwrap()
                 .contains("Say hi")
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_an_old_prefix_branch() {
+        let llm = Arc::new(ScriptedLlm::new([
+            ScriptedLlm::tool_call("c1", "ask_user", json!({"question": "Which greeting?"})),
+            ScriptedLlm::tool_call("c2", "write", json!({"path": "hi.txt", "content": "hi\n"})),
+            ScriptedLlm::tool_call("c3", "finish", json!({"summary": "Used hi"})),
+            ScriptedLlm::tool_call("r1", "approve", json!({"notes": "ok"})),
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = temp_repo();
+        let core = core_with(llm, tmp.path());
+        let p = test_project(&core, repo.path());
+        let id = start(&core, p.id);
+        run_issue(core.clone(), id).await.unwrap();
+        // Parked by a build that still used the misspelled prefix.
+        let old = format!("herness/issue-{id}");
+        let wt = worktree_path(&core, p.id, id);
+        git(&wt, &["branch", "-m", &old]).unwrap();
+        core.db
+            .with(|c| {
+                c.execute("UPDATE issues SET branch = ?2 WHERE id = ?1", (id, &old))?;
+                Ok(())
+            })
+            .unwrap();
+
+        issues::answer(&core, id, "Say hi").await.unwrap();
+        assert!(transition(&core, id, Some("queued"), "running").unwrap());
+        run_issue(core.clone(), id).await.unwrap();
+        let issue = issues::get(&core, id).unwrap();
+        assert_eq!(issue.state, "review");
+        assert_eq!(issue.branch.as_deref(), Some(old.as_str()));
+        let msg = git(repo.path(), &["log", "-1", "--format=%s", &old]).unwrap();
+        assert_eq!(msg, format!("Add hello (#{id})"));
+        assert!(
+            git(
+                repo.path(),
+                &["rev-parse", "--verify", "-q", &branch_name(id)]
+            )
+            .is_err()
         );
     }
 
