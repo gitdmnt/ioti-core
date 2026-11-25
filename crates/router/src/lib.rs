@@ -22,13 +22,9 @@ pub use wire::images::sniff as sniff_image;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
-/// `HARNESS_*` variable, falling back to the misspelled `HERNESS_*` name of earlier releases.
-/// ponytail: drop the fallback after one release.
+/// Reads an environment variable.
 pub fn env_var(name: &str) -> Option<String> {
-    std::env::var(name).ok().or_else(|| {
-        let old = name.strip_prefix("HARNESS_")?;
-        std::env::var(format!("HERNESS_{old}")).ok()
-    })
+    std::env::var(name).ok()
 }
 
 pub type EventStream = BoxStream<'static, Event>;

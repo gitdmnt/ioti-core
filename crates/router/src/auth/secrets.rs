@@ -19,53 +19,9 @@ pub(crate) fn system() -> Option<std::sync::Arc<dyn Secrets>> {
         crate::env_var("HARNESS_KEYCHAIN").as_deref(),
         cfg!(debug_assertions),
     ) {
-        return Some(std::sync::Arc::new(Renamed {
-            new: Keychain(Keychain::SERVICE),
-            old: Keychain(Keychain::OLD_SERVICE),
-        }));
+        return Some(std::sync::Arc::new(Keychain(Keychain::SERVICE)));
     }
     None
-}
-
-/// Items under a renamed service: read from `old` when `new` lacks them, copy them over, and
-/// delete the old item only after the copy was written. ponytail: drop after one release.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) struct Renamed<N, O> {
-    pub new: N,
-    pub old: O,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl<N: Secrets, O: Secrets> Secrets for Renamed<N, O> {
-    fn get(&self, account: &str) -> Result<Option<String>> {
-        if let Some(s) = self.new.get(account)? {
-            return Ok(Some(s));
-        }
-        // The old item is best-effort: an unreadable one counts as missing.
-        let Some(s) = self.old.get(account).ok().flatten() else {
-            return Ok(None);
-        };
-        match self.new.set(account, &s) {
-            Ok(()) => {
-                if let Err(e) = self.old.delete(account) {
-                    tracing::warn!("{e:#}");
-                }
-            }
-            Err(e) => tracing::warn!("keeping the old Keychain item: {e:#}"),
-        }
-        Ok(Some(s))
-    }
-
-    fn set(&self, account: &str, secret: &str) -> Result<()> {
-        self.new.set(account, secret)
-    }
-
-    /// Both, so a deleted secret does not come back from the old service.
-    fn delete(&self, account: &str) -> Result<()> {
-        self.new.delete(account)?;
-        let _ = self.old.delete(account);
-        Ok(())
-    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -83,8 +39,6 @@ struct Keychain(&'static str);
 #[cfg(target_os = "macos")]
 impl Keychain {
     const SERVICE: &str = "com.naot.myharness";
-    /// Service of the misspelled identifier, read by `Renamed`.
-    const OLD_SERVICE: &str = "com.naot.myherness";
 
     fn entry(&self, account: &str) -> Result<keyring::Entry> {
         Ok(keyring::Entry::new(self.0, account)?)
@@ -152,24 +106,5 @@ impl<T: Secrets> Secrets for std::sync::Arc<T> {
 
     fn delete(&self, account: &str) -> Result<()> {
         (**self).delete(account)
-    }
-}
-
-/// Store whose writes fail, for tests.
-#[cfg(test)]
-pub(crate) struct ReadOnly;
-
-#[cfg(test)]
-impl Secrets for ReadOnly {
-    fn get(&self, _: &str) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    fn set(&self, account: &str, _: &str) -> Result<()> {
-        anyhow::bail!("saving {account}: denied")
-    }
-
-    fn delete(&self, _: &str) -> Result<()> {
-        Ok(())
     }
 }

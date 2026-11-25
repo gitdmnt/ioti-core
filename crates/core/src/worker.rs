@@ -95,8 +95,7 @@ fn head(s: &str, max: usize) -> &str {
 
 // ---------- worktrees ----------
 
-/// Branch for a new attempt. Earlier releases used the misspelled `herness/` prefix; those branches
-/// stay recorded in `issues.branch`, so resumes, diffs and merges keep finding them.
+/// Branch for a new attempt. Resumes, diffs and merges use the name recorded in `issues.branch`.
 pub fn branch_name(issue_id: i64) -> String {
     format!("harness/issue-{issue_id}")
 }
@@ -1183,48 +1182,6 @@ mod tests {
             serde_json::to_string(&seen[1].messages)
                 .unwrap()
                 .contains("Say hi")
-        );
-    }
-
-    #[tokio::test]
-    async fn resume_keeps_an_old_prefix_branch() {
-        let llm = Arc::new(ScriptedLlm::new([
-            ScriptedLlm::tool_call("c1", "ask_user", json!({"question": "Which greeting?"})),
-            ScriptedLlm::tool_call("c2", "write", json!({"path": "hi.txt", "content": "hi\n"})),
-            ScriptedLlm::tool_call("c3", "finish", json!({"summary": "Used hi"})),
-            ScriptedLlm::tool_call("r1", "approve", json!({"notes": "ok"})),
-        ]));
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = temp_repo();
-        let core = core_with(llm, tmp.path());
-        let p = test_project(&core, repo.path());
-        let id = start(&core, p.id);
-        run_issue(core.clone(), id).await.unwrap();
-        // Parked by a build that still used the misspelled prefix.
-        let old = format!("herness/issue-{id}");
-        let wt = worktree_path(&core, p.id, id);
-        git(&wt, &["branch", "-m", &old]).unwrap();
-        core.db
-            .with(|c| {
-                c.execute("UPDATE issues SET branch = ?2 WHERE id = ?1", (id, &old))?;
-                Ok(())
-            })
-            .unwrap();
-
-        issues::answer(&core, id, "Say hi").await.unwrap();
-        assert!(transition(&core, id, Some("queued"), "running").unwrap());
-        run_issue(core.clone(), id).await.unwrap();
-        let issue = issues::get(&core, id).unwrap();
-        assert_eq!(issue.state, "review");
-        assert_eq!(issue.branch.as_deref(), Some(old.as_str()));
-        let msg = git(repo.path(), &["log", "-1", "--format=%s", &old]).unwrap();
-        assert_eq!(msg, format!("Add hello (#{id})"));
-        assert!(
-            git(
-                repo.path(),
-                &["rev-parse", "--verify", "-q", &branch_name(id)]
-            )
-            .is_err()
         );
     }
 

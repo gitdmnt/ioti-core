@@ -2,7 +2,6 @@
 
 pub mod db;
 pub mod events;
-pub mod migrate;
 
 // CoreBots
 pub mod agent;
@@ -63,8 +62,7 @@ impl Core {
         auth: Arc<AuthStore>,
     ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
-        migrate::migrate_db_file(&data_dir)?;
-        let db = Db::open(&data_dir.join(migrate::DB))?;
+        let db = Db::open(&data_dir.join("harness.db"))?;
         let core = Self::with_db(db, data_dir, llm, catalog, auth);
         tools::init_x_search(&web::WebEnv::new(&core, None));
         Ok(core)
