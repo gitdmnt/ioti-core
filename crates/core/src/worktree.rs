@@ -363,14 +363,15 @@ pub struct Ready {
     pub created: bool,
     /// What went wrong without stopping the task (a path that could not be cloned).
     pub notes: Vec<String>,
-    /// Where an unusable directory found at the worktree's path was moved, as it was.
-    pub aside: Option<PathBuf>,
+    /// Something unusable stood at the worktree's path (an empty directory, a worktree git no longer knows) and
+    /// was deleted before this one was made: what it was made from instead (the branch, or the base when the branch was gone).
+    pub replaced: Option<String>,
 }
 
 /// Start of a turn: makes the task's worktree, or reuses it and lets it catch up with its base when it is
-/// clean. A worktree that is gone or unusable (an empty directory, pruned bookkeeping) is made again, from the
-/// branch when it is left and else from the base; a non-empty unusable directory is moved aside first
-/// (`Ready::aside`). None: the task has no project or reads the main checkout (`isolation = none`). Err: it
+/// clean. A worktree that is gone or unusable (an empty directory, pruned bookkeeping) is deleted and made
+/// again, from the branch when it is left and else from the base (`Ready::replaced`): only what is committed
+/// survives. None: the task has no project or reads the main checkout (`isolation = none`). Err: it
 /// could not be made; the turn must not start.
 pub fn ensure(core: &Core, task_id: i64) -> anyhow::Result<Option<Ready>> {
     let Some(row) = load(core, task_id)? else {
@@ -390,83 +391,70 @@ pub fn ensure(core: &Core, task_id: i64) -> anyhow::Result<Option<Ready>> {
     };
     // Order (design 5.7, V0): add without a checkout, clone, then check out. The sources end up newer than
     // every cloned artifact, so cargo rebuilds the workspace's crates and never takes the main checkout's.
-    let made = with_repo(
-        repo,
-        || -> anyhow::Result<Result<PathBuf, (bool, Option<PathBuf>)>> {
-            if let Some(tree) = row.live_tree() {
-                return Ok(Ok(tree));
-            }
-            // Something unusable at the path (a worktree git no longer knows, a half-made one) may hold files
-            // nobody else has: it is moved aside as it is, never deleted. Only an empty directory goes.
-            let aside = if std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none()) {
-                std::fs::remove_dir(&path)?;
-                None
-            } else if path.symlink_metadata().is_ok() {
-                let aside = path.with_file_name(format!("{task_id}-unusable-{}", now_ms()));
-                std::fs::rename(&path, &aside)
-                    .with_context(|| format!("could not move {} aside", path.display()))?;
-                Some(aside)
-            } else {
-                None
-            };
-            let add = || -> anyhow::Result<bool> {
-                git(repo, &["worktree", "prune"])?;
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let kept = git(repo, &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
-                if kept {
-                    git(
-                        repo,
-                        &["worktree", "add", "--no-checkout", &text(&path), &branch],
-                    )?;
-                } else {
-                    let (path, base) = (text(&path), row.base());
-                    git(
-                        repo,
-                        &[
-                            "worktree",
-                            "add",
-                            "--no-checkout",
-                            "-b",
-                            &branch,
-                            &path,
-                            base,
-                        ],
-                    )?;
-                }
-                Ok(kept)
-            };
-            match (add(), &aside) {
-                (Ok(kept), _) => Ok(Err((kept, aside))),
-                (Err(e), Some(a)) => {
-                    Err(e.context(format!("what was at the path is kept in {}", a.display())))
-                }
-                (Err(e), None) => Err(e),
-            }
-        },
-    )
+    let made = with_repo(repo, || -> anyhow::Result<Result<PathBuf, (bool, bool)>> {
+        if let Some(tree) = row.live_tree() {
+            return Ok(Ok(tree));
+        }
+        // What is at the path is no usable worktree (git does not know it, or it was half made): it goes.
+        // Only commits survive, on the branch.
+        let replaced = path.symlink_metadata().is_ok();
+        if replaced {
+            discard(core, &path)?;
+        }
+        git(repo, &["worktree", "prune"])?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let kept = git(repo, &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
+        if kept {
+            git(
+                repo,
+                &["worktree", "add", "--no-checkout", &text(&path), &branch],
+            )?;
+        } else {
+            let (path, base) = (text(&path), row.base());
+            git(
+                repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--no-checkout",
+                    "-b",
+                    &branch,
+                    &path,
+                    base,
+                ],
+            )?;
+        }
+        Ok(Err((kept, replaced)))
+    })
     .with_context(fail)?;
-    let (kept, aside) = match made {
+    let (kept, replaced) = match made {
         Ok(tree) => {
             catch_up(core, &tree, &row);
             return Ok(Some(Ready {
                 path: tree,
                 created: false,
                 notes: Vec::new(),
-                aside: None,
+                replaced: None,
             }));
         }
         Err(made) => made,
     };
     let mut notes = carry(repo, &path, &carry_paths(&row.project));
-    if let Some(a) = &aside {
+    let replaced = replaced.then(|| {
+        if kept {
+            format!("branch `{branch}`")
+        } else {
+            format!("`{}` (the branch was gone)", row.base())
+        }
+    });
+    if let Some(from) = &replaced {
         notes.insert(
             0,
             format!(
-                "{} was not a usable git worktree; it was moved to {} as it was",
-                path.display(),
-                a.display()
+                "an unusable worktree at {} was deleted and remade from {from}",
+                path.display()
             ),
         );
     }
@@ -495,7 +483,7 @@ pub fn ensure(core: &Core, task_id: i64) -> anyhow::Result<Option<Ready>> {
         path,
         created: true,
         notes,
-        aside,
+        replaced,
     }))
 }
 
@@ -763,8 +751,7 @@ pub fn pre_merge_hooks(_core: &Core, _project_id: i64) -> Vec<(String, String)> 
 // ---- clean-up -------------------------------------------------------------------------------------------
 
 /// Removes the task's worktree; the branch too, unless `keep_branch` or it has commits its base lacks.
-/// The directory is moved aside and deleted in the background (a cloned `target` has tens of thousands of
-/// files).
+/// The directory is deleted in the background (`discard`).
 fn remove(core: &Core, row: &Row, keep_branch: bool) -> anyhow::Result<()> {
     with_repo(row.repo(), || remove_locked(core, row, keep_branch))?;
     changed(core, row);
@@ -775,17 +762,12 @@ fn remove(core: &Core, row: &Row, keep_branch: bool) -> anyhow::Result<()> {
 /// at the worktree's path.
 fn remove_locked(core: &Core, row: &Row, keep_branch: bool) -> anyhow::Result<()> {
     let (repo, branch) = (row.repo(), row.branch());
-    let trash = root(core).join(".trash");
     if let Some(path) = row.worktree.as_deref().map(Path::new)
         && path.exists()
     {
-        std::fs::create_dir_all(&trash)?;
-        let aside = trash.join(format!("{}-{}", row.task_id, now_ms()));
-        if std::fs::rename(path, &aside).is_ok() {
-            std::thread::spawn(move || std::fs::remove_dir_all(aside));
-        } else {
-            let _ = git(repo, &["worktree", "remove", "--force", &text(path)]);
-            let _ = std::fs::remove_dir_all(path);
+        // A directory that cannot be deleted is left to the sweep at the next start (it is no task's any more).
+        if let Err(e) = discard(core, path) {
+            tracing::warn!("task {} worktree clean-up: {e:#}", row.task_id);
         }
     }
     git(repo, &["worktree", "prune"])?;
@@ -801,6 +783,25 @@ fn remove_locked(core: &Core, row: &Row, keep_branch: bool) -> anyhow::Result<()
         )?;
         Ok(())
     })
+}
+
+/// Deletes a worktree's directory: moved into `.trash` and deleted there in the background (a cloned `target`
+/// has tens of thousands of files), or in place when it cannot be moved. Nothing is left at `path`.
+fn discard(core: &Core, path: &Path) -> anyhow::Result<()> {
+    let trash = root(core).join(".trash");
+    std::fs::create_dir_all(&trash)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("wt");
+    let aside = trash.join(format!("{name}-{}", now_ms()));
+    if std::fs::rename(path, &aside).is_ok() {
+        std::thread::spawn(move || std::fs::remove_dir_all(aside));
+    } else if path.is_dir() {
+        std::fs::remove_dir_all(path)
+            .with_context(|| format!("could not delete {}", path.display()))?;
+    } else {
+        std::fs::remove_file(path)
+            .with_context(|| format!("could not delete {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Some(keep_branch) when the task is finished with its worktree (5.6).
@@ -967,7 +968,7 @@ pub fn sweep_stale(core: &Core) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// App start: deletes what `remove` moved aside, worktrees under the root that no task owns
+/// App start: empties `.trash` (what `discard` has not finished deleting), worktrees under the root that no task owns
 /// (`<project id>/<task id>` directories only), stale ones, and those of tasks that are finished with them.
 pub fn sweep(core: &Core) -> anyhow::Result<()> {
     let root = root(core);
@@ -1418,27 +1419,30 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&tree_b).unwrap();
         assert!(f.row(b).worktree.is_some() && !is_tree(&tree_b));
         let back = ensure(&f.core, b).unwrap().unwrap();
-        assert!(back.created && is_tree(&tree_b) && back.aside.is_none());
+        assert!(back.created && back.replaced.is_some() && is_tree(&tree_b));
         assert_eq!(read(&tree_b, "b.txt"), "B");
+        assert!(
+            back.notes[0].contains("the branch was gone"),
+            "{:?}",
+            back.notes
+        );
         let siblings = || std::fs::read_dir(tree_b.parent().unwrap()).unwrap().count();
         let before = siblings();
 
-        // A `.git` whose bookkeeping in the main repository is gone is made again too. What was there is
-        // moved aside as it was, loose files included, and the task is told where.
+        // A `.git` whose bookkeeping in the main repository is gone is deleted and made again from the
+        // branch: what is committed comes back, a loose file does not, and nothing is left beside it.
+        commit(&tree_b, "c.txt", "C");
         sh(&tree_b, "echo loose > loose.txt");
         let admin = git(&tree_b, &["rev-parse", "--absolute-git-dir"]).unwrap();
         std::fs::remove_dir_all(admin).unwrap();
         assert!(tree_b.join(".git").exists() && !is_tree(&tree_b));
         let back = ensure(&f.core, b).unwrap().unwrap();
-        assert!(back.created && is_tree(&tree_b) && !tree_b.join("loose.txt").exists());
-        let aside = back.aside.expect("moved aside");
-        assert_eq!(aside.parent(), tree_b.parent());
-        assert_eq!(read(&aside, "loose.txt"), "loose");
-        assert!(back.notes[0].contains(&text(&aside)), "{:?}", back.notes);
-        assert_eq!(siblings(), before + 1);
-        // The sweep at app start leaves it alone (it is no `<task id>` directory).
-        sweep(&f.core).unwrap();
-        assert!(aside.join("loose.txt").exists());
+        assert!(back.created && back.replaced.is_some() && is_tree(&tree_b));
+        assert_eq!(read(&tree_b, "c.txt"), "C");
+        assert!(!tree_b.join("loose.txt").exists());
+        let note = &back.notes[0];
+        assert!(note.contains("deleted and remade from branch"), "{note}");
+        assert_eq!(siblings(), before);
 
         // It cannot be made (a ref in the way of the branch name): an error, and no directory to run in.
         let (c, tree_c) = f.task("done");
