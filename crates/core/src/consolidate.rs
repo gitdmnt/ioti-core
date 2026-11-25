@@ -164,6 +164,8 @@ demote: pinned to indexed (or search), indexed to search, for detail that is rar
 promote: only for something clearly needed in most conversations. \
 expire: no longer true or relevant (it becomes search). \
 Items marked [needs review] may be outdated: rewrite, demote or expire them. \
+An `invalid when` line is the condition under which a memory stops being true: when the other memories or the dates \
+show it has been met, expire the memory (or rewrite it if only part became false). \
 Rules: only use ids listed below; never invent facts; bring pinned usage under 80% of its budget when it is over; \
 reply {\"ops\": []} when the memory is already tidy.";
 
@@ -198,6 +200,9 @@ fn render(items: &[Memory], clipped: &mut HashSet<i64>) -> String {
             m.index_title(),
             text.replace('\n', "\n        ")
         ));
+        if !m.invalidate_note.trim().is_empty() {
+            out.push_str(&format!("  invalid when: {}\n", m.invalidate_note.trim()));
+        }
     }
     out
 }
@@ -600,6 +605,15 @@ mod tests {
             add(&core, b.id, "search", "Old tea shop list"),
         ];
         assert_eq!(ids, [a, dup, ev, old, s]);
+        memory::update(
+            &core,
+            old,
+            &Patch {
+                invalidate_note: Some("the Kyoto trip is over".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         set_pending(&core, b.id, true);
         let before = memory::list(&core, Scope::Bot(b.id), None).unwrap().len();
 
@@ -620,6 +634,10 @@ mod tests {
             assert!(prompt.contains(&format!("#{id} ")), "{prompt}");
         }
         assert!(system_text(&llm.seen.lock().unwrap()[0]).starts_with("You consolidate"));
+        assert!(
+            prompt.contains("invalid when: the Kyoto trip is over"),
+            "{prompt}"
+        );
 
         let all = memory::list(&core, Scope::Bot(b.id), None).unwrap();
         assert_eq!(all.len(), before + 1, "nothing deleted, one log added");
