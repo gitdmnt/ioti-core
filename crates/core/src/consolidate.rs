@@ -47,11 +47,12 @@ pub struct Report {
     pub log_id: i64,
 }
 
-/// Model for the pass: setting `memory_model` ("provider/id"), else the bot's model.
+/// Model for the pass: setting `memory_model` ("provider/id"), else the `smol` role (which falls back to
+/// `default`, then the bot's model). ponytail: the role's effort is not passed.
 pub fn model(core: &Core, bot_id: i64) -> anyhow::Result<Model> {
     let model_ref = match core.db.setting::<String>("memory_model")? {
         Some(m) if !m.trim().is_empty() => m,
-        _ => crate::bots::get(core, bot_id)?.model,
+        _ => crate::roles::resolve(core, "smol", &crate::bots::get(core, bot_id)?.model)?.model,
     };
     core.catalog
         .get(&model_ref)

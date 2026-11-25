@@ -21,7 +21,7 @@ use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::memory;
 use crate::{
     Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, now_ms, prefix,
-    thread, tools,
+    roles, thread, tools,
 };
 
 const MAX_STEPS: usize = 100;
@@ -725,10 +725,14 @@ async fn maintain(
 ) {
     let _serial = h.maint.lock().await;
     if let Some(turn) = turn {
-        if let Err(e) = memory::update_pass(&core, bot.id, &model, &turn).await {
+        // Own prompts (no shared cache), so they run on the cheap role. Compaction below stays on the turn's
+        // model: it reuses the warm prefix cache.
+        // ponytail: the smol role's effort is not passed (update_pass and invalidate send no reasoning).
+        let (smol, _) = roles::model_for(&core, "smol", &model);
+        if let Err(e) = memory::update_pass(&core, bot.id, &smol, &turn).await {
             tracing::warn!("bot {} memory update failed: {e:#}", bot.id);
         }
-        crate::invalidate::check_logged(&core, bot.id, &model, &turn).await;
+        crate::invalidate::check_logged(&core, bot.id, &smol, &turn).await;
     }
     let Some(Compact { ctx, attribution }) = compact else {
         return;
