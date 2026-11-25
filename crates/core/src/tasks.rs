@@ -303,14 +303,25 @@ pub fn send(core: &Arc<Core>, id: i64, text: String) -> anyhow::Result<()> {
 }
 
 /// `send` with the source: `human` = from the UI, else from the orchestrator (`task_message`).
+///
+/// A finished task is `queued` again before this returns, not when its next turn picks the message up: the
+/// clean-up (`worktree::settle`, `sweep_stale`) only takes a finished task's worktree, so a worktree the task
+/// is about to use again is never removed and made again (task #77: the message and the queue entry's
+/// resolve came in the same millisecond).
 pub(crate) fn send_as(core: &Arc<Core>, id: i64, text: String, human: bool) -> anyhow::Result<()> {
     anyhow::ensure!(!text.trim().is_empty(), "message is empty");
     let t = get(core, id)?;
     let h = handle(core, id, t.bot_id);
+    // The turn lock orders this against the status writes of the running turn: before its end writes
+    // `done`, the cancel below keeps it from writing; after, the status read here is the finished one.
     let turn = h.turn.lock().unwrap();
     turn.cancel();
     let origin = if human { "human" } else { "bot" };
-    h.send(Input::Message { text, origin })
+    h.send(Input::Message { text, origin })?;
+    if !is_active(&status(core, id)?) {
+        set_status(core, id, t.bot_id, "queued")?;
+    }
+    Ok(())
 }
 
 /// `task_report`: keeps the structured report of the running turn until the turn ends (`report`).
@@ -950,7 +961,14 @@ async fn run_turn(
     }
     if ran.is_some() || result.is_err() {
         let filed = h.filed.lock().unwrap().take();
-        report(core, id, h.human.load(Ordering::SeqCst), filed, merge)?;
+        report(
+            core,
+            id,
+            status,
+            h.human.load(Ordering::SeqCst),
+            filed,
+            merge,
+        )?;
     }
     if let Err(e) = worktree::settle(core, id).and_then(|_| worktree::sweep_stale(core)) {
         tracing::warn!("task {id} worktree clean-up: {e:#}");
@@ -1283,16 +1301,18 @@ fn describe(core: &Core, id: i64, r: worktree::Integration, sent_back: Option<us
 /// Passes the ended turn on. A filed report with decisions goes into the report queue: the owner bot gets
 /// nothing and no turn starts. Otherwise the owner bot gets `Task #id "title" status` plus the structured report
 /// (or, when none was filed, the truncated final message) as system input. `merge` is the harness's line about
-/// the integration of the turn's commits.
+/// the integration of the turn's commits. `status` is what the turn ended with: a message may have queued the
+/// task again since.
 fn report(
     core: &Arc<Core>,
     id: i64,
+    status: &str,
     human: bool,
     filed: Option<reports::Body>,
     merge: Option<String>,
 ) -> anyhow::Result<()> {
     let t = get(core, id)?;
-    let mut text = format!("Task #{} \"{}\" {}", t.id, t.title, t.status);
+    let mut text = format!("Task #{} \"{}\" {status}", t.id, t.title);
     if human {
         text.push_str(" (this turn followed a direct instruction from the human)");
     }
@@ -2180,6 +2200,57 @@ mod tests {
             ("done", "merged")
         );
         eventually(|| llm.seen.lock().unwrap().len() == 12).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_keeps_the_worktree_when_the_queue_entry_closes_at_once() {
+        use std::os::unix::fs::MetadataExt;
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                bash("c1", "echo one > a.txt && git add -A && git commit -qm one"),
+                ScriptedLlm::text("Need a decision"),
+                ScriptedLlm::tool_call(
+                    "r1",
+                    "task_report",
+                    json!({"outcome": "asked", "decisions": [{"id": "x", "question": "Which?"}]}),
+                ),
+                ScriptedLlm::text("Reported."),
+                // The answer reopens the task.
+                bash(
+                    "c2",
+                    "while [ ! -f ../go ]; do sleep 0.05; done; echo two > b.txt && git add -A && git commit -qm two",
+                ),
+                ScriptedLlm::text("Edited"),
+                filed("edited b.txt"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let (repo, t) = project_task(&core, &bot);
+        let main = repo.path();
+        eventually(|| reports::queued_counts(&core).unwrap().get(&bot.id) == Some(&1)).await;
+        eventually(|| status_is(&core, t.id, "done")).await;
+        let entry = reports::list(&core, Some(bot.id), 0).unwrap()[0].id;
+        // The open entry keeps the merged task's worktree.
+        let tree = PathBuf::from(get(&core, t.id).unwrap().worktree.unwrap());
+        let inode = std::fs::metadata(&tree).unwrap().ino();
+        // task_message, then the entry's resolve right after (task #77): the task is queued before
+        // `send_as` returns, so the clean-up the resolve runs leaves the worktree alone.
+        send_as(&core, t.id, "[x] this one".into(), false).unwrap();
+        assert!(is_active(&get(&core, t.id).unwrap().status));
+        reports::resolve(&core, Some(bot.id), entry, "answered").unwrap();
+        assert!(!worktree::settle(&core, t.id).unwrap());
+        eventually(|| status_is(&core, t.id, "working")).await;
+        // The same directory, not one removed and made again.
+        assert_eq!(std::fs::metadata(&tree).unwrap().ino(), inode);
+        std::fs::write(tree.parent().unwrap().join("go"), "").unwrap();
+        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        assert_eq!(git(main, &["log", "--format=%s", "main"]), "two\none\ninit");
+        eventually(|| get(&core, t.id).unwrap().worktree.is_none()).await;
+        eventually(|| llm.seen.lock().unwrap().len() == 10).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

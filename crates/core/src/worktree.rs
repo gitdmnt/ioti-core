@@ -802,10 +802,10 @@ pub fn settle(core: &Core, task_id: i64) -> anyhow::Result<bool> {
     if finished_with(core, &first)?.is_none() {
         return Ok(false);
     }
-    // A new turn can start meanwhile: a message sent while the queue entry closes (task #77). The turn sets
-    // its status before `ensure` takes the repo lock, so the checks are made again under that lock: either
-    // this sees the new status and keeps the worktree, or it removes the worktree first and `ensure` makes
-    // it again. Without that, the turn could reuse a worktree that is removed under it.
+    // A message reopens the task (`tasks::send_as` queues it at once), possibly between the check above and
+    // here. The checks are made again under the repo lock `ensure` takes, so a turn never reuses a worktree
+    // removed under it: either this sees the task queued and keeps the worktree, or it removes the worktree
+    // of a task that was still finished and the turn makes it again.
     let removed = with_repo(first.repo(), || -> anyhow::Result<Option<Row>> {
         let Some(row) = load(core, task_id)?.filter(|r| r.project.id == first.project.id) else {
             return Ok(None);
