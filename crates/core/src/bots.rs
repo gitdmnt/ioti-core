@@ -118,6 +118,14 @@ fn validate(input: &BotInput) -> anyhow::Result<(String, String, String)> {
 }
 
 pub fn create(core: &Core, input: &BotInput) -> anyhow::Result<Bot> {
+    // ponytail: the initial role table is a copy of bot 1's current one (no bot 1 = empty). To use a
+    // dedicated template instead, store it under a settings key (register it in KEYS in
+    // src-tauri/src/commands/settings.rs) and read that here.
+    let mut input = input.clone();
+    if input.model_roles.is_empty() {
+        input.model_roles = get(core, 1).map(|b| b.model_roles).unwrap_or_default();
+    }
+    let input = &input;
     let (tools, model, model_roles) = validate(input)?;
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
@@ -875,6 +883,42 @@ mod tests {
 
     fn live(core: &Core, bot: &Bot) -> Vec<Message> {
         thread::load_live(core, bot.thread_id).unwrap().1
+    }
+
+    #[test]
+    fn new_bot_copies_bot_1_roles_unless_given() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let mk = |name: &str, roles: serde_json::Value| BotInput {
+            name: name.into(),
+            model: "test/m".into(),
+            model_roles: serde_json::from_value(roles).unwrap(),
+            ..Default::default()
+        };
+        // No bot 1 yet: empty table.
+        let first = create(&core, &mk("A", serde_json::json!({}))).unwrap();
+        assert!(first.model_roles.is_empty());
+        update(
+            &core,
+            first.id,
+            &mk(
+                "A",
+                serde_json::json!({"smol": {"model": "test/s"}, "default": {"effort": "low"}}),
+            ),
+        )
+        .unwrap();
+        let copied = create(&core, &mk("B", serde_json::json!({}))).unwrap();
+        assert_eq!(
+            copied.model_roles,
+            get(&core, first.id).unwrap().model_roles
+        );
+        assert!(!copied.model_roles.is_empty());
+        let own = create(
+            &core,
+            &mk("C", serde_json::json!({"slow": {"model": "test/x"}})),
+        )
+        .unwrap();
+        assert_eq!(own.model_roles.len(), 1);
+        assert!(own.model_roles.contains_key("slow"));
     }
 
     #[test]
