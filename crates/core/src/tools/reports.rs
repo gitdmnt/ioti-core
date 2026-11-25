@@ -1,6 +1,6 @@
 //! The report queue's tools. Sub-agent tasks: `task_report` (the structured report of a turn, asked for by
 //! the report step in `tasks.rs`) and `ask` (decisions needed while the work goes on). The bot: `queue`
-//! (list, take, release, resolve, dismiss, history, show) and `ask_user` (show or withdraw a form for the user's decisions, `forms.rs`).
+//! (list, take, release, resolve, dismiss, history, show) and `ask_user` (show or withdraw a form for the user's decisions, or record their Discord reply as its answer, `forms.rs`).
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use crate::forms::{self, Question};
+use crate::forms::{self, Answer, Question};
 use crate::reports::{self, Body, Decision};
 use crate::{Core, tasks};
 
@@ -310,14 +310,16 @@ struct AskUserArgs {
     task_id: Option<i64>,
     #[serde(default)]
     questions: Vec<Question>,
+    #[serde(default)]
+    answers: Vec<Answer>,
 }
 
 fn ask_user_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["show", "withdraw"], "description": "show (default): show a new form, or add the questions to the entry's open form. withdraw: close the open form `id` without an answer; its queue entry stays as it is." },
-            "id": { "type": "integer", "description": "withdraw: the form." },
+            "action": { "type": "string", "enum": ["show", "withdraw", "answer"], "description": "show (default): show a new form, or add the questions to the entry's open form. withdraw: close the open form `id` without an answer; its queue entry stays as it is. answer: record the user's reply in Discord as the answer to form `id` (only after the user wrote from Discord)." },
+            "id": { "type": "integer", "description": "withdraw, answer: the form." },
             "title": { "type": "string", "description": "A short heading: what is being decided." },
             "entry_id": { "type": "integer", "description": "The report queue entry the questions come from, when there is one." },
             "task_id": { "type": "integer", "description": "The task the answers are for, when there is no queue entry." },
@@ -335,6 +337,19 @@ fn ask_user_schema() -> Value {
                         "multi": { "type": "boolean", "description": "Several options may be chosen. Default false." }
                     },
                     "required": ["id", "question"]
+                }
+            },
+            "answers": {
+                "type": "array",
+                "description": "answer: one entry per question of the form, what the user said in Discord.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The question id." },
+                        "selected": { "type": "array", "items": { "type": "string" }, "description": "The chosen options, exactly as the form lists them (at most one unless the question takes several)." },
+                        "other": { "type": "string", "description": "The user's own words for this question, verbatim, when they wrote anything beyond picking an option, or the whole answer of a free-text question." }
+                    },
+                    "required": ["id"]
                 }
             }
         }
@@ -428,8 +443,34 @@ impl AskUser {
                     None => format!("Withdrew form #{}: the user no longer sees it.", f.id),
                 })
             }
+            "answer" => {
+                let id =
+                    a.id.ok_or_else(|| ToolOutput::error("answer needs `id` (the form)."))?;
+                let f = forms::answer_from_discord(&self.core, self.bot_id, id, &a.answers)
+                    .map_err(|e| {
+                        let mut text = format!("{ASK_USER} failed: {e:#}. Nothing was recorded.");
+                        match forms::get(&self.core, id) {
+                            Ok(f) if f.status == "open" => text.push_str(
+                                " The form stays open: when answers are missing, say in the chat which \
+                                 questions are still open and ask about them; record the whole form once the \
+                                 user replied.",
+                            ),
+                            Ok(_) => text.push_str(
+                                " Tell the user the form is closed already and their reply was not recorded \
+                                 as its answer.",
+                            ),
+                            Err(_) => {}
+                        }
+                        ToolOutput::error(text)
+                    })?;
+                Ok(format!(
+                    "Recorded the user's reply as the answer to form #{}; the form is closed. Confirm it briefly in \
+                     the chat and end your turn: the answers arrive as <system-input> and you act on them then.",
+                    f.id
+                ))
+            }
             other => Err(ToolOutput::error(format!(
-                "Unknown action `{other}`: use show or withdraw."
+                "Unknown action `{other}`: use show, withdraw or answer."
             ))),
         }
     }
@@ -452,7 +493,10 @@ impl Tool for AskUser {
                           open forms. \
                           `action: \"withdraw\"` with the form `id` closes a form you no longer need (a duplicate, \
                           a question that became moot) without touching its queue entry; use `queue` release only \
-                          when the entry itself should wait for later."
+                          when the entry itself should wait for later. \
+                          `action: \"answer\"` with the form `id` and `answers` records the user's reply in \
+                          Discord (where there is no form) as the form's answer; use it only for what the user \
+                          wrote there, as the note next to their Discord message explains."
                 .into(),
             parameters: ask_user_schema(),
         }

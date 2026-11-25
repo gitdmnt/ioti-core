@@ -226,8 +226,14 @@ pub enum Msg<'a> {
     DiscordLongReply,
     /// An answer form opened; its questions follow.
     DiscordFormWaiting {
+        id: i64,
         title: &'a str,
     },
+    /// After the recommended option of a question in the Discord form notice.
+    DiscordRecommended,
+    /// After a question of the Discord form notice that takes several options.
+    DiscordMulti,
+    /// How to answer the form from Discord: reply in words.
     DiscordFormFooter,
     /// A report queue entry with decisions arrived from a task.
     DiscordReportWaiting {
@@ -419,13 +425,25 @@ impl Msg<'_> {
                 Ja => "返事が長いので、全文をファイルにしました。".into(),
                 En => "The reply is long, so the full text is in the file.".into(),
             },
-            DiscordFormWaiting { title } => match lang {
-                Ja => format!("質問が届いています: {title}"),
-                En => format!("A question is waiting: {title}"),
+            DiscordFormWaiting { id, title: "" } => match lang {
+                Ja => format!("質問が届いています (フォーム #{id})"),
+                En => format!("A question is waiting (form #{id})"),
+            },
+            DiscordFormWaiting { id, title } => match lang {
+                Ja => format!("質問が届いています (フォーム #{id}): {title}"),
+                En => format!("A question is waiting (form #{id}): {title}"),
+            },
+            DiscordRecommended => match lang {
+                Ja => " (おすすめ)".into(),
+                En => " (recommended)".into(),
+            },
+            DiscordMulti => match lang {
+                Ja => " (複数選べます)".into(),
+                En => " (pick one or more)".into(),
             },
             DiscordFormFooter => match lang {
-                Ja => "アプリの回答フォームで答えてください。".into(),
-                En => "Answer it in the answer form in the app.".into(),
+                Ja => "ここに言葉で返事をすれば回答になります。例: 「1はB、2はおすすめで」。一部だけ答えた場合は残りを聞き返します。アプリの回答フォームでも答えられます。".into(),
+                En => "Reply here in your own words to answer, e.g. \"1: B, 2: as recommended\". If you answer only some questions, I ask about the rest. You can also answer in the app's answer form.".into(),
             },
             DiscordReportWaiting { task, name } => match lang {
                 Ja => format!(
@@ -520,7 +538,10 @@ mod tests {
                 unsupported: false,
             },
             DiscordLongReply,
-            DiscordFormWaiting { title: "t" },
+            DiscordFormWaiting { id: 1, title: "t" },
+            DiscordFormWaiting { id: 1, title: "" },
+            DiscordRecommended,
+            DiscordMulti,
             DiscordFormFooter,
             DiscordReportWaiting {
                 task: "Task #1",

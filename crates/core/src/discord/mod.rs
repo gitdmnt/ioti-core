@@ -14,8 +14,10 @@
 //! in the app it interrupts the running turn and runs next.
 //! Out: the conversation answers where the user last wrote. After each turn, when the newest user input of
 //! the thread came from Discord, the final text goes to that channel, split to 2,000 characters (tool calls
-//! stay in the app; a typing indicator shows while the bot works). Answer forms and queued reports are
-//! announced there too, to be handled in the app.
+//! stay in the app; a typing indicator shows while the bot works). Queued reports are announced there too.
+//! Answer forms are posted with numbered questions and lettered options, and the user may answer in words:
+//! a Discord message while the bot has open forms brings them along as a note (`forms::discord_note`), and
+//! the bot records a reply that answers one with `ask_user` answer (`forms::answer_from_discord`).
 //! Connection: twilight-gateway keeps the session (heartbeats, resume, reconnects with backoff) and
 //! twilight-http waits out rate limits; sends retry network errors, 429 and 5xx. After a new session (app
 //! start, a long sleep) messages written in that channel meanwhile are fetched once (`catch_up`).
@@ -863,17 +865,32 @@ async fn watch(core: Weak<Core>, mut rx: crate::events::Receiver) {
 
 fn form_notice(core: &Core, form_id: i64) -> Option<String> {
     let f = forms::get(core, form_id).ok()?;
-    let lang = i18n::lang(core);
-    let mut s = Msg::DiscordFormWaiting { title: &f.title }.text(lang);
+    Some(render_form_notice(&f, i18n::lang(core)))
+}
+
+/// The form as Discord shows it: numbered questions, lettered options (the same labels the bot reads in
+/// `forms::discord_note`, so "1はB" means the same to both), then how to answer in words.
+pub(crate) fn render_form_notice(f: &forms::Form, lang: Lang) -> String {
+    let mut s = Msg::DiscordFormWaiting {
+        id: f.id,
+        title: &f.title,
+    }
+    .text(lang);
     for (i, q) in f.questions.iter().enumerate() {
-        s.push_str(&format!("\n{}. {}", i + 1, q.question.trim()));
-        if !q.options.is_empty() {
-            s.push_str(&format!(" ({})", q.options.join(" / ")));
+        s.push_str(&format!("\n\n**{}.** {}", i + 1, q.question.trim()));
+        if q.multi && !q.options.is_empty() {
+            s.push_str(&Msg::DiscordMulti.text(lang));
+        }
+        for (n, o) in q.options.iter().enumerate() {
+            s.push_str(&format!("\n  {}) {o}", forms::option_letter(n)));
+            if q.recommended.as_ref() == Some(o) {
+                s.push_str(&Msg::DiscordRecommended.text(lang));
+            }
         }
     }
     s.push_str("\n\n");
     s.push_str(&Msg::DiscordFormFooter.text(lang));
-    Some(s)
+    s
 }
 
 fn report_notice(core: &Core, report_id: i64) -> Option<String> {

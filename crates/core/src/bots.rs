@@ -21,8 +21,8 @@ use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::i18n::Msg;
 use crate::memory;
 use crate::{
-    Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, now_ms, prefix,
-    roles, thread, tools,
+    Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, forms, now_ms,
+    prefix, roles, thread, tools,
 };
 
 const MAX_STEPS: usize = 100;
@@ -676,9 +676,11 @@ async fn run_turn(
 
     let mut replies = Vec::new();
     let mut system = Vec::new();
+    let mut from_discord = false;
     for input in batch {
         match input {
             Input::User { content, origin } => {
+                from_discord |= origin == "discord";
                 let msg = Message::User {
                     content,
                     timestamp: now_ms(),
@@ -691,6 +693,11 @@ async fn run_turn(
             }
             Input::Resume | Input::Consolidate(_) => {}
         }
+    }
+    // Discord has no answer form: the bot sees its open forms next to the message and may record the
+    // reply as an answer (`ask_user` answer).
+    if from_discord && let Some(note) = forms::discord_note(core, bot_id) {
+        system.push(format!("<system-input>\n{note}\n</system-input>"));
     }
     if !system.is_empty() {
         thread::append_input(core, bot.thread_id, &user(system.join("\n\n")), "system")?;

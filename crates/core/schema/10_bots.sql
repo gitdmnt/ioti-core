@@ -99,7 +99,8 @@ CREATE TABLE IF NOT EXISTS user_forms (
   questions TEXT NOT NULL DEFAULT '[]', -- JSON [{id, question, options, recommended, reason, multi}]
   answers TEXT NOT NULL DEFAULT '[]',   -- JSON [{id, selected, other}]
   created_at INTEGER NOT NULL,
-  closed_at INTEGER                     -- answered or dismissed
+  closed_at INTEGER,                    -- answered or dismissed
+  answered_via TEXT                     -- answered: discord (the bot recorded the user's Discord reply); NULL = in the app
 );
 CREATE INDEX IF NOT EXISTS idx_user_forms_bot ON user_forms(bot_id, status, id);
 

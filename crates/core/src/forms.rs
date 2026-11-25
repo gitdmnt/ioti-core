@@ -11,6 +11,13 @@
 //! adds the questions to that form. Withdrawing a form never moves its entry. The first close wins: an
 //! answer to a form that is no longer open is refused and nothing reaches the bot. Open forms survive a
 //! restart and count on the Dock badge.
+//!
+//! Discord has no form: the notice there lists the questions (numbered) and options (lettered), and the user
+//! replies in words. Their next Discord message reaches the bot with the open forms beside it
+//! (`discord_note`); when it answers one, the bot records it with `ask_user` answer (`answer_from_discord`),
+//! which is the app's answer with `answered_via = discord`. The bot may do so only while the newest user
+//! message came from Discord after the form was shown; a partial answer records nothing (the bot asks
+//! about the rest), and the first answer wins as in the app.
 
 use std::sync::Arc;
 
@@ -65,9 +72,12 @@ pub struct Form {
     pub answers: Vec<Answer>,
     pub created_at: i64,
     pub closed_at: Option<i64>,
+    /// Where an answered form was answered: `discord` (the bot recorded the user's Discord reply with
+    /// `ask_user` answer); `None` = in the app.
+    pub via: Option<String>,
 }
 
-const SELECT: &str = "SELECT f.id, f.bot_id, f.entry_id, f.task_id, t.title, f.status, f.title, f.questions, f.answers, f.created_at, f.closed_at
+const SELECT: &str = "SELECT f.id, f.bot_id, f.entry_id, f.task_id, t.title, f.status, f.title, f.questions, f.answers, f.created_at, f.closed_at, f.answered_via
      FROM user_forms f LEFT JOIN tasks t ON t.id = f.task_id";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Form> {
@@ -83,6 +93,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Form> {
         answers: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
         created_at: r.get(9)?,
         closed_at: r.get(10)?,
+        via: r.get(11)?,
     })
 }
 
@@ -294,6 +305,9 @@ pub fn render_answers(f: &Form) -> String {
         out.push_str(&format!(" \"{}\"", f.title));
     }
     out.push_str(&origin(f));
+    if f.via.as_deref() == Some("discord") {
+        out.push_str(" in Discord (you recorded their reply with ask_user answer)");
+    }
     out.push_str(".\n");
     for q in &f.questions {
         out.push_str(&format!("- [{}] {}\n", q.id, q.question));
@@ -410,8 +424,12 @@ pub fn render_explain(f: &Form, asks: &[Ask]) -> String {
 
 /// Why a closed form takes no answer, as the caller (UI or bot) reads it.
 fn closed_error(f: &Form) -> anyhow::Error {
-    match f.status.as_str() {
-        "answered" => anyhow::anyhow!(
+    match (f.status.as_str(), f.via.as_deref()) {
+        ("answered", Some("discord")) => anyhow::anyhow!(
+            "form #{} was already answered from Discord; this answer was not sent",
+            f.id
+        ),
+        ("answered", _) => anyhow::anyhow!(
             "form #{} was already answered; this answer was not sent",
             f.id
         ),
@@ -427,6 +445,16 @@ fn closed_error(f: &Form) -> anyhow::Error {
 /// The first answer wins: a form that is no longer open (answered, withdrawn) refuses it. Other open forms
 /// for the same queue entry are withdrawn in the same transaction, so they cannot be answered as well.
 pub fn answer(core: &Arc<Core>, id: i64, answers: &[Answer]) -> anyhow::Result<Form> {
+    answer_via(core, id, answers, None)
+}
+
+/// `answer` with where it was answered (`None` = the app, `Some("discord")`).
+fn answer_via(
+    core: &Arc<Core>,
+    id: i64,
+    answers: &[Answer],
+    via: Option<&str>,
+) -> anyhow::Result<Form> {
     let f = get(core, id)?;
     if f.status != "open" {
         return Err(closed_error(&f));
@@ -469,8 +497,8 @@ pub fn answer(core: &Arc<Core>, id: i64, answers: &[Answer]) -> anyhow::Result<F
             return Ok(None);
         }
         tx.execute(
-            "UPDATE user_forms SET status = 'answered', answers = ?2, closed_at = ?3 WHERE id = ?1",
-            params![id, serde_json::to_string(&kept)?, now],
+            "UPDATE user_forms SET status = 'answered', answers = ?2, closed_at = ?3, answered_via = ?4 WHERE id = ?1",
+            params![id, serde_json::to_string(&kept)?, now, via],
         )?;
         let siblings: Vec<i64> = match f.entry_id {
             Some(e) => tx
@@ -506,6 +534,100 @@ pub fn answer(core: &Arc<Core>, id: i64, answers: &[Answer]) -> anyhow::Result<F
     }
     bots::enqueue_system_input(core, f.bot_id, text)?;
     Ok(f)
+}
+
+/// `ask_user` answer: the bot records the user's Discord reply as the answer to its open form `id`. Allowed
+/// only while the newest user message of the bot's thread came from Discord and was written after the form
+/// was shown, so a bot cannot answer a form on its own. Otherwise the same as the app's answer: every
+/// question needs an answer, the first answer wins, and the answers reach the bot as system input.
+pub fn answer_from_discord(
+    core: &Arc<Core>,
+    bot_id: i64,
+    id: i64,
+    answers: &[Answer],
+) -> anyhow::Result<Form> {
+    let f = get(core, id)?;
+    anyhow::ensure!(f.bot_id == bot_id, "form #{id} not found");
+    if f.status != "open" {
+        return Err(closed_error(&f));
+    }
+    let thread_id = bots::get(core, bot_id)?.thread_id;
+    let last: Option<(String, i64)> = core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT origin, created_at FROM events WHERE thread_id = ?1 AND origin IN ('human', 'discord') ORDER BY id DESC LIMIT 1",
+            [thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+    })?;
+    match last {
+        Some((origin, at)) if origin == "discord" && at >= f.created_at => {}
+        Some((origin, _)) if origin == "discord" => anyhow::bail!(
+            "the user's last Discord message is older than form #{id}, so it cannot be its answer; \
+             only record what the user wrote in Discord after the form was shown"
+        ),
+        _ => anyhow::bail!(
+            "the user's latest message was not written in Discord; answer only records a reply from \
+             Discord, the user answers in the app themselves"
+        ),
+    }
+    answer_via(core, id, answers, Some("discord"))
+}
+
+/// The open forms of the bot as the bot reads them next to the user's Discord message, where the user
+/// cannot use the form: every form with its questions and options (lettered as the Discord notice shows
+/// them) and how to record a reply. `None` when the bot has no open form.
+pub fn discord_note(core: &Core, bot_id: i64) -> Option<String> {
+    let open = list(core, Some(bot_id)).ok()?;
+    if open.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "The user wrote from Discord, where they cannot use the answer form. You have {} open form(s):\n",
+        open.len()
+    );
+    for f in &open {
+        out.push_str(&format!("Form #{}", f.id));
+        if !f.title.is_empty() {
+            out.push_str(&format!(" \"{}\"", f.title));
+        }
+        out.push_str(&origin(f));
+        out.push_str(":\n");
+        for (n, q) in f.questions.iter().enumerate() {
+            let kind = match (q.options.is_empty(), q.multi) {
+                (true, _) => "free text",
+                (false, true) => "one or more options",
+                (false, false) => "one option",
+            };
+            out.push_str(&format!("{}. [{}] {} ({kind})\n", n + 1, q.id, q.question));
+            for (i, o) in q.options.iter().enumerate() {
+                let rec = if q.recommended.as_ref() == Some(o) {
+                    " (recommended)"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("   {}) {o}{rec}\n", option_letter(i)));
+            }
+        }
+    }
+    out.push_str(
+        "If the message answers one of these forms, record it with ask_user {\"action\": \"answer\", \"id\": <form>, \
+         \"answers\": [{\"id\": \"<question id>\", \"selected\": [\"<option text, exactly as listed>\"], \"other\": \"<the \
+         user's own words for this question>\"}]}, then confirm briefly in the chat and end your turn; the answers \
+         arrive as <system-input> and you act on them then. Record only what the user said: numbers and letters \
+         refer to the questions and options above, \"recommended\" means the recommended option, and words that \
+         match no option (or add a condition) go into `other` verbatim. Every question needs an answer in one \
+         call: when the user answered only some, record nothing yet, say which are still open and ask about \
+         them; record the whole form once they replied. When several forms are open and the message does not \
+         make clear which one it answers, ask which form (by its number) instead of guessing. When the message \
+         is not about a form, ignore this note and reply as usual: the forms stay open.",
+    );
+    Some(out)
+}
+
+/// The label of the `i`th option, as the Discord notice shows it: A, B, C, ...
+pub fn option_letter(i: usize) -> char {
+    char::from(b'A' + (i % 26) as u8)
 }
 
 /// Withdraws an open form without an answer: the user's 「破棄」 button (`bot_id` None) or the bot's
@@ -877,5 +999,165 @@ mod tests {
         call(&main, "queue", json!({"action": "resolve", "id": 1})).await;
         assert_eq!(get(&core, 7).unwrap().status, "dismissed");
         assert!(list(&core, None).unwrap().is_empty());
+    }
+
+    fn thread_text(core: &Core, bot_id: i64) -> String {
+        let thread = bots::get(core, bot_id).unwrap().thread_id;
+        serde_json::to_string(&crate::thread::load_live(core, thread).unwrap().1).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_discord_reply_is_recorded_as_the_answer() {
+        let (core, _llm, _dir) =
+            testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let new_bot = |name: &str| {
+            let input = BotInput {
+                name: name.into(),
+                model: "test/m".into(),
+                ..Default::default()
+            };
+            bots::create(&core, &input).unwrap()
+        };
+        let (bot, other) = (new_bot("Yuzu"), new_bot("Bob"));
+        let (main, theirs) = (
+            tools::task_tools(&core, bot.id),
+            tools::task_tools(&core, other.id),
+        );
+        assert!(
+            discord_note(&core, bot.id).is_none(),
+            "no open form, no note"
+        );
+        let say = |text: &str, origin: &str| {
+            let msg = router::Message::User {
+                content: vec![router::Content::Text { text: text.into() }],
+                timestamp: now_ms(),
+            };
+            crate::thread::append_input(&core, bot.thread_id, &msg, origin).unwrap()
+        };
+        // A Discord message from before the forms existed.
+        let early = say("hello", "discord");
+        core.db
+            .with(|c| Ok(c.execute("UPDATE events SET created_at = 0 WHERE id = ?1", [early])?))
+            .unwrap();
+        let q = |id: &str, multi: bool| json!({"id": id, "question": format!("{id}?"), "options": ["a", "b", "c"], "recommended": "b", "multi": multi});
+        call(
+            &main,
+            "ask_user",
+            json!({"title": "Pick", "questions": [q("x", false), q("y", true)]}),
+        )
+        .await;
+        call(
+            &main,
+            "ask_user",
+            json!({"questions": [{"id": "z", "question": "z?"}]}),
+        )
+        .await;
+        let answer_1 = |answers: Value| json!({"action": "answer", "id": 1, "answers": answers});
+        let full = json!([
+            {"id": "x", "selected": ["b"]},
+            {"id": "y", "selected": ["a", "c"], "other": "c only for now"}
+        ]);
+
+        // The Discord message is older than the form: it cannot be its answer.
+        let (out, err) = call(&main, "ask_user", answer_1(full.clone())).await;
+        assert!(
+            err && out.contains("older than form #1") && out.contains("stays open"),
+            "{out}"
+        );
+        // The newest message was typed in the app: the user answers there, the bot cannot.
+        say("in the app", "human");
+        let (out, err) = call(&main, "ask_user", answer_1(full.clone())).await;
+        assert!(err && out.contains("not written in Discord"), "{out}");
+        assert_eq!(get(&core, 1).unwrap().status, "open");
+
+        // A Discord message starts a turn that sees the open forms, lettered as Discord shows them.
+        bots::send_user_input(
+            &core,
+            bot.id,
+            vec![router::Content::Text {
+                text: "1はB、2はAとC".into(),
+            }],
+            "discord",
+        )
+        .unwrap();
+        eventually(|| thread_text(&core, bot.id).contains("You have 2 open form(s)")).await;
+        let note = discord_note(&core, bot.id).unwrap();
+        assert!(
+            note.contains("Form #1 \"Pick\":\n1. [x] x? (one option)\n   A) a\n   B) b (recommended)\n   C) c\n2. [y] y? (one or more options)\n")
+                && note.contains("Form #2:\n1. [z] z? (free text)\n")
+                && note.contains("ask which form"),
+            "{note}"
+        );
+        let notice = crate::discord::render_form_notice(&get(&core, 1).unwrap(), i18n::Lang::Ja);
+        assert!(
+            notice.starts_with("質問が届いています (フォーム #1): Pick\n\n**1.** x?\n  A) a\n  B) b (おすすめ)\n  C) c\n\n**2.** y? (複数選べます)\n")
+                && notice.contains("言葉で返事をすれば回答になります"),
+            "{notice}"
+        );
+
+        // Another bot's form is not found; a partial answer records nothing and the form stays open.
+        let (out, err) = call(&theirs, "ask_user", answer_1(full.clone())).await;
+        assert!(err && out.contains("not found"), "{out}");
+        let (out, err) = call(
+            &main,
+            "ask_user",
+            answer_1(json!([{"id": "x", "selected": ["b"]}])),
+        )
+        .await;
+        assert!(
+            err && out.contains("answer every question")
+                && out.contains("`y`")
+                && out.contains("stays open"),
+            "{out}"
+        );
+        assert_eq!(get(&core, 1).unwrap().status, "open");
+
+        let (out, err) = call(&main, "ask_user", answer_1(full.clone())).await;
+        assert!(
+            !err && out.starts_with("Recorded the user's reply as the answer to form #1"),
+            "{out}"
+        );
+        let f = get(&core, 1).unwrap();
+        assert_eq!(
+            (f.status.as_str(), f.via.as_deref()),
+            ("answered", Some("discord"))
+        );
+        assert_eq!(f.answers[1].selected, vec!["a", "c"]);
+        assert_eq!(f.answers[1].other, "c only for now");
+        eventually(|| {
+            thread_text(&core, bot.id).contains(
+                "The user answered form #1 \\\"Pick\\\" in Discord (you recorded their reply",
+            )
+        })
+        .await;
+        // The first answer wins, here too.
+        let (out, err) = call(&main, "ask_user", answer_1(full)).await;
+        assert!(
+            err && out.contains("already answered from Discord") && out.contains("closed already"),
+            "{out}"
+        );
+
+        // Form #2 is answered in the app while the bot handles the Discord reply: the bot's answer is refused.
+        let z = vec![Answer {
+            id: "z".into(),
+            other: "in the app".into(),
+            ..Default::default()
+        }];
+        assert_eq!(answer(&core, 2, &z).unwrap().via, None);
+        say("z: later", "discord");
+        let (out, err) = call(
+            &main,
+            "ask_user",
+            json!({"action": "answer", "id": 2, "answers": [{"id": "z", "other": "later"}]}),
+        )
+        .await;
+        assert!(
+            err && out.contains("form #2 was already answered;") && out.contains("closed already"),
+            "{out}"
+        );
+        assert_eq!(get(&core, 2).unwrap().answers[0].other, "in the app");
+        assert!(discord_note(&core, bot.id).is_none());
+        let (out, err) = call(&main, "ask_user", json!({"action": "answer"})).await;
+        assert!(err && out.contains("needs `id`"), "{out}");
     }
 }
