@@ -385,7 +385,7 @@ fn completions_dialects() {
     assert_eq!(b["thinking"], json!({"type": "enabled"}));
     assert_eq!(b["reasoning_effort"], "high");
     // OpenRouter: the reasoning object.
-    let b = body(&c, "openrouter/xiaomi/mimo-v2-flash", Some(Xhigh));
+    let b = body(&c, "openrouter/amazon/nova-2-lite-v1", Some(Xhigh));
     assert_eq!(b["reasoning"], json!({"effort": "high"}));
     // Levels routed to a separate upstream id, only while thinking.
     let b = body(&c, "nanogpt/x-ai/grok-4.1-fast", Some(High));
@@ -598,7 +598,7 @@ fn completions_off() {
         json!({"type": "disabled"}),
     );
     only(
-        &off("openrouter/aion-labs/aion-2.0"),
+        &off("openrouter/amazon/nova-2-lite-v1"),
         "reasoning",
         json!({"enabled": false}),
     );
@@ -691,14 +691,8 @@ fn google_off() {
 #[test]
 fn gemini_cli_off() {
     let c = catalog();
-    // The `off` upstream id; the Gemini CLI leaves thinkingConfig out unless suppression is required.
-    let b = body(&c, "google-gemini-cli/gemini-2.5-flash", Some(Off));
-    assert_eq!(b["model"], "gemini-2.5-flash");
-    assert!(
-        b["request"]["generationConfig"]
-            .get("thinkingConfig")
-            .is_none()
-    );
+    // ponytail: the Gemini CLI (`google-gemini-cli`) case went with its catalog rows (omp 19.1.0 dropped
+    // the provider); the adapter is removed in a separate task.
     let b = body(&c, "google-antigravity/claude-sonnet-4-5", Some(Off));
     assert_eq!(b["model"], "claude-sonnet-4-5");
     // Antigravity Gemini 3 re-applies its default without a config: explicit MINIMAL, `off` id.
@@ -748,7 +742,7 @@ fn unset_effort_still_sends_nothing() {
     assert!(b.get("thinking").is_none());
     let b = body(&c, "google/gemini-2.5-flash", None);
     assert!(b["generationConfig"].get("thinkingConfig").is_none());
-    let b = body(&c, "openrouter/aion-labs/aion-2.0", None);
+    let b = body(&c, "openrouter/amazon/nova-2-lite-v1", None);
     assert!(b.get("reasoning").is_none());
 }
 
@@ -789,7 +783,7 @@ fn unset_effort_runs_mandatory_reasoning_at_its_lowest_level() {
     assert_eq!(b["thinking"], json!({"type": "adaptive"}));
     assert!(b.get("temperature").is_none());
     // omp's Synthetic path skips the clamp: nothing, as before.
-    let b = body(&c, "synthetic/hf:moonshotai/Kimi-K3", None);
+    let b = body(&c, "synthetic/hf:moonshotai/Kimi-K3.1-Pro", None);
     assert!(b.get("reasoning_effort").is_none());
     assert_eq!(b["temperature"], 0.5);
 }
@@ -960,8 +954,8 @@ fn hosts_rewrite_the_model_id() {
     }
     // Free-tier ClinePass ids go as they are.
     assert_eq!(
-        model("cline-pass/cline-free/solar-mini4", None),
-        "cline-free/solar-mini4"
+        model("cline-pass/cline-free/nemotron-3.5-super-vl", None),
+        "cline-free/nemotron-3.5-super-vl"
     );
     // Fireworks: the account path, `p` for a dot between digits; Fast ids and Fire Pass take the routers.
     assert_eq!(

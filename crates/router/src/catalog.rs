@@ -91,6 +91,10 @@ pub struct Compat {
     /// `compat.includeEncryptedReasoning: false`: Abliteration, Sakana, Muse Spark on OpenCode Zen).
     #[serde(default)]
     pub no_encrypted_reasoning: bool,
+    /// GPT-6.2 never prompt-caches the top-level Responses `instructions`: the system prompt goes as a
+    /// leading developer message (pi-catalog `compat.uncachedInstructions`).
+    #[serde(default)]
+    pub uncached_instructions: bool,
     /// Responses `reasoning.mode` (pi-catalog `reasoningMode`): "pro" on GPT-5.6 Pro, which is sent as
     /// the base model.
     #[serde(default)]
@@ -120,7 +124,9 @@ pub struct Compat {
     /// Claude 5 line whose signed thinking is bound to the conversation prefix, on a route that takes
     /// the binding controls (pi-catalog `thinking.prefixBinding` with
     /// `compat.supportsThinkingBindingControls`): `thinking.block_binding` asks the API to drop a block
-    /// whose prefix no longer matches instead of refusing the request.
+    /// whose prefix no longer matches instead of refusing the request. Also GPT-6.2+ on the Responses
+    /// APIs, whose reasoning items the API drops after content before them changed: the router replays
+    /// those as their summary text (`wire/responses.rs`).
     #[serde(default)]
     pub prefix_binding: bool,
     /// Hosted web search backend the model grounds through: "anthropic", "gemini", "codex", "openai", "xai", "openrouter".
