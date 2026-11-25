@@ -10,6 +10,7 @@ pub mod compaction;
 pub mod consolidate;
 pub mod invalidate;
 pub mod memory;
+pub mod persona;
 pub mod prefix;
 pub mod reports;
 pub mod roles;

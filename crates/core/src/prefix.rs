@@ -11,6 +11,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::Core;
 use crate::bots::Bot;
 use crate::memory;
+use crate::persona;
 use crate::tasks::Task;
 use crate::thread;
 
@@ -98,7 +99,8 @@ pub fn load(core: &Core, thread_id: i64, epoch: Option<i64>) -> anyhow::Result<O
     }
 }
 
-/// Bot prefix: role prompt, memory (profile, relevant log, led projects), and the epoch's summary.
+/// Bot prefix: role prompt, SOUL.md, USER.md, memory (profile, relevant log, led projects), and the
+/// epoch's summary. SOUL.md and USER.md are read here, so edits apply from the next epoch.
 pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
     frozen(core, bot.thread_id, || {
         let (summary, live) = thread::load_live(core, bot.thread_id)?;
@@ -110,7 +112,15 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
             .map(thread::visible_text)
             .unwrap_or_default();
         Ok(vec![
-            ("system".into(), role_prompt(bot)),
+            ("system".into(), role_prompt(core, bot)),
+            (
+                "soul".into(),
+                persona::render_soul(&persona::read_soul(core, bot.id)),
+            ),
+            (
+                "user".into(),
+                persona::render_user(&persona::read_user(core)),
+            ),
             ("memory".into(), render_bot_memory(core, bot.id, &query)?),
             (
                 "history".into(),
@@ -122,7 +132,7 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
     })
 }
 
-fn role_prompt(bot: &Bot) -> String {
+fn role_prompt(core: &Core, bot: &Bot) -> String {
     let mut s = format!("You are {}", bot.name);
     if !bot.title.is_empty() {
         s.push_str(&format!(", {}", bot.title));
@@ -132,9 +142,20 @@ fn role_prompt(bot: &Bot) -> String {
          long-term memories are kept: pinned ones are shown below in full, indexed ones as an index of titles \
          (read one with `memory_get`), and all of them are searchable with `memory_search`. \
          Your replies stream directly to the user's chat.\n\
-         Messages wrapped in <system-input> come from routines, project workers or your tasks, not from the user.\n\n\
-         # How you work\n\n",
+         Messages wrapped in <system-input> come from routines, project workers or your tasks, not from the user.\n",
     );
+    s.push_str(&format!(
+        "Your persona, tone and conduct are in SOUL.md in your working directory; what is known about the user \
+         (name, preferences, working style) is in USER.md ({}), shared by all of the user's assistants. Both are \
+         shown below when not empty and, like memory, edits show from the next compaction{}. Keep facts about \
+         the user in USER.md and events and working knowledge in memory.\n\n# How you work\n\n",
+        persona::user_path(&core.data_dir).display(),
+        if bot.tools_tasks_only {
+            ""
+        } else {
+            "; you may edit them with your file tools"
+        }
+    ));
     if bot.tools_tasks_only {
         s.push_str(
             "You are the user's interface and a task manager. You have no file or shell tools: delegate any \
@@ -195,6 +216,10 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
         Ok(vec![
             ("system".into(), s),
             (
+                "user".into(),
+                persona::render_user(&persona::read_user(core)),
+            ),
+            (
                 "history".into(),
                 summary
                     .map(|s| format!("# Summary of the work so far\n\n{s}"))
@@ -206,4 +231,58 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
 
 fn render_bot_memory(core: &Core, bot_id: i64, query: &str) -> anyhow::Result<String> {
     memory::render_bot(core, bot_id, query, &memory::budget(core))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::testutil;
+    use crate::bots::{self, BotInput};
+
+    fn texts(p: &Prefix) -> Vec<String> {
+        p.blocks.iter().map(|b| b.text.clone()).collect()
+    }
+
+    /// SOUL.md and USER.md go right after the role prompt, verbatim, and stay frozen for the epoch.
+    #[tokio::test]
+    async fn soul_and_user_md_are_frozen_per_epoch() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "B".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plain = for_bot(&core, &bot).unwrap();
+        assert!(!plain.hashes.contains_key("soul") && !plain.hashes.contains_key("user"));
+        assert!(texts(&plain)[0].contains("USER.md ("));
+
+        persona::write_soul(&core, bot.id, "Answer like a pirate.\n").unwrap();
+        persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
+        // Same epoch: the snapshot stands.
+        assert_eq!(for_bot(&core, &bot).unwrap(), plain);
+
+        thread::bump_epoch(&core, bot.thread_id).unwrap();
+        let p = for_bot(&core, &bot).unwrap();
+        let t = texts(&p);
+        assert_eq!(t[1], "# Soul (SOUL.md)\n\nAnswer like a pirate.");
+        assert_eq!(t[2], "# About the user (USER.md)\n\n- Name: Naoto");
+        assert_eq!(
+            p.hashes.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["soul", "system", "user"]
+        );
+
+        persona::write_user(&core, "- Name: Someone else\n")
+            .await
+            .unwrap();
+        assert_eq!(for_bot(&core, &bot).unwrap(), p);
+        thread::bump_epoch(&core, bot.thread_id).unwrap();
+        assert_eq!(
+            texts(&for_bot(&core, &bot).unwrap())[2],
+            "# About the user (USER.md)\n\n- Name: Someone else"
+        );
+    }
 }

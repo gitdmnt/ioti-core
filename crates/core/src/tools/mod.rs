@@ -136,7 +136,8 @@ fn parse<T: DeserializeOwned>(tool: &str, args: Value, schema: &Value) -> Result
     })
 }
 
-/// Resolves `path` (relative to `cx.cwd`, or absolute) and rejects anything outside `cx.cwd`, symlinks included.
+/// Resolves `path` (relative to `cx.cwd`, or absolute) and rejects anything outside `cx.cwd` (except the
+/// shared USER.md), symlinks included.
 fn resolve(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
     resolve_in(cx, path, false)
 }
@@ -184,6 +185,16 @@ fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, Too
     if allow_spill && let Some(dir) = &cx.spill_dir {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
         if real.starts_with(&dir) {
+            return Ok(real);
+        }
+    }
+    // The shared USER.md (data dir) is editable too. ponytail: the data dir is derived from the spill dir
+    // (`data_dir/tool-outputs/<thread>`, always set by `agent::run`) instead of a new ToolCx field.
+    if let Some(data_dir) = cx.spill_dir.as_deref().and_then(|d| d.parent()?.parent()) {
+        let data_dir = data_dir
+            .canonicalize()
+            .unwrap_or_else(|_| data_dir.to_path_buf());
+        if real == crate::persona::user_path(&data_dir) {
             return Ok(real);
         }
     }

@@ -347,3 +347,28 @@ async fn image_generate_needs_an_image_role_model() {
     assert!(text(&out).contains("`image` role"), "{}", text(&out));
     assert!(llm.image_prompts.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn the_shared_user_md_is_writable_from_a_bot_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("bots/1");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut c = cx(&work);
+    c.spill_dir = Some(dir.path().join("tool-outputs/1"));
+    let out = tool("write")
+        .call(
+            json!({"path": "../../USER.md", "content": "- likes tea\n"}),
+            &c,
+        )
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("USER.md")).unwrap(),
+        "- likes tea\n"
+    );
+    // Only that file: its neighbours stay outside.
+    let out = tool("write")
+        .call(json!({"path": "../../OTHER.md", "content": "x"}), &c)
+        .await;
+    assert!(out.is_error, "{}", text(&out));
+}

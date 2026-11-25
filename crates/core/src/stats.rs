@@ -12,7 +12,15 @@ use crate::{Core, now_ms};
 
 /// Order in which providers serialize prompt sections; the first changed one is what broke the cache.
 /// Keys not listed here are compared afterwards in name order.
-const SECTION_ORDER: &[&str] = &["tools", "system", "memory", "history", "tool_results"];
+const SECTION_ORDER: &[&str] = &[
+    "tools",
+    "system",
+    "soul",
+    "user",
+    "memory",
+    "history",
+    "tool_results",
+];
 
 /// Rate-limit header key prefix -> dimension name reported by `rate_limits`.
 const RATE_LIMIT_DIMENSIONS: &[(&str, &str)] = &[
@@ -37,7 +45,7 @@ pub struct RequestRecord<'a> {
     /// The terminal assistant message (usage, stop_reason, error).
     pub message: &'a Message,
     pub metrics: &'a RequestMetrics,
-    /// Estimated tokens per context section: system, tools, memory, history, tool_results.
+    /// Estimated tokens per context section: system, soul, user, tools, memory, history, tool_results.
     pub sections: &'a BTreeMap<String, u64>,
     /// Frozen prefix section hashes sent with this request.
     pub prefix_hashes: &'a BTreeMap<String, String>,
