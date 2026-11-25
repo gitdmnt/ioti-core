@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -21,6 +21,9 @@ use crate::{Core, CoreEvent, now_ms, prefix, stats, thread};
 const SPILL_BYTES: usize = 12 * 1024;
 /// How much of a spilled result stays inline.
 const SPILL_HEAD: usize = 4 * 1024;
+/// Consecutive deltas of one content part go to the UI batched, at most this long after the first of the batch
+/// (one event per SSE chunk overflowed the core event channel with several bots streaming).
+const DELTA_BATCH: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
 pub struct ToolCx {
@@ -258,18 +261,33 @@ async fn stream_step(
     let started = Instant::now();
     let mut stream = p.llm.stream(&p.model, ctx, opts);
     let mut partial = String::new();
+    let emit = |event| core.emit(CoreEvent::Stream { thread_id, event });
+    // The deltas not yet emitted, and when they are due.
+    let mut batch: Option<(Event, tokio::time::Instant)> = None;
+    let flush = |batch: &mut Option<(Event, tokio::time::Instant)>| {
+        if let Some((ev, _)) = batch.take() {
+            emit(ev);
+        }
+    };
     let (mut msg, metrics) = loop {
+        let due = batch.as_ref().map(|(_, due)| *due);
         let ev = tokio::select! {
             biased;
             ev = stream.next() => ev,
             _ = cancel.cancelled() => {
+                flush(&mut batch);
                 let metrics = RequestMetrics { duration_ms: started.elapsed().as_millis() as u64, ..Default::default() };
                 let msg = failed(&p.model, StopReason::Aborted, "cancelled", partial);
-                core.emit(CoreEvent::Stream { thread_id, event: Event::Error { message: msg.clone(), metrics: metrics.clone() } });
+                emit(Event::Error { message: msg.clone(), metrics: metrics.clone() });
                 break (msg, metrics);
+            }
+            _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                flush(&mut batch);
+                continue;
             }
         };
         let Some(ev) = ev else {
+            flush(&mut batch);
             let metrics = RequestMetrics {
                 duration_ms: started.elapsed().as_millis() as u64,
                 ..Default::default()
@@ -280,28 +298,42 @@ async fn stream_step(
                 "stream ended without a terminal event",
                 partial,
             );
-            core.emit(CoreEvent::Stream {
-                thread_id,
-                event: Event::Error {
-                    message: msg.clone(),
-                    metrics: metrics.clone(),
-                },
+            emit(Event::Error {
+                message: msg.clone(),
+                metrics: metrics.clone(),
             });
             break (msg, metrics);
         };
         if let Event::TextDelta { delta, .. } = &ev {
             partial.push_str(delta);
         }
+        if is_delta(&ev) {
+            let ev = match &mut batch {
+                Some((b, _)) => join(b, ev),
+                None => Some(ev),
+            };
+            if let Some(ev) = ev {
+                // Another part (or the first delta): what was batched goes out first, in order.
+                flush(&mut batch);
+                batch = Some((ev, tokio::time::Instant::now() + DELTA_BATCH));
+            }
+            if batch
+                .as_ref()
+                .is_some_and(|(_, due)| *due <= tokio::time::Instant::now())
+            {
+                flush(&mut batch);
+            }
+            continue;
+        }
+        // Every other event (a tool call starting or ending, the end of the stream) follows the deltas before it.
+        flush(&mut batch);
         let terminal = match &ev {
             Event::Done { message, metrics } | Event::Error { message, metrics } => {
                 Some((message.clone(), metrics.clone()))
             }
             _ => None,
         };
-        core.emit(CoreEvent::Stream {
-            thread_id,
-            event: ev,
-        });
+        emit(ev);
         if let Some(t) = terminal {
             break t;
         }
@@ -321,6 +353,32 @@ async fn stream_step(
         }
     }
     (msg, metrics)
+}
+
+fn is_delta(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::TextDelta { .. } | Event::ThinkingDelta { .. } | Event::ToolCallDelta { .. }
+    )
+}
+
+/// Appends `ev` to `batch` when both are deltas of the same kind and part; otherwise gives `ev` back.
+fn join(batch: &mut Event, ev: Event) -> Option<Event> {
+    match (batch, ev) {
+        (Event::TextDelta { index: a, delta: d }, Event::TextDelta { index: b, delta: e })
+        | (
+            Event::ThinkingDelta { index: a, delta: d },
+            Event::ThinkingDelta { index: b, delta: e },
+        )
+        | (
+            Event::ToolCallDelta { index: a, delta: d },
+            Event::ToolCallDelta { index: b, delta: e },
+        ) if *a == b => {
+            d.push_str(&e);
+            None
+        }
+        (_, ev) => Some(ev),
+    }
 }
 
 fn failed(model: &Model, stop_reason: StopReason, error: &str, partial: String) -> Message {
@@ -1124,5 +1182,190 @@ mod tests {
         cancel.cancel();
         assert_eq!(run.await.unwrap(), StopReason::Aborted);
         assert_eq!(crate::limits::get(&core, thread_id).unwrap(), None);
+    }
+
+    /// Streams `events`, then nothing until cancelled when `hang`.
+    struct Deltas {
+        events: Vec<Event>,
+        hang: bool,
+    }
+
+    impl Llm for Deltas {
+        fn stream(&self, _: &Model, _: &Context, _: &StreamOptions) -> router::EventStream {
+            let s = futures::stream::iter(self.events.clone());
+            if self.hang {
+                Box::pin(s.chain(futures::stream::pending()))
+            } else {
+                Box::pin(s)
+            }
+        }
+    }
+
+    fn text(index: usize, delta: &str) -> Event {
+        Event::TextDelta {
+            index,
+            delta: delta.into(),
+        }
+    }
+
+    /// The stream events of `rx` so far, as `kind index text`.
+    fn streamed(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>) -> Vec<String> {
+        let mut out = vec![];
+        while let Ok(e) = rx.try_recv() {
+            let CoreEvent::Stream { event, .. } = e else {
+                continue;
+            };
+            out.push(match event {
+                Event::Start => "start".into(),
+                Event::TextDelta { index, delta } => format!("text {index} {delta}"),
+                Event::ThinkingDelta { index, delta } => format!("thinking {index} {delta}"),
+                Event::ToolCallStart { index, name, .. } => format!("start {index} {name}"),
+                Event::ToolCallDelta { index, delta } => format!("args {index} {delta}"),
+                Event::ToolCallEnd { index, .. } => format!("end {index}"),
+                Event::Done { .. } => "done".into(),
+                Event::Error { .. } => "error".into(),
+            });
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn deltas_of_one_part_are_batched_and_flushed_before_other_events() {
+        let (core, _, _dir) = testutil::core(vec![], 200_000);
+        let done = failed(
+            &testutil::model(200_000),
+            StopReason::Stop,
+            "",
+            "abc".into(),
+        );
+        let events = vec![
+            Event::Start,
+            Event::ThinkingDelta {
+                index: 0,
+                delta: "x".into(),
+            },
+            Event::ThinkingDelta {
+                index: 0,
+                delta: "y".into(),
+            },
+            text(1, "a"),
+            text(1, "b"),
+            text(2, "c"),
+            Event::ToolCallStart {
+                index: 3,
+                id: "t".into(),
+                name: "read".into(),
+            },
+            Event::ToolCallDelta {
+                index: 3,
+                delta: "{\"pa".into(),
+            },
+            Event::ToolCallDelta {
+                index: 3,
+                delta: "th\":1}".into(),
+            },
+            Event::ToolCallEnd {
+                index: 3,
+                id: "t".into(),
+                name: "read".into(),
+                arguments: json!({"path": 1}),
+            },
+            Event::Done {
+                message: done,
+                metrics: RequestMetrics::default(),
+            },
+        ];
+        let mut p = params(&core, 1, PathBuf::new());
+        p.llm = Arc::new(Deltas {
+            events,
+            hang: false,
+        });
+        let mut rx = core.events.subscribe();
+        stream_step(
+            &core,
+            1,
+            &Context::default(),
+            &p,
+            &StreamOptions::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            streamed(&mut rx),
+            [
+                "start",
+                "thinking 0 xy",
+                "text 1 ab",
+                "text 2 c",
+                "start 3 read",
+                "args 3 {\"path\":1}",
+                "end 3",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_deltas_go_out_while_the_stream_is_quiet_and_before_a_cancel() {
+        let (core, _, _dir) = testutil::core(vec![], 200_000);
+        let mut p = params(&core, 1, PathBuf::new());
+        p.llm = Arc::new(Deltas {
+            events: vec![Event::Start, text(0, "a"), text(0, "b")],
+            hang: true,
+        });
+        let mut rx = core.events.subscribe();
+        let cancel = CancellationToken::new();
+        let step = tokio::spawn({
+            let (core, cancel) = (core.clone(), cancel.clone());
+            async move {
+                stream_step(
+                    &core,
+                    1,
+                    &Context::default(),
+                    &p,
+                    &StreamOptions::default(),
+                    &cancel,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(DELTA_BATCH * 4).await;
+        assert_eq!(streamed(&mut rx), ["start", "text 0 ab"]);
+        cancel.cancel();
+        let (msg, _) = step.await.unwrap();
+        assert!(matches!(
+            msg,
+            Message::Assistant {
+                stop_reason: StopReason::Aborted,
+                ..
+            }
+        ));
+        assert_eq!(streamed(&mut rx), ["error"]);
+
+        // A delta still batched when the request is cancelled is not lost.
+        let mut p = params(&core, 1, PathBuf::new());
+        p.llm = Arc::new(Deltas {
+            events: vec![Event::Start, text(0, "c")],
+            hang: true,
+        });
+        let cancel = CancellationToken::new();
+        let step = tokio::spawn({
+            let (core, cancel) = (core.clone(), cancel.clone());
+            async move {
+                stream_step(
+                    &core,
+                    1,
+                    &Context::default(),
+                    &p,
+                    &StreamOptions::default(),
+                    &cancel,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(DELTA_BATCH / 5).await;
+        cancel.cancel();
+        step.await.unwrap();
+        assert_eq!(streamed(&mut rx), ["start", "text 0 c", "error"]);
     }
 }
