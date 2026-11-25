@@ -189,6 +189,7 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
 }
 
 /// Sub-agent prefix: whom it works for and how to report, the owner's role, and the epoch's summary.
+/// No SOUL.md or USER.md: those belong to the bot itself.
 pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Result<Prefix> {
     frozen(core, task.thread_id, || {
         let (summary, _) = thread::load_live(core, task.thread_id)?;
@@ -214,11 +215,8 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
             s.push_str(bot.role_prompt.trim());
         }
         Ok(vec![
+            // USER.md goes to bots only; sub-agents work from their brief (user's call, task #32).
             ("system".into(), s),
-            (
-                "user".into(),
-                persona::render_user(&persona::read_user(core)),
-            ),
             (
                 "history".into(),
                 summary
