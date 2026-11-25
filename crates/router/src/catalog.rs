@@ -66,6 +66,10 @@ pub struct Compat {
     /// Chat Completions host rejects `reasoning_effort`.
     #[serde(default)]
     pub no_reasoning_effort: bool,
+    /// Chat Completions host takes no reasoning parameter, on or off (GitHub Copilot; pi-catalog
+    /// `compat.supportsReasoningParams: false`).
+    #[serde(default)]
+    pub no_reasoning_params: bool,
     /// Chat Completions host accepts `strict` on function tools.
     #[serde(default)]
     pub strict_tools: bool,

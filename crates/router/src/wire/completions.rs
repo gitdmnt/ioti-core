@@ -196,6 +196,8 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
             .and_then(|w| w.thinking_format.as_deref())
             .or(compat.thinking_format.as_deref());
         match format {
+            // omp `applyChatCompletionsCompatPolicy` returns before any reasoning field.
+            _ if compat.no_reasoning_params => {}
             // Qwen 3.8+ templates steer the depth with `reasoning_effort`, read from the top level by newer
             // llama.cpp builds and from the template kwargs by older ones.
             Some("qwen") => {
@@ -255,6 +257,9 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
 /// omp `applyChatCompletionsCompatPolicy` with reasoning disabled by the caller: the host's off switch
 /// (`compat.reasoning_disable_mode`), or the lowest level where the host has none. No mode: nothing.
 fn off_fields(body: &mut Map<String, Value>, compat: &Compat, plan: &Plan) {
+    if compat.no_reasoning_params {
+        return;
+    }
     let (key, value) = match compat.reasoning_disable_mode.as_deref() {
         Some("lowest-effort") if compat.no_reasoning_effort => return,
         Some("lowest-effort" | "none-effort") => match plan.off_effort(compat) {

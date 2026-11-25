@@ -987,3 +987,30 @@ fn hosts_rewrite_the_model_id() {
         "fireworks/ember-1"
     );
 }
+
+#[test]
+fn copilot_completions_take_no_reasoning_params() {
+    let c = catalog();
+    // GitHub Copilot's Chat Completions models take no reasoning field at any level, nor without one,
+    // although Gemini 2.5 Pro always reasons.
+    for r in [
+        "github-copilot/gemini-2.5-pro",
+        "github-copilot/gemini-3-pro-preview",
+        "github-copilot/grok-code-fast-1",
+        "github-copilot/raptor-mini",
+        "github-copilot/kimi-k3",
+    ] {
+        for e in [None, Some(Off), Some(Low), Some(High)] {
+            let b = body(&c, r, e);
+            for k in ["reasoning_effort", "reasoning", "thinking"] {
+                assert!(b.get(k).is_none(), "{r} {e:?} {b}");
+            }
+            assert_eq!(b["temperature"], 0.5, "{r}");
+        }
+    }
+    // Kimi K3 on its own host still gets the level.
+    assert_eq!(
+        body(&c, "moonshot/kimi-k3", Some(High))["reasoning_effort"],
+        "high"
+    );
+}
