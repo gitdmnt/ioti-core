@@ -113,10 +113,12 @@ async fn post(
     body: &Value,
     metrics: &mut RequestMetrics,
 ) -> anyhow::Result<reqwest::Response> {
-    let mut b = http::client().post(url).json(body);
+    // Headers first: `json` then only sets content-type when it is missing (no duplicate value).
+    let mut b = http::client().post(url);
     for (k, v) in headers {
         b = b.header(k, v);
     }
+    let b = b.json(body);
     let resp = b.send().await.context("image request failed")?;
     let status = resp.status();
     metrics.http_status = Some(status.as_u16());

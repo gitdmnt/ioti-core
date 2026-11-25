@@ -21,11 +21,16 @@ pub(super) fn client() -> &'static reqwest::Client {
 }
 
 pub(super) async fn send(req: &Request) -> Result<reqwest::Response, String> {
-    let mut b = CLIENT.post(&req.url).json(&req.body);
+    // Headers first: `json` only sets content-type when missing, while `header` appends, so the other
+    // order sent `application/json` twice (the Codex backend rejects that as unsupported).
+    let mut b = CLIENT.post(&req.url);
     for (k, v) in &req.headers {
         b = b.header(k, v);
     }
-    b.send().await.map_err(|e| format!("request failed: {e}"))
+    b.json(&req.body)
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))
 }
 
 /// Header names are lowercase in `HeaderMap`; non-UTF-8 values are dropped.
