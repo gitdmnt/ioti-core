@@ -150,9 +150,11 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
     let resolved = roles::for_bot(&bot, role)?;
     let model = input.model.clone().unwrap_or(resolved.model);
     let effort = resolved.effort.map(roles::effort_name);
+    let found = core.catalog.get(&model);
+    anyhow::ensure!(found.is_some(), "unknown model `{model}`");
     anyhow::ensure!(
-        core.catalog.get(&model).is_some(),
-        "unknown model `{model}`"
+        !found.is_some_and(|m| m.is_image()),
+        "`{model}` is an image model; tasks need a chat role (generate images with `image_generate`)"
     );
     if let Some(pid) = input.project_id {
         projects::get(core, pid)?;
@@ -590,7 +592,7 @@ fn prepare(
 
 /// Coding tools (filtered by `bot.tools` when non-empty), `memory_search`, `memory_get` and `task_progress`.
 fn task_tools(core: &Arc<Core>, bot: &bots::Bot, task_id: i64) -> Vec<Arc<dyn Tool>> {
-    let mut all = tools::configured(&bot.tools);
+    let mut all = tools::configured(core, bot.id, &bot.tools);
     all.extend(tools::sub_agent_tools(core, bot.id, task_id));
     all
 }
@@ -867,6 +869,7 @@ mod tests {
                 "edit",
                 "glob",
                 "grep",
+                "image_generate",
                 "memory_get",
                 "memory_search",
                 "read",

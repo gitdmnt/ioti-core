@@ -164,7 +164,8 @@ fn descriptions_are_short() {
     for t in coding_tools() {
         assert!(t.def().description.len() < 4_000);
     }
-    assert_eq!(names().len(), 8);
+    assert!(image::schema().to_string().len() + image::DESCRIPTION.len() < 4_000);
+    assert_eq!(names().len(), 9);
 }
 
 #[tokio::test]
@@ -244,9 +245,105 @@ fn configured_filters_coding_tools() {
             .map(|d| d.name)
             .collect()
     };
-    assert_eq!(names(super::configured(&[])), super::names());
+    let dir = tempfile::tempdir().unwrap();
+    let core =
+        crate::projects::tests::core_with(Arc::new(router::ScriptedLlm::default()), dir.path());
+    assert_eq!(names(super::configured(&core, 1, &[])), super::names());
+    assert!(super::names().contains(&"image_generate".to_string()));
     assert_eq!(
-        names(super::configured(&["edit".into(), "bash".into()])),
+        names(super::configured(&core, 1, &["edit".into(), "bash".into()])),
         ["bash", "edit"]
     );
+}
+
+/// A core whose catalog has the chat test model and one image model, plus a bot.
+fn image_setup(
+    dir: &Path,
+    image_role: Option<&str>,
+) -> (Arc<crate::Core>, Arc<router::ScriptedLlm>, crate::bots::Bot) {
+    use crate::projects::tests::test_model;
+    let image = router::Model {
+        provider: "openai".into(),
+        id: "gpt-image-2.5-flare".into(),
+        kind: Some("image".into()),
+        ..test_model()
+    };
+    let llm = Arc::new(router::ScriptedLlm::default());
+    let core = crate::Core::open_in_memory(
+        dir.to_path_buf(),
+        llm.clone(),
+        Arc::new(router::Catalog::from_models(vec![test_model(), image])),
+    )
+    .unwrap();
+    let mut roles = crate::roles::Roles::new();
+    if let Some(m) = image_role {
+        roles.insert(
+            "image".into(),
+            crate::roles::RoleSpec {
+                model: Some(m.into()),
+                effort: None,
+            },
+        );
+    }
+    let bot = crate::bots::create(
+        &core,
+        &crate::bots::BotInput {
+            name: "b".into(),
+            model: "test/m".into(),
+            model_roles: roles,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (core, llm, bot)
+}
+
+#[tokio::test]
+async fn image_generate_saves_files_and_records_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, llm, bot) = image_setup(dir.path(), Some("openai/gpt-image-2.5-flare"));
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut c = cx(&work);
+    c.spill_dir = Some(dir.path().join("tool-outputs/1"));
+    let t = image::ImageGenerate {
+        core: core.clone(),
+        bot_id: bot.id,
+    };
+    let out = t
+        .call(json!({"prompt": "a red fox", "n": 2, "dir": "art"}), &c)
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    let body = text(&out);
+    assert!(
+        body.contains("Generated 2 images with openai/gpt-image-2.5-flare"),
+        "{body}"
+    );
+    let paths: Vec<&str> = body.lines().filter(|l| l.ends_with(".png")).collect();
+    assert_eq!(paths.len(), 4, "{body}");
+    for p in &paths {
+        assert_eq!(std::fs::read(p).unwrap(), router::scripted::SCRIPTED_IMAGE);
+    }
+    assert!(paths[0].contains("tool-outputs/1/image-"));
+    assert!(paths[2].contains("/work/art/image-"));
+    assert_eq!(*llm.image_prompts.lock().unwrap(), ["a red fox"]);
+    let kind: String = core
+        .db
+        .with(|c| Ok(c.query_row("SELECT thread_kind FROM requests", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(kind, "image");
+}
+
+#[tokio::test]
+async fn image_generate_needs_an_image_role_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, llm, bot) = image_setup(dir.path(), None);
+    let t = image::ImageGenerate {
+        core,
+        bot_id: bot.id,
+    };
+    let out = t.call(json!({"prompt": "a fox"}), &cx(dir.path())).await;
+    assert!(out.is_error);
+    assert!(text(&out).contains("`image` role"), "{}", text(&out));
+    assert!(llm.image_prompts.lock().unwrap().is_empty());
 }

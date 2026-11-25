@@ -520,7 +520,7 @@ fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
     let mut all = if bot.tools_tasks_only {
         Vec::new()
     } else {
-        tools::configured(&bot.tools)
+        tools::configured(core, bot.id, &bot.tools)
     };
     all.extend(tools::memory_tools(core, bot.id));
     all.extend(tools::task_tools(core, bot.id));

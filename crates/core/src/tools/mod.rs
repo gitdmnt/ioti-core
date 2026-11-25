@@ -1,6 +1,7 @@
 //! OWNER: CoreBots. Built-in tools (fs, shell, search, web, memory, tasks).
 
 mod fs;
+pub mod image;
 mod memory;
 mod search;
 mod shell;
@@ -33,9 +34,13 @@ pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// The coding tools named in `Bot.tools`; empty = all of them.
-pub fn configured(names: &[String]) -> Vec<Arc<dyn Tool>> {
+/// The coding tools and `image_generate` named in `Bot.tools`; empty = all of them.
+pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dyn Tool>> {
     let mut all = coding_tools();
+    all.push(Arc::new(image::ImageGenerate {
+        core: core.clone(),
+        bot_id,
+    }));
     if !names.is_empty() {
         all.retain(|t| names.contains(&t.def().name));
     }
@@ -103,9 +108,10 @@ pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<d
     ]
 }
 
-/// Selectable tool names (`Bot.tools`), sorted: the coding tools.
+/// Selectable tool names (`Bot.tools`), sorted: the coding tools and `image_generate`.
 pub fn names() -> Vec<String> {
     let mut names: Vec<String> = coding_tools().iter().map(|t| t.def().name).collect();
+    names.push(image::NAME.into());
     names.sort();
     names
 }
