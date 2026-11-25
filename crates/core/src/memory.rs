@@ -602,7 +602,7 @@ pub fn demote_expired(core: &Core) -> anyhow::Result<usize> {
 
 // ---------- budget ----------
 
-/// Prompt budget in estimated tokens (settings `memory_budget_*` and `memory_project_full`).
+/// Prompt budget in estimated tokens (settings `memory_budget_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub total: usize,
@@ -610,9 +610,8 @@ pub struct Budget {
     pub index: usize,
     /// Bodies of the indexed memories most relevant to the latest user message.
     pub ranked: usize,
+    /// What `project_list` shows of one project's memory (also the cap before its lead bot consolidates).
     pub project: usize,
-    /// Led projects (most recently active first) whose pinned memories render in full.
-    pub project_full: usize,
 }
 
 impl Default for Budget {
@@ -623,18 +622,16 @@ impl Default for Budget {
             index: 1_000,
             ranked: 1_500,
             project: 500,
-            project_full: 2,
         }
     }
 }
 
-pub const BUDGET_KEYS: [&str; 6] = [
+pub const BUDGET_KEYS: [&str; 5] = [
     "memory_budget_total",
     "memory_budget_pinned",
     "memory_budget_index",
     "memory_budget_ranked",
     "memory_budget_project",
-    "memory_project_full",
 ];
 
 pub fn budget(core: &Core) -> Budget {
@@ -652,7 +649,6 @@ pub fn budget(core: &Core) -> Budget {
         index: get(BUDGET_KEYS[2], d.index),
         ranked: get(BUDGET_KEYS[3], d.ranked),
         project: get(BUDGET_KEYS[4], d.project),
-        project_full: get(BUDGET_KEYS[5], d.project_full),
     }
 }
 
@@ -795,9 +791,8 @@ fn more_line(n: usize) -> String {
 }
 
 /// The bot's memory section of the frozen prefix, within `b`: pinned bodies (the overflow becomes index
-/// lines, lowest priority first), the indexed bodies most relevant to `query`, the index (id + title) of
-/// the other indexed memories, and project memory (the `project_full` most recently active led projects
-/// in full, the rest as index lines).
+/// lines, lowest priority first), the indexed bodies most relevant to `query`, and the index (id + title)
+/// of the other indexed memories. Project memory is not here: the bot reads it with `project_list`.
 pub fn render_bot(core: &Core, bot_id: i64, query: &str, b: &Budget) -> anyhow::Result<String> {
     Ok(render_bot_measured(core, bot_id, query, b)?.0)
 }
@@ -928,7 +923,6 @@ fn render_bot_measured(
     let (lines, rest, used) = fit(candidates, b.index.min(left), line_index);
     u.index.used = used;
     u.hidden = rest.len();
-    left -= used;
     if !lines.is_empty() || !rest.is_empty() {
         out.push('\n');
         out.push_str(INDEX_HEADER);
@@ -938,89 +932,13 @@ fn render_bot_measured(
         }
     }
 
-    let projects = render_projects(core, bot_id, b, b.project.min(left))?;
-    u.project = Meter {
-        used: tokens(&projects),
-        budget: b.project,
-        wanted: project_wanted(core, bot_id)?,
-    };
-    out.push_str(&projects);
     let out = out.trim().to_string();
     u.total = Meter {
         used: tokens(&out),
         budget: b.total,
-        wanted: u.pinned.wanted + u.ranked.wanted + u.index.wanted + u.project.wanted,
+        wanted: u.pinned.wanted + u.ranked.wanted + u.index.wanted,
     };
     Ok((out, u))
-}
-
-/// Tokens of every led project's header, pinned bodies and index lines.
-fn project_wanted(core: &Core, bot_id: i64) -> anyhow::Result<usize> {
-    let mut n = 0;
-    for (pid, name) in led_projects(core, bot_id)? {
-        let scope = Scope::Project(pid);
-        let pinned = list(core, scope, Some("pinned"))?;
-        let indexed = list(core, scope, Some("indexed"))?;
-        if pinned.is_empty() && indexed.is_empty() {
-            continue;
-        }
-        n += tokens(&format!(
-            "\n# Project memory: {name} (project_id {pid})\n\n"
-        )) + sum(&pinned, line_full)
-            + sum(&indexed, line_index);
-    }
-    Ok(n)
-}
-
-/// Led projects, most recently active first (task activity or memory updates).
-fn projects_by_activity(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(i64, String)>> {
-    core.db.with(|c| {
-        let mut stmt = c.prepare(
-            "SELECT p.id, p.name FROM projects p WHERE p.bot_id = ?1 ORDER BY MAX(
-               COALESCE((SELECT MAX(t.updated_at) FROM tasks t WHERE t.project_id = p.id), 0),
-               COALESCE((SELECT MAX(m.updated_at) FROM memories m WHERE m.project_id = p.id), 0)
-             ) DESC, p.id",
-        )?;
-        let rows = stmt.query_map([bot_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    })
-}
-
-fn render_projects(core: &Core, bot_id: i64, b: &Budget, budget: usize) -> anyhow::Result<String> {
-    let mut out = String::new();
-    let mut left = budget;
-    for (i, (pid, name)) in projects_by_activity(core, bot_id)?.into_iter().enumerate() {
-        let scope = Scope::Project(pid);
-        let mut pinned = list(core, scope, Some("pinned"))?;
-        let mut indexed = list(core, scope, Some("indexed"))?;
-        if pinned.is_empty() && indexed.is_empty() {
-            continue;
-        }
-        let header = format!("\n# Project memory: {name} (project_id {pid})\n\n");
-        let Some(l) = left.checked_sub(tokens(&header)) else {
-            break;
-        };
-        left = l;
-        out.push_str(&header);
-        by_priority(&mut pinned);
-        by_priority(&mut indexed);
-        let (kept, mut candidates) = if i < b.project_full {
-            let (kept, overflow, used) = fit(pinned, left, line_full);
-            left -= used;
-            (kept, overflow)
-        } else {
-            (Vec::new(), pinned)
-        };
-        out.push_str(&chronological(kept, line_full));
-        candidates.extend(indexed);
-        let (lines, rest, used) = fit(candidates, left, line_index);
-        left -= used;
-        out.push_str(&chronological(lines, line_index));
-        if !rest.is_empty() {
-            out.push_str(&more_line(rest.len()));
-        }
-    }
-    Ok(out)
 }
 
 /// One scope's pinned bodies plus the index of the rest (sub-agent prompts), within the pinned and index budgets.
@@ -1648,6 +1566,31 @@ mod tests {
         assert_eq!(triggers(&core, gone).unwrap().len(), 1);
         delete(&core, base).unwrap();
         assert_eq!(get(&core, gone).unwrap().visibility, "search");
+    }
+
+    #[test]
+    fn project_memory_stays_out_of_the_bot_prefix() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let a = bot(&core);
+        put(&core, Scope::Bot(a), "pinned", "bot fact");
+        let pid = core
+            .db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO projects(name, path, default_branch, bot_id, created_at) VALUES ('p', '/tmp/p', 'main', ?1, 0)",
+                    [a],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap();
+        put(&core, Scope::Project(pid), "pinned", "project secret fact");
+        let (text, u) = render_bot_measured(&core, a, "", &Budget::default()).unwrap();
+        assert!(
+            text.contains("bot fact") && !text.contains("project secret"),
+            "{text}"
+        );
+        assert_eq!(u.total.used, tokens(&text));
+        assert_eq!(u.project, Meter::default());
     }
 
     #[test]

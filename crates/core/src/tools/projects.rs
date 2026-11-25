@@ -383,6 +383,8 @@ mod tests {
         let (out, _) = call(&tools, "project_list", json!({})).await;
         assert!(out.contains("#1 alpha") && !out.contains("notes"), "{out}");
         assert!(out.contains("running 0, waiting 0, worktrees 0"), "{out}");
+        let (out, err) = call(&tools, "project_list", json!({"id": 1})).await;
+        assert!(!err && out.contains("run bun test"), "{out}");
         let (out, err) = call(&tools, "project_list", json!({"id": 2})).await;
         assert!(
             !err && out.contains("#2 notes") && out.contains("Project memory\n\nnone"),
