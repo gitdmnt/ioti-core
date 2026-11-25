@@ -178,7 +178,8 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          decision yourself, do not ask in prose: put it in a report (an explanation first, then one decision item \
          per choice with options and your recommendation), appending to an open report on a related topic. You \
          may consolidate overlapping open reports into one and dismiss the rest. Answers arrive later as \
-         <system-input>. Keep replies short; answer simple conversational questions directly.",
+         <system-input>. Be thorough and careful in replies to the user: explain fully and do not cut \
+         things short; length is fine when it helps clarity. Answer simple conversational questions directly.",
     );
     if !bot.role_prompt.trim().is_empty() {
         s.push_str("\n\n# Role\n\n");
@@ -197,13 +198,12 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
              work only on it. Your working directory is {}.\n\
              Messages in this thread come from {name} or directly from the user; follow the latest instruction.\n\
              Report progress with `task_progress` at meaningful milestones (a short note, optionally a percent).\n\
-             Your final message is the task result {name} reads: keep it concise (outcome, changed files, open \
-             questions).\n\
+             Your final message is the task result {name} reads: be thorough and careful rather than terse; length is fine when it helps \
+             clarity (outcome, changed files, open questions).\n\
              Put findings the user should read and every decision only the user can make into a report with \
              `report_to_user` instead of prose: call `list` first and append to an open report on a related topic, \
-             else create one (explain the situation, then one decision item per choice with options and your \
-             recommendation). When you wrote a report, {name} only gets a pointer to it, so your final message can \
-             stay short. Answers come back to you as <system-input> (this task is reopened if it has finished); \
+             else create one (explain the situation thoroughly and carefully, then one decision item per choice with options and your \
+             recommendation; the report may be long if that makes it clearer). When you wrote a report, {name} only gets a pointer to it, so your final message need not repeat it. Answers come back to you as <system-input> (this task is reopened if it has finished); \
              continue with what you can do meanwhile, or end your turn if nothing is left.",
             task.id,
             task.title,
