@@ -247,16 +247,16 @@ fn save(dir: &Path, out: &ImageResult, copy: Option<&Path>) -> anyhow::Result<Ve
     Ok(paths)
 }
 
-/// Bytes of an image this tool saved, for the transcript. Only image files under `tool-outputs` are
-/// served, so the UI cannot read arbitrary files through it.
+/// Bytes of a local image for the transcript: what this tool saved (`tool-outputs`) or a Markdown image in
+/// a bot's reply from its working directory (`bots`), the images a Discord reply attaches. Only image
+/// files there are served, so the UI cannot read arbitrary files through it.
 pub fn read_output(core: &Core, path: &str) -> anyhow::Result<Vec<u8>> {
-    let root = core.data_dir.join("tool-outputs").canonicalize()?;
-    let path = Path::new(path).canonicalize()?;
-    anyhow::ensure!(
-        path.starts_with(&root),
-        "not a tool output: {}",
-        path.display()
-    );
+    let path = Path::new(path.strip_prefix("file://").unwrap_or(path)).canonicalize()?;
+    let inside = ["tool-outputs", "bots"]
+        .iter()
+        .filter_map(|d| core.data_dir.join(d).canonicalize().ok())
+        .any(|root| path.starts_with(root));
+    anyhow::ensure!(inside, "not a tool output: {}", path.display());
     let data = std::fs::read(&path)?;
     anyhow::ensure!(
         router::sniff_image(&data).is_some(),

@@ -14,7 +14,9 @@
 //! in the app it interrupts the running turn and runs next.
 //! Out: the conversation answers where the user last wrote. After each turn, when the newest user input of
 //! the thread came from Discord, the final text goes to that channel, split to 2,000 characters (tool calls
-//! stay in the app; a typing indicator shows while the bot works). Queued reports are announced there too.
+//! stay in the app; a typing indicator shows while the bot works). Images the reply shows (Markdown images
+//! of local files, images `image_generate` saved in the turn) go as attachments of the part showing them
+//! (`images`). Queued reports are announced there too.
 //! A form opened while the conversation is here is posted with numbered questions and lettered options, and
 //! the user may answer in words. When the conversation moves here while forms are unanswered, a short note
 //! names them (`forms::discord_hint`); the bot fetches them with `ask_user` list and records a reply that
@@ -23,6 +25,7 @@
 //! twilight-http waits out rate limits; sends retry network errors, 429 and 5xx. After a new session (app
 //! start, a long sleep) messages written in that channel meanwhile are fetched once (`catch_up`).
 
+mod images;
 mod split;
 
 use std::collections::{HashMap, HashSet};
@@ -785,9 +788,27 @@ pub fn in_discord(core: &Core, bot_id: i64) -> bool {
     live(core, bot_id).is_some() && reply_channel(core, bot_id).is_some()
 }
 
-/// A turn of the bot ended (`None`: it failed before running). Sends its final text to Discord when the
+/// The system note when the conversation moves to Discord: how the reply goes there (final text, images)
+/// and the unanswered forms, if any (`forms::discord_hint`).
+pub fn moved_note(core: &Core, bot_id: i64) -> String {
+    let head = forms::discord_hint(core, bot_id)
+        .unwrap_or_else(|| "The user now writes from Discord.".into());
+    format!(
+        "{head}\nYour final text is sent to Discord as the reply (tool calls stay in the app). Images image_generate \
+         saves in the turn are attached to it. To attach another image file from your working directory, \
+         write it in the text as a Markdown image with its absolute path: ![what it shows](/absolute/path.png)."
+    )
+}
+
+/// A turn of the bot ended (`None`: it failed before running; `turn` = its messages, for the images
+/// `image_generate` saved). Sends its final text, with the images it shows, to Discord when the
 /// conversation is there; an aborted turn sends nothing (the next one answers).
-pub fn turn_ended(core: &Arc<Core>, bot_id: i64, result: Option<(&str, StopReason)>) {
+pub fn turn_ended(
+    core: &Arc<Core>,
+    bot_id: i64,
+    result: Option<(&str, StopReason)>,
+    turn: &[router::Message],
+) {
     let Some(live) = live(core, bot_id) else {
         return;
     };
@@ -802,7 +823,15 @@ pub fn turn_ended(core: &Arc<Core>, bot_id: i64, result: Option<(&str, StopReaso
         Some((answer, _)) => answer.trim().to_string(),
     };
     stop_typing(&live);
-    if text.is_empty() {
+    let Ok(bot) = bots::get(core, bot_id) else {
+        return;
+    };
+    let roots = images::Roots {
+        cwd: core.data_dir.join("bots").join(bot_id.to_string()),
+        outputs: crate::agent::spill_dir(core, bot.thread_id),
+    };
+    let generated = images::generated(turn, &roots.outputs);
+    if text.is_empty() && generated.is_empty() {
         return;
     }
     let core = core.clone();
@@ -810,7 +839,13 @@ pub fn turn_ended(core: &Arc<Core>, bot_id: i64, result: Option<(&str, StopReaso
         let Some(channel) = reply_channel(&core, bot_id) else {
             return;
         };
-        if let Err(e) = send_text(&live, channel, &text, lang).await {
+        let reply =
+            tokio::task::spawn_blocking(move || images::prepare(&text, &generated, &roots)).await;
+        let reply = match reply {
+            Ok(r) => r,
+            Err(e) => return tracing::warn!("discord bot {bot_id} reply images: {e}"),
+        };
+        if let Err(e) = send_reply(&live, channel, &reply, lang).await {
             tracing::warn!("discord bot {bot_id} reply: {e:#}");
         }
     });
@@ -905,47 +940,129 @@ fn report_notice(core: &Core, report_id: i64) -> Option<String> {
     )
 }
 
-/// Sends `text` as one reply: parts of at most 2,000 characters, or one Markdown file with a caption when
-/// that takes more than `MAX_PARTS` messages. Nobody is pinged.
+/// Sends `text` (no images) as one reply, see `send_reply`.
 async fn send_text(
     live: &Live,
     channel: Id<ChannelMarker>,
     text: &str,
     lang: Lang,
 ) -> anyhow::Result<()> {
+    let reply = images::Reply {
+        text: images::unmark(text),
+        images: Vec::new(),
+    };
+    send_reply(live, channel, &reply, lang).await
+}
+
+/// Sends a reply: parts of at most 2,000 characters, each with the images it shows, or one Markdown file
+/// with a caption when that takes more than `MAX_PARTS` messages (the images follow it). Images that
+/// could not be uploaded (no Attach Files permission, too large) leave a one-line notice. Nobody is pinged.
+async fn send_reply(
+    live: &Live,
+    channel: Id<ChannelMarker>,
+    reply: &images::Reply,
+    lang: Lang,
+) -> anyhow::Result<()> {
     let _g = live.send.lock().await;
-    let none = AllowedMentions::default();
-    let parts = split::split(text, split::LIMIT);
+    let parts = images::parts(&reply.text, split::LIMIT);
+    let mut lost = 0;
     if parts.len() > MAX_PARTS {
         let caption = Msg::DiscordLongReply.text(lang);
-        let file = [Upload::from_bytes(
+        let file = vec![Upload::from_bytes(
             "reply.md".into(),
-            text.as_bytes().to_vec(),
+            images::unmark(&reply.text).into_bytes(),
             1,
         )];
-        let sent = retry(|| {
-            live.http
-                .create_message(channel)
-                .content(&caption)
-                .attachments(&file)
-                .allowed_mentions(Some(&none))
-        })
-        .await;
-        match sent {
-            Ok(_) => return Ok(()),
+        match create(live, channel, &caption, file).await {
+            Ok(()) => {
+                let all: Vec<usize> = (0..reply.images.len()).collect();
+                lost += send_part(live, channel, "", &all, &reply.images).await?;
+                return images_lost(live, channel, lost, lang).await;
+            }
             // No Attach Files permission in a server channel: fall back to messages.
             Err(e) => tracing::warn!("discord file reply: {e:#}"),
         }
     }
     for p in &parts {
-        retry(|| {
-            live.http
-                .create_message(channel)
-                .content(p)
-                .allowed_mentions(Some(&none))
-        })
+        lost += send_part(live, channel, &p.content, &p.images, &reply.images).await?;
+    }
+    images_lost(live, channel, lost, lang).await
+}
+
+/// One part of a reply: its text with the first batch of its images, further batches after it. A batch
+/// Discord refuses is dropped (the text is sent alone); returns how many images were dropped.
+async fn send_part(
+    live: &Live,
+    channel: Id<ChannelMarker>,
+    content: &str,
+    which: &[usize],
+    all: &[images::Image],
+) -> anyhow::Result<usize> {
+    let sizes: Vec<usize> = which.iter().map(|&i| all[i].data.len()).collect();
+    let batches = images::batches(&sizes);
+    if batches.is_empty() {
+        if !content.is_empty() {
+            create(live, channel, content, Vec::new()).await?;
+        }
+        return Ok(0);
+    }
+    let mut lost = 0;
+    for (n, batch) in batches.iter().enumerate() {
+        let text = if n == 0 { content } else { "" };
+        let files = (batch.iter().enumerate())
+            .map(|(k, &b)| {
+                let img = &all[which[b]];
+                Upload::from_bytes(img.name.clone(), img.data.clone(), k as u64 + 1)
+            })
+            .collect();
+        if let Err(e) = create(live, channel, text, files).await {
+            tracing::warn!("discord images: {e:#}");
+            lost += batch.len();
+            if !text.is_empty() {
+                create(live, channel, text, Vec::new()).await?;
+            }
+        }
+    }
+    Ok(lost)
+}
+
+async fn images_lost(
+    live: &Live,
+    channel: Id<ChannelMarker>,
+    n: usize,
+    lang: Lang,
+) -> anyhow::Result<()> {
+    if n > 0 {
+        create(
+            live,
+            channel,
+            &Msg::DiscordImagesNotSent { n }.text(lang),
+            Vec::new(),
+        )
         .await?;
     }
+    Ok(())
+}
+
+/// One message (text, attachments or both), retried; nobody is pinged.
+async fn create(
+    live: &Live,
+    channel: Id<ChannelMarker>,
+    content: &str,
+    files: Vec<Upload>,
+) -> anyhow::Result<()> {
+    let none = AllowedMentions::default();
+    retry(|| {
+        let mut req = (live.http.create_message(channel)).allowed_mentions(Some(&none));
+        if !files.is_empty() {
+            req = req.attachments(&files);
+        }
+        if !content.is_empty() {
+            req = req.content(content);
+        }
+        req
+    })
+    .await?;
     Ok(())
 }
 

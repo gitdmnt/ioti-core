@@ -219,3 +219,20 @@ fn avatars_reach_discord_as_png_jpeg_or_gif() {
         image::ImageFormat::Png
     );
 }
+
+#[test]
+fn moving_to_discord_tells_the_bot_how_to_show_images() {
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    let bot = new_bot(&core);
+    let note = moved_note(&core, bot.id);
+    assert!(
+        note.starts_with("The user now writes from Discord.\n"),
+        "{note}"
+    );
+    assert!(
+        note.contains(
+            "Markdown image with its absolute path: ![what it shows](/absolute/path.png)"
+        )
+    );
+    assert!(note.contains("image_generate"));
+}

@@ -941,3 +941,27 @@ async fn the_shared_user_md_is_writable_from_a_bot_workspace() {
         .await;
     assert!(out.is_error, "{}", text(&out));
 }
+
+#[tokio::test]
+async fn the_transcript_reads_images_of_tool_outputs_and_bot_folders_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _llm, _bot) = image_setup(dir.path(), None);
+    let img = router::scripted::SCRIPTED_IMAGE;
+    for d in ["tool-outputs/1", "bots/1", "elsewhere"] {
+        std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        std::fs::write(dir.path().join(d).join("a.png"), img).unwrap();
+    }
+    std::fs::write(dir.path().join("bots/1/a.txt"), "text").unwrap();
+    let at = |p: &str| dir.path().join(p).display().to_string();
+    assert_eq!(
+        image::read_output(&core, &at("tool-outputs/1/a.png")).unwrap(),
+        img
+    );
+    assert_eq!(
+        image::read_output(&core, &format!("file://{}", at("bots/1/a.png"))).unwrap(),
+        img
+    );
+    assert!(image::read_output(&core, &at("elsewhere/a.png")).is_err());
+    assert!(image::read_output(&core, &at("bots/1/../../elsewhere/a.png")).is_err());
+    assert!(image::read_output(&core, &at("bots/1/a.txt")).is_err());
+}

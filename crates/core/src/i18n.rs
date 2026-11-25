@@ -224,6 +224,10 @@ pub enum Msg<'a> {
     },
     /// Caption of a reply sent as a file because it is too long for messages.
     DiscordLongReply,
+    /// `n` images of a reply could not be uploaded (no Attach Files permission, too large).
+    DiscordImagesNotSent {
+        n: usize,
+    },
     /// An answer form opened; its questions follow.
     DiscordFormWaiting {
         id: i64,
@@ -425,6 +429,11 @@ impl Msg<'_> {
                 Ja => "返事が長いので、全文をファイルにしました。".into(),
                 En => "The reply is long, so the full text is in the file.".into(),
             },
+            DiscordImagesNotSent { n } => match lang {
+                Ja => format!("画像 {n} 枚は Discord に送れませんでした。"),
+                En if n == 1 => "1 image could not be sent to Discord.".into(),
+                En => format!("{n} images could not be sent to Discord."),
+            },
             DiscordFormWaiting { id, title: "" } => match lang {
                 Ja => format!("質問が届いています (フォーム #{id})"),
                 En => format!("A question is waiting (form #{id})"),
@@ -538,6 +547,8 @@ mod tests {
                 unsupported: false,
             },
             DiscordLongReply,
+            DiscordImagesNotSent { n: 1 },
+            DiscordImagesNotSent { n: 3 },
             DiscordFormWaiting { id: 1, title: "t" },
             DiscordFormWaiting { id: 1, title: "" },
             DiscordRecommended,
