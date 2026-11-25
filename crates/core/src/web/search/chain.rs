@@ -44,7 +44,6 @@ const DEFAULT_MODEL_PROVIDER_ORDER: &[&str] = &[
     "openai-codex",
     "anthropic",
     "openai",
-    "google-gemini-cli",
     "google",
     "google-vertex",
     "kimi-code",

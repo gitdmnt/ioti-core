@@ -1,5 +1,5 @@
 //! Google Gemini web search (omp `providers/gemini.ts`): Google Search grounding through Cloud Code
-//! Assist (`google-gemini-cli`, `google-antigravity` OAuth) or the Gemini Developer API
+//! Assist (`google-gemini-cli` API, e.g. `google-antigravity` OAuth) or the Gemini Developer API
 //! (`google-generative-ai` API key, including Cloudflare AI Gateway endpoints).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -495,7 +495,7 @@ async fn call_cloud_code_search(
         base.trim_end_matches('/')
     };
 
-    // ResolvedAuth carries the Gemini CLI / Antigravity client headers.
+    // ResolvedAuth carries the Antigravity client headers.
     let mut headers: BTreeMap<String, String> = model.headers.clone();
     headers.insert("Authorization".into(), format!("Bearer {token}"));
     headers.insert("Content-Type".into(), "application/json".into());
@@ -717,11 +717,7 @@ impl SearchProvider for Provider {
             Some(m) if m.api == "google-gemini-cli" => has_source(cx, &m.provider, true),
             Some(m) if m.api == "google-generative-ai" => has_source(cx, &m.provider, false),
             Some(_) => false,
-            None => {
-                has_source(cx, "google-antigravity", true)
-                    || has_source(cx, "google-gemini-cli", true)
-                    || has_source(cx, "google", false)
-            }
+            None => has_source(cx, "google-antigravity", true) || has_source(cx, "google", false),
         };
         async move { available }.boxed()
     }
