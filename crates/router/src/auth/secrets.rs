@@ -12,15 +12,16 @@ pub(crate) trait Secrets: Send + Sync {
 
 /// The macOS Keychain, or `None` to keep secrets in the 0600 credentials file. Debug builds skip
 /// the Keychain (each rebuild changes the code signature, so access prompts never stick);
-/// `HARNESS_KEYCHAIN=1`/`0` forces it on/off.
-pub(crate) fn system() -> Option<std::sync::Arc<dyn Secrets>> {
+/// `HARNESS_KEYCHAIN=1`/`0` forces it on/off. `service` is the Keychain service name (the app identifier).
+pub(crate) fn system(service: &str) -> Option<std::sync::Arc<dyn Secrets>> {
     #[cfg(target_os = "macos")]
     if use_keychain(
         crate::env_var("HARNESS_KEYCHAIN").as_deref(),
         cfg!(debug_assertions),
     ) {
-        return Some(std::sync::Arc::new(Keychain(Keychain::SERVICE)));
+        return Some(std::sync::Arc::new(Keychain(service.to_string())));
     }
+    let _ = service;
     None
 }
 
@@ -34,14 +35,12 @@ pub(crate) fn use_keychain(env: Option<&str>, debug: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-struct Keychain(&'static str);
+struct Keychain(String);
 
 #[cfg(target_os = "macos")]
 impl Keychain {
-    const SERVICE: &str = "com.naot.myharness";
-
     fn entry(&self, account: &str) -> Result<keyring::Entry> {
-        Ok(keyring::Entry::new(self.0, account)?)
+        Ok(keyring::Entry::new(&self.0, account)?)
     }
 }
 
@@ -67,6 +66,25 @@ impl Secrets for Keychain {
             Err(e) => Err(anyhow::anyhow!("deleting {account} from the Keychain: {e}")),
         }
     }
+}
+
+/// Copies each of `accounts` that `from` has and `to` lacks; `from` keeps its items. Returns the copied accounts.
+pub(crate) fn copy(
+    from: &dyn Secrets,
+    to: &dyn Secrets,
+    accounts: &[String],
+) -> Result<Vec<String>> {
+    let mut copied = Vec::new();
+    for account in accounts {
+        if to.get(account)?.is_some() {
+            continue;
+        }
+        if let Some(secret) = from.get(account)? {
+            to.set(account, &secret)?;
+            copied.push(account.clone());
+        }
+    }
+    Ok(copied)
 }
 
 /// In-process store for tests.

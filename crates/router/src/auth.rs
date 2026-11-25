@@ -185,6 +185,17 @@ fn legacy_accounts(provider: &str) -> [String; 2] {
     [format!("{provider}:api_key"), format!("{provider}:oauth")]
 }
 
+/// Every Keychain account `stored` may use: the single item and the per-provider items of earlier versions.
+fn keychain_accounts(stored: &Stored) -> Vec<String> {
+    let mut accounts = vec![SECRETS_ACCOUNT.to_string()];
+    for p in stored.api_keys.keys().chain(stored.oauth.keys()) {
+        accounts.extend(legacy_accounts(p));
+    }
+    accounts.sort();
+    accounts.dedup();
+    accounts
+}
+
 fn save_blob(secrets: &dyn Secrets, blob: &SecretBlob) -> Result<()> {
     if blob == &SecretBlob::default() {
         secrets.delete(SECRETS_ACCOUNT)
@@ -285,9 +296,24 @@ pub struct AuthStore {
 
 impl AuthStore {
     /// Credentials file inside the app data dir (0600); secrets go to the macOS Keychain in
-    /// release builds (see `secrets::system`).
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with(path, secrets::system())
+    /// release builds (see `secrets::system`), under the service name `keychain_service`.
+    pub fn open(path: &Path, keychain_service: &str) -> Result<Self> {
+        Self::open_with(path, secrets::system(keychain_service))
+    }
+
+    /// Copies this app's Keychain items from service `from` to service `to` (an identifier change);
+    /// the items under `from` stay. `file` is the credentials file, read for the providers that may
+    /// still have per-provider items. Returns the copied accounts; nothing when the Keychain is not in use.
+    pub fn copy_keychain(file: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+        let (Some(old), Some(new)) = (secrets::system(from), secrets::system(to)) else {
+            return Ok(Vec::new());
+        };
+        let stored: Stored = match std::fs::read(file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("credentials file {} is corrupt", file.display()))?,
+            Err(_) => Stored::default(),
+        };
+        secrets::copy(&*old, &*new, &keychain_accounts(&stored))
     }
 
     fn open_with(path: &Path, secrets: Option<Arc<dyn Secrets>>) -> Result<Self> {

@@ -695,3 +695,28 @@ fn has_credentials_covers_every_source() {
     store.insert_oauth("anthropic", expired("r1"));
     assert!(store.has_credentials(&anthropic));
 }
+
+#[test]
+fn keychain_copy_keeps_the_source_and_never_overwrites() {
+    let (old, new) = (
+        secrets::MemSecrets::default(),
+        secrets::MemSecrets::default(),
+    );
+    old.set("credentials", "blob").unwrap();
+    old.set("openai:api_key", "legacy").unwrap();
+    old.set("other", "not ours").unwrap();
+    new.set("openai:api_key", "newer").unwrap();
+    let mut stored = Stored::default();
+    stored.api_keys.insert("openai".into(), String::new());
+    let accounts = keychain_accounts(&stored);
+    assert_eq!(
+        secrets::copy(&old, &new, &accounts).unwrap(),
+        ["credentials"]
+    );
+    assert_eq!(new.get("credentials").unwrap().as_deref(), Some("blob"));
+    assert_eq!(new.get("openai:api_key").unwrap().as_deref(), Some("newer"));
+    assert_eq!(new.get("other").unwrap(), None);
+    assert_eq!(old.get("credentials").unwrap().as_deref(), Some("blob"));
+    // A second run copies nothing.
+    assert!(secrets::copy(&old, &new, &accounts).unwrap().is_empty());
+}
