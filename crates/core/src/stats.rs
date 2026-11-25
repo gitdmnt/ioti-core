@@ -1533,7 +1533,7 @@ fn otlp_attrs(pairs: Vec<(&str, serde_json::Value)>) -> Vec<serde_json::Value> {
 }
 
 /// ExportTraceServiceRequest: one CLIENT span per request (gen_ai semantic conventions; `gen_ai.usage.cost` in USD
-/// and `gen_ai.server.time_to_first_token` in seconds are herness extensions) and one INTERNAL child span per tool
+/// and `gen_ai.server.time_to_first_token` in seconds are harness extensions) and one INTERNAL child span per tool
 /// call. Numbers, ids and names only. Returns (payload, span count).
 fn otlp_payload(
     reqs: &[RequestRow],
@@ -1566,18 +1566,18 @@ fn otlp_payload(
                     ("gen_ai.server.time_to_first_token", json!(r.ttft_ms.map(|t| t as f64 / 1000.0))),
                     ("error.type", json!(r.error_kind)),
                     ("http.response.status_code", json!(r.http_status)),
-                    ("herness.api", json!(r.api)),
-                    ("herness.thread_kind", json!(r.thread_kind)),
-                    ("herness.thread_id", json!(r.thread_id)),
-                    ("herness.epoch", json!(r.epoch)),
-                    ("herness.bot_id", json!(r.bot_id)),
-                    ("herness.project_id", json!(r.project_id)),
-                    ("herness.issue_id", json!(r.issue_id)),
-                    ("herness.retries", json!(r.retries)),
-                    ("herness.context_window", json!(r.context_window)),
-                    ("herness.cost_no_cache", json!(r.cost_no_cache)),
-                    ("herness.cache_break", json!(r.cache_break)),
-                    ("herness.cache_miss_cost", json!(r.cache_miss_cost)),
+                    ("harness.api", json!(r.api)),
+                    ("harness.thread_kind", json!(r.thread_kind)),
+                    ("harness.thread_id", json!(r.thread_id)),
+                    ("harness.epoch", json!(r.epoch)),
+                    ("harness.bot_id", json!(r.bot_id)),
+                    ("harness.project_id", json!(r.project_id)),
+                    ("harness.issue_id", json!(r.issue_id)),
+                    ("harness.retries", json!(r.retries)),
+                    ("harness.context_window", json!(r.context_window)),
+                    ("harness.cost_no_cache", json!(r.cost_no_cache)),
+                    ("harness.cache_break", json!(r.cache_break)),
+                    ("harness.cache_miss_cost", json!(r.cache_miss_cost)),
                 ]),
                 "status": status(r.error_kind.is_some()),
             })
@@ -1597,9 +1597,9 @@ fn otlp_payload(
                 ("gen_ai.operation.name", json!("execute_tool")),
                 ("gen_ai.tool.name", json!(t.tool)),
                 ("error.type", json!(t.is_error.then_some("tool_error"))),
-                ("herness.tool.args_chars", json!(t.args_chars)),
-                ("herness.tool.result_chars", json!(t.result_chars)),
-                ("herness.tool.truncated", json!(t.truncated)),
+                ("harness.tool.args_chars", json!(t.args_chars)),
+                ("harness.tool.result_chars", json!(t.result_chars)),
+                ("harness.tool.truncated", json!(t.truncated)),
             ]),
             "status": status(t.is_error),
         }))
@@ -1607,9 +1607,9 @@ fn otlp_payload(
     let n = spans.len();
     let payload = json!({
         "resourceSpans": [{
-            "resource": { "attributes": otlp_attrs(vec![("service.name", json!("my-herness"))]) },
+            "resource": { "attributes": otlp_attrs(vec![("service.name", json!("my-harness"))]) },
             "scopeSpans": [{
-                "scope": { "name": "my-herness", "version": env!("CARGO_PKG_VERSION") },
+                "scope": { "name": "my-harness", "version": env!("CARGO_PKG_VERSION") },
                 "spans": spans,
             }],
         }],
@@ -1626,7 +1626,7 @@ mod tests {
     use super::*;
 
     fn core() -> Arc<Core> {
-        let dir = std::env::temp_dir().join(format!("herness-stats-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("harness-stats-{}", std::process::id()));
         Core::open_in_memory(
             dir,
             Arc::new(router::ScriptedLlm::new([])),
@@ -2288,7 +2288,7 @@ mod tests {
         let rs = &body["resourceSpans"][0];
         assert_eq!(
             attr(&rs["resource"], "service.name")["stringValue"],
-            "my-herness"
+            "my-harness"
         );
         let spans = rs["scopeSpans"][0]["spans"].as_array().unwrap();
         assert_eq!(spans.len(), 4);
@@ -2382,7 +2382,7 @@ mod tests {
     }
 }
 
-/// `cargo test -p herness-core --release stats::bench -- --ignored --nocapture`
+/// `cargo test -p harness-core --release stats::bench -- --ignored --nocapture`
 #[cfg(test)]
 mod bench {
     use std::sync::Arc;
@@ -2393,7 +2393,7 @@ mod bench {
     #[test]
     #[ignore]
     fn queries_on_1m_requests() {
-        let dir = std::env::temp_dir().join("herness-stats-bench");
+        let dir = std::env::temp_dir().join("harness-stats-bench");
         let core = Core::open_in_memory(
             dir,
             Arc::new(router::ScriptedLlm::new([])),

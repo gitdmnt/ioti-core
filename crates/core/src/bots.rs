@@ -675,7 +675,7 @@ async fn notify_long_task(
         kind: NotificationKind::LongTaskDone,
         title: format!("{} finished", bot.name),
         body,
-        link: Some(format!("herness://bot/{}", bot.id)),
+        link: Some(format!("harness://bot/{}", bot.id)),
         issue_id: None,
         bot_id: Some(bot.id),
     };
@@ -1041,7 +1041,7 @@ mod tests {
                 assert!(matches!(n.kind, NotificationKind::LongTaskDone));
                 assert_eq!(
                     n.link.as_deref(),
-                    Some(format!("herness://bot/{}", bot.id).as_str())
+                    Some(format!("harness://bot/{}", bot.id).as_str())
                 );
                 assert_eq!((n.title.as_str(), n.bot_id), ("Ann finished", Some(bot.id)));
                 assert!(

@@ -60,7 +60,7 @@ pub struct Notification {
     pub title: String,
     /// 1-3 lines: result summary, cost, duration, changed files.
     pub body: String,
-    /// Deep link, e.g. `herness://issue/12`.
+    /// Deep link, e.g. `harness://issue/12`.
     pub link: Option<String>,
     pub issue_id: Option<i64>,
     pub bot_id: Option<i64>,

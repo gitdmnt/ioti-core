@@ -509,7 +509,7 @@ pub async fn approve(core: &Core, issue_id: i64) -> anyhow::Result<()> {
                 "{} merged into {}. Cost ${:.2}.",
                 branch, project.default_branch, issue.cost_usd
             ),
-            link: Some(format!("herness://issue/{issue_id}")),
+            link: Some(format!("harness://issue/{issue_id}")),
             issue_id: Some(issue_id),
             bot_id: project.bot_id,
         },

@@ -187,7 +187,7 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
         kind: NotificationKind::RoutineResult,
         title: format!("{name}: routine #{}", r.id),
         body,
-        link: Some(format!("herness://bot/{}", r.bot_id)),
+        link: Some(format!("harness://bot/{}", r.bot_id)),
         issue_id: None,
         bot_id: Some(r.bot_id),
     };

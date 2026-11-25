@@ -2190,6 +2190,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "cron",
+ "futures",
+ "globset",
+ "ignore",
+ "regex",
+ "reqwest",
+ "router",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2242,28 +2264,6 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
-
-[[package]]
-name = "herness-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "cron",
- "futures",
- "globset",
- "ignore",
- "regex",
- "reqwest",
- "router",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
-]
 
 [[package]]
 name = "hex"
@@ -3188,12 +3188,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
-name = "my-herness"
+name = "my-harness"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
- "herness-core",
+ "harness-core",
  "router",
  "serde",
  "serde_json",

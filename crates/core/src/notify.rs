@@ -45,7 +45,7 @@ pub fn refresh_badge(core: &Core) -> anyhow::Result<()> {
 pub async fn test_send(core: &Core, channel: &str) -> anyhow::Result<()> {
     let n = Notification {
         kind: NotificationKind::RoutineResult,
-        title: "my-herness test notification".into(),
+        title: "my-harness test notification".into(),
         body: "If you can read this, notifications work.".into(),
         link: None,
         issue_id: None,
@@ -101,7 +101,7 @@ pub async fn tick(core: &Core) -> anyhow::Result<()> {
             kind: NotificationKind::BudgetExceeded,
             title: format!("Budget exceeded: {scope}"),
             body: format!("${:.2} spent of ${:.2}", b.spent_usd, b.limit_usd),
-            link: Some("herness://stats".into()),
+            link: Some("harness://stats".into()),
             issue_id: None,
             bot_id: None,
         };
@@ -126,7 +126,7 @@ pub async fn tick(core: &Core) -> anyhow::Result<()> {
             kind: NotificationKind::QuotaLow,
             title: format!("Quota low: {} {}", q.provider, q.window),
             body: format!("{:.0}% used", q.used_fraction * 100.0),
-            link: Some("herness://stats".into()),
+            link: Some("harness://stats".into()),
             issue_id: None,
             bot_id: None,
         };
@@ -162,7 +162,7 @@ async fn escalate(core: &Core) -> anyhow::Result<()> {
             kind: NotificationKind::NeedsInput,
             title: format!("Still waiting for you: #{id} {title}"),
             body: format!("Needs input for {} min", (now_ms() - since) / 60_000),
-            link: Some(format!("herness://issue/{id}")),
+            link: Some(format!("harness://issue/{id}")),
             issue_id: Some(id),
             bot_id: None,
         };
@@ -434,7 +434,7 @@ mod tests {
     use super::*;
 
     fn core() -> Arc<Core> {
-        let dir = std::env::temp_dir().join(format!("herness-notify-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("harness-notify-{}", std::process::id()));
         Core::open_in_memory(
             dir,
             Arc::new(router::ScriptedLlm::new([])),
@@ -448,7 +448,7 @@ mod tests {
             kind,
             title: "Issue #1 done".into(),
             body: "3 files changed".into(),
-            link: Some("herness://issue/1".into()),
+            link: Some("harness://issue/1".into()),
             issue_id,
             bot_id: None,
         }
@@ -608,7 +608,7 @@ mod tests {
         assert!(
             fields
                 .iter()
-                .any(|f| f["name"] == "Open" && f["value"] == "herness://issue/1")
+                .any(|f| f["name"] == "Open" && f["value"] == "harness://issue/1")
         );
         assert_eq!(
             log_rows(&core),
