@@ -2,6 +2,7 @@
 
 mod anthropic;
 mod codex;
+pub mod codex_version;
 mod copilot;
 mod env;
 mod google;

@@ -3,6 +3,7 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
+use super::codex_version::client_version;
 use super::oauth::{self, Callback, Net, Pkce};
 use super::{LoginUi, OAuthCred, ResolvedAuth};
 
@@ -17,14 +18,10 @@ const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const JWT_PROFILE_CLAIM: &str = "https://api.openai.com/profile";
 /// Responses endpoint prefix; RouterCore appends `/responses`.
 pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-/// The backend gates models on it (`/models?client_version=`, `/responses`): an old pin silently hides
-/// new SKUs. ponytail: pinned to omp 19.2.1's floor; omp also tracks the latest `@openai/codex` npm
-/// release at runtime.
-pub const CLIENT_VERSION: &str = "0.169.0";
 const ORIGINATOR: &str = "codex_cli_rs";
 
 pub(crate) fn user_agent() -> String {
-    format!("{ORIGINATOR}/{CLIENT_VERSION}")
+    format!("{ORIGINATOR}/{}", client_version())
 }
 
 pub(super) fn authorize_url(pkce: &Pkce, state: &str, redirect_uri: &str) -> String {
@@ -145,8 +142,9 @@ pub(super) fn resolved(token: &str, account: Option<&str>) -> ResolvedAuth {
         headers.insert("x-openai-internal-codex-residency".into(), r);
     }
     headers.insert("originator".into(), ORIGINATOR.into());
-    headers.insert("version".into(), CLIENT_VERSION.into());
-    headers.insert("User-Agent".into(), user_agent());
+    let version = client_version();
+    headers.insert("User-Agent".into(), format!("{ORIGINATOR}/{version}"));
+    headers.insert("version".into(), version);
     ResolvedAuth {
         bearer: Some(token.to_string()),
         headers,
