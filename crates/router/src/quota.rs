@@ -155,8 +155,10 @@ pub(crate) fn parse_claude(v: &Value) -> Vec<QuotaWindow> {
             && limits.is_some()
             && v.get(field).is_some_and(Value::is_null)
         {
-            // `five_hour: null` with no `session` row: no 5-hour window is running (omp
-            // `declaredInactiveSharedGates`), so nothing of it is used yet and it has no reset.
+            // `five_hour: null` with no `session` row (omp `declaredInactiveSharedGates`): Anthropic
+            // reports no 5-hour window. Checked 2026-11 on a Max account: `?at_wall=1` says the same
+            // and the messages API sends only `anthropic-ratelimit-unified-7d-*`. The row with
+            // nothing used and no reset is what the UI shows as "no report", not as 0% used.
             out.push(window(P, name, 0.0, None));
         }
     }
