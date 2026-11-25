@@ -153,6 +153,49 @@ pub fn infer_task_projects(core: &Core, apply: bool) -> anyhow::Result<Plan> {
     })
 }
 
+/// Settings key marking the one-time backfill as done; its value is a [`Done`] record (counts and
+/// ids only). Internal state, not editable from the UI.
+pub const DONE_KEY: &str = "project_backfill_v1";
+
+/// What the one-time backfill wrote, kept under [`DONE_KEY`].
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
+pub struct Done {
+    /// Unix milliseconds of the run.
+    pub at: i64,
+    pub tasks_rewritten: usize,
+    pub requests_rewritten: usize,
+    /// Project id -> tasks attributed to it.
+    pub by_project: BTreeMap<i64, usize>,
+    /// Tasks left without a project (no evidence or ambiguous).
+    pub unattributed: Vec<i64>,
+}
+
+/// Applies [`infer_task_projects`] once per database, at app start. Skipped when [`DONE_KEY`] is
+/// set; on an error the key stays unset, so the next start tries again.
+pub fn run_once(core: &Core) -> anyhow::Result<Option<Done>> {
+    if core.db.setting::<Value>(DONE_KEY)?.is_some() {
+        return Ok(None);
+    }
+    let plan = infer_task_projects(core, true)?;
+    let mut by_project = BTreeMap::new();
+    let mut unattributed = Vec::new();
+    for g in &plan.tasks {
+        match g.project_id {
+            Some(id) => *by_project.entry(id).or_default() += 1,
+            None => unattributed.push(g.task_id),
+        }
+    }
+    let done = Done {
+        at: crate::now_ms(),
+        tasks_rewritten: plan.tasks_rewritten,
+        requests_rewritten: plan.requests_rewritten,
+        by_project,
+        unattributed,
+    };
+    core.db.set_setting(DONE_KEY, &done)?;
+    Ok(Some(done))
+}
+
 /// Path mentions per project and the commit-like words of one thread.
 fn scan_thread(
     core: &Core,
@@ -394,11 +437,16 @@ mod tests {
         };
         assert_eq!(nulls(&core), 3);
 
-        let plan = infer_task_projects(&core, true).unwrap();
-        assert_eq!((plan.tasks_rewritten, plan.requests_rewritten), (2, 3));
+        let done = run_once(&core).unwrap().unwrap();
+        assert_eq!((done.tasks_rewritten, done.requests_rewritten), (2, 3));
+        assert_eq!(done.by_project, BTreeMap::from([(1, 1), (2, 1)]));
+        assert_eq!(done.unattributed, [3, 4]);
         assert_eq!(nulls(&core), 0);
         let left = infer_task_projects(&core, false).unwrap();
         assert_eq!(left.tasks.len(), 2);
+        // Marked done: a second start does nothing.
+        assert_eq!(run_once(&core).unwrap(), None);
+        assert_eq!(core.db.setting::<Done>(DONE_KEY).unwrap(), Some(done));
     }
 
     /// Dry run on a copy of a real database: `HARNESS_BACKFILL_DIR=<dir with harness.db> cargo test -p
