@@ -147,6 +147,11 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
         tx.commit()?;
         Ok(id)
     })
+    .inspect(|_| {
+        if let Err(e) = record_quota_headers(core, &r.metrics.quota) {
+            tracing::warn!("quota headers: {e:#}");
+        }
+    })
 }
 
 /// Prompt tokens (fresh + cache read + cache write) at the plain input rate, plus actual output cost.
@@ -270,20 +275,97 @@ pub fn record_issue_transition(
     })
 }
 
-/// Stores one snapshot per quota window (src-tauri calls this after `router::quota::fetch_all`).
+/// Stores one snapshot per quota window (src-tauri calls this after `router::quota::fetch_all`)
+/// and emits `QuotaChanged` per provider.
 pub fn record_quota(core: &Core, windows: &[router::quota::QuotaWindow]) -> anyhow::Result<()> {
     let ts = now_ms();
     core.db.with(|c| {
         let tx = c.transaction()?;
         for w in windows {
-            tx.execute(
-                "INSERT INTO quota_snapshots (ts, provider, window, used_fraction, resets_at) VALUES (?1,?2,?3,?4,?5)",
-                rusqlite::params![ts, w.provider, w.window, w.used_fraction, w.resets_at],
-            )?;
+            insert_quota(&tx, ts, w)?;
         }
         tx.commit()?;
         Ok(())
-    })
+    })?;
+    emit_quota_changed(core, windows.iter());
+    Ok(())
+}
+
+/// A header snapshot is kept when the window changed or the last one is older than this
+/// (omp ingests headers at most once a minute; a change is what the forecast needs).
+const QUOTA_HEADER_INTERVAL_MS: i64 = 5 * 60_000;
+
+/// Stores the subscription windows a model response carried (`RequestMetrics::quota`), skipping
+/// windows whose latest snapshot is recent and unchanged. Returns how many were stored.
+pub fn record_quota_headers(
+    core: &Core,
+    windows: &[router::quota::QuotaWindow],
+) -> anyhow::Result<usize> {
+    if windows.is_empty() {
+        return Ok(0);
+    }
+    let ts = now_ms();
+    let stored: Vec<&router::quota::QuotaWindow> = core.db.with(|c| {
+        let tx = c.transaction()?;
+        let mut stored = Vec::new();
+        for w in windows {
+            let last: Option<(i64, f64, Option<i64>, bool)> = tx
+                .query_row(
+                    "SELECT ts, used_fraction, resets_at, limited FROM quota_snapshots
+                     WHERE provider = ?1 AND window = ?2 ORDER BY ts DESC LIMIT 1",
+                    rusqlite::params![w.provider, w.window],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let unchanged = last.is_some_and(|(t, used, resets, limited)| {
+                ts - t < QUOTA_HEADER_INTERVAL_MS
+                    && (used - w.used_fraction).abs() < 0.005
+                    && limited == w.limited
+                    && same_reset(resets, w.resets_at)
+            });
+            if !unchanged {
+                insert_quota(&tx, ts, w)?;
+                stored.push(w);
+            }
+        }
+        tx.commit()?;
+        Ok(stored)
+    })?;
+    emit_quota_changed(core, stored.iter().copied());
+    Ok(stored.len())
+}
+
+fn insert_quota(
+    tx: &rusqlite::Transaction,
+    ts: i64,
+    w: &router::quota::QuotaWindow,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO quota_snapshots (ts, provider, window, used_fraction, resets_at, limited) VALUES (?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![ts, w.provider, w.window, w.used_fraction, w.resets_at, w.limited],
+    )
+}
+
+fn emit_quota_changed<'a>(
+    core: &Core,
+    windows: impl Iterator<Item = &'a router::quota::QuotaWindow>,
+) {
+    let mut providers: Vec<&str> = windows.map(|w| w.provider.as_str()).collect();
+    providers.sort_unstable();
+    providers.dedup();
+    for provider in providers {
+        core.emit(crate::CoreEvent::QuotaChanged {
+            provider: provider.to_owned(),
+        });
+    }
+}
+
+/// The usage endpoint and the response headers report the same reset a few seconds apart.
+fn same_reset(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= 120_000,
+        (a, b) => a == b,
+    }
 }
 
 // Dashboard queries
@@ -915,25 +997,47 @@ pub struct QuotaStatus {
     pub exhausts_at: Option<i64>,
     /// exhausts_at is before resets_at.
     pub exhausts_before_reset: Option<bool>,
+    /// The provider refuses requests in this window until resets_at (reported, or 100% used).
+    pub limited: bool,
+    /// resets_at has passed since the snapshot: the window has reset, used_fraction is no longer current.
+    pub stale: bool,
 }
+
+/// Snapshots older than this are not read (the longest windows are monthly).
+const QUOTA_LOOKBACK_MS: i64 = 35 * 86_400_000;
 
 /// Latest snapshot per provider/window plus a linear burn forecast.
 pub fn quota(core: &Core) -> anyhow::Result<Vec<QuotaStatus>> {
-    let rows: Vec<(String, String, i64, f64, Option<i64>)> = query(
+    type Row = (String, String, i64, f64, Option<i64>, bool);
+    let now = now_ms();
+    let rows: Vec<Row> = query(
         core,
-        "SELECT provider, window, ts, used_fraction, resets_at FROM quota_snapshots ORDER BY provider, window, ts",
-        Vec::new(),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        "SELECT provider, window, ts, used_fraction, resets_at, limited FROM quota_snapshots
+         WHERE ts >= ?1 ORDER BY provider, window, ts",
+        vec![Value::Integer(now - QUOTA_LOOKBACK_MS)],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
     )?;
     let mut out = Vec::new();
     for chunk in rows.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
         let last = chunk.last().unwrap();
         let points: Vec<(i64, f64)> = chunk
             .iter()
-            .filter(|r| r.4 == last.4)
+            .filter(|r| same_reset(r.4, last.4))
             .map(|r| (r.2, r.3))
             .collect();
-        out.push(forecast(&last.0, &last.1, &points, last.4));
+        let mut q = forecast(&last.0, &last.1, &points, last.4);
+        q.stale = last.4.is_some_and(|r| r <= now);
+        q.limited = !q.stale && (last.5 || q.used_fraction >= 1.0);
+        out.push(q);
     }
     Ok(out)
 }
@@ -964,6 +1068,8 @@ fn forecast(
         burn_per_hour: rate_per_ms.map(|r| r * 3_600_000.0),
         exhausts_at,
         exhausts_before_reset: exhausts_at.zip(resets_at).map(|(e, r)| e < r),
+        limited: false,
+        stale: false,
     }
 }
 
@@ -2057,11 +2163,88 @@ mod tests {
                 window: "weekly".into(),
                 used_fraction: 0.3,
                 resets_at: None,
+                limited: false,
             }],
         )
         .unwrap();
         let all = quota(&core).unwrap();
         assert_eq!((all.len(), all[0].used_fraction), (1, 0.3));
+    }
+
+    fn qw(
+        window: &str,
+        used: f64,
+        resets_at: Option<i64>,
+        limited: bool,
+    ) -> router::quota::QuotaWindow {
+        router::quota::QuotaWindow {
+            provider: "anthropic".into(),
+            window: window.into(),
+            used_fraction: used,
+            resets_at,
+            limited,
+        }
+    }
+
+    #[test]
+    fn quota_from_response_headers() {
+        let core = core();
+        let mut rx = core.events.subscribe();
+        let reset = now_ms() + 3_600_000;
+        // Arrives with a request; the usage poll reported the same reset a second earlier.
+        record_quota(&core, &[qw("5h", 0.40, Some(reset - 1_000), false)]).unwrap();
+        let msg = assistant(1, 1, 0, 0, StopReason::Stop);
+        let metrics = RequestMetrics {
+            quota: vec![qw("5h", 0.42, Some(reset), false)],
+            ..Default::default()
+        };
+        record(&core, None, &msg, &metrics, &BTreeMap::new());
+        // Unchanged within the interval: not stored again.
+        assert_eq!(record_quota_headers(&core, &metrics.quota).unwrap(), 0);
+        let count = |core: &Core| -> i64 {
+            core.db
+                .with(
+                    |c| Ok(c.query_row("SELECT COUNT(*) FROM quota_snapshots", [], |r| r.get(0))?),
+                )
+                .unwrap()
+        };
+        assert_eq!(count(&core), 2);
+        core.db
+            .with(|c| {
+                Ok(c.execute(
+                    "UPDATE quota_snapshots SET ts = ts - 600000 WHERE used_fraction = 0.4",
+                    [],
+                )?)
+            })
+            .unwrap();
+        let q = &quota(&core).unwrap()[0];
+        assert_eq!((q.used_fraction, q.limited, q.stale), (0.42, false, false));
+        assert!(q.burn_per_hour.is_some(), "both sources feed one forecast");
+
+        // A rejection is stored at once and reported as limited.
+        assert_eq!(
+            record_quota_headers(&core, &[qw("5h", 1.0, Some(reset), true)]).unwrap(),
+            1
+        );
+        let q = &quota(&core).unwrap()[0];
+        assert!(q.limited);
+        let mut changed = 0;
+        while let Ok(e) = rx.try_recv() {
+            if matches!(e, crate::CoreEvent::QuotaChanged { ref provider } if provider == "anthropic")
+            {
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, 3, "poll, first header snapshot, rejection");
+
+        // Once the reset passes, the window is stale and no longer limited.
+        record_quota(&core, &[qw("weekly", 1.0, Some(now_ms() - 1), true)]).unwrap();
+        let w = quota(&core)
+            .unwrap()
+            .into_iter()
+            .find(|q| q.window == "weekly")
+            .unwrap();
+        assert!(w.stale && !w.limited);
     }
 
     #[test]

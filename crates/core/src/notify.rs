@@ -119,28 +119,66 @@ pub async fn tick(core: &Core) -> anyhow::Result<()> {
         .db
         .setting::<f64>("quota_low_threshold")?
         .unwrap_or(0.9);
-    for q in crate::stats::quota(core)?
-        .into_iter()
-        .filter(|q| q.used_fraction >= threshold)
-    {
-        let n = Notification {
-            kind: NotificationKind::QuotaLow,
-            title: format!("Quota low: {} {}", q.provider, q.window),
-            body: format!("{:.0}% used", q.used_fraction * 100.0),
-            link: Some("harness://stats".into()),
-            issue_id: None,
-            bot_id: None,
-        };
-        let key = format!(
-            "quota:{}:{}:{}",
-            q.provider,
-            q.window,
-            q.resets_at.unwrap_or(0)
-        );
-        let channels = routes(core, n.kind)?;
-        deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await?;
+    for q in crate::stats::quota(core)?.into_iter().filter(|q| !q.stale) {
+        if let Some((n, key)) = quota_alert(&q, threshold, now_ms()) {
+            let channels = routes(core, n.kind)?;
+            deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await?;
+        }
     }
     Ok(())
+}
+
+/// The alert for one live quota window: exhausted (refusing requests) over low, once per window
+/// period. The dedupe key rounds resets_at to the hour, since the usage endpoint and the response
+/// headers report the same reset a few seconds apart.
+pub(crate) fn quota_alert(
+    q: &crate::stats::QuotaStatus,
+    low_threshold: f64,
+    now: i64,
+) -> Option<(Notification, String)> {
+    let period = q.resets_at.map_or(0, |r| (r + 1_800_000) / 3_600_000);
+    let resets = match q.resets_at {
+        Some(r) if r > now => format!(
+            ", resets in {} ({})",
+            fmt_wait(r - now),
+            router::quota::fmt_iso(r)
+        ),
+        _ => String::new(),
+    };
+    let (kind, title, tag) = if q.limited {
+        (
+            NotificationKind::QuotaExhausted,
+            format!("Limit reached: {} {}", q.provider, q.window),
+            "quota_exhausted",
+        )
+    } else if q.used_fraction >= low_threshold {
+        (
+            NotificationKind::QuotaLow,
+            format!("Quota low: {} {}", q.provider, q.window),
+            "quota",
+        )
+    } else {
+        return None;
+    };
+    let n = Notification {
+        kind,
+        title,
+        body: format!("{:.0}% used{resets}", q.used_fraction * 100.0),
+        link: Some("harness://stats".into()),
+        issue_id: None,
+        bot_id: None,
+    };
+    Some((n, format!("{tag}:{}:{}:{period}", q.provider, q.window)))
+}
+
+/// `2h 05m`, `3d 4h`, `12m`.
+fn fmt_wait(ms: i64) -> String {
+    let m = ms / 60_000;
+    match m {
+        m if m >= 1440 => format!("{}d {}h", m / 1440, m % 1440 / 60),
+        m if m >= 60 => format!("{}h {:02}m", m / 60, m % 60),
+        m => format!("{m}m"),
+    }
 }
 
 /// needs_input unanswered longer than `escalate_after_min` -> Discord once per needs_input entry.
@@ -202,6 +240,7 @@ fn kind_str(kind: NotificationKind) -> &'static str {
         NotificationKind::ReviewReady => "review_ready",
         NotificationKind::BudgetExceeded => "budget_exceeded",
         NotificationKind::QuotaLow => "quota_low",
+        NotificationKind::QuotaExhausted => "quota_exhausted",
         NotificationKind::RoutineResult => "routine_result",
         NotificationKind::LongTaskDone => "long_task_done",
     }
@@ -235,7 +274,13 @@ fn routes(core: &Core, kind: NotificationKind) -> anyhow::Result<Vec<Channel>> {
             let mut v = vec![Channel::Os];
             if matches!(
                 kind,
-                IssueDone | IssueFailed | NeedsInput | ReviewReady | BudgetExceeded | QuotaLow
+                IssueDone
+                    | IssueFailed
+                    | NeedsInput
+                    | ReviewReady
+                    | BudgetExceeded
+                    | QuotaLow
+                    | QuotaExhausted
             ) {
                 v.push(Channel::Discord);
             }
@@ -326,7 +371,7 @@ fn embed(core: &Core, n: &Notification) -> anyhow::Result<serde_json::Value> {
     use NotificationKind::*;
     let color = match n.kind {
         IssueDone | LongTaskDone | RoutineResult => 0x2ecc71,
-        IssueFailed | BudgetExceeded => 0xe74c3c,
+        IssueFailed | BudgetExceeded | QuotaExhausted => 0xe74c3c,
         NeedsInput | ReviewReady | QuotaLow => 0xf1c40f,
     };
     let mut fields = Vec::new();
@@ -705,5 +750,69 @@ mod tests {
                 .starts_with("Budget exceeded")
         );
         assert_eq!(log_rows(&core).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn quota_exhausted_notifies_once_per_window() {
+        let core = core();
+        let mut rx = core.events.subscribe();
+        let reset = now_ms() + 2 * 3_600_000;
+        let w = |used: f64, resets_at: i64, limited: bool| router::quota::QuotaWindow {
+            provider: "anthropic".into(),
+            window: "5h".into(),
+            used_fraction: used,
+            resets_at: Some(resets_at),
+            limited,
+        };
+        crate::stats::record_quota(&core, &[w(0.5, reset, false)]).unwrap();
+        tick(&core).await.unwrap();
+        // Headers then report the rejection, with the reset a second off.
+        crate::stats::record_quota_headers(&core, &[w(1.0, reset + 1_000, true)]).unwrap();
+        tick(&core).await.unwrap();
+        tick(&core).await.unwrap();
+        let mut got = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let CoreEvent::Notification(n) = e {
+                got.push(n);
+            }
+        }
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, NotificationKind::QuotaExhausted);
+        assert_eq!(got[0].title, "Limit reached: anthropic 5h");
+        assert!(
+            got[0].body.starts_with("100% used, resets in 2h 00m ("),
+            "{}",
+            got[0].body
+        );
+
+        // A window that already reset is not alerted.
+        let q = crate::stats::QuotaStatus {
+            provider: "anthropic".into(),
+            window: "5h".into(),
+            used_fraction: 0.95,
+            resets_at: Some(10),
+            ts: 0,
+            burn_per_hour: None,
+            exhausts_at: None,
+            exhausts_before_reset: None,
+            limited: false,
+            stale: false,
+        };
+        let (n, key) = quota_alert(&q, 0.9, 0).unwrap();
+        assert_eq!(
+            (n.kind, key.as_str()),
+            (NotificationKind::QuotaLow, "quota:anthropic:5h:0")
+        );
+        assert!(
+            quota_alert(
+                &crate::stats::QuotaStatus {
+                    used_fraction: 0.5,
+                    ..q
+                },
+                0.9,
+                0
+            )
+            .is_none()
+        );
     }
 }

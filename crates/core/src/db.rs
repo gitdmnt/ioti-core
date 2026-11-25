@@ -91,6 +91,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("bots", "model_roles", "TEXT"),
     ("tasks", "started_at", "INTEGER"),
     ("report_items", "answer_note", "TEXT"),
+    ("quota_snapshots", "limited", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Drops tables of unreleased drafts of the reports feature (a `questions` table, and `reports` with a `body`

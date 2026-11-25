@@ -45,6 +45,10 @@ pub enum CoreEvent {
         job_id: i64,
         state: String,
     },
+    /// New subscription quota snapshots (usage poll or response headers) for this provider.
+    QuotaChanged {
+        provider: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +60,8 @@ pub enum NotificationKind {
     ReviewReady,
     BudgetExceeded,
     QuotaLow,
+    /// A subscription window refuses requests until it resets.
+    QuotaExhausted,
     RoutineResult,
     LongTaskDone,
 }

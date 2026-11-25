@@ -58,8 +58,11 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
   provider TEXT NOT NULL,
   window TEXT NOT NULL,
   used_fraction REAL NOT NULL,
-  resets_at INTEGER
+  resets_at INTEGER,
+  -- 1 when the provider refuses requests in this window until resets_at.
+  limited INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_quota_snapshots ON quota_snapshots(provider, window, ts);
 
 -- Latest normalized rate-limit header value per provider/model/key (router::RequestMetrics.rate_limit).
 -- Resets are unix ms.
