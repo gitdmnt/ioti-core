@@ -1050,7 +1050,7 @@ mod tests {
             .collect()
     }
 
-    const ORCHESTRATION: [&str; 13] = [
+    const ORCHESTRATION: [&str; 15] = [
         "ask_user",
         "memory_get",
         "memory_search",
@@ -1063,7 +1063,9 @@ mod tests {
         "task_create",
         "task_get",
         "task_list",
+        "task_merge",
         "task_message",
+        "task_move",
     ];
 
     #[test]

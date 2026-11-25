@@ -172,8 +172,13 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
     }
     s.push_str(
         " with `task_create`, giving a clear title and a \
-         self-contained instruction (goal, context, constraints, what to report); set `project_id` to work in a \
-         project's repository. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
+         self-contained instruction (goal, context, constraints, what to report). For work in a repository, \
+         pass it as `project` (an id or name: registered projects are not listed here, so look them up with \
+         `project_list`; or the repository's absolute path) instead of writing the path into the instruction: \
+         the task then works in its own git worktree and branch, and the harness merges its commits into the \
+         default branch when a turn ends. Use `worktree: false` for reading or research in the main checkout. \
+         Move a task created in the wrong place with `task_move`; merge a held or blocked branch with \
+         `task_merge`. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
          with `task_cancel`. A finished task turn files a structured report. Without decisions it \
          arrives as <system-input>: relay the outcome briefly. With decisions for the user it waits in the report \
          queue and you are not told. Take from the queue (`queue` take) only when the user asks for the next \

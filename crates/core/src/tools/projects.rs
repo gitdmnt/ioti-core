@@ -152,7 +152,7 @@ impl Projects {
                     ""
                 };
                 Ok(format!(
-                    "Registered project #{} {} at {} (branch {}, {}).{init} The user was notified. Pass project_id {} \
+                    "Registered project #{} {} at {} (branch {}, {}).{init} The user was notified. Pass project {} \
                      to task_create to work in it.",
                     p.id, p.name, p.path, p.default_branch, p.integrate, p.id
                 ))
@@ -219,7 +219,7 @@ fn details(core: &Core, bot_id: i64, r: &ProjectRow) -> anyhow::Result<String> {
     };
     Ok(format!(
         "{}\nremote: {remote}\nbranches left behind: {}\ncarried into worktrees: {carry}\nmemory held by: {lead}\n\
-         Pass project_id {} to task_create to work in it.\n\n# Project memory\n\n{mem}",
+         Pass project {} to task_create to work in it.\n\n# Project memory\n\n{mem}",
         line(r),
         r.branches,
         p.id

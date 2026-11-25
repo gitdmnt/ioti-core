@@ -92,6 +92,13 @@ pub fn root(core: &Core) -> PathBuf {
         .unwrap_or_else(|| default_root(&core.data_dir))
 }
 
+/// Where the worktree of `task_id` in project `project_id` lives (5.1).
+pub fn path_for(core: &Core, project_id: i64, task_id: i64) -> PathBuf {
+    root(core)
+        .join(project_id.to_string())
+        .join(task_id.to_string())
+}
+
 type Locks<M> = LazyLock<Mutex<HashMap<PathBuf, Arc<M>>>>;
 static REPO_LOCKS: Locks<Mutex<()>> = LazyLock::new(Mutex::default);
 static MERGE_LOCKS: Locks<tokio::sync::Mutex<()>> = LazyLock::new(Mutex::default);
@@ -357,9 +364,7 @@ pub fn ensure(core: &Core, task_id: i64) -> anyhow::Result<Option<Ready>> {
         return Ok(None);
     }
     let (repo, branch) = (row.repo(), row.branch());
-    let path = root(core)
-        .join(row.project.id.to_string())
-        .join(task_id.to_string());
+    let path = path_for(core, row.project.id, task_id);
     // Order (design 5.7, V0): add without a checkout, clone, then check out. The sources end up newer than
     // every cloned artifact, so cargo rebuilds the workspace's crates and never takes the main checkout's.
     let made = with_repo(repo, || -> anyhow::Result<Option<bool>> {
@@ -764,6 +769,83 @@ pub fn settle(core: &Core, task_id: i64) -> anyhow::Result<bool> {
     }
     remove(core, &row, keep_branch)?;
     Ok(true)
+}
+
+/// Whether `release` would give the task's worktree up: refused while the worktree has uncommitted changes
+/// or the branch has commits its base lacks, since commits never move to another repository. Ok also when
+/// the task has no project.
+pub fn check_release(core: &Core, task_id: i64) -> anyhow::Result<()> {
+    match load(core, task_id)? {
+        Some(row) => releasable(&row),
+        None => Ok(()),
+    }
+}
+
+fn releasable(row: &Row) -> anyhow::Result<()> {
+    if let Some(tree) = row.tree()
+        && is_dirty(&tree)?
+    {
+        bail!(
+            "the task's worktree {} has uncommitted changes. Have the task commit and merge them, or discard \
+             them, first",
+            tree.display()
+        );
+    }
+    let (repo, branch) = (row.repo(), row.branch());
+    if git(repo, &["rev-parse", "--verify", "--quiet", &branch]).is_ok() {
+        let n = ahead(repo, row.base(), &branch)?;
+        if n > 0 {
+            bail!(
+                "branch `{branch}` has {n} commit(s) not merged into `{}`. Merge them first (task_merge) or \
+                 have the task drop them; commits do not move to another repository",
+                row.base()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `task_move` (4.2): removes the task's worktree and branch after `check_release`'s checks.
+pub fn release(core: &Core, task_id: i64) -> anyhow::Result<()> {
+    let Some(row) = load(core, task_id)? else {
+        return Ok(());
+    };
+    releasable(&row)?;
+    remove(core, &row, false)
+}
+
+/// How a task's branch stands against its base, for `task_get` (5.9).
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct Diff {
+    /// Commits on the branch that the base lacks.
+    pub ahead: u64,
+    /// Commits on the base that the branch lacks.
+    pub behind: u64,
+    /// `git diff --stat <base>...<branch>` (what the task changed since the merge base).
+    pub stat: String,
+    /// Changed or untracked files in the worktree (not committed).
+    pub uncommitted: usize,
+}
+
+/// None: the task has no project or its branch is gone.
+pub fn diff(core: &Core, task_id: i64) -> anyhow::Result<Option<Diff>> {
+    let Some(row) = load(core, task_id)? else {
+        return Ok(None);
+    };
+    let (repo, branch, base) = (row.repo(), row.branch(), row.base());
+    if git(repo, &["rev-parse", "--verify", "--quiet", &branch]).is_err() {
+        return Ok(None);
+    }
+    let uncommitted = match row.tree() {
+        Some(tree) => git(&tree, &["status", "--porcelain"])?.lines().count(),
+        None => 0,
+    };
+    Ok(Some(Diff {
+        ahead: ahead(repo, base, &branch)?,
+        behind: ahead(repo, &branch, base)?,
+        stat: git(repo, &["diff", "--stat", &format!("{base}...{branch}")])?,
+        uncommitted,
+    }))
 }
 
 /// Removes the worktrees of tasks that were cancelled or failed more than a day ago.
