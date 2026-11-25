@@ -1610,6 +1610,7 @@ mod tests {
             context_window: 100_000,
             max_tokens: 1000,
             headers: Default::default(),
+            kind: None,
         }
     }
 

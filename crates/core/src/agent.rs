@@ -632,6 +632,7 @@ pub(crate) mod testutil {
             context_window,
             max_tokens: 4096,
             headers: Default::default(),
+            kind: None,
         }
     }
 

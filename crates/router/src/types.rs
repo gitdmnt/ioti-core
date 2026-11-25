@@ -24,6 +24,16 @@ pub struct Model {
     pub max_tokens: u64,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// None = chat; "image" = an image generation model (`Router::generate_image`, never a chat model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl Model {
+    /// Image generation model (the `image` role), not a chat model.
+    pub fn is_image(&self) -> bool {
+        self.kind.as_deref() == Some("image")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -32,6 +42,38 @@ pub struct ModelCost {
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+}
+
+/// One `Llm::generate_image` call.
+#[derive(Clone, Debug, Default)]
+pub struct ImageRequest {
+    pub prompt: String,
+    /// `WIDTHxHEIGHT`, an aspect ratio like `16:9`, or None/"auto" for the provider default. Providers
+    /// without pixel sizes get the nearest aspect ratio.
+    pub size: Option<String>,
+    /// OpenAI Images `quality` (low, medium, high, xhigh, max, auto); other providers ignore it.
+    pub quality: Option<String>,
+    /// Images to generate (1 to 10).
+    pub count: u32,
+    pub cancel: Option<CancellationToken>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneratedImage {
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImageResult {
+    pub images: Vec<GeneratedImage>,
+    /// Text the model returned besides the images (Gemini, hosted refusals).
+    pub text: Option<String>,
+    /// Token usage and cost at the image model's catalog rates.
+    pub usage: Usage,
+    /// Image model the provider reports having run (the Codex backend picks its own).
+    pub model: Option<String>,
+    pub metrics: RequestMetrics,
 }
 
 /// `provider/id` reference stored in bots, issues and stats.

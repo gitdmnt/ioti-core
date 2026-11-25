@@ -6,6 +6,7 @@ mod tests;
 
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use futures::{Future, StreamExt, stream};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -13,8 +14,8 @@ use crate::auth::{ResolvedAuth, request_headers};
 use crate::catalog::Compat;
 use crate::wire::{self, Run, with_cancel};
 use crate::{
-    AuthStore, Catalog, Content, Context, Event, EventStream, Llm, Model, StopReason,
-    StreamOptions, SystemBlock,
+    AuthStore, Catalog, Content, Context, Event, EventStream, ImageRequest, ImageResult, Llm,
+    Model, StopReason, StreamOptions, SystemBlock,
 };
 
 pub use crate::wire::cost;
@@ -42,6 +43,19 @@ impl Llm for Router {
             ctx.clone(),
             opts.clone(),
             resolve,
+        ))
+    }
+
+    fn generate_image<'a>(
+        &'a self,
+        model: &'a Model,
+        req: &'a ImageRequest,
+    ) -> BoxFuture<'a, anyhow::Result<ImageResult>> {
+        Box::pin(wire::images::generate(
+            &self.catalog,
+            &self.auth,
+            model,
+            req,
         ))
     }
 }

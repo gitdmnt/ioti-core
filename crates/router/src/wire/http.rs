@@ -16,6 +16,10 @@ static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
+pub(super) fn client() -> &'static reqwest::Client {
+    &CLIENT
+}
+
 pub(super) async fn send(req: &Request) -> Result<reqwest::Response, String> {
     let mut b = CLIENT.post(&req.url).json(&req.body);
     for (k, v) in &req.headers {

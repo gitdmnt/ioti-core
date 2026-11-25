@@ -1,18 +1,24 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use futures::future::BoxFuture;
 use futures::stream;
 
 use crate::{
-    Content, Context, Event, EventStream, Llm, Message, Model, RequestMetrics, StopReason,
-    StreamOptions, Usage,
+    Content, Context, Event, EventStream, GeneratedImage, ImageRequest, ImageResult, Llm, Message,
+    Model, RequestMetrics, StopReason, StreamOptions, Usage,
 };
+
+/// What `ScriptedLlm::generate_image` returns for every image: PNG magic plus a marker.
+pub const SCRIPTED_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nscripted";
 
 /// Test double: each `stream` call pops the next scripted assistant content and records the context it saw.
 #[derive(Default)]
 pub struct ScriptedLlm {
     turns: Mutex<VecDeque<Vec<Content>>>,
     pub seen: Mutex<Vec<Context>>,
+    /// Prompts of `generate_image` calls.
+    pub image_prompts: Mutex<Vec<String>>,
 }
 
 impl ScriptedLlm {
@@ -20,6 +26,7 @@ impl ScriptedLlm {
         Self {
             turns: Mutex::new(turns.into_iter().collect()),
             seen: Mutex::default(),
+            image_prompts: Mutex::default(),
         }
     }
 
@@ -70,5 +77,23 @@ impl Llm for ScriptedLlm {
                 metrics: RequestMetrics::default(),
             },
         ]))
+    }
+
+    fn generate_image<'a>(
+        &'a self,
+        model: &'a Model,
+        req: &'a ImageRequest,
+    ) -> BoxFuture<'a, anyhow::Result<ImageResult>> {
+        self.image_prompts.lock().unwrap().push(req.prompt.clone());
+        let image = GeneratedImage {
+            mime_type: "image/png".into(),
+            data: SCRIPTED_IMAGE.to_vec(),
+        };
+        let out = ImageResult {
+            images: vec![image; req.count.max(1) as usize],
+            model: Some(model.id.clone()),
+            ..Default::default()
+        };
+        Box::pin(async move { Ok(out) })
     }
 }

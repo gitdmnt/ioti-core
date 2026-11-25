@@ -245,6 +245,7 @@ pub(crate) mod tests {
             context_window: 200_000,
             max_tokens: 8_000,
             headers: Default::default(),
+            kind: None,
         }
     }
 

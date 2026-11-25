@@ -105,5 +105,6 @@ pub fn model(provider: &str, id: &str, base_url: &str) -> Model {
         context_window: 1_000_000,
         max_tokens: 65_536,
         headers: Default::default(),
+        kind: None,
     }
 }

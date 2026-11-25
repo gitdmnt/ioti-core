@@ -11,7 +11,9 @@ use crate::wire::{
     Protocol, completions_body, now_ms, protocol, rate_limit_headers, retry_after, target,
     transform_messages,
 };
-use crate::{CacheTtl, Cost, Effort, Message, ModelCost, RequestMetrics, ToolDef, Usage};
+use crate::{
+    CacheTtl, Cost, Effort, Message, ModelCost, RequestMetrics, ToolDef, Usage, model_ref,
+};
 
 // region: helpers
 
@@ -33,6 +35,7 @@ fn model(provider: &str, id: &str, api: &str, base_url: &str) -> Model {
         context_window: 200_000,
         max_tokens: 64_000,
         headers: BTreeMap::new(),
+        kind: None,
     }
 }
 
@@ -1842,4 +1845,169 @@ fn images_are_replaced_for_text_only_models() {
     let body = completions_body(&m, &Compat::default(), &ctx, &StreamOptions::default());
     let parts = body["messages"][1]["content"].as_array().unwrap();
     assert!(parts.iter().all(|p| p["type"] == "text"), "{parts:?}");
+}
+
+// region: image generation
+
+fn image_model(provider: &str, id: &str, api: &str, base_url: &str) -> Model {
+    Model {
+        kind: Some("image".into()),
+        cost: ModelCost {
+            input: 5.0,
+            output: 30.0,
+            ..Default::default()
+        },
+        ..model(provider, id, api, base_url)
+    }
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake";
+
+fn b64(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+fn image_router(models: Vec<Model>, compat: std::collections::HashMap<String, Compat>) -> Router {
+    Router::new(
+        Arc::new(Catalog::with_compat(models, compat)),
+        Arc::new(AuthStore::in_memory()),
+    )
+    .unwrap()
+}
+
+fn image_req(prompt: &str, size: Option<&str>, count: u32) -> ImageRequest {
+    ImageRequest {
+        prompt: prompt.into(),
+        size: size.map(str::to_string),
+        quality: Some("high".into()),
+        count,
+        cancel: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn openai_images_api_request_and_decode() {
+    let resp = json!({
+        "data": [{"b64_json": b64(PNG)}],
+        "usage": {"input_tokens": 100_000, "output_tokens": 200_000},
+    });
+    let (base, seen) = serve(vec![(200, vec![], resp.to_string())]).await;
+    let m = image_model("openai", "gpt-image-2.5-flare", "openai-images", &base);
+    let router = image_router(vec![m.clone()], Default::default());
+    let out = router
+        .generate_image(&m, &image_req("a fox", Some("16:9"), 1))
+        .await
+        .unwrap();
+    assert_eq!(out.images.len(), 1);
+    assert_eq!(out.images[0].mime_type, "image/png");
+    assert_eq!(out.images[0].data, PNG);
+    assert!((out.usage.cost.total - 6.5).abs() < 1e-9, "{:?}", out.usage);
+    let rec = &seen.lock().unwrap()[0];
+    assert_eq!(rec.path, "/images/generations");
+    assert_eq!(rec.body["model"], "gpt-image-2.5-flare");
+    assert_eq!(rec.body["size"], "1536x1024");
+    assert_eq!(rec.body["quality"], "high");
+    assert_eq!(rec.body["n"], 1);
+    // GPT image models always return base64 and reject `response_format`.
+    assert!(rec.body.get("response_format").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gemini_image_request_and_decode() {
+    let resp = json!({
+        "candidates": [{"content": {"parts": [
+            {"text": "here"},
+            {"inlineData": {"mimeType": "image/png", "data": b64(PNG)}},
+        ]}}],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 1290},
+    });
+    let (base, seen) = serve(vec![(200, vec![], resp.to_string())]).await;
+    let m = image_model(
+        "google",
+        "gemini-3.1-flash-image",
+        "google-generative-ai",
+        &base,
+    );
+    let router = image_router(vec![m.clone()], Default::default());
+    let out = router
+        .generate_image(&m, &image_req("a fox", Some("1536x864"), 1))
+        .await
+        .unwrap();
+    assert_eq!(out.images[0].data, PNG);
+    assert_eq!(out.text.as_deref(), Some("here"));
+    assert_eq!(out.usage.output, 1290);
+    let rec = &seen.lock().unwrap()[0];
+    assert_eq!(rec.path, "/models/gemini-3.1-flash-image:generateContent");
+    assert_eq!(
+        rec.body["generationConfig"]["responseModalities"],
+        json!(["IMAGE"])
+    );
+    assert_eq!(
+        rec.body["generationConfig"]["imageConfig"]["aspectRatio"],
+        "16:9"
+    );
+    assert_eq!(rec.body["contents"][0]["parts"][0]["text"], "a fox");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_image_tool_uses_the_cheapest_carrier() {
+    let events = sse(&[
+        json!({"type": "response.output_item.done", "item": {"type": "image_generation_call", "result": b64(PNG)}}),
+        json!({"type": "response.completed", "response": {
+            "output": [],
+            "tools": [{"type": "image_generation", "model": "gpt-image-2"}],
+            "usage": {"input_tokens": 50, "output_tokens": 10},
+        }}),
+    ]);
+    let (base, seen) = serve(vec![(200, vec![], events)]).await;
+    let img = image_model("openai", "gpt-image-2", "openai-responses", &base);
+    let cheap = model("openai", "gpt-cheap", "openai-responses", &base);
+    let dear = Model {
+        cost: ModelCost {
+            input: 30.0,
+            ..Default::default()
+        },
+        ..model("openai", "gpt-dear", "openai-responses", &base)
+    };
+    let carrier = Compat {
+        hosted_image: true,
+        ..Default::default()
+    };
+    let compat = [
+        (model_ref(&cheap), carrier.clone()),
+        (model_ref(&dear), carrier),
+    ]
+    .into_iter()
+    .collect();
+    let router = image_router(vec![img.clone(), dear, cheap], compat);
+    let out = router
+        .generate_image(&img, &image_req("a fox", Some("1024x1024"), 1))
+        .await
+        .unwrap();
+    assert_eq!(out.images[0].data, PNG);
+    assert_eq!(out.model.as_deref(), Some("gpt-image-2"));
+    let rec = &seen.lock().unwrap()[0];
+    assert_eq!(rec.path, "/responses");
+    assert_eq!(rec.body["model"], "gpt-cheap");
+    assert_eq!(rec.body["tools"][0]["type"], "image_generation");
+    assert_eq!(rec.body["tools"][0]["model"], "gpt-image-2");
+    assert_eq!(rec.body["tools"][0]["size"], "1024x1024");
+    assert_eq!(rec.body["tool_choice"]["type"], "image_generation");
+}
+
+#[tokio::test]
+async fn chat_models_cannot_generate_images() {
+    let m = model(
+        "openai",
+        "gpt-5",
+        "openai-responses",
+        "http://localhost:1/v1",
+    );
+    let router = image_router(vec![m.clone()], Default::default());
+    let err = router
+        .generate_image(&m, &image_req("a fox", None, 1))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not an image model"), "{err}");
 }

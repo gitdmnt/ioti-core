@@ -17,6 +17,7 @@ pub use types::*;
 /// URL and full header set a model's request goes to (web search groundings reuse the router's transport).
 pub use wire::endpoint::{Endpoint as WireEndpoint, target as wire_endpoint};
 
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
 /// `HARNESS_*` variable, falling back to the misspelled `HERNESS_*` name of earlier releases.
@@ -34,4 +35,15 @@ pub type EventStream = BoxStream<'static, Event>;
 pub trait Llm: Send + Sync {
     /// Never fails eagerly: transport/auth errors arrive as a terminal `Event::Error`.
     fn stream(&self, model: &Model, ctx: &Context, opts: &StreamOptions) -> EventStream;
+
+    /// Generates images with an image model (`Model::is_image`). Backends without it fail.
+    fn generate_image<'a>(
+        &'a self,
+        model: &'a Model,
+        _req: &'a ImageRequest,
+    ) -> BoxFuture<'a, anyhow::Result<ImageResult>> {
+        Box::pin(async move {
+            anyhow::bail!("image generation is not available for {}", model_ref(model))
+        })
+    }
 }

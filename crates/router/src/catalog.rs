@@ -72,6 +72,9 @@ pub struct Compat {
     /// Cheaper same-provider model id `web_search` swaps to for hosted searches.
     #[serde(default)]
     pub web_search_model: Option<String>,
+    /// Chat model that can carry a Responses `image_generation` call for a hosted image model (Codex).
+    #[serde(default)]
+    pub hosted_image: bool,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +122,12 @@ impl Catalog {
     /// Fixed model list, no custom file (tests). `save_custom` keeps changes in memory only.
     pub fn from_models(models: Vec<Model>) -> Self {
         Self::build(models, HashMap::new(), None)
+    }
+
+    /// Fixed models with request quirks (tests).
+    #[cfg(test)]
+    pub(crate) fn with_compat(models: Vec<Model>, compat: HashMap<String, Compat>) -> Self {
+        Self::build(models, compat, None)
     }
 
     fn build(
@@ -239,6 +248,7 @@ mod tests {
             context_window: 32_000,
             max_tokens: 4_096,
             headers: Default::default(),
+            kind: None,
         }
     }
 
@@ -257,6 +267,29 @@ mod tests {
             all.iter()
                 .any(|m| catalog.compat(m).max_tokens_field.is_some())
         );
+    }
+
+    #[test]
+    fn bundled_image_models_are_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::load(&dir.path().join("custom.json")).unwrap();
+        let flare = catalog.get("openai/gpt-image-2.5-flare").unwrap();
+        assert!(flare.is_image());
+        assert_eq!(flare.api, "openai-images");
+        let codex = catalog.get("openai-codex/gpt-image-2").unwrap();
+        assert!(codex.is_image());
+        assert_eq!(codex.api, "openai-codex-responses");
+        assert!(catalog.get("openai/gpt-image-1").is_none());
+        assert!(
+            !catalog
+                .get("anthropic/claude-haiku-4-5")
+                .unwrap()
+                .is_image()
+        );
+        // The Codex image tool needs a chat model to carry it.
+        assert!(catalog.all().iter().any(|m| m.provider == "openai-codex"
+            && !m.is_image()
+            && catalog.compat(m).hosted_image));
     }
 
     #[test]

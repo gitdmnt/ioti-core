@@ -7,6 +7,7 @@ mod completions;
 pub(crate) mod endpoint;
 mod google;
 mod http;
+pub(crate) mod images;
 mod ollama;
 mod responses;
 mod transform;

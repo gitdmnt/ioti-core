@@ -1654,6 +1654,7 @@ mod tests {
             context_window: 200_000,
             max_tokens: 8192,
             headers: Default::default(),
+            kind: None,
         }
     }
 
