@@ -642,7 +642,7 @@ const TASK_THREAD_SQL: &str = "(r.thread_kind = 'task' OR th.kind = 'task')";
 
 /// One row of the project comparison.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ProjectRow {
+pub struct ProjectCompareRow {
     /// `project` | `unassigned` | `bot`, as in `PROJECT_GROUP_SQL`.
     pub group: String,
     pub project_id: Option<i64>,
@@ -662,7 +662,7 @@ pub struct ProjectRow {
 
 /// Projects side by side: projects by cost, then task threads without a project, then the bots' own work.
 /// Compaction on a task thread is recorded with the task's project, so it counts there.
-pub fn project_compare(core: &Core, f: &Filter) -> anyhow::Result<Vec<ProjectRow>> {
+pub fn project_compare(core: &Core, f: &Filter) -> anyhow::Result<Vec<ProjectCompareRow>> {
     let (w, p) = f.clause("r.ts", "r.");
     let sql = format!(
         "SELECT {PROJECT_GROUP_SQL} AS g, r.project_id AS pid, MAX(pr.name),
@@ -674,7 +674,7 @@ pub fn project_compare(core: &Core, f: &Filter) -> anyhow::Result<Vec<ProjectRow
          WHERE {w} GROUP BY g, pid ORDER BY g = 'bot', g = 'unassigned', SUM(r.cost_total) DESC"
     );
     let mut rows = query(core, &sql, p, |row| {
-        Ok(ProjectRow {
+        Ok(ProjectCompareRow {
             group: row.get(0)?,
             project_id: row.get(1)?,
             label: row.get(2)?,
