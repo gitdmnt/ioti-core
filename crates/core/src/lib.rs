@@ -25,6 +25,7 @@ pub mod tools;
 pub mod web;
 
 // CoreProjects
+pub mod project_backfill;
 pub mod projects;
 pub mod worktree;
 
