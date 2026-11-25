@@ -869,11 +869,11 @@ fn report_text(c: &Connection, id: i64) -> anyhow::Result<String> {
         s.push_str(&format!("\n  section: {}", clip(&body?, 2000)));
     }
     let mut st = c.prepare(
-        "SELECT key, question, context, options, recommended, default_value, answer FROM report_items WHERE report_id = ?1 ORDER BY id",
+        "SELECT key, question, context, options, recommended, default_value, answer, answer_note FROM report_items WHERE report_id = ?1 ORDER BY id",
     )?;
     let rows = st.query_map([id], |r| {
         Ok(format!(
-            "\n  item {}: {}\n    context: {}\n    options: {} (recommended {}, default {})\n    answer: {}",
+            "\n  item {}: {}\n    context: {}\n    options: {} (recommended {}, default {})\n    answer: {}\n    note: {}",
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
@@ -881,6 +881,7 @@ fn report_text(c: &Connection, id: i64) -> anyhow::Result<String> {
             r.get::<_, Option<String>>(4)?.unwrap_or_default(),
             r.get::<_, Option<String>>(5)?.unwrap_or_default(),
             r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(7)?.unwrap_or_default(),
         ))
     })?;
     for row in rows {
@@ -1406,7 +1407,8 @@ impl Sx {
                        SELECT 1 FROM report_items i WHERE i.report_id = r.id AND ( \
                          instr(lower(i.question), lower(?2)) OR instr(lower(i.context), lower(?2)) \
                          OR instr(lower(i.options), lower(?2)) OR instr(lower(coalesce(i.recommended, '')), lower(?2)) \
-                         OR instr(lower(coalesce(i.default_value, '')), lower(?2)) OR instr(lower(coalesce(i.answer, '')), lower(?2))))) \
+                         OR instr(lower(coalesce(i.default_value, '')), lower(?2)) OR instr(lower(coalesce(i.answer, '')), lower(?2)) \
+                         OR instr(lower(coalesce(i.answer_note, '')), lower(?2))))) \
                      ORDER BY r.id LIMIT 20"
                 ))?;
                 let ids = st
@@ -1609,7 +1611,7 @@ fn tool_def(name: &str) -> ToolDef {
             &["query"],
         ),
         "search_reports" => (
-            "Case-insensitive substring search over reports to the user: title, sections, and each decision item's question, context, options, recommendation, default and answer.",
+            "Case-insensitive substring search over reports to the user: title, sections, and each decision item's question, context, options, recommendation, default, answer and the user's free-text note.",
             json!({ "query": query }),
             &["query"],
         ),
@@ -2305,12 +2307,22 @@ mod tests {
                      INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0), (2, 'bot', 2, 0);
                      INSERT INTO reports(id, bot_id, title, created_at, updated_at) VALUES (1, 1, 'Animals', 0, 0), (2, 2, 'Zebra', 0, 0);
                      INSERT INTO report_sections(id, report_id, thread_id, body, created_at) VALUES (1, 1, 1, 'findings', 0), (2, 2, 2, 'zebra', 0);
-                     INSERT INTO report_items(report_id, section_id, thread_id, key, question, kind, answer)
-                       VALUES (1, 1, 1, 'a', 'Which animal?', 'text', 'the zebra'), (2, 2, 2, 'a', 'q', 'text', 'zebra');",
+                     INSERT INTO report_items(report_id, section_id, thread_id, key, question, kind, answer, answer_note)
+                       VALUES (1, 1, 1, 'a', 'Which animal?', 'choice', 'horse', 'the zebra'), (2, 2, 2, 'a', 'q', 'text', 'zebra', 'zebra too');",
                 )?;
                 Ok(())
             })
             .unwrap();
+        // Report 1 has "the zebra" only in the user's free-text note.
+        let sx = Sx {
+            core: core.clone(),
+            job_id: 0,
+            bot_id: Some(1),
+        };
+        let found = sx
+            .handle("search_reports", json!({ "query": "THE ZEBRA" }))
+            .unwrap();
+        assert!(found.starts_with("report 1\n"), "{found}");
         let mut rx = core.events.subscribe();
         let job = start(core.clone(), Some(1), "zebra".into()).unwrap();
         assert_eq!(
@@ -2329,7 +2341,9 @@ mod tests {
             ("delete_report", Some(1))
         );
         assert!(
-            items[0].before.contains("answer: the zebra"),
+            items[0]
+                .before
+                .contains("answer: horse\n    note: the zebra"),
             "{}",
             items[0].before
         );
@@ -2360,7 +2374,9 @@ mod tests {
         // The out-of-scope report keeps every text column.
         let seen = core.db.with(|c| report_text(c, 2)).unwrap();
         assert!(
-            seen.contains("section: zebra") && seen.contains("answer: zebra"),
+            seen.contains("section: zebra")
+                && seen.contains("answer: zebra")
+                && seen.contains("note: zebra too"),
             "{seen}"
         );
     }

@@ -61,8 +61,11 @@ pub struct Item {
     pub recommended: Option<String>,
     pub default: Option<String>,
     pub required: bool,
-    /// The chosen option or text; multi_choice: a JSON array of options. None = unanswered.
+    /// The chosen option or text; multi_choice: a JSON array of options. None = no option chosen.
     pub answer: Option<String>,
+    /// Free text the user wrote besides the options (choice, multi_choice, yes_no). With no option chosen it
+    /// stands alone as an "other" answer.
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -149,7 +152,7 @@ fn hydrate(c: &Connection, r: &mut Report) -> rusqlite::Result<()> {
         .collect::<rusqlite::Result<_>>()?;
     r.items = c
         .prepare_cached(
-            "SELECT key, section_id, thread_id, task_id, question, context, kind, options, recommended, default_value, required, answer
+            "SELECT key, section_id, thread_id, task_id, question, context, kind, options, recommended, default_value, required, answer, answer_note
              FROM report_items WHERE report_id = ?1 ORDER BY id",
         )?
         .query_map([r.id], |r| {
@@ -166,6 +169,7 @@ fn hydrate(c: &Connection, r: &mut Report) -> rusqlite::Result<()> {
                 default: r.get(9)?,
                 required: r.get(10)?,
                 answer: r.get(11)?,
+                note: r.get(12)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -489,14 +493,38 @@ fn answer_value(it: &Item, v: Option<&Value>) -> anyhow::Result<Option<String>> 
     }
 }
 
-/// Readable answer for the delivered text (multi_choice JSON → comma list).
+/// Normalizes one submitted free-text note; only option kinds take one (a text item's answer is free text).
+fn note_value(it: &Item, v: Option<&String>) -> anyhow::Result<Option<String>> {
+    let Some(v) = v.map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        it.kind != "text",
+        "\"{}\" is a text item; put the text in its answer",
+        it.question
+    );
+    Ok(Some(v.to_owned()))
+}
+
+/// Readable answer for the delivered text (multi_choice JSON → comma list), keeping the chosen options apart
+/// from the user's own words: `A (note: …)`, or `other: …` when only free text was given.
 fn display(it: &Item) -> String {
-    match &it.answer {
-        None => "(no answer)".into(),
-        Some(a) if it.kind == "multi_choice" => serde_json::from_str::<Vec<String>>(a)
-            .map(|v| v.join(", "))
-            .unwrap_or_else(|_| a.clone()),
-        Some(a) => a.clone(),
+    let picked = it.answer.as_ref().map(|a| {
+        if it.kind == "multi_choice" {
+            serde_json::from_str::<Vec<String>>(a)
+                .map(|v| v.join(", "))
+                .unwrap_or_else(|_| a.clone())
+        } else {
+            a.clone()
+        }
+    });
+    // Continuation lines stay inside the item's bullet.
+    let note = it.note.as_ref().map(|n| n.replace('\n', "\n    "));
+    match (picked, note) {
+        (None, None) => "(no answer)".into(),
+        (Some(p), None) => p,
+        (Some(p), Some(n)) => format!("{p} (note: {n})"),
+        (None, Some(n)) => format!("other: {n}"),
     }
 }
 
@@ -512,25 +540,28 @@ fn by_thread(items: &[Item]) -> Vec<(i64, Option<i64>, Vec<&Item>)> {
     groups
 }
 
-/// The user's form from the Reports tab: item id → answer (string, or array for multi_choice). Every required
-/// item needs an answer. Marks the report answered and sends each asking thread its answers as one system input
+/// The user's form from the Reports tab: item id → answer (string, or array for multi_choice), and item id →
+/// free-text note for option kinds. A required item needs an option or a note (free text alone counts as
+/// "other"). Marks the report answered and sends each asking thread its answers as one system input
 /// (a finished task reopens). A report without items is just marked read; nothing is delivered.
 pub fn submit(
     core: &Arc<Core>,
     id: i64,
     answers: &HashMap<String, Value>,
+    notes: &HashMap<String, String>,
 ) -> anyhow::Result<Report> {
     let r = get(core, id)?;
     anyhow::ensure!(r.status == "open", "report #{id} is already {}", r.status);
     let mut values = Vec::new();
     for it in &r.items {
         let v = answer_value(it, answers.get(&it.id))?;
+        let note = note_value(it, notes.get(&it.id))?;
         anyhow::ensure!(
-            v.is_some() || !it.required,
+            v.is_some() || note.is_some() || !it.required,
             "\"{}\" needs an answer",
             it.question
         );
-        values.push((it.id.clone(), v));
+        values.push((it.id.clone(), v, note));
     }
     let now = now_ms();
     let n = core.db.with(|c| {
@@ -539,10 +570,11 @@ pub fn submit(
             "UPDATE reports SET status = 'answered', answered_at = ?2 WHERE id = ?1 AND status = 'open'",
             params![id, now],
         )?;
-        for (key, v) in &values {
+        for (key, v, note) in &values {
+            let answered = (v.is_some() || note.is_some()).then_some(now);
             tx.execute(
-                "UPDATE report_items SET answer = ?3, answered_at = ?4 WHERE report_id = ?1 AND key = ?2",
-                params![id, key, v, v.as_ref().map(|_| now)],
+                "UPDATE report_items SET answer = ?3, answer_note = ?4, answered_at = ?5 WHERE report_id = ?1 AND key = ?2",
+                params![id, key, v, note, answered],
             )?;
         }
         tx.commit()?;
@@ -776,6 +808,7 @@ mod tests {
             &core,
             r.id,
             &HashMap::from([("db".into(), json!("sqlite"))]),
+            &HashMap::new(),
         )
         .unwrap_err();
         assert!(
@@ -786,6 +819,7 @@ mod tests {
             &core,
             r.id,
             &HashMap::from([("db".into(), json!("mysql")), ("feat".into(), json!(["a"]))]),
+            &HashMap::new(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("not an option"), "{err}");
@@ -794,11 +828,11 @@ mod tests {
             ("db".into(), json!("sqlite")),
             ("feat".into(), json!(["a", "c"])),
         ]);
-        let r = submit(&core, r.id, &answers).unwrap();
+        let r = submit(&core, r.id, &answers, &HashMap::new()).unwrap();
         assert_eq!(r.status, "answered");
         assert_eq!(r.items[1].answer.as_deref(), Some(r#"["a","c"]"#));
         assert!(
-            submit(&core, r.id, &answers)
+            submit(&core, r.id, &answers, &HashMap::new())
                 .unwrap_err()
                 .to_string()
                 .contains("already answered")
@@ -816,6 +850,88 @@ mod tests {
         );
     }
 
+    /// Free text next to the options: alone it is an "other" answer that satisfies a required item, with an
+    /// option it is a note; the delivered text keeps the two apart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn free_text_notes_alone_and_with_options() {
+        let (core, _llm, _dir) = testutil::core(
+            vec![ScriptedLlm::text("noted"), ScriptedLlm::text(NOOP)],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let mut text = item("why", "text", &[]);
+        text.required = false;
+        let r = create(
+            &core,
+            bot_w(&bot),
+            "Notes",
+            "body",
+            &[
+                item("db", "choice", &["sqlite", "postgres"]),
+                item("feat", "multi_choice", &["a", "b"]),
+                item("go", "yes_no", &[]),
+                text,
+            ],
+        )
+        .unwrap();
+        let note = |k: &str, v: &str| (k.to_string(), v.to_string());
+
+        // A blank note does not count; a required item still needs an option or real text.
+        let err = submit(
+            &core,
+            r.id,
+            &HashMap::from([("feat".into(), json!(["a"])), ("go".into(), json!("yes"))]),
+            &HashMap::from([note("db", "  ")]),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("\"db?\" needs an answer"), "{err}");
+        // A text item's answer already is free text.
+        let err = submit(
+            &core,
+            r.id,
+            &HashMap::from([
+                ("db".into(), json!("sqlite")),
+                ("feat".into(), json!(["a"])),
+                ("go".into(), json!("yes")),
+            ]),
+            &HashMap::from([note("why", "x")]),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("text item"), "{err}");
+
+        let r = submit(
+            &core,
+            r.id,
+            &HashMap::from([
+                ("feat".into(), json!(["a", "b"])),
+                ("go".into(), json!("no")),
+            ]),
+            &HashMap::from([
+                note("db", " duckdb, it is embedded \n and columnar "),
+                note("feat", "b only later"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(r.status, "answered");
+        assert_eq!(r.items[0].answer, None);
+        assert_eq!(
+            r.items[0].note.as_deref(),
+            Some("duckdb, it is embedded \n and columnar")
+        );
+        assert_eq!(r.items[1].note.as_deref(), Some("b only later"));
+        assert_eq!(r.items[2].note, None);
+
+        eventually(|| inputs(&core, bot.thread_id).len() == 1).await;
+        let got = &inputs(&core, bot.thread_id)[0];
+        assert!(
+            got.contains("- [db] db? → other: duckdb, it is embedded \n     and columnar")
+                && got.contains("- [feat] feat? → a, b (note: b only later)")
+                && got.contains("- [go] go? → no\n")
+                && got.contains("- [why] why? → (no answer)"),
+            "{got}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn report_without_items_and_dismissal() {
         let (core, _llm, _dir) = testutil::core(
@@ -826,7 +942,9 @@ mod tests {
         let w = bot_w(&bot);
         let pure = create(&core, w, "Status", "All good.", &[]).unwrap();
         assert_eq!(
-            submit(&core, pure.id, &HashMap::new()).unwrap().status,
+            submit(&core, pure.id, &HashMap::new(), &HashMap::new())
+                .unwrap()
+                .status,
             "answered"
         );
         let own = create(&core, w, "A", "", &[item("a", "yes_no", &[])]).unwrap();
@@ -929,6 +1047,7 @@ mod tests {
             &core,
             rid,
             &HashMap::from([("db".into(), json!("pg")), ("ui".into(), json!("dark"))]),
+            &HashMap::new(),
         )
         .unwrap();
         eventually(|| inputs(&core, a.thread_id).len() == 2).await;

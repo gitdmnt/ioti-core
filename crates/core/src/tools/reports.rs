@@ -172,7 +172,7 @@ impl Tool for ReportToUser {
             name: NAME.into(),
             description: "Reports to the user, one per topic: Markdown sections explaining the situation, then \
                 decision items the user answers in one form (choice, multi_choice, text, yes_no; mark the option you \
-                recommend). Put user-facing findings and every decision here instead of asking in prose, especially \
+                recommend; the user may also answer an option item in free text, alone or beside the options). Put user-facing findings and every decision here instead of asking in prose, especially \
                 several decisions at once. Before `create`, call `list`: if an open report covers a related topic, \
                 `append` a section (and items) to it; otherwise create a new one. Keep the user's Reports tab short. \
                 It does not block: each answer arrives later as <system-input> to the thread that asked it (a \

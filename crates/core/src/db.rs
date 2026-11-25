@@ -90,6 +90,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "effort", "TEXT"),
     ("bots", "model_roles", "TEXT"),
     ("tasks", "started_at", "INTEGER"),
+    ("report_items", "answer_note", "TEXT"),
 ];
 
 /// Drops tables of unreleased drafts of the reports feature (a `questions` table, and `reports` with a `body`
@@ -222,6 +223,33 @@ mod tests {
             .with(|c| Ok(c.query_row("SELECT tools_tasks_only FROM bots", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(v, 0, "existing bots keep their tools on the main thread");
+    }
+
+    #[test]
+    fn report_items_gain_answer_note_and_keep_answers() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE reports (id INTEGER PRIMARY KEY, bot_id INTEGER NOT NULL, title TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, answered_at INTEGER);
+             CREATE TABLE report_items (id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL, section_id INTEGER NOT NULL,
+               thread_id INTEGER NOT NULL, task_id INTEGER, key TEXT NOT NULL, question TEXT NOT NULL,
+               context TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, options TEXT NOT NULL DEFAULT '[]', recommended TEXT,
+               default_value TEXT, required INTEGER NOT NULL DEFAULT 1, answer TEXT, answered_at INTEGER);
+             INSERT INTO report_items(report_id, section_id, thread_id, key, question, kind, answer)
+               VALUES (1, 1, 1, 'db', 'DB?', 'choice', 'sqlite');",
+        )
+        .unwrap();
+        let db = super::Db::init(conn).unwrap();
+        let (answer, note): (String, Option<String>) = db
+            .with(|c| {
+                Ok(
+                    c.query_row("SELECT answer, answer_note FROM report_items", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!((answer.as_str(), note), ("sqlite", None));
     }
 
     #[test]

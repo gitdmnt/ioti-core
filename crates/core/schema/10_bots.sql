@@ -1,6 +1,6 @@
 -- OWNER: CoreBots. Content-bearing tables (forget scope): threads/events/events_fts, prefix_snapshots, memories/memories_fts,
 -- tasks (title, note), reports (title), report_sections (body), report_items (question, context, options, recommended,
--- default_value, answer).
+-- default_value, answer, answer_note).
 CREATE TABLE IF NOT EXISTS bots (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -52,7 +52,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, id);
 -- sub-agent tasks, plus decision items answered in one form. Each section and item records the thread that wrote it;
 -- on submit every answer goes back to the thread that asked (a finished task reopens).
 -- Content-bearing columns (forget scope): reports.title, report_sections.body, report_items (question, context,
--- options, recommended, default_value, answer).
+-- options, recommended, default_value, answer, answer_note).
 CREATE TABLE IF NOT EXISTS reports (
   id INTEGER PRIMARY KEY,
   bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS report_sections (
 CREATE INDEX IF NOT EXISTS idx_report_sections ON report_sections(report_id, id);
 CREATE INDEX IF NOT EXISTS idx_report_sections_task ON report_sections(task_id);
 
--- kind: choice | multi_choice | text | yes_no. answer: the option / text; multi_choice = JSON array; NULL = unanswered.
+-- kind: choice | multi_choice | text | yes_no. answer: the option / text; multi_choice = JSON array; NULL = no option.
+-- answer_note: the user's free text beside the options (option kinds); alone it is an "other" answer.
 CREATE TABLE IF NOT EXISTS report_items (
   id INTEGER PRIMARY KEY,
   report_id INTEGER NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
@@ -91,6 +92,7 @@ CREATE TABLE IF NOT EXISTS report_items (
   default_value TEXT,
   required INTEGER NOT NULL DEFAULT 1,
   answer TEXT,
+  answer_note TEXT,
   answered_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_report_items ON report_items(report_id, id);
