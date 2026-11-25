@@ -634,8 +634,6 @@ pub struct LeaderboardRow {
     pub model: String,
     /// `None` = no reasoning request.
     pub effort: Option<String>,
-    /// Roles the tasks were created with, sorted.
-    pub roles: Vec<String>,
     /// done + failed + cancelled.
     pub tasks: i64,
     pub done: i64,
@@ -695,23 +693,16 @@ pub fn leaderboard(core: &Core, f: &Filter) -> anyhow::Result<Vec<LeaderboardRow
                 SUM(t.status = 'cancelled'),
                 AVG(CASE WHEN t.started_at IS NOT NULL AND t.finished_at IS NOT NULL
                          THEN t.finished_at - t.started_at END),
-                COUNT(u.thread_id), AVG(u.n), AVG(u.i), AVG(u.o), AVG(u.c),
-                (SELECT group_concat(role) FROM (SELECT DISTINCT t2.role AS role FROM tasks t2
-                   WHERE t2.model = t.model AND t2.effort IS t.effort AND t2.role IS NOT NULL
-                     AND t2.status IN ('done','failed','cancelled') ORDER BY 1))
+                COUNT(u.thread_id), AVG(u.n), AVG(u.i), AVG(u.o), AVG(u.c)
          FROM tasks t LEFT JOIN u ON u.thread_id = t.thread_id
          WHERE {w} GROUP BY t.model, t.effort ORDER BY COUNT(*) DESC, t.model, t.effort"
     );
     query(core, &sql, p, |r| {
         let tasks: i64 = r.get(2)?;
         let done: i64 = r.get(3)?;
-        let roles: Option<String> = r.get(12)?;
         Ok(LeaderboardRow {
             model: r.get(0)?,
             effort: r.get(1)?,
-            roles: roles
-                .map(|s| s.split(',').map(str::to_string).collect())
-                .unwrap_or_default(),
             tasks,
             done,
             failed: r.get(4)?,
@@ -1843,7 +1834,6 @@ mod tests {
             (2, 1, 1, 0)
         );
         assert_eq!(high.success_rate, 0.5);
-        assert_eq!(high.roles, ["default", "smol"]);
         assert_eq!(high.avg_duration_ms, Some(3000.0));
         assert_eq!((high.measured, high.avg_requests), (1, Some(2.0)));
         assert_eq!(
@@ -1855,9 +1845,7 @@ mod tests {
         let none = rows.iter().find(|r| r.effort.is_none()).unwrap();
         assert_eq!((none.tasks, none.cancelled, none.success_rate), (1, 1, 0.0));
         assert_eq!((none.avg_duration_ms, none.measured), (None, 0));
-        assert!(
-            none.avg_cost.is_none() && none.avg_input_tokens.is_none() && none.roles.is_empty()
-        );
+        assert!(none.avg_cost.is_none() && none.avg_input_tokens.is_none());
 
         let f = Filter {
             provider: Some("openai".into()),
