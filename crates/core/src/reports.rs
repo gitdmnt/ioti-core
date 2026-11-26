@@ -6,13 +6,15 @@
 //! the owner bot as system input (`tasks.rs`). The author writes the entry for the user: an explanation in the
 //! user's language and the decisions, and the harness shows them as they are. A new entry gets its answer form
 //! (`forms.rs`) and a report card in the owner bot's main thread at once: a harness note
-//! (`thread::append_note`) the chat renders as the explanation with the form under it, and the bot reads in a
-//! compact form as context. No bot turn starts.
+//! (`thread::append_note`) the chat renders as the explanation, with a button that opens the form in the form
+//! panel of the right column, and the bot reads in a compact form as context. No bot turn starts.
 //!
 //! One open entry per subject: a task has at most one (its next report supersedes it), and a bot's report
-//! may name one of the bot's open reports to add to. Adding never edits a card the user may be reading: the
-//! old entry is resolved as superseded and a new card carries the merged decisions (an end-of-turn report
-//! replaces them instead, since it lists every decision still open).
+//! may name one of its open reports to add to, its own or one of its tasks'. Adding to a task's report keeps
+//! it the task's (the answers go to the task) and marks the added decisions `by_bot`. Adding never edits a
+//! card the user may be reading: the old entry is resolved as superseded and a new card carries the merged
+//! decisions (an end-of-turn report replaces the task's own decisions instead, since it lists every one
+//! still open, and keeps the bot's).
 //!
 //! `queued` (open) → `resolved` (answered, superseded, or settled by the bot) | `dismissed` (closed without an
 //! answer). The answer to a task's card goes to the task as a message (a finished task reopens) and a note in
@@ -45,6 +47,10 @@ pub struct Decision {
     /// Several options may be chosen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multi: bool,
+    /// The owner bot added it to a task's report (`report` with the task's report `id`). The answer still
+    /// goes to the task, and the task's next end-of-turn report keeps it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_bot: bool,
 }
 
 /// The structured report, as `task_report` and `ask` take it.
@@ -218,6 +224,7 @@ pub fn validate(b: &Body) -> anyhow::Result<Body> {
             recommended,
             reason: d.reason.trim().into(),
             multi: d.multi,
+            by_bot: false,
         });
     }
     // One line per skill, the last word on a skill named twice; empty names dropped.
@@ -276,7 +283,12 @@ pub fn render_body(b: &Body) -> String {
     if !b.decisions.is_empty() {
         out.push_str("decisions:\n");
         for d in &b.decisions {
-            out.push_str(&format!("- [{}] {}\n", d.id, d.question));
+            out.push_str(&format!(
+                "- [{}] {}{}\n",
+                d.id,
+                d.question,
+                if d.by_bot { " (added by the bot)" } else { "" }
+            ));
             if !d.options.is_empty() {
                 out.push_str(&format!("  options: {}\n", d.options.join(" | ")));
             }
@@ -352,7 +364,7 @@ fn render_card(e: &Entry, f: &forms::Form, superseded: &[i64]) -> String {
         None => "The user's answers arrive as <system-input>.",
     };
     let mut out = format!(
-        "Report card #{} from {}, shown to the user in the chat with answer form #{}. {then}",
+        "Report card #{} from {}, shown to the user in the chat; its answer form #{} waits in the form panel. {then}",
         e.id,
         origin(e),
         f.id
@@ -418,7 +430,7 @@ pub fn queued_counts(core: &Core) -> anyhow::Result<HashMap<i64, i64>> {
 #[derive(Clone, Copy, Debug)]
 pub enum Author {
     Task(i64),
-    /// The bot itself; `into` names one of its open reports to add to.
+    /// The bot itself; `into` names one of the bot's open reports to add to: its own or one of its tasks'.
     Bot {
         bot_id: i64,
         into: Option<i64>,
@@ -439,10 +451,6 @@ pub fn submit(
     anyhow::ensure!(matches!(kind, "report" | "ask"), "unknown kind `{kind}`");
     let mut body = validate(body)?;
     anyhow::ensure!(!body.decisions.is_empty(), "nothing to decide");
-    let (bot_id, task_id) = match author {
-        Author::Task(t) => (tasks::get(core, t)?.bot_id, Some(t)),
-        Author::Bot { bot_id, .. } => (bot_id, None),
-    };
     let prev: Vec<Entry> = match author {
         Author::Task(t) => core.db.with(|c| {
             Ok(c.prepare(&format!(
@@ -452,19 +460,48 @@ pub fn submit(
             .collect::<rusqlite::Result<_>>()?)
         })?,
         Author::Bot { into: None, .. } => Vec::new(),
-        Author::Bot { into: Some(id), .. } => {
+        Author::Bot {
+            bot_id,
+            into: Some(id),
+        } => {
             let e = get(core, id)
                 .ok()
-                .filter(|e| e.bot_id == bot_id && e.task_id.is_none() && e.status == "queued");
+                .filter(|e| e.bot_id == bot_id && e.status == "queued");
             vec![e.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "report #{id} is not one of your open reports (a task's report cannot be added to: file your own)"
+                    "report #{id} is not an open report of yours or of your tasks (report list shows them)"
                 )
             })?]
         }
     };
+    // Adding to a task's report keeps it the task's: the answers go to the task.
+    let (bot_id, task_id) = match author {
+        Author::Task(t) => (tasks::get(core, t)?.bot_id, Some(t)),
+        Author::Bot { bot_id, .. } => (bot_id, prev.first().and_then(|p| p.task_id)),
+    };
+    if matches!(author, Author::Bot { .. }) && task_id.is_some() {
+        for d in &mut body.decisions {
+            d.by_bot = true;
+        }
+    }
     let replaces = matches!(author, Author::Task(_)) && kind == "report";
-    let mut kind = kind;
+    if replaces {
+        // The task lists its own open decisions; the ones the bot added stay unless the task answers them
+        // by id.
+        let kept: Vec<Decision> = prev
+            .iter()
+            .flat_map(|p| p.body.decisions.iter())
+            .filter(|d| d.by_bot && body.decisions.iter().all(|n| n.id != d.id))
+            .cloned()
+            .collect();
+        body.decisions.extend(kept);
+    }
+    let mut kind = if matches!(author, Author::Bot { .. }) && task_id.is_some() {
+        // Upgraded to `report` below when the task's open entry is an end-of-turn report.
+        "ask"
+    } else {
+        kind
+    };
     let mut raw = raw.to_owned();
     if !prev.is_empty() && !replaces {
         let mut decisions: Vec<Decision> = Vec::new();
@@ -546,8 +583,8 @@ fn post_card(core: &Arc<Core>, e: &Entry, superseded: &[i64]) -> anyhow::Result<
 }
 
 /// Open entries from before report cards (taken by the bot or still queued) get theirs now: the forms the
-/// bot made for them are withdrawn, and each gets its own form and card, oldest first. Open forms a bot made
-/// with the removed `ask_user` become that bot's own reports. Runs at startup.
+/// bot made for them are withdrawn, and each gets its own form and card, oldest first. Open quick forms of
+/// `ask_user` stay as they are. Runs at startup.
 pub fn post_missing_cards(core: &Arc<Core>) -> anyhow::Result<()> {
     let ids: Vec<i64> = core.db.with(|c| {
         c.execute(
@@ -569,35 +606,6 @@ pub fn post_missing_cards(core: &Arc<Core>) -> anyhow::Result<()> {
         }
         post_card(core, &e, &[])?;
         changed(core, &get(core, id)?);
-    }
-    for f in forms::orphans(core)? {
-        let body = Body {
-            explanation: f.title.clone(),
-            decisions: f
-                .questions
-                .iter()
-                .map(|q| Decision {
-                    id: q.id.clone(),
-                    question: q.question.clone(),
-                    options: q.options.clone(),
-                    recommended: q.recommended.clone(),
-                    reason: q.reason.clone(),
-                    multi: q.multi,
-                })
-                .collect(),
-            ..Default::default()
-        };
-        forms::close_orphan(core, &f)?;
-        submit(
-            core,
-            Author::Bot {
-                bot_id: f.bot_id,
-                into: None,
-            },
-            "report",
-            &body,
-            "",
-        )?;
     }
     Ok(())
 }
@@ -634,9 +642,10 @@ fn notify_new(core: &Arc<Core>, e: &Entry) {
 
 /// The user answered the entry's form `f` (in the app or, recorded by the bot, in Discord), and the entry is
 /// resolved with the answers as its note. A task's report: the answers go to the task as a message from the
-/// user (a finished task reopens) and a note in the bot's thread records it; no bot turn starts. The bot's
-/// own report: the answers reach the bot as system input, which starts its turn. So does an answer the task
-/// could not take, for the bot to pass on with `task_message`.
+/// user (a finished task reopens) and a note in the bot's thread records it; no bot turn starts, unless the
+/// bot added decisions to the report (`by_bot`): then the answers also reach the bot as system input, its
+/// own marked, so it acts on them. The bot's own report: the answers reach the bot as system input, which
+/// starts its turn. So does an answer the task could not take, for the bot to pass on with `task_message`.
 pub(crate) fn answered(core: &Arc<Core>, entry_id: i64, f: &forms::Form) -> anyhow::Result<()> {
     let e = get(core, entry_id)?;
     let via = if f.via.as_deref() == Some("discord") {
@@ -646,11 +655,20 @@ pub(crate) fn answered(core: &Arc<Core>, entry_id: i64, f: &forms::Form) -> anyh
     };
     let answers = forms::render_answer_lines(f);
     let thread_id = bots::get(core, e.bot_id)?.thread_id;
+    let added: Vec<&str> = e
+        .body
+        .decisions
+        .iter()
+        .filter(|d| d.by_bot)
+        .map(|d| d.id.as_str())
+        .collect();
+    let added = format!("[{}]", added.join("], ["));
+    let bot_added = e.body.decisions.iter().any(|d| d.by_bot);
     // Sent before the entry closes: a finished task is queued again first, so closing the entry never
     // frees its worktree (task #77).
     let passed = match e.task_id {
         Some(t) => {
-            let text = format!(
+            let mut text = format!(
                 "{ANSWER_LEAD} {} (report card #{}){via}:\n{answers}",
                 if e.kind == "ask" {
                     "question"
@@ -659,12 +677,30 @@ pub(crate) fn answered(core: &Arc<Core>, entry_id: i64, f: &forms::Form) -> anyh
                 },
                 e.id
             );
+            if bot_added {
+                text.push_str(&format!(
+                    "\n(Your owner bot added {added} to your report; it gets these answers too.)"
+                ));
+            }
             tasks::send(core, t, text).map_err(|err| (Some(t), err))
         }
         None => Err((None, anyhow::anyhow!("your own report"))),
     };
     close(core, None, e.id, "resolved", &forms::answer_summary(f))?;
     match passed {
+        Ok(()) if bot_added => {
+            bots::enqueue_system_input(
+                core,
+                e.bot_id,
+                format!(
+                    "The user answered report #{} ({}){via}; the harness passed all the answers to the task \
+                     and resolved the report. You added {added}: act on those answers now (the task has them \
+                     too, do not pass them again).\n{answers}",
+                    e.id,
+                    origin(&e)
+                ),
+            )?;
+        }
         Ok(()) => {
             thread::append_note(
                 core,
@@ -827,6 +863,7 @@ pub(crate) fn migrate_m12(conn: &Connection) -> anyhow::Result<()> {
                         options: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
                         recommended: r.get(4)?,
                         multi: false,
+                        by_bot: false,
                     },
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
@@ -1036,12 +1073,15 @@ mod tests {
         let sub_b = tools::sub_agent_tools(&core, bot.id, b.id);
         let main = tools::task_tools(&core, bot.id);
         let theirs = tools::task_tools(&core, other.id);
-        for removed in ["ask", "ask_user", "queue"] {
+        for removed in ["ask", "queue"] {
             assert!(
                 main.iter().chain(&sub_a).all(|t| t.def().name != removed),
                 "{removed} is gone"
             );
         }
+        // ask_user is the main bot's only.
+        assert!(main.iter().any(|t| t.def().name == "ask_user"));
+        assert!(sub_a.iter().all(|t| t.def().name != "ask_user"));
 
         let (out, err) = call(
             &sub_a,
@@ -1090,34 +1130,27 @@ mod tests {
         assert!(
             out.starts_with(
                 "#2 queued ask from task #1 \"A\", 2 decision(s): first\n#3 queued ask from task #2"
-            ) && out.contains("You have 2 unanswered report(s):\nReport #2 (task #1 \"A\"):"),
+            ) && out.contains("You have 2 unanswered form(s):\nReport #2 (task #1 \"A\"):"),
             "{out}"
         );
         let (out, _) = call(&theirs, "report", json!({"action": "list"})).await;
-        assert_eq!(out, "No report is open.");
+        assert_eq!(out, "No report or form is open.");
         let (out, err) = call(&theirs, "report", json!({"action": "dismiss", "id": 2})).await;
         assert!(err, "{out}");
 
-        // The bot's own report: a card like a task's; adding to it supersedes it, a task's cannot be added to.
+        // The bot's own report: a card like a task's; adding to it supersedes it. Another bot's cannot be added to.
         let (out, err) = call(&main, "report", report("merge?", &["m"])).await;
         assert!(
             !err && out.starts_with("Shown to the user as report card #4"),
             "{out}"
         );
         let (out, err) = call(
-            &main,
-            "report",
-            json!({"id": 2, "explanation": "e", "decisions": [decision("q")]}),
-        )
-        .await;
-        assert!(err && out.contains("not one of your open reports"), "{out}");
-        let (out, err) = call(
             &theirs,
             "report",
             json!({"id": 4, "explanation": "e", "decisions": [decision("q")]}),
         )
         .await;
-        assert!(err && out.contains("not one of your open reports"), "{out}");
+        assert!(err && out.contains("not an open report of yours"), "{out}");
         let (out, err) = call(
             &main,
             "report",
@@ -1188,10 +1221,72 @@ mod tests {
         );
         let (out, err) = call(&theirs, "report", json!({"action": "show", "id": 2})).await;
         assert!(err && out.contains("not found"), "{out}");
+
+        // The bot adds to a task's open report: it stays the task's, the added decisions are marked.
+        call(&sub_b, "report", report("b again", &["z"])).await;
+        let (out, err) = call(
+            &main,
+            "report",
+            json!({"id": 6, "explanation": "also", "decisions": [decision("q")]}),
+        )
+        .await;
+        assert!(
+            !err && out.contains("#7") && out.contains("stays task #2's report"),
+            "{out}"
+        );
+        let added = get(&core, 7).unwrap();
+        assert_eq!((added.task_id, added.kind.as_str()), (Some(b.id), "ask"));
+        let marks: Vec<(&str, bool)> = added
+            .body
+            .decisions
+            .iter()
+            .map(|d| (d.id.as_str(), d.by_bot))
+            .collect();
+        assert_eq!(marks, vec![("z", false), ("q", true)]);
+        // The task's end-of-turn report replaces its own decisions and keeps the bot's.
+        let body = Body {
+            explanation: "final".into(),
+            decisions: vec![Decision {
+                id: "w".into(),
+                question: "w?".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let last = submit(&core, Author::Task(b.id), "report", &body, "").unwrap();
+        let ids: Vec<&str> = last.body.decisions.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["w", "q"]);
+        // The answers go to the task, and the bot gets them too for the decisions it added.
+        let free = |id: &str| crate::forms::Answer {
+            id: id.into(),
+            selected: vec![],
+            other: "ok".into(),
+        };
+        crate::forms::answer(&core, last.form_id.unwrap(), &[free("w"), free("q")]).unwrap();
+        let task_b = tasks::get(&core, b.id).unwrap();
+        eventually(|| {
+            thread::load_live(&core, task_b.thread_id)
+                .unwrap()
+                .1
+                .iter()
+                .any(|m| {
+                    thread::visible_text(m).contains("Your owner bot added [q] to your report")
+                })
+        })
+        .await;
+        eventually(|| {
+            thread::load_live(&core, bot.thread_id)
+                .unwrap()
+                .1
+                .iter()
+                .any(|m| {
+                    thread::visible_text(m).contains("You added [q]: act on those answers now")
+                })
+        })
+        .await;
     }
 
-    /// Open reports from before cards get one at startup, and the removed `ask_user`'s open forms become the
-    /// bot's own reports.
+    /// Open reports from before cards get one at startup; open quick forms of `ask_user` stay.
     #[tokio::test(flavor = "multi_thread")]
     async fn old_open_entries_and_forms_get_cards() {
         let (core, _llm, _dir) =
@@ -1230,22 +1325,17 @@ mod tests {
             .unwrap();
         post_missing_cards(&core).unwrap();
         let open = list(&core, Some(bot.id), 0).unwrap();
-        assert_eq!(open.len(), 2);
+        assert_eq!(open.len(), 1);
         assert_eq!(
             (open[0].status.as_str(), open[0].body.card_text()),
             ("queued", "old")
         );
-        assert_eq!(
-            (
-                open[1].body.card_text(),
-                open[1].body.decisions[0].id.as_str()
-            ),
-            ("Pick", "q")
-        );
-        assert_eq!(crate::forms::get(&core, 1).unwrap().status, "dismissed");
-        assert_eq!(notes(&core, &bot).len(), 2);
+        // The quick form of `ask_user` stays open as it is.
+        let quick = crate::forms::get(&core, 1).unwrap();
+        assert_eq!((quick.status.as_str(), quick.entry_id), ("open", None));
+        assert_eq!(notes(&core, &bot).len(), 1);
         // Run again: nothing more.
         post_missing_cards(&core).unwrap();
-        assert_eq!(notes(&core, &bot).len(), 2);
+        assert_eq!(notes(&core, &bot).len(), 1);
     }
 }

@@ -1,23 +1,25 @@
-//! OWNER: CoreBots. Answer forms: the decisions of a report (`reports.rs`) as the user answers them.
+//! OWNER: CoreBots. Answer forms: questions the user answers, shown in the right column's form panel.
 //!
-//! Every form belongs to one report queue entry and is made with it (`create_for_entry`): one question per
-//! decision, as the author wrote it, each with options, a recommendation and always a free-text field. The
-//! chat shows it in the entry's report card under the explanation. The answer goes on through
-//! `reports::answered` (to the task, or to the bot as system input for its own report). The user's questions
-//! about a form (「質問を送る」) go to the bot as the user's own message (`explain`); the form stays open.
+//! Two kinds. A report's form (`create_for_entry`) belongs to one report queue entry (`reports.rs`) and is
+//! made with it: one question per decision, as the author wrote it. The chat shows the entry's report card
+//! (the explanation) and the card opens this form in the panel; the answer goes on through
+//! `reports::answered`. A quick form (`create`) is a bot's `ask_user`: questions only, no entry and no card,
+//! for what must be asked right away; its answer reaches the bot as system input. Every question has options,
+//! a recommendation and always a free-text field. The user's questions about a form (「質問を送る」) go to
+//! the bot as the user's own message (`explain`); the form stays open.
 //!
-//! `open` → `answered`; `dismissed` when its entry closes without an answer (the card's 「破棄」, superseded).
-//! The first close wins: an answer to a form that is no longer open is refused and goes nowhere. Open forms
-//! survive a restart.
+//! `open` → `answered`; `dismissed` when its entry closes without an answer (the card's 「破棄」, superseded),
+//! or the user or the bot withdraws a quick form. The first close wins: an answer to a form that is no longer
+//! open is refused and goes nowhere. Open forms survive a restart.
 //!
-//! An open form is just unanswered questions, not bound to where it was shown. In the app the user answers in
-//! the card. Discord has no form: a card posted there shows numbered questions and lettered options
-//! (`discord::render_card_notice`), and the user replies in words. When the conversation moves to Discord
-//! while forms are unanswered, a short note beside the message names them (`discord_hint`); the bot fetches
-//! them with `report` list (`render_unanswered`) when it needs them, and records a reply that answers one with
-//! `report` answer (`answer_from_discord`), which is the app's answer with `answered_via = discord`. The bot
-//! may do so only while the newest user message came from Discord after the form was shown; a partial answer
-//! records nothing (the bot asks about the rest), and the first answer wins as in the app.
+//! An open form is just unanswered questions, not bound to where it was shown. Discord has no form: a report
+//! card or quick form posted there shows numbered questions and lettered options (`discord.rs`), and the user
+//! replies in words. When the conversation moves to Discord while forms are unanswered, a short note beside
+//! the message names them (`discord_hint`); the bot fetches them with `report` or `ask_user` list
+//! (`render_unanswered`), and records a reply that answers one with `report` answer (a report) or `ask_user`
+//! answer (a quick form) (`answer_from_discord`), which is the app's answer with `answered_via = discord`. The
+//! bot may do so only while the newest user message came from Discord after the form was shown; a partial
+//! answer records nothing (the bot asks about the rest), and the first answer wins as in the app.
 
 use std::sync::Arc;
 
@@ -59,7 +61,7 @@ pub struct Answer {
 pub struct Form {
     pub id: i64,
     pub bot_id: i64,
-    /// The report queue entry whose card shows this form (None only on forms of the removed `ask_user`).
+    /// The report queue entry the form answers; None = a quick form (`ask_user`).
     pub entry_id: Option<i64>,
     pub task_id: Option<i64>,
     pub task_title: Option<String>,
@@ -178,6 +180,65 @@ fn insert(
         Ok(c.last_insert_rowid())
     })?;
     let f = get(core, id)?;
+    changed(core, f.id, f.bot_id, &f.status);
+    Ok(f)
+}
+
+/// A bot's quick form (`ask_user`): shown in the form panel at once, with one needs_input notification. Its
+/// answer reaches the bot as system input.
+pub fn create(
+    core: &Arc<Core>,
+    bot_id: i64,
+    title: &str,
+    questions: &[Question],
+) -> anyhow::Result<Form> {
+    let f = insert(core, bot_id, title, None, None, &validate(questions)?)?;
+    let lang = i18n::lang(core);
+    let name = bots::get(core, bot_id).map(|b| b.name).unwrap_or_default();
+    let note = crate::Notification {
+        kind: crate::NotificationKind::NeedsInput,
+        title: match f.title.as_str() {
+            "" => name,
+            t => format!("{name}: {t}"),
+        },
+        body: Msg::ReportDecisions {
+            n: f.questions.len(),
+        }
+        .text(lang),
+        link: Some(format!("harness://bot/{bot_id}")),
+        bot_id: Some(bot_id),
+    };
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let core = core.clone();
+        rt.spawn(async move {
+            if let Err(e) = notify::send(&core, note).await {
+                tracing::warn!("form notification failed: {e:#}");
+            }
+        });
+    }
+    Ok(f)
+}
+
+/// Closes a quick form without an answer: the user's 「破棄」 (`bot_id` None, the bot is not told) or the
+/// bot's `ask_user` withdraw. A report's form closes with its entry instead (`reports::dismiss`).
+pub fn withdraw(core: &Core, bot_id: Option<i64>, id: i64) -> anyhow::Result<Form> {
+    let f = get(core, id)?;
+    anyhow::ensure!(bot_id.is_none_or(|b| b == f.bot_id), "form #{id} not found");
+    anyhow::ensure!(
+        f.entry_id.is_none(),
+        "form #{id} belongs to report #{}: dismiss the report instead",
+        f.entry_id.unwrap_or_default()
+    );
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE user_forms SET status = 'dismissed', closed_at = ?2 WHERE id = ?1 AND status = 'open'",
+            params![id, now_ms()],
+        )?)
+    })?;
+    let f = get(core, id)?;
+    if n == 0 {
+        return Err(closed_error(&f));
+    }
     changed(core, f.id, f.bot_id, &f.status);
     Ok(f)
 }
@@ -382,14 +443,32 @@ fn answer_via(
         return Err(closed_error(&f));
     }
     changed(core, f.id, f.bot_id, &f.status);
-    if let Some(e) = f.entry_id {
-        reports::answered(core, e, &f)?;
+    match f.entry_id {
+        Some(e) => reports::answered(core, e, &f)?,
+        None => bots::enqueue_system_input(
+            core,
+            f.bot_id,
+            format!(
+                "The user answered your form #{}{}{}:\n{}\nAct on them now.",
+                f.id,
+                match f.title.as_str() {
+                    "" => String::new(),
+                    t => format!(" \"{t}\""),
+                },
+                if via.is_some() {
+                    " in Discord (you recorded their reply with ask_user answer)"
+                } else {
+                    ""
+                },
+                render_answer_lines(&f)
+            ),
+        )?,
     }
     Ok(f)
 }
 
-/// `report` answer: the bot records the user's Discord reply as the answer to the open form `id` of one of
-/// its report cards. Allowed only while the newest user message of the bot's thread came from Discord and
+/// `report` or `ask_user` answer: the bot records the user's Discord reply as the answer to its open form
+/// `id` (a report's or a quick form). Allowed only while the newest user message of the bot's thread came from Discord and
 /// was written after the form was shown, so a bot cannot answer a form on its own. Otherwise the same as the
 /// app's answer.
 pub fn answer_from_discord(
@@ -443,16 +522,19 @@ pub fn render_questions(f: &Form) -> String {
     out.trim_end().to_owned()
 }
 
-/// `report` list: the bot's unanswered forms as the bot reads them, wherever they were shown: every form
-/// with its questions and options (lettered as the Discord notice shows them), then how to record a reply
-/// the user gave in Discord, where there is no form.
+/// `report` and `ask_user` list: the bot's unanswered forms as the bot reads them, wherever they were shown:
+/// every form (a report's, or a quick form of `ask_user`) with its questions and options (lettered as the
+/// Discord notice shows them), then how to record a reply the user gave in Discord, where there is no form.
 pub fn render_unanswered(open: &[Form]) -> String {
     if open.is_empty() {
-        return "You have no unanswered report.".into();
+        return "You have no unanswered form.".into();
     }
-    let mut out = format!("You have {} unanswered report(s):\n", open.len());
+    let mut out = format!("You have {} unanswered form(s):\n", open.len());
     for f in open {
-        out.push_str(&format!("Report #{}", f.entry_id.unwrap_or(f.id)));
+        match f.entry_id {
+            Some(e) => out.push_str(&format!("Report #{e}")),
+            None => out.push_str(&format!("Quick form #{} (ask_user)", f.id)),
+        }
         if !f.title.is_empty() {
             out.push_str(&format!(" \"{}\"", f.title));
         }
@@ -462,18 +544,20 @@ pub fn render_unanswered(open: &[Form]) -> String {
         out.push('\n');
     }
     out.push_str(
-        "In the app the user answers in the report card's form. In Discord there is no form: the harness posts \
-         each card there with these numbers and letters. When the user's Discord message answers a report, record it with \
-         report {\"action\": \"answer\", \"id\": <report>, \"answers\": [{\"id\": \"<question id>\", \"selected\": \
-         [\"<option text, exactly as listed>\"], \"other\": \"<the user's own words for this question>\"}]}, then \
-         confirm briefly in the chat and end your turn: a task's report's answers go to the task by themselves, your \
-         own report's arrive as <system-input> and you act on them then. Record only what the user said: numbers \
-         and letters refer to the questions and options above, \"recommended\" means the recommended option, and \
-         words that match no option (or add a condition) go into `other` verbatim. Every question needs an \
-         answer in one call: when the user answered only some, record nothing yet, say which are still open and \
-         ask about them; record the whole report once they replied. When several reports are open and the message \
-         does not make clear which one it answers, ask which report (by its number) instead of guessing. A message \
-         that is not about a report leaves the reports open.",
+        "In the app the user answers in the form panel of the right column. In Discord there is no form: the \
+         harness posts each report card and quick form there with these numbers and letters. When the user's \
+         Discord message answers one, record it: a report with report {\"action\": \"answer\", \"id\": <report>, \
+         \"answers\": [...]}, a quick form with ask_user {\"action\": \"answer\", \"id\": <form>, \"answers\": \
+         [...]}, each answer {\"id\": \"<question id>\", \"selected\": [\"<option text, exactly as listed>\"], \
+         \"other\": \"<the user's own words for this question>\"}. Then confirm briefly in the chat and end your \
+         turn: a task's report's answers go to the task by themselves, your own report's and quick form's arrive \
+         as <system-input> and you act on them then. Record only what the user said: numbers and letters refer \
+         to the questions and options above, \"recommended\" means the recommended option, and words that match \
+         no option (or add a condition) go into `other` verbatim. Every question needs an answer in one call: \
+         when the user answered only some, record nothing yet, say which are still open and ask about them; \
+         record the whole form once they replied. When several forms are open and the message does not make \
+         clear which one it answers, ask which one (by its number) instead of guessing. A message that is not \
+         about a form leaves the forms open.",
     );
     out
 }
@@ -488,10 +572,13 @@ pub fn discord_hint(core: &Core, bot_id: i64) -> Option<String> {
     }
     let names: Vec<String> = open
         .iter()
-        .map(|f| format!("#{}", f.entry_id.unwrap_or(f.id)))
+        .map(|f| match f.entry_id {
+            Some(e) => format!("report #{e}"),
+            None => format!("quick form #{}", f.id),
+        })
         .collect();
     Some(format!(
-        "The user now writes from Discord, where there is no answer form. You have {} unanswered report(s): {}. \
+        "The user now writes from Discord, where there is no answer form. You have {} unanswered form(s): {}. \
          When the message is about them or answers one, get them with report {{\"action\": \"list\"}} (it \
          shows them as Discord would and how to record a reply); otherwise reply as usual.",
         open.len(),
@@ -502,29 +589,6 @@ pub fn discord_hint(core: &Core, bot_id: i64) -> Option<String> {
 /// The label of the `i`th option, as the Discord notice shows it: A, B, C, ...
 pub fn option_letter(i: usize) -> char {
     char::from(b'A' + (i % 26) as u8)
-}
-
-/// Open forms the removed `ask_user` left (no entry): `reports::post_missing_cards` turns each into the bot's
-/// own report.
-pub(crate) fn orphans(core: &Core) -> anyhow::Result<Vec<Form>> {
-    core.db.with(|c| {
-        Ok(c.prepare(&format!(
-            "{SELECT} WHERE f.entry_id IS NULL AND f.status = 'open' ORDER BY f.id"
-        ))?
-        .query_map([], row)?
-        .collect::<rusqlite::Result<_>>()?)
-    })
-}
-
-pub(crate) fn close_orphan(core: &Core, f: &Form) -> anyhow::Result<()> {
-    core.db.with(|c| {
-        Ok(c.execute(
-            "UPDATE user_forms SET status = 'dismissed', closed_at = ?2 WHERE id = ?1 AND status = 'open'",
-            params![f.id, now_ms()],
-        )?)
-    })?;
-    changed(core, f.id, f.bot_id, "dismissed");
-    Ok(())
 }
 
 /// The queue entry was resolved or dismissed: its open forms are moot.
@@ -782,14 +846,14 @@ mod tests {
         .unwrap();
         eventually(|| {
             thread_text(&core, bot.id)
-                .contains("You have 2 unanswered report(s): #1, #2. When the message is about them")
+                .contains("You have 2 unanswered form(s): report #1, report #2. When the message is about them")
         })
         .await;
         let (note, err) = call(&main, "report", json!({"action": "list"})).await;
         assert!(
-            !err && note.contains("You have 2 unanswered report(s):\nReport #1:\n1. [x] x? (one option)\n   A) a\n   B) b (recommended)\n   C) c\n2. [y] y? (one or more options)\n")
+            !err && note.contains("You have 2 unanswered form(s):\nReport #1:\n1. [x] x? (one option)\n   A) a\n   B) b (recommended)\n   C) c\n2. [y] y? (one or more options)\n")
                 && note.contains("Report #2:\n1. [z] z? (free text)")
-                && note.contains("ask which report"),
+                && note.contains("ask which one"),
             "{note}"
         );
         let e = reports::get(&core, 1).unwrap();
@@ -859,8 +923,89 @@ mod tests {
         );
         assert!(discord_hint(&core, bot.id).is_none());
         let (out, _) = call(&main, "report", json!({"action": "list"})).await;
-        assert_eq!(out, "No report is open.");
+        assert_eq!(out, "No report or form is open.");
         let (out, err) = call(&main, "report", json!({"action": "answer"})).await;
         assert!(err && out.contains("needs `id`"), "{out}");
+    }
+
+    /// `ask_user`: a quick form without a report; its answer, in the app or recorded from Discord, reaches
+    /// the bot as system input. The user or the bot may withdraw it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quick_forms_answer_the_bot() {
+        let (core, _llm, _dir) =
+            testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let (bot, other) = (new_bot(&core, "Yuzu"), new_bot(&core, "Bob"));
+        let (main, theirs) = (
+            tools::task_tools(&core, bot.id),
+            tools::task_tools(&core, other.id),
+        );
+        let ask = |title: &str| json!({"title": title, "questions": [{"id": "x", "question": "x?", "options": ["a", "b"], "recommended": "a"}]});
+        let (out, err) = call(&main, "ask_user", json!({"questions": []})).await;
+        assert!(err && out.contains("nothing to ask"), "{out}");
+        let (out, err) = call(&main, "ask_user", ask("Now")).await;
+        assert!(
+            !err && out
+                .starts_with("Quick form #1 is open in the user's form panel (1 question(s))"),
+            "{out}"
+        );
+        let f = get(&core, 1).unwrap();
+        assert_eq!((f.entry_id, f.title.as_str()), (None, "Now"));
+        assert!(reports::list(&core, Some(bot.id), 0).unwrap().is_empty());
+        let (out, _) = call(&main, "report", json!({"action": "list"})).await;
+        assert!(
+            out.contains("Quick form #1 (ask_user) \"Now\":\n1. [x] x? (one option)"),
+            "{out}"
+        );
+
+        // Answered in the app: the bot gets the answers as system input.
+        let a = |text: &str| {
+            vec![Answer {
+                id: "x".into(),
+                selected: vec!["b".into()],
+                other: text.into(),
+            }]
+        };
+        answer(&core, 1, &a("")).unwrap();
+        eventually(|| thread_text(&core, bot.id).contains("The user answered your form #1 ")).await;
+
+        // Recorded from Discord with ask_user answer; a report's form must go through report answer.
+        call(&main, "ask_user", ask("Later")).await;
+        bots::send_user_input(
+            &core,
+            bot.id,
+            vec![router::Content::Text { text: "B".into() }],
+            "discord",
+        )
+        .unwrap();
+        let rec = json!({"action": "answer", "id": 2, "answers": [{"id": "x", "selected": ["b"]}]});
+        let (out, err) = call(&theirs, "ask_user", rec.clone()).await;
+        assert!(err && out.contains("not found"), "{out}");
+        let (out, err) = call(&main, "ask_user", rec).await;
+        assert!(
+            !err && out.starts_with("Recorded the user's reply as the answer to quick form #2"),
+            "{out}"
+        );
+        eventually(|| {
+            thread_text(&core, bot.id)
+                .contains(" in Discord (you recorded their reply with ask_user answer)")
+        })
+        .await;
+        file(&core, bot.id);
+        let report_form = reports::get(&core, 1).unwrap().form_id.unwrap();
+        let (out, err) = call(
+            &main,
+            "ask_user",
+            json!({"action": "withdraw", "id": report_form}),
+        )
+        .await;
+        assert!(err && out.contains("dismiss the report instead"), "{out}");
+
+        // Withdrawn by the bot, or discarded by the user: closed, nobody answers.
+        call(&main, "ask_user", ask("Moot")).await;
+        let (out, err) = call(&main, "ask_user", json!({"action": "withdraw", "id": 4})).await;
+        assert!(!err && out.starts_with("Withdrew quick form #4"), "{out}");
+        call(&main, "ask_user", ask("Drop")).await;
+        assert_eq!(withdraw(&core, None, 5).unwrap().status, "dismissed");
+        assert!(answer(&core, 5, &a("x")).is_err());
     }
 }

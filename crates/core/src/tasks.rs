@@ -1219,11 +1219,12 @@ async fn report_step(
         let ask = if n == 1 {
             "Your work turn has ended. Now file its report: call `task_report` with what this turn did (outcome, \
              commits, files, checks, risks) and every decision only the user can make that is still open, with an \
-             `explanation` for the user when there are decisions. Every question for the user MUST be a decision; \
-             never ask one in the explanation. In `learned`, put 0 to 3 short lines a later agent doing this kind \
-             of work would want and could not get from the repository (none is fine). In `skill_feedback`, rate \
-             each skill you read with `skill` (helped, partial, wrong or outdated, with a one-line note). Do no \
-             further work and do not repeat the report as text."
+             `explanation` for the user when there are decisions. The explanation and the decisions MUST be in the \
+             user's language as USER.md gives it, NEVER English when USER.md names another language. Every \
+             question for the user MUST be a decision; never ask one in the explanation. In `learned`, put 0 to 3 \
+             short lines a later agent doing this kind of work would want and could not get from the repository \
+             (none is fine). In `skill_feedback`, rate each skill you read with `skill` (helped, partial, wrong or \
+             outdated, with a one-line note). Do no further work and do not repeat the report as text."
         } else {
             "`task_report` was not called. Call it now; without it your final message is passed on unstructured."
         };

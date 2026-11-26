@@ -222,6 +222,11 @@ pub enum Msg<'a> {
     DiscordMulti,
     /// How to answer the form from Discord: reply in words.
     DiscordFormFooter,
+    /// A quick form (`ask_user`) opened; its questions follow.
+    DiscordFormWaiting {
+        id: i64,
+        title: &'a str,
+    },
     /// A report card arrived; its explanation and questions follow. `task` None = the bot's own report.
     DiscordReportWaiting {
         id: i64,
@@ -470,6 +475,14 @@ impl Msg<'_> {
                 Ja => format!("/{name} はアプリの画面を開くコマンドなので、アプリで使ってください。"),
                 En => format!("/{name} opens a screen of the app; use it there."),
             },
+            DiscordFormWaiting { id, title: "" } => match lang {
+                Ja => format!("質問が届いています (フォーム #{id})"),
+                En => format!("A question is waiting (form #{id})"),
+            },
+            DiscordFormWaiting { id, title } => match lang {
+                Ja => format!("質問が届いています (フォーム #{id}): {title}"),
+                En => format!("A question is waiting (form #{id}): {title}"),
+            },
             DiscordReportWaiting {
                 id,
                 task: Some(task),
@@ -586,6 +599,8 @@ mod tests {
                 task: Some("#1 t"),
             },
             DiscordReportWaiting { id: 2, task: None },
+            DiscordFormWaiting { id: 1, title: "t" },
+            DiscordFormWaiting { id: 1, title: "" },
             SlashCompacted,
             SlashNothingToCompact,
             SlashConsolidated {

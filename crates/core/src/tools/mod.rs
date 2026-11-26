@@ -91,7 +91,8 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
 }
 
 /// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator),
-/// report (reports for the user: report cards with answer forms) and the project tools.
+/// report (reports for the user: report cards with answer forms), ask_user (quick forms for what must be
+/// asked right away) and the project tools.
 pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     let mut all: Vec<Arc<dyn Tool>> = tasks::NAMES
         .into_iter()
@@ -104,6 +105,10 @@ pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
         })
         .collect();
     all.push(Arc::new(reports::BotReport {
+        core: core.clone(),
+        bot_id,
+    }));
+    all.push(Arc::new(reports::AskUser {
         core: core.clone(),
         bot_id,
     }));

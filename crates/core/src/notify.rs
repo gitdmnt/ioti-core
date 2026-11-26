@@ -32,11 +32,12 @@ pub(crate) async fn send_once(core: &Core, n: Notification, key: String) -> anyh
     deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await
 }
 
-/// Recomputes what waits on the user (open report cards, unread bot replies) and emits CoreEvent::Badge.
+/// Recomputes what waits on the user (open answer forms: every open report has one, plus `ask_user`'s; unread
+/// bot replies) and emits CoreEvent::Badge.
 pub fn refresh_badge(core: &Core) -> anyhow::Result<()> {
     let count: i64 = core.db.with(|c| {
         Ok(c.query_row(
-            "SELECT (SELECT COUNT(*) FROM task_reports WHERE status = 'queued')
+            "SELECT (SELECT COUNT(*) FROM user_forms WHERE status = 'open')
                   + (SELECT COALESCE(SUM(unread), 0) FROM bots)",
             [],
             |r| r.get(0),

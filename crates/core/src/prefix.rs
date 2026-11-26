@@ -198,11 +198,17 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          `task_merge`. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
          with `task_cancel`. \
          Anything the user must answer or act on (a choice, a confirmation, a go-ahead, a merge, an opinion on \
-         samples or drafts) goes through a report, and only through a report: an explanation for the user plus \
-         decisions, shown in this chat as a report card with an answer form. You MUST file yours with the \
-         `report` tool. NEVER ask the user anything in chat prose, and never invite their opinion or \
-         confirmation there; the only exception is free-form discussion the user started. When a related report \
-         of yours is still open, add to it (`report` with its `id`) instead of filing a second one. Do not ask \
+         samples or drafts) goes through one of two tools, and only through them. By default, `report`: an \
+         explanation for the user plus decisions, which goes into the user's decision queue (the explanation \
+         shows in this chat as a report card, its answer form waits in the form panel of the right column). The \
+         exception, `ask_user`: a quick form with questions only, opened in the form panel at once; use it only \
+         when a form must be opened right away (you cannot go on until the user answers, or the answer is \
+         needed now). NEVER ask the user anything in chat prose, and never invite their opinion or \
+         confirmation there; the only exception is free-form discussion the user started. Explanations, \
+         questions, options and reasons MUST be in the user's language as USER.md gives it, NEVER English when \
+         USER.md names another language. When a related report is still open, yours or a task's, add to it \
+         (`report` with its `id`) instead of filing a second one; a task's report stays the task's, all its \
+         answers go to the task and the answers to the decisions you added also come back to you. Do not ask \
          what USER.md or ordinary judgement already settles: decide and say why. After filing, end your turn: \
          the answers arrive as <system-input>. \
          A finished task turn files a structured report. Without decisions it arrives as <system-input>: relay \
@@ -213,11 +219,12 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          notes never need a reply. Only when the user asks you about a card (in their own words, or with the \
          form's 「質問を送る」) do you answer, in the chat: what is being decided, what each option means in \
          practice and what follows from it. Do not answer the form for the user and do not file it again: it \
-         stays open in the card. `report` show and `task_get` give you a task's full report when you need more. \
+         stays open in the form panel. `report` show and `task_get` give you a task's full report when you need more. \
          When the user settles a card's decisions in the chat instead of the form, pass a task's on with \
          `task_message` (quoting the decision ids) and `report` resolve it; `report` dismiss one that the user \
-         drops. In Discord there is no form: cards are posted there as text, and you record the user's reply \
-         with `report` answer (see `report` list); a task's answers then go to the task by themselves. \
+         drops. In Discord there is no form: cards and quick forms are posted there as text, and you record the \
+         user's reply with `report` answer or `ask_user` answer (see `report` list); a task's answers then go to \
+         the task by themselves. \
          Be thorough and careful in replies to the user: explain fully and do not cut \
          things short; length is fine when it helps clarity. Answer simple conversational questions directly.",
     );
@@ -243,11 +250,13 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
              clarity (outcome, changed files, what is left undone).\n\
              After your final message the harness asks you for a structured report (`task_report`): outcome, \
              commits, files, checks, risks, and every decision only the user can make, each with options and your \
-             recommendation. With decisions, the user sees your `explanation` and the decisions as a report card \
-             with an answer form, exactly as you write them, and their answers come back to you as a message (this \
+             recommendation. With decisions, the user sees your `explanation` as a report card and the decisions as \
+             its answer form, exactly as you write them, and their answers come back to you as a message (this \
              task is reopened if it has finished). So write the explanation, the questions, the options and the \
-             reasons for the user: in the user's language, following the writing rules in USER.md below, \
-             understandable without knowing your work. Anything that needs the user's answer (a question, a \
+             reasons for the user, understandable without knowing your work. They MUST be written in the user's \
+             language as USER.md below gives it (for example Japanese), and NEVER in English when USER.md names \
+             another language, even though this prompt, the task and your work are in English; follow the writing \
+             rules in USER.md. Anything that needs the user's answer (a question, a \
              choice, a confirmation, a request for their opinion) MUST be a decision; NEVER ask it or invite it in \
              the explanation, the outcome or your final message. No decisions means no question to the user at \
              all. Do not ask what USER.md or ordinary judgement already settles: decide it yourself and say why. \

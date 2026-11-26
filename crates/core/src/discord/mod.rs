@@ -20,7 +20,8 @@
 //! A report card (the explanation and its form) that opens while the conversation is here is posted as text with numbered questions and lettered options, and the user may answer in words;
 //! the bot records the answer with `report` answer, and a task's answer then goes to the task by itself. When
 //! the conversation moves here while reports are unanswered, a short note names them (`forms::discord_hint`);
-//! the bot fetches them with `report` list.
+//! the bot fetches them with `report` list. A quick form (`ask_user`) is posted the same way, and the bot
+//! records its answer with `ask_user` answer.
 //! Connection: twilight-gateway keeps the session (heartbeats, resume, reconnects with backoff) and
 //! twilight-http waits out rate limits; sends retry network errors, 429 and 5xx. After a new session (app
 //! start, a long sleep) messages written in that channel meanwhile are fetched once (`catch_up`).
@@ -865,7 +866,8 @@ pub fn turn_ended(
     });
 }
 
-/// Posts new report cards (explanation and form) where the conversation is, once each.
+/// Posts new report cards (explanation and form) and quick forms (`ask_user`) where the conversation is,
+/// once each.
 async fn watch(core: Weak<Core>, mut rx: crate::events::Receiver) {
     let mut told = HashSet::new();
     loop {
@@ -883,6 +885,11 @@ async fn watch(core: Weak<Core>, mut rx: crate::events::Receiver) {
             } if status == "queued" && told.insert(report_id) => {
                 (bot_id, report_notice(&core, report_id))
             }
+            CoreEvent::FormChanged {
+                form_id,
+                bot_id,
+                status,
+            } if status == "open" && told.insert(-form_id) => (bot_id, form_notice(&core, form_id)),
             _ => continue,
         };
         let (Some(live), Some(notice)) = (live(&core, bot_id), notice) else {
@@ -927,6 +934,22 @@ fn report_notice(core: &Core, report_id: i64) -> Option<String> {
     let e = reports::get(core, report_id).ok()?;
     let f = forms::get(core, e.form_id?).ok()?;
     Some(render_card_notice(&e, &f, i18n::lang(core)))
+}
+
+/// A quick form as Discord shows it: its heading, then the questions as a report card shows them. None for a
+/// report's form (its card is posted instead).
+fn form_notice(core: &Core, form_id: i64) -> Option<String> {
+    let f = forms::get(core, form_id)
+        .ok()
+        .filter(|f| f.entry_id.is_none())?;
+    let lang = i18n::lang(core);
+    let mut s = Msg::DiscordFormWaiting {
+        id: f.id,
+        title: &f.title,
+    }
+    .text(lang);
+    s.push_str(&form_questions(&f, lang));
+    Some(s)
 }
 
 pub(crate) fn render_card_notice(e: &reports::Entry, f: &forms::Form, lang: Lang) -> String {

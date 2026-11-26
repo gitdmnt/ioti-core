@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS task_reports (
 CREATE INDEX IF NOT EXISTS idx_task_reports_bot ON task_reports(bot_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_task_reports_task ON task_reports(task_id, status);
 
--- Answer forms (forms.rs): decisions a bot puts to the user with `ask_user`. open → answered | dismissed.
+-- Answer forms (forms.rs): a report's decisions (entry_id) or a bot's quick form of `ask_user` (entry_id NULL).
+-- open → answered | dismissed.
 -- Content-bearing columns (forget scope): title, questions, answers.
 CREATE TABLE IF NOT EXISTS user_forms (
   id INTEGER PRIMARY KEY,

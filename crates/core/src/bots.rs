@@ -1313,7 +1313,8 @@ mod tests {
             .collect()
     }
 
-    const ORCHESTRATION: [&str; 25] = [
+    const ORCHESTRATION: [&str; 26] = [
+        "ask_user",
         "bot_list",
         "bot_message",
         "memory_add",
