@@ -172,9 +172,8 @@ fn current_skill_md(c: &Connection, data_dir: &Path, rel: &str) -> anyhow::Resul
     })
 }
 
-/// Where a skill keeps anything: its directory when it is automatic, its stash and its saved versions.
-// ponytail: an archived automatic skill is found by `dir`; when SK-C1 keeps the archive place in its own column
-// (`stash_dir`, 4.4), add it here and in `owner`.
+/// Where a skill keeps anything: its directory when it is automatic (`dir` follows it into `.archive/`), its
+/// stash and its saved versions.
 fn skill_dirs(data_dir: &Path, s: &skills::Skill) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let dir = PathBuf::from(&s.dir);
@@ -187,7 +186,12 @@ fn skill_dirs(data_dir: &Path, s: &skills::Skill) -> Vec<PathBuf> {
     out
 }
 
-/// A skill `delete_skill` may remove: an automatic one, or a user's skill that is stashed (gone from its place).
+/// Taken out of use: archived (SK-C1 moves it and points `dir` there) or gone after undoing its creation.
+fn put_away(s: &skills::Skill) -> bool {
+    s.state == "archived" || s.missing_at.is_some()
+}
+
+/// A skill `delete_skill` may remove: an automatic one, or a user's skill that is put away in `skills-stash/`.
 pub(super) fn deletable(
     c: &Connection,
     data_dir: &Path,
@@ -205,8 +209,7 @@ pub(super) fn deletable(
     let s = skills::get(c, id)?
         .filter(|_| in_scope)
         .ok_or_else(|| anyhow!("skill {id} not found"))?;
-    let stashed =
-        s.missing_at.is_some() && skills::stash_dir(data_dir).join(s.id.to_string()).is_dir();
+    let stashed = put_away(&s) && skills::stash_dir(data_dir).join(s.id.to_string()).is_dir();
     ensure!(
         s.kind == skills::Kind::Managed || stashed,
         "skill {id} is the user's own skill; forget changes only its saved versions (skill-versions/) and its history lines"
@@ -309,11 +312,7 @@ pub(super) fn search(
             out.push(format!(
                 "skill {id} ({}{})\n{}",
                 s.kind.as_str(),
-                if s.missing_at.is_some() {
-                    ", stashed"
-                } else {
-                    ""
-                },
+                if put_away(&s) { ", put away" } else { "" },
                 skill_text(data_dir, &s)
             ));
         }

@@ -2754,7 +2754,7 @@ mod tests {
             turns
         };
         // Ids follow the scan order: shared `notes` 1, bot 1's managed `tea-notes` 2 and `zebra-care` 3, bot 2's
-        // managed `zebra-two` 4; the stashed `old-zebra` is inserted as 5.
+        // managed `zebra-two` 4; the global `old-zebra` put away by the curator (SK-C1) is inserted as 5.
         let skill_line = "skills-managed/bot-1/tea-notes/SKILL.md";
         let version = "skill-versions/1/1/SKILL.md";
         let core = core(script(vec![
@@ -2843,8 +2843,10 @@ mod tests {
         core.db
             .with(|c| {
                 c.execute_batch(&format!(
-                    "INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, description, missing_at, created_at)
-                       VALUES (5, 'shared', 'all', NULL, 'old-zebra', '{}', 'Zebra stash', 1, 0);
+                    "INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, description, state, origin_dir, stash_dir,
+                       archived_at, archive_reason, created_at)
+                       VALUES (5, 'shared', 'all', NULL, 'old-zebra', '{stash}', 'Zebra stash', 'archived', '{origin}',
+                       '{stash}', 1, 'unused', 0);
                      INSERT INTO skill_events(id, ts, skill_id, name, action, actor, summary)
                        VALUES (1, 0, 1, 'notes', 'patched', 'bot', 'added the zebra keeper'),
                               (2, 0, 3, 'zebra-care', 'patched', 'bot', 'zebra');
@@ -2852,8 +2854,9 @@ mod tests {
                        VALUES (1, 1, 'SKILL.md', 1, '{}');
                      INSERT INTO skill_feedback(ts, skill_id, verdict, note) VALUES (0, 1, 'wrong', 'zebra again'),
                        (0, 3, 'helped', 'zebra');",
-                    d.join("skills/old-zebra").display(),
-                    d.join(version).display()
+                    d.join(version).display(),
+                    stash = stash.display(),
+                    origin = d.join("skills/old-zebra").display()
                 ))?;
                 Ok(())
             })
@@ -2883,7 +2886,7 @@ mod tests {
             .unwrap();
         for want in [
             "skill 3 (managed)",
-            "skill 5 (shared, stashed)",
+            "skill 5 (shared, put away)",
             "skill_events 1 (skill 1 notes): added the zebra keeper",
             "skill_feedback 1 (skill 1 notes): zebra again",
             "skill file skills-managed/bot-1/tea-notes/SKILL.md",
