@@ -268,6 +268,9 @@ enum Input {
     },
     /// Continue a turn interrupted by an app restart.
     Resume,
+    /// A message waits in `queued_inputs` (`queue_user_message`): wakes the loop, which takes one per turn. Not
+    /// counted in `Handle::pending` (the table is), so a message taken back leaves no stale count.
+    Queued,
     /// Run a consolidation pass (idle or on request), then re-render the prefix at the next turn.
     Consolidate(Option<oneshot::Sender<Result<consolidate::Report, String>>>),
     /// Run the idle skill curation pass (`skills_curate`) in this bot's serial slot.
@@ -299,7 +302,9 @@ struct Handle {
 
 impl Handle {
     fn send(&self, input: Input) -> anyhow::Result<()> {
-        self.pending.fetch_add(1, Ordering::SeqCst);
+        if !matches!(input, Input::Queued) {
+            self.pending.fetch_add(1, Ordering::SeqCst);
+        }
         self.tx
             .send(input)
             .map_err(|_| anyhow::anyhow!("bot runtime stopped"))
@@ -417,10 +422,25 @@ pub fn start(core: Arc<Core>) {
         if journaled.contains(&bot.thread_id) || unfinished {
             let _ = handle(&core, bot.id).send(Input::Resume);
         }
+        // Messages queued before the restart run after the resumed turn, as they would have.
+        if has_queued(&core, bot.id).unwrap_or(false) {
+            let _ = handle(&core, bot.id).send(Input::Queued);
+        }
     }
 }
 
-/// Interrupts the running turn (if any); the message runs in the next turn. Output arrives as CoreEvents.
+/// How a message typed in the app reaches a busy bot (the `bot_send` command): Cmd+Shift+Enter interrupts the
+/// running turn (`send_user_message`), Cmd+Enter queues behind it (`queue_user_message`). An idle bot gets either
+/// at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMode {
+    Interrupt,
+    Queue,
+}
+
+/// Interrupts the running turn (if any); the message runs in the next turn (Cmd+Shift+Enter in the app, Discord,
+/// answered forms; `queue_user_message` waits instead). Output arrives as CoreEvents.
 pub fn send_user_message(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<()> {
     send_user_input(core, bot_id, vec![Content::Text { text }], "human")
 }
@@ -444,6 +464,122 @@ pub fn send_user_input(
         h.set_status(core, bot_id, "waiting");
     }
     h.send(Input::User { content, origin })
+}
+
+/// A message the user queued while the bot was busy (`queue_user_message`), as the app shows it until its turn.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Queued {
+    pub id: i64,
+    /// As typed.
+    pub text: String,
+    pub created_at: i64,
+}
+
+/// Cmd+Enter in the app (omp's follow-up, beside the interrupt of `send_user_message`): a busy bot is not
+/// interrupted; the message waits in `queued_inputs` and starts a turn of its own once the running one ends.
+/// Queued messages go one per turn, oldest first (omp's default follow-up mode, `one-at-a-time`), after any
+/// message that interrupted meanwhile. An idle bot gets the message at once, as `send_user_message`. The queue
+/// survives a restart (`start`). A skill invocation is expanded now, so an unknown skill fails here.
+pub fn queue_user_message(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<()> {
+    let bot = get(core, bot_id)?;
+    let h = handle(core, bot_id);
+    if !h.busy.load(Ordering::SeqCst)
+        && h.pending.load(Ordering::SeqCst) == 0
+        && !has_queued(core, bot_id)?
+    {
+        return send_user_message(core, bot_id, text);
+    }
+    let content = crate::slash::expand_content(
+        core,
+        skill_view(bot_id),
+        Some(bot.thread_id),
+        vec![Content::Text { text: text.clone() }],
+    )
+    .map_err(anyhow::Error::msg)?;
+    let content = serde_json::to_string(&content)?;
+    core.db.with(|c| {
+        c.execute(
+            "INSERT INTO queued_inputs(bot_id, text, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![bot_id, text, content, now_ms()],
+        )?;
+        Ok(())
+    })?;
+    core.emit(CoreEvent::QueueChanged { bot_id });
+    // The loop may have looked at the table just before the insert and be waiting for input.
+    h.send(Input::Queued)
+}
+
+/// The bot's queued messages, oldest first.
+pub fn queued(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Queued>> {
+    core.db.with(|c| {
+        let mut st = c.prepare(
+            "SELECT id, text, created_at FROM queued_inputs WHERE bot_id = ?1 ORDER BY id",
+        )?;
+        let rows = st.query_map([bot_id], |r| {
+            Ok(Queued {
+                id: r.get(0)?,
+                text: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    })
+}
+
+fn has_queued(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
+    core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE bot_id = ?1)",
+            [bot_id],
+            |r| r.get(0),
+        )?)
+    })
+}
+
+/// Takes back queued messages before their turn (omp puts them back in the editor): `id` one of them, `None`
+/// all of them. Returns their typed texts, oldest first; a message whose turn already started is not among them.
+pub fn unqueue(core: &Core, bot_id: i64, id: Option<i64>) -> anyhow::Result<Vec<String>> {
+    let texts = core.db.with(|c| {
+        let mut st = c.prepare(
+            "DELETE FROM queued_inputs WHERE bot_id = ?1 AND (?2 IS NULL OR id = ?2) RETURNING id, text",
+        )?;
+        let mut rows = st
+            .query_map(params![bot_id, id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.sort_by_key(|(id, _)| *id);
+        Ok(rows.into_iter().map(|(_, t)| t).collect::<Vec<_>>())
+    })?;
+    if !texts.is_empty() {
+        core.emit(CoreEvent::QueueChanged { bot_id });
+    }
+    Ok(texts)
+}
+
+/// Takes the oldest queued message for its turn. A row that does not decode is dropped (logged).
+fn take_queued(core: &Core, bot_id: i64) -> Option<Vec<Content>> {
+    let taken = core.db.with(|c| {
+        Ok(c.query_row(
+            "DELETE FROM queued_inputs WHERE id = (SELECT MIN(id) FROM queued_inputs WHERE bot_id = ?1)
+             RETURNING content",
+            [bot_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+    });
+    let content = match taken {
+        Ok(Some(c)) => c,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!("bot {bot_id} queued message: {e:#}");
+            return None;
+        }
+    };
+    core.emit(CoreEvent::QueueChanged { bot_id });
+    serde_json::from_str(&content)
+        .inspect_err(|e| tracing::warn!("bot {bot_id} queued message does not decode: {e}"))
+        .ok()
 }
 
 /// The skills a bot's own conversation sees (no project's: design-skills 5.2).
@@ -558,14 +694,26 @@ async fn queue(
     h: Arc<Handle>,
     mut rx: mpsc::UnboundedReceiver<Input>,
 ) {
-    while let Some(first) = rx.recv().await {
+    loop {
+        // A queued message waits in the table: take it without waiting for input (`Input::Queued` only wakes).
+        let waiting = match core.upgrade() {
+            Some(core) => has_queued(&core, bot_id).unwrap_or(false),
+            None => break,
+        };
+        let mut batch = Vec::new();
+        if !waiting {
+            match rx.recv().await {
+                Some(first) => batch.push(first),
+                None => break,
+            }
+        }
         let Some(core) = core.upgrade() else { break };
-        let mut batch = vec![first];
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
         }
+        batch.retain(|i| !matches!(i, Input::Queued));
         h.pending.fetch_sub(batch.len(), Ordering::SeqCst);
-        let (jobs, batch): (Vec<Input>, Vec<Input>) = batch.into_iter().partition(|i| {
+        let (jobs, mut batch): (Vec<Input>, Vec<Input>) = batch.into_iter().partition(|i| {
             matches!(
                 i,
                 Input::Consolidate(_) | Input::Compact { .. } | Input::Curate
@@ -592,7 +740,24 @@ async fn queue(
             }
             h.busy.store(false, Ordering::SeqCst);
         }
+        // One queued message per turn, after any message that interrupted and any interrupted turn to resume.
+        // `busy` first, so a message queued meanwhile queues behind it.
+        h.busy.store(true, Ordering::SeqCst);
+        if !batch
+            .iter()
+            .any(|i| matches!(i, Input::User { .. } | Input::Resume))
+            && let Some(content) = take_queued(&core, bot_id)
+        {
+            batch.insert(
+                0,
+                Input::User {
+                    content,
+                    origin: "human",
+                },
+            );
+        }
         if batch.is_empty() {
+            h.busy.store(false, Ordering::SeqCst);
             continue;
         }
         let cancel = CancellationToken::new();
@@ -881,7 +1046,11 @@ async fn run_turn(
                 replies.extend(reply);
                 chain = chain.max(c);
             }
-            Input::Resume | Input::Consolidate(_) | Input::Compact { .. } | Input::Curate => {}
+            Input::Resume
+            | Input::Queued
+            | Input::Consolidate(_)
+            | Input::Compact { .. }
+            | Input::Curate => {}
         }
     }
     h.chain
@@ -965,13 +1134,14 @@ async fn run_turn(
     for r in replies {
         let _ = r.send(answer.clone());
     }
-    let status = if h.pending.load(Ordering::SeqCst) > 0 {
-        "waiting"
-    } else if stop == StopReason::Error {
-        "blocked"
-    } else {
-        "idle"
-    };
+    let status =
+        if h.pending.load(Ordering::SeqCst) > 0 || has_queued(core, bot_id).unwrap_or(false) {
+            "waiting"
+        } else if stop == StopReason::Error {
+            "blocked"
+        } else {
+            "idle"
+        };
     h.set_status(core, bot_id, status);
     crate::discord::turn_ended(core, bot_id, Some((&answer, stop)), &turn);
     let failed = stop == StopReason::Error;
@@ -1459,6 +1629,137 @@ mod tests {
             }
         }
         out
+    }
+
+    fn user_texts(core: &Core, bot: &Bot) -> Vec<String> {
+        live(core, bot)
+            .iter()
+            .filter(|m| matches!(m, Message::User { .. }))
+            .map(thread::visible_text)
+            .collect()
+    }
+
+    fn queued_texts(core: &Core, bot: &Bot) -> Vec<String> {
+        queued(core, bot.id)
+            .unwrap()
+            .into_iter()
+            .map(|q| q.text)
+            .collect()
+    }
+
+    /// Cmd+Enter while a tool runs: the turn goes on to its end, then each queued message gets a turn of its own,
+    /// oldest first; until then they are listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_messages_wait_for_the_turn_and_run_one_per_turn() {
+        let mut turns = vec![ScriptedLlm::tool_call(
+            "c1",
+            "bash",
+            serde_json::json!({"command": "while [ ! -f go ]; do sleep 0.05; done; echo went"}),
+        )];
+        turns.extend((0..10).map(|_| ScriptedLlm::text(NOOP)));
+        let (core, _llm, _dir) = testutil::core(turns, 200_000);
+        let bot = new_bot(&core);
+        let mut events = core.events.subscribe();
+        send_user_message(&core, bot.id, "first".into()).unwrap();
+        eventually(|| get(&core, bot.id).unwrap().status == "working").await;
+
+        queue_user_message(&core, bot.id, "second".into()).unwrap();
+        queue_user_message(&core, bot.id, "third".into()).unwrap();
+        assert_eq!(queued_texts(&core, &bot), ["second", "third"]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(get(&core, bot.id).unwrap().status, "working");
+        assert_eq!(user_texts(&core, &bot), ["first"]);
+
+        let cwd = core.data_dir.join("bots").join(bot.id.to_string());
+        std::fs::write(cwd.join("go"), "").unwrap();
+        eventually(|| live(&core, &bot).len() == 8).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        let msgs = live(&core, &bot);
+        let Message::ToolResult { content, .. } = &msgs[2] else {
+            panic!("{:?}", msgs[2])
+        };
+        assert!(
+            matches!(&content[..], [Content::Text { text }] if text.contains("went")),
+            "the tool ran to its end: {content:?}"
+        );
+        let shown: Vec<String> = msgs.iter().map(thread::visible_text).collect();
+        assert_eq!(
+            shown[3..],
+            [NOOP, "second", NOOP, "third", NOOP].map(String::from)
+        );
+        assert!(queued_texts(&core, &bot).is_empty());
+        let seen = statuses(&mut events);
+        let waited = seen.iter().position(|s| s == "waiting").unwrap();
+        assert!(
+            !seen[..waited].contains(&"idle".to_string()),
+            "the queue waited without the bot going idle: {seen:?}"
+        );
+    }
+
+    /// Idle, Cmd+Enter sends at once; busy, Cmd+Shift+Enter still interrupts, ahead of the queued messages; taking
+    /// them back (Stop) leaves the bot idle with nothing more sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_sends_at_once_when_idle_and_an_interrupt_goes_first() {
+        let (core, _llm, _dir) =
+            testutil::core_hanging((0..12).map(|_| ScriptedLlm::text(NOOP)).collect(), 2);
+        let bot = new_bot(&core);
+        queue_user_message(&core, bot.id, "first".into()).unwrap();
+        assert!(queued_texts(&core, &bot).is_empty());
+        eventually(|| get(&core, bot.id).unwrap().status == "thinking").await;
+        assert_eq!(user_texts(&core, &bot), ["first"]);
+
+        queue_user_message(&core, bot.id, "later".into()).unwrap();
+        send_user_message(&core, bot.id, "now".into()).unwrap();
+        // `now` hangs too; the queued message still waits.
+        eventually(|| user_texts(&core, &bot) == ["first", "now"]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(queued_texts(&core, &bot), ["later"]);
+        cancel(&core, bot.id);
+        eventually(|| user_texts(&core, &bot) == ["first", "now", "later"]).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        assert!(queued_texts(&core, &bot).is_empty());
+
+        let (core, _llm, _dir) =
+            testutil::core_hanging((0..4).map(|_| ScriptedLlm::text(NOOP)).collect(), 1);
+        let bot = new_bot(&core);
+        send_user_message(&core, bot.id, "first".into()).unwrap();
+        eventually(|| get(&core, bot.id).unwrap().status == "thinking").await;
+        queue_user_message(&core, bot.id, "a".into()).unwrap();
+        queue_user_message(&core, bot.id, "b".into()).unwrap();
+        let id = queued(&core, bot.id).unwrap()[1].id;
+        assert_eq!(unqueue(&core, bot.id, Some(id)).unwrap(), ["b"]);
+        assert!(unqueue(&core, bot.id, Some(id)).unwrap().is_empty());
+        assert_eq!(unqueue(&core, bot.id, None).unwrap(), ["a"]);
+        cancel(&core, bot.id);
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(user_texts(&core, &bot), ["first"]);
+        assert_eq!(get(&core, bot.id).unwrap().status, "idle");
+    }
+
+    /// A message still in the table at start (the app quit before its turn) is read after the restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_queued_before_a_restart_is_read_after_it() {
+        let (core, llm, _dir) =
+            testutil::core((0..4).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let bot = new_bot(&core);
+        let content = serde_json::to_string(&[Content::Text {
+            text: "after restart".into(),
+        }])
+        .unwrap();
+        core.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO queued_inputs(bot_id, text, content, created_at) VALUES (?1, ?2, ?3, 0)",
+                    params![bot.id, "after restart", content],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        start(core.clone());
+        eventually(|| user_texts(&core, &bot) == ["after restart"]).await;
+        eventually(|| !llm.seen.lock().unwrap().is_empty()).await;
+        assert!(queued_texts(&core, &bot).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

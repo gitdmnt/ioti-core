@@ -10,7 +10,19 @@ const SCHEMA: &[&str] = &[
     include_str!("../schema/30_stats.sql"),
     include_str!("../schema/40_forget.sql"),
     include_str!("../schema/50_skills.sql"),
+    QUEUED_INPUTS,
 ];
+
+/// Messages the user queued for a busy bot (Ctrl/Cmd+Enter, `bots::queue_user_message`), oldest first; each starts
+/// a turn of its own once the running one ends. Forget does not search it: a row lives only until that turn.
+/// ponytail: here rather than in `schema/10_bots.sql`, which was outside task #138's scope; move it there.
+const QUEUED_INPUTS: &str = "CREATE TABLE IF NOT EXISTS queued_inputs (
+  id INTEGER PRIMARY KEY,
+  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,     -- as typed: shown while it waits, and put back in the box when taken back
+  content TEXT NOT NULL,  -- JSON router::Content list the turn gets (a skill invocation expanded)
+  created_at INTEGER NOT NULL
+);";
 
 /// ponytail: one connection behind a mutex; split into a reader pool if UI queries contend with agent writes.
 #[derive(Clone)]

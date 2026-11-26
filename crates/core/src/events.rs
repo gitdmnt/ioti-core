@@ -35,6 +35,10 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
+    /// The messages queued for a bot (`bots::queued`) changed: one was queued, started its turn or was taken back.
+    QueueChanged {
+        bot_id: i64,
+    },
     /// A bot's row changed outside the editor (its generated icon arrived); read it again.
     BotChanged {
         bot_id: i64,
