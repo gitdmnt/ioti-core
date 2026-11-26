@@ -59,7 +59,16 @@ impl Env {
 
     /// A skill made at `BASE`.
     fn skill(&self, target: Target, name: &str) -> Skill {
-        let s = skills::create(&self.core, target, None, name, "Use it", "Body").unwrap();
+        let s = skills::create(
+            &self.core,
+            target,
+            skills::Actor::User,
+            name,
+            "Use it",
+            "Body",
+            None,
+        )
+        .unwrap();
         self.set(s.id, "created_at", BASE);
         self.get(s.id)
     }
@@ -306,7 +315,16 @@ fn restoring_refuses_when_the_place_is_taken_and_a_pass_restores_at_once() {
     assert!(r.changes.iter().all(|c| c.action == "archived"));
 
     // The user made `a` again where it was.
-    skills::create(&e.core, Target::Shared, None, "a", "Again", "Body").unwrap();
+    skills::create(
+        &e.core,
+        Target::Shared,
+        skills::Actor::User,
+        "a",
+        "Again",
+        "Body",
+        None,
+    )
+    .unwrap();
     let err = restore(&e.core, a.id).unwrap_err().to_string();
     assert!(err.contains("already exists"), "{err}");
 

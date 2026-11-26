@@ -53,6 +53,8 @@ struct CreateArgs {
     project: Option<Value>,
     #[serde(default)]
     worktree: Option<bool>,
+    #[serde(default)]
+    skills: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -105,7 +107,8 @@ impl Orchestrate {
                     "role": { "type": "string", "description": "Model role (see the tool description); sets model and reasoning effort. Default: `default`." },
                     "model": { "type": "string", "description": "`provider/id`; overrides the role's model. Rarely needed." },
                     "project": { "type": ["integer", "string"], "description": format!("Work in this project's repository. {PROJECT} The task gets its own git worktree and branch, and the harness merges its commits into the default branch when a turn ends. Do not write the repository's path into the instruction. Default: your workspace.") },
-                    "worktree": { "type": "boolean", "description": "With `project`: false runs the task in the project's main checkout, without a worktree or branch, for reading and research only (it must not change files there). Default true." }
+                    "worktree": { "type": "boolean", "description": "With `project`: false runs the task in the project's main checkout, without a worktree or branch, for reading and research only (it must not change files there). Default true." },
+                    "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of skills (your Skills list, or the project's) the sub-agent must read before it starts; it is told so in front of the instruction. Do not copy a skill's text into the instruction." }
                 },
                 "required": ["title", "instruction"]
             }),
@@ -209,6 +212,7 @@ impl Orchestrate {
                     role: a.role,
                     project_id: project.as_ref().map(|(p, _)| p.id),
                     worktree: a.worktree,
+                    skills: a.skills,
                 };
                 let t = tasks::create(&self.core, self.bot_id, &input).map_err(fail)?;
                 let mut s = String::new();

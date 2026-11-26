@@ -87,6 +87,16 @@ impl Origin {
         }
     }
 
+    /// The writer of the write path (`write.rs`): the user, a bot, or a task's review with that task.
+    pub fn by(actor: Actor) -> Self {
+        Self {
+            actor: actor.as_str(),
+            task_id: actor.task(),
+            group_id: None,
+            moved_from: None,
+        }
+    }
+
     fn in_group(mut self, group: Option<String>) -> Self {
         self.group_id = group;
         self
@@ -139,17 +149,12 @@ pub fn record(
 pub(super) fn record_created(
     core: &Core,
     skill: &Skill,
-    actor: Option<i64>,
+    actor: Actor,
     text: &str,
+    summary: &str,
 ) -> anyhow::Result<()> {
     core.db.with(|c| {
-        let event = insert_event(
-            c,
-            skill,
-            "created",
-            &Origin::of(actor),
-            &format!("created {}", skill.name),
-        )?;
+        let event = insert_event(c, skill, "created", &Origin::by(actor), summary)?;
         c.execute(
             "INSERT INTO skill_versions (event_id, skill_id, rel_path, existed, hash_after) VALUES (?1, ?2, ?3, 0, ?4)",
             params![event, skill.id, SKILL_FILE, sha256_hex(text.as_bytes())],

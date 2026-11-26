@@ -771,10 +771,11 @@ fn a_bot_creates_a_skill_for_itself_or_for_every_bot_and_the_other_checks_hold()
     let mine = create(
         &e.core,
         Target::Bot(a.id),
-        Some(a.id),
+        Actor::Bot(a.id),
         "mine",
         "A's \"own\" way",
         "# Mine\n\nSteps.",
+        None,
     )
     .unwrap();
     assert_eq!((mine.kind, mine.scope()), (Kind::Bot, Scope::Bot(a.id)));
@@ -782,10 +783,11 @@ fn a_bot_creates_a_skill_for_itself_or_for_every_bot_and_the_other_checks_hold()
     let all = create(
         &e.core,
         Target::Shared,
-        Some(a.id),
+        Actor::Bot(a.id),
         "everyone",
         "Shared way",
         "Body",
+        None,
     )
     .unwrap();
     assert_eq!((all.kind, all.scope()), (Kind::Shared, Scope::All));
@@ -795,10 +797,34 @@ fn a_bot_creates_a_skill_for_itself_or_for_every_bot_and_the_other_checks_hold()
     assert!(read(&e.core, view(b.id), None, "mine", None).is_err());
 
     // Same name as a skill the target sees; bad names and empty parts.
-    let err = create(&e.core, Target::Shared, None, "everyone", "d", "b").unwrap_err();
-    assert!(err.to_string().contains("already exists"), "{err}");
-    let err = create(&e.core, Target::Bot(b.id), Some(b.id), "everyone", "d", "b").unwrap_err();
-    assert!(err.to_string().contains("already exists"), "{err}");
+    let err = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "everyone",
+        "d",
+        "b",
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("used by the user's shared skill"),
+        "{err}"
+    );
+    let err = create(
+        &e.core,
+        Target::Bot(b.id),
+        Actor::Bot(b.id),
+        "everyone",
+        "d",
+        "b",
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("used by the user's shared skill"),
+        "{err}"
+    );
     for (n, d, body) in [
         ("Bad Name", "d", "b"),
         ("../x", "d", "b"),
@@ -806,7 +832,7 @@ fn a_bot_creates_a_skill_for_itself_or_for_every_bot_and_the_other_checks_hold()
         ("ok", "d", ""),
     ] {
         assert!(
-            create(&e.core, Target::Shared, None, n, d, body).is_err(),
+            create(&e.core, Target::Shared, Actor::User, n, d, body, None).is_err(),
             "{n:?}"
         );
     }
@@ -814,14 +840,26 @@ fn a_bot_creates_a_skill_for_itself_or_for_every_bot_and_the_other_checks_hold()
         create(
             &e.core,
             Target::Shared,
-            None,
+            Actor::User,
             "big",
             "d",
-            &"x".repeat(SKILL_MAX_BYTES)
+            &"x".repeat(SKILL_MAX_BYTES),
+            None
         )
         .is_err()
     );
-    assert!(create(&e.core, Target::Bot(999), None, "orphan", "d", "b").is_err());
+    assert!(
+        create(
+            &e.core,
+            Target::Bot(999),
+            Actor::User,
+            "orphan",
+            "d",
+            "b",
+            None
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -831,13 +869,22 @@ fn patching_is_checked_and_locks_and_owners_are_respected() {
     let s = create(
         &e.core,
         Target::Shared,
-        Some(a.id),
+        Actor::Bot(a.id),
         "g",
         "Global",
         "Step one.",
+        None,
     )
     .unwrap();
-    let after = patch(&e.core, Some(b.id), &s, None, "Step one.", "Step two.").unwrap();
+    let after = patch(
+        &e.core,
+        Actor::Bot(b.id),
+        &s,
+        None,
+        "Step one.",
+        "Step two.",
+    )
+    .unwrap();
     assert_eq!(after.patch_count, 1);
     assert!(
         std::fs::read_to_string(format!("{}/SKILL.md", s.dir))
@@ -847,34 +894,36 @@ fn patching_is_checked_and_locks_and_owners_are_respected() {
 
     // Not once, not at all, a changed name, a lost frontmatter.
     let g = e.row("g", Kind::Shared);
-    assert!(patch(&e.core, None, &g, None, "nothing like this", "x").is_err());
-    assert!(patch(&e.core, None, &g, None, "name: g", "name: h").is_err());
-    assert!(patch(&e.core, None, &g, None, "---\nname", "--\nname").is_err());
-    assert!(patch(&e.core, None, &g, None, "", "x").is_err());
+    assert!(patch(&e.core, Actor::User, &g, None, "nothing like this", "x").is_err());
+    assert!(patch(&e.core, Actor::User, &g, None, "name: g", "name: h").is_err());
+    assert!(patch(&e.core, Actor::User, &g, None, "---\nname", "--\nname").is_err());
+    assert!(patch(&e.core, Actor::User, &g, None, "", "x").is_err());
 
     // One bot's skill is not another's to change.
     let mine = create(
         &e.core,
         Target::Bot(a.id),
-        Some(a.id),
+        Actor::Bot(a.id),
         "mine",
         "Mine",
         "Text",
+        None,
     )
     .unwrap();
-    assert!(patch(&e.core, Some(b.id), &mine, None, "Text", "Other").is_err());
-    assert!(patch(&e.core, Some(a.id), &mine, None, "Text", "Other").is_ok());
+    assert!(patch(&e.core, Actor::Bot(b.id), &mine, None, "Text", "Other").is_err());
+    assert!(patch(&e.core, Actor::Bot(a.id), &mine, None, "Text", "Other").is_ok());
 
-    // A locked skill takes nothing.
+    // A locked skill takes nothing from a bot; the user's own writes still go through (7.4).
     e.lock(g.id);
     let g = e.row("g", Kind::Shared);
     assert!(
-        patch(&e.core, None, &g, None, "Step two.", "x")
+        patch(&e.core, Actor::Bot(a.id), &g, None, "Step two.", "x")
             .unwrap_err()
             .to_string()
             .contains("locked")
     );
-    assert!(write_file(&e.core, None, &g, "references/a.md", "x").is_err());
+    assert!(write_file(&e.core, Actor::Bot(a.id), &g, "references/a.md", "x").is_err());
+    assert!(write_file(&e.core, Actor::User, &g, "references/a.md", "x").is_ok());
 
     // External and repository skills are not written here.
     write_skill(
@@ -884,19 +933,28 @@ fn patching_is_checked_and_locks_and_owners_are_respected() {
     );
     e.sync();
     let ext = e.row("ext", Kind::External);
-    assert!(patch(&e.core, None, &ext, None, "Body.", "x").is_err());
+    assert!(patch(&e.core, Actor::User, &ext, None, "Body.", "x").is_err());
 }
 
 #[test]
 fn supporting_files_are_written_under_references_only() {
     let e = env();
-    let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
-    write_file(&e.core, None, &s, "references/a.md", "A\n").unwrap();
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "Text",
+        None,
+    )
+    .unwrap();
+    write_file(&e.core, Actor::User, &s, "references/a.md", "A\n").unwrap();
     assert_eq!(
         std::fs::read_to_string(format!("{}/references/a.md", s.dir)).unwrap(),
         "A\n"
     );
-    patch(&e.core, None, &s, Some("references/a.md"), "A", "B").unwrap();
+    patch(&e.core, Actor::User, &s, Some("references/a.md"), "A", "B").unwrap();
     assert_eq!(
         std::fs::read_to_string(format!("{}/references/a.md", s.dir)).unwrap(),
         "B\n"
@@ -908,11 +966,14 @@ fn supporting_files_are_written_under_references_only() {
         "/etc/x.md",
         "references/.md",
     ] {
-        assert!(write_file(&e.core, None, &s, bad, "x").is_err(), "{bad}");
+        assert!(
+            write_file(&e.core, Actor::User, &s, bad, "x").is_err(),
+            "{bad}"
+        );
     }
-    remove_file(&e.core, None, &s, "references/a.md").unwrap();
+    remove_file(&e.core, Actor::User, &s, "references/a.md").unwrap();
     assert!(!Path::new(&s.dir).join("references/a.md").exists());
-    assert!(remove_file(&e.core, None, &s, "SKILL.md").is_err());
+    assert!(remove_file(&e.core, Actor::User, &s, "SKILL.md").is_err());
 }
 
 #[test]
@@ -922,10 +983,11 @@ fn a_bots_skill_moves_to_the_global_directory_with_its_row() {
     let s = create(
         &e.core,
         Target::Bot(a.id),
-        Some(a.id),
+        Actor::Bot(a.id),
         "mine",
         "Mine",
         "Text",
+        None,
     )
     .unwrap();
     read(&e.core, view(a.id), None, "mine", None).unwrap();
@@ -942,10 +1004,11 @@ fn a_bots_skill_moves_to_the_global_directory_with_its_row() {
     let again = create(
         &e.core,
         Target::Bot(a.id),
-        Some(a.id),
+        Actor::Bot(a.id),
         "mine",
         "Mine",
         "Text",
+        None,
     );
     assert!(
         again.is_err(),
@@ -1064,14 +1127,23 @@ fn a_global_skill_patched_by_a_bot_is_put_back_by_the_user() {
     let s = create(
         &e.core,
         Target::Shared,
-        Some(a.id),
+        Actor::Bot(a.id),
         "g",
         "Global",
         "Step one.",
+        None,
     )
     .unwrap();
     let first = skill_file(&s);
-    let patched = patch(&e.core, Some(a.id), &s, None, "Step one.", "Step two.").unwrap();
+    let patched = patch(
+        &e.core,
+        Actor::Bot(a.id),
+        &s,
+        None,
+        "Step one.",
+        "Step two.",
+    )
+    .unwrap();
     assert!(skill_file(&patched).contains("Step two."));
 
     let ev = events(&e.core, s.id).unwrap();
@@ -1104,8 +1176,17 @@ fn a_global_skill_patched_by_a_bot_is_put_back_by_the_user() {
 #[test]
 fn undoing_is_allowed_on_a_locked_skill_and_asks_after_a_later_change() {
     let e = env();
-    let s = create(&e.core, Target::Shared, None, "g", "Global", "Step one.").unwrap();
-    patch(&e.core, None, &s, None, "Step one.", "Step two.").unwrap();
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "Step one.",
+        None,
+    )
+    .unwrap();
+    patch(&e.core, Actor::User, &s, None, "Step one.", "Step two.").unwrap();
     // Someone edits the file by hand after the write.
     let path = Path::new(&s.dir).join(SKILL_FILE);
     let by_hand = std::fs::read_to_string(&path)
@@ -1129,10 +1210,19 @@ fn undoing_is_allowed_on_a_locked_skill_and_asks_after_a_later_change() {
 #[test]
 fn supporting_files_come_back_and_created_ones_go_away() {
     let e = env();
-    let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
-    write_file(&e.core, None, &s, "references/a.md", "A\n").unwrap();
-    write_file(&e.core, None, &s, "references/a.md", "B\n").unwrap();
-    remove_file(&e.core, None, &s, "references/a.md").unwrap();
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "Text",
+        None,
+    )
+    .unwrap();
+    write_file(&e.core, Actor::User, &s, "references/a.md", "A\n").unwrap();
+    write_file(&e.core, Actor::User, &s, "references/a.md", "B\n").unwrap();
+    remove_file(&e.core, Actor::User, &s, "references/a.md").unwrap();
     let file = Path::new(&s.dir).join("references/a.md");
     let ids: Vec<i64> = events(&e.core, s.id)
         .unwrap()
@@ -1177,11 +1267,20 @@ fn stash_dir_for_test(e: &Env, id: i64) -> PathBuf {
 #[test]
 fn only_the_newest_versions_and_the_first_are_kept() {
     let e = env();
-    let s = create(&e.core, Target::Shared, None, "g", "Global", "v0").unwrap();
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "v0",
+        None,
+    )
+    .unwrap();
     for i in 0..14 {
         patch(
             &e.core,
-            None,
+            Actor::User,
             &s,
             None,
             &format!("v{i}"),
@@ -1207,11 +1306,20 @@ fn only_the_newest_versions_and_the_first_are_kept() {
 #[test]
 fn a_write_that_cannot_save_the_old_text_is_refused_and_outside_edits_are_noted() {
     let e = env();
-    let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "Text",
+        None,
+    )
+    .unwrap();
     // The versions location is a file, so nothing can be saved under it.
     std::fs::remove_dir_all(versions_dir(&e.data)).unwrap();
     std::fs::write(versions_dir(&e.data), "block").unwrap();
-    let err = patch(&e.core, None, &s, None, "Text", "Other")
+    let err = patch(&e.core, Actor::User, &s, None, "Text", "Other")
         .unwrap_err()
         .to_string();
     assert!(err.contains("nothing was written"), "{err}");
@@ -1226,7 +1334,15 @@ fn a_write_that_cannot_save_the_old_text_is_refused_and_outside_edits_are_noted(
     // A change by hand since the last scan is noted before the write works on the new text.
     let path = Path::new(&s.dir).join(SKILL_FILE);
     std::fs::write(&path, skill_file(&s).replace("Text", "Text by hand")).unwrap();
-    patch(&e.core, None, &s, None, "by hand", "by hand, then bot").unwrap();
+    patch(
+        &e.core,
+        Actor::User,
+        &s,
+        None,
+        "by hand",
+        "by hand, then bot",
+    )
+    .unwrap();
     let actions: Vec<String> = events(&e.core, s.id)
         .unwrap()
         .into_iter()
@@ -1242,10 +1358,11 @@ fn moving_to_the_global_directory_is_in_the_history() {
     let s = create(
         &e.core,
         Target::Bot(a.id),
-        Some(a.id),
+        Actor::Bot(a.id),
         "mine",
         "Mine",
         "Text",
+        None,
     )
     .unwrap();
     move_to_shared(&e.core, s.id).unwrap();
@@ -1336,7 +1453,16 @@ fn set_event(e: &Env, id: i64, sql: &str) {
 #[test]
 fn undoing_a_creation_archives_it_and_it_comes_back_or_goes_for_good() {
     let e = env();
-    let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "Text",
+        None,
+    )
+    .unwrap();
     let created = events(&e.core, s.id).unwrap()[0].id;
     let out = revert(&e.core, created, false).unwrap();
     assert_eq!(
@@ -1386,14 +1512,32 @@ fn the_history_shows_every_skill_with_unread_marks_and_diffs() {
     let s = create(
         &e.core,
         Target::Shared,
-        Some(a.id),
+        Actor::Bot(a.id),
         "g",
         "Global",
         "Step one.\n",
+        None,
     )
     .unwrap();
-    patch(&e.core, Some(a.id), &s, None, "Step one.", "Step two.").unwrap();
-    let t = create(&e.core, Target::Shared, None, "h", "Other", "Text").unwrap();
+    patch(
+        &e.core,
+        Actor::Bot(a.id),
+        &s,
+        None,
+        "Step one.",
+        "Step two.",
+    )
+    .unwrap();
+    let t = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "h",
+        "Other",
+        "Text",
+        None,
+    )
+    .unwrap();
     let all = feed(&e.core, None, FEED_LIMIT).unwrap();
     assert_eq!(
         all.iter()
@@ -1433,8 +1577,26 @@ fn the_history_shows_every_skill_with_unread_marks_and_diffs() {
 #[test]
 fn a_rename_and_a_curator_round_are_undone_together() {
     let e = env();
-    let s = create(&e.core, Target::Shared, None, "old", "Old", "Uses old.").unwrap();
-    let u = create(&e.core, Target::Shared, None, "user", "User", "See old.").unwrap();
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "old",
+        "Old",
+        "Uses old.",
+        None,
+    )
+    .unwrap();
+    let u = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "user",
+        "User",
+        "See old.",
+        None,
+    )
+    .unwrap();
     // A rename as the review would do it (7.8): directory moved, name changed, a reference rewritten.
     let new_dir = shared_dir(&e.data).join("new");
     std::fs::rename(&s.dir, &new_dir).unwrap();
@@ -1623,4 +1785,355 @@ fn review_numbers_say_when_there_is_nothing_to_report_and_projects_have_a_switch
     );
     set_repo_autofix(&e.core, 1, false).unwrap();
     assert!(!e.core.db.with(|c| repo_autofix(c, 1)).unwrap());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Managed skills and the 4.3 / 6.7 checks (SK-M1).
+
+/// The review of a task of `bot` (a task row, so the history can point at it): task id 700 + bot id.
+fn review(e: &Env, bot: i64) -> Actor {
+    let task = 700 + bot;
+    e.core
+        .db
+        .with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO threads(id, kind, bot_id, created_at) VALUES (?1, 'task', ?2, 0)",
+                [task, bot],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO tasks(id, bot_id, thread_id, title, model, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?1, 't', 'test/m', 'done', 0, 0)",
+                [task, bot],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    Actor::Review {
+        bot,
+        task,
+        project: None,
+    }
+}
+
+#[test]
+fn the_review_makes_managed_skills_and_nobody_else_does() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let target = Target::managed_for(a.id, None);
+    let s = create(
+        &e.core,
+        target,
+        review(&e, a.id),
+        "flaky-tests",
+        "Chasing flaky tests: rerun, isolate, fix the order",
+        "Steps.",
+        None,
+    )
+    .unwrap();
+    assert_eq!((s.kind, s.scope()), (Kind::Managed, Scope::Bot(a.id)));
+    assert!(
+        managed_dir(&e.data)
+            .join(format!("bot-{}/flaky-tests/SKILL.md", a.id))
+            .is_file()
+    );
+    // The task it came from, on the row and on the history line.
+    assert_eq!(s.created_task, Some(700 + a.id));
+    let task: Option<i64> = e
+        .core
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT task_id FROM skill_events WHERE skill_id = ?1",
+                [s.id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(task, Some(700 + a.id));
+    assert_eq!(events(&e.core, s.id).unwrap()[0].actor, "review");
+    assert!(read(&e.core, view(a.id), None, "flaky-tests", None).is_ok());
+
+    for actor in [Actor::User, Actor::Bot(a.id)] {
+        assert!(create(&e.core, target, actor, "x", "d", "b", None).is_err());
+    }
+    assert!(
+        create(
+            &e.core,
+            Target::Shared,
+            review(&e, a.id),
+            "x",
+            "d",
+            "b",
+            None
+        )
+        .is_err()
+    );
+    let long = "d".repeat(MANAGED_DESCRIPTION_MAX_CHARS + 1);
+    assert!(create(&e.core, target, review(&e, a.id), "x", &long, "b", None).is_err());
+    // Another bot's review does not see (and so does not change) it.
+    let b = new_bot(&e, "B");
+    assert!(patch(&e.core, review(&e, b.id), &s, None, "Steps.", "x").is_err());
+    assert!(patch(&e.core, review(&e, a.id), &s, None, "Steps.", "More steps.").is_ok());
+}
+
+#[test]
+fn a_new_skill_like_a_managed_one_is_refused_unless_told_apart() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let target = Target::managed_for(a.id, None);
+    create(
+        &e.core,
+        target,
+        review(&e, a.id),
+        "rust-test-run",
+        "Run the Rust tests of the workspace",
+        "b",
+        None,
+    )
+    .unwrap();
+    let err = create(
+        &e.core,
+        target,
+        review(&e, a.id),
+        "rust-tests-run",
+        "Run the Rust tests of a workspace",
+        "b",
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("`rust-test-run`"), "{err}");
+    let s = create(
+        &e.core,
+        target,
+        review(&e, a.id),
+        "rust-tests-run",
+        "Run the Rust tests of a workspace",
+        "b",
+        Some("rust-test-run is for cargo; this is for nextest"),
+    )
+    .unwrap();
+    assert!(
+        events(&e.core, s.id).unwrap()[0]
+            .summary
+            .contains("nextest")
+    );
+    // The user is not held to it.
+    create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "rust-test-runs",
+        "Run the Rust tests of the workspace",
+        "b",
+        None,
+    )
+    .unwrap();
+    // A name the user's skill has.
+    let err = create(
+        &e.core,
+        target,
+        review(&e, a.id),
+        "rust-test-runs",
+        "Other",
+        "b",
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("user's shared skill"), "{err}");
+    // Japanese descriptions overlap by pairs of characters.
+    create(
+        &e.core,
+        target,
+        review(&e, a.id),
+        "ja-doc",
+        "日本語の技術文書を書くときの決まり",
+        "b",
+        None,
+    )
+    .unwrap();
+    assert!(
+        create(
+            &e.core,
+            target,
+            review(&e, a.id),
+            "ja-docs",
+            "日本語の技術文書を書くときの決まり事",
+            "b",
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn secrets_and_hard_links_are_not_written() {
+    let e = env();
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "Text",
+        None,
+    )
+    .unwrap();
+    let key = format!("sk-ant-{}", "a1".repeat(20));
+    assert!(create(&e.core, Target::Shared, Actor::User, "h", "d", &key, None).is_err());
+    assert!(patch(&e.core, Actor::User, &s, None, "Text", &key).is_err());
+    assert!(
+        write_file(
+            &e.core,
+            Actor::User,
+            &s,
+            "references/k.md",
+            "-----BEGIN RSA PRIVATE KEY-----"
+        )
+        .is_err()
+    );
+    let file = Path::new(&s.dir).join(SKILL_FILE);
+    std::fs::hard_link(&file, e.home.join("elsewhere.md")).unwrap();
+    let err = patch(&e.core, Actor::User, &s, None, "Text", "Other").unwrap_err();
+    assert!(err.to_string().contains("link"), "{err}");
+    // The temporary file of a write is a dot file, so a scan never lists it.
+    std::fs::remove_file(e.home.join("elsewhere.md")).unwrap();
+    patch(&e.core, Actor::User, &s, None, "Text", "Other").unwrap();
+    assert!(
+        std::fs::read_dir(&s.dir)
+            .unwrap()
+            .flatten()
+            .all(|f| f.file_name() == SKILL_FILE)
+    );
+}
+
+#[test]
+fn a_managed_skill_made_mine_is_global_and_locked_and_its_creation_undoes_to_the_archive() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let target = Target::managed_for(a.id, None);
+    let s = create(&e.core, target, review(&e, a.id), "kept", "Kept", "b", None).unwrap();
+    let moved = move_to_shared(&e.core, s.id).unwrap();
+    assert_eq!((moved.kind, moved.locked), (Kind::Shared, true));
+    assert!(patch(&e.core, review(&e, a.id), &moved, None, "b", "c").is_err());
+
+    let t = create(&e.core, target, review(&e, a.id), "gone", "Gone", "b", None).unwrap();
+    let created = events(&e.core, t.id).unwrap()[0].id;
+    revert(&e.core, created, false).unwrap();
+    assert!(
+        managed_dir(&e.data)
+            .join(format!(".archive/bot-{}/gone/SKILL.md", a.id))
+            .is_file()
+    );
+    assert!(read(&e.core, view(a.id), None, "gone", None).is_err());
+}
+
+#[test]
+fn the_users_switches_pin_and_lock() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "Text",
+        None,
+    )
+    .unwrap();
+    set_pinned(&e.core, s.id, true).unwrap();
+    set_locked(&e.core, s.id, true).unwrap();
+    let g = e.row("g", Kind::Shared);
+    assert!(g.pinned && g.locked);
+    assert!(patch(&e.core, Actor::Bot(a.id), &g, None, "Text", "x").is_err());
+    set_locked(&e.core, s.id, false).unwrap();
+    let g = e.row("g", Kind::Shared);
+    assert!(patch(&e.core, Actor::Bot(a.id), &g, None, "Text", "x").is_ok());
+    assert!(set_locked(&e.core, 9_999, true).is_err());
+}
+
+#[test]
+fn external_directories_are_turned_on_and_off_and_rows_keep_their_lock() {
+    let mut e = env();
+    Arc::get_mut(&mut e.core).expect("fresh Core").home = Some(e.home.clone());
+    let core = e.core.clone();
+    write_skill(
+        &e.home.join(".claude/skills"),
+        "ext",
+        &skill_text("ext", "External"),
+    );
+    sync(&core).unwrap();
+    let id = core
+        .db
+        .with(|c| list(c))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "ext")
+        .unwrap()
+        .id;
+    set_locked(&core, id, true).unwrap();
+    let choices = external_dir_choices(&core).unwrap();
+    assert_eq!(choices.len(), EXTERNAL_DIRS_KNOWN.len());
+    assert!(choices[0].on && choices[0].exists && !choices[2].on);
+
+    set_external_dir(&core, "~/.claude/skills", false).unwrap();
+    let row = core.db.with(|c| get(c, id)).unwrap().unwrap();
+    assert!(row.missing_at.is_some());
+    assert_eq!(external_dirs(&core).unwrap(), ["~/.agents/skills"]);
+    set_external_dir(&core, "~/.claude/skills", true).unwrap();
+    let row = core.db.with(|c| get(c, id)).unwrap().unwrap();
+    assert!(row.missing_at.is_none() && row.locked);
+    assert_eq!(
+        external_dirs(&core).unwrap(),
+        ["~/.claude/skills", "~/.agents/skills"]
+    );
+    assert!(set_external_dir(&core, "relative/dir", true).is_err());
+}
+
+#[tokio::test]
+async fn the_bot_reads_a_skill_before_it_changes_it() {
+    use crate::agent::ToolCx;
+    let e = env();
+    let a = new_bot(&e, "A");
+    create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "tip",
+        "A tip",
+        "Do it.",
+        None,
+    )
+    .unwrap();
+    let cx = ToolCx {
+        thread_id: a.thread_id,
+        cwd: e.data.clone(),
+        cancel: Default::default(),
+        spill_dir: None,
+        web: None,
+    };
+    let manage = crate::tools::skill_manage_tool(&e.core, a.id);
+    let patch =
+        serde_json::json!({"action": "patch", "name": "tip", "old": "Do it.", "new": "Do that."});
+    let out = manage.call(patch.clone(), &cx).await;
+    assert!(out.is_error);
+    crate::tools::skill_tool(&e.core, a.id, None)
+        .call(serde_json::json!({"name": "tip"}), &cx)
+        .await;
+    assert!(!manage.call(patch, &cx).await.is_error);
+}
+
+#[test]
+fn each_bots_list_size_is_counted() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    write_skill(&shared_dir(&e.data), "w", &skill_text("w", "Write"));
+    sync(&e.core).unwrap();
+    let sizes = list_sizes(&e.core).unwrap();
+    assert_eq!(sizes.len(), 1);
+    assert_eq!(sizes[0].bot_id, a.id);
+    assert_eq!(sizes[0].chars, section(&e, a.id).chars().count());
+    let p = peek(&e.core, e.row("w", Kind::Shared).id).unwrap();
+    assert!(p.text.starts_with("---\nname: w"));
+    assert_eq!(e.row("w", Kind::Shared).read_count, 0);
 }

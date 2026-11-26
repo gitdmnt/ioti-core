@@ -18,7 +18,8 @@ const KEEP_MESSAGES: usize = 4;
 const SUMMARY_PROMPT: &str = "Context compaction: the conversation above is about to be replaced by your summary. \
 Write a dense summary that lets you continue seamlessly. Include the earlier summary (if any) merged with everything since: \
 the user's goals and open requests, decisions made, facts learned, work in progress and its exact state (files, commands, ids), \
-and anything you promised to do. Omit pleasantries. Reply with the summary only.";
+anything you promised to do, and the names of the skills you read with `skill` (their text leaves with this compaction; \
+read one again when you need it). Omit pleasantries. Reply with the summary only.";
 
 /// min(100k, 60% of the context window).
 pub fn threshold(model: &Model) -> u64 {

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::parse;
 use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use crate::skills::{self, Target, View};
+use crate::skills::{self, Actor, Target, View};
 
 pub const READ: &str = "skill";
 pub const MANAGE: &str = "skill_manage";
@@ -86,6 +86,7 @@ struct ManageArgs {
     old: Option<String>,
     new: Option<String>,
     content: Option<String>,
+    distinct_from: Option<String>,
 }
 
 fn manage_schema() -> Value {
@@ -93,7 +94,7 @@ fn manage_schema() -> Value {
         "type": "object",
         "properties": {
             "action": { "type": "string", "enum": ["create", "patch", "write_file", "remove_file"],
-                "description": "create: a new skill. patch: replace `old` with `new` in SKILL.md (or in `file`). write_file: add or rewrite `file` (references/<name>.md). remove_file: delete `file`." },
+                "description": "create: a new skill. patch: replace `old` with `new` in SKILL.md (or in `file`). write_file: add or rewrite `file` (references/<name>.md). remove_file: delete `file`. Read the skill with `skill` first before patch, write_file or remove_file." },
             "name": { "type": "string", "description": "Skill name: lowercase letters, digits and hyphens." },
             "scope": { "type": "string", "enum": ["bot", "global"],
                 "description": "create only. `bot` (default): only you and your tasks see it. `global`: every bot sees it. Ask the user when it is not clear." },
@@ -102,7 +103,8 @@ fn manage_schema() -> Value {
             "file": { "type": "string", "description": "patch (default SKILL.md), write_file, remove_file: `references/<name>.md`." },
             "old": { "type": "string", "description": "patch: the exact text to replace; it must occur once." },
             "new": { "type": "string", "description": "patch: the replacement." },
-            "content": { "type": "string", "description": "write_file: the file's whole text." }
+            "content": { "type": "string", "description": "write_file: the file's whole text." },
+            "distinct_from": { "type": "string", "description": "create only, when it was refused as like another skill: which skill, and how this one is for different work." }
         },
         "required": ["action", "name"]
     })
@@ -113,21 +115,22 @@ impl Tool for Manage {
         ToolDef {
             name: MANAGE.into(),
             description: "Write skills when the user asks you to keep a way of working: create one (for yourself or \
-                for every bot), or change one of your own or a global skill. Locked skills and skills from other \
-                places are refused. A new skill is readable with `skill` at once, and joins the Skills list of your \
+                for every bot), or change one of your own or a global skill (read it with `skill` first). Skills the \
+                user locked, and skills from other places, are refused; only the user locks and unlocks, in \
+                Settings > Skills. A new skill is readable with `skill` at once, and joins the Skills list of your \
                 prompt from the next compaction."
                 .into(),
             parameters: manage_schema(),
         }
     }
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let a: ManageArgs = match parse(MANAGE, args, &manage_schema()) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            match self.run(a) {
+            match self.run(a, cx.thread_id) {
                 Ok(text) => ToolOutput::text(text),
                 Err(e) => ToolOutput::error(format!("{e:#}")),
             }
@@ -136,12 +139,12 @@ impl Tool for Manage {
 }
 
 impl Manage {
-    fn run(&self, a: ManageArgs) -> anyhow::Result<String> {
+    fn run(&self, a: ManageArgs, thread_id: i64) -> anyhow::Result<String> {
         let need = |v: &Option<String>, what: &str| {
             v.clone()
                 .ok_or_else(|| anyhow::anyhow!("`{what}` is needed for {}", a.action))
         };
-        let actor = Some(self.bot_id);
+        let actor = Actor::Bot(self.bot_id);
         let view = View {
             bot: Some(self.bot_id),
             project: None,
@@ -159,6 +162,7 @@ impl Manage {
                 &a.name,
                 &need(&a.description, "description")?,
                 &need(&a.body, "body")?,
+                a.distinct_from.as_deref(),
             )?;
             return Ok(format!(
                 "Created the {} skill `{}` in {}. Read it with `skill`; it is in the Skills list from the next compaction.",
@@ -172,6 +176,11 @@ impl Manage {
             ));
         }
         let skill = skills::find(&self.core, view, &a.name).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            skills::read_in_epoch(&self.core, thread_id, skill.id)?,
+            "read `{}` with `skill` first, so the change is made to the text as it is now",
+            skill.name
+        );
         let done = match a.action.as_str() {
             "patch" => skills::patch(
                 &self.core,

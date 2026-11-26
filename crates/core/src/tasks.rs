@@ -111,6 +111,9 @@ pub struct TaskInput {
     /// With a project: false works in its main checkout (`isolation = none`, read-only work). Default true.
     #[serde(default)]
     pub worktree: Option<bool>,
+    /// Skills the sub-agent is told to read before it starts (design-skills 5.3): names it sees.
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 const SELECT: &str = "SELECT id, bot_id, thread_id, project_id, title, model, status, note, percent, created_at, updated_at, finished_at, role, effort, isolation, worktree, branch, base_sha, merge_state, integrate, base_ref, merged_sha, pr_number, pr_url FROM tasks";
@@ -240,6 +243,15 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         input.project_id.is_some() || input.worktree != Some(false),
         "`worktree: false` needs a project: without one the task works in your workspace"
     );
+    let instruction = with_skills(
+        core,
+        crate::skills::View {
+            bot: Some(bot_id),
+            project: input.project_id,
+        },
+        &input.skills,
+        input.instruction.trim(),
+    )?;
     let isolation = if input.worktree == Some(false) {
         "none"
     } else {
@@ -261,15 +273,42 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         tx.commit()?;
         Ok((id, thread_id))
     })?;
-    thread::append_input(
-        core,
-        thread_id,
-        &user(input.instruction.trim().into()),
-        "bot",
-    )?;
+    thread::append_input(core, thread_id, &user(instruction), "bot")?;
     emit(core, id, bot_id, "queued");
     handle(core, id, bot_id).send(Input::Start)?;
     get(core, id)
+}
+
+/// The first message of a task given `skills`: a line naming them to read first, then the instruction. Only
+/// the names: the sub-agent reads them with `skill`, so the reads are counted. An unknown or switched-off name
+/// is refused.
+fn with_skills(
+    core: &Core,
+    view: crate::skills::View,
+    names: &[String],
+    instruction: &str,
+) -> anyhow::Result<String> {
+    let mut names: Vec<&str> = names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.dedup();
+    if names.is_empty() {
+        return Ok(instruction.to_string());
+    }
+    for name in &names {
+        let s = crate::skills::find(core, view, name).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !s.disabled,
+            "the skill `{name}` is switched off by the user"
+        );
+    }
+    let list: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    Ok(format!(
+        "Before you start, read these skills with `skill`: {}.\n\n{instruction}",
+        list.join(", ")
+    ))
 }
 
 pub fn get(core: &Core, id: i64) -> anyhow::Result<Task> {
@@ -1692,6 +1731,40 @@ mod tests {
         assert_eq!(
             turns(&core)[1],
             ("done".into(), 3, Some("user_messages".into()), Some(false))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_given_skills_is_told_to_read_them_first() {
+        let (core, _llm, dir) =
+            testutil::core((0..4).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let bot = new_bot(&core);
+        let d = crate::skills::shared_dir(dir.path()).join("greet");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            "---\nname: greet\ndescription: Greets\n---\nSay hello first.\n",
+        )
+        .unwrap();
+        crate::skills::sync(&core).unwrap();
+        let input = |skills: &[&str]| TaskInput {
+            title: "Greet".into(),
+            instruction: "Greet the user.".into(),
+            skills: skills.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(create(&core, bot.id, &input(&["nope-xyz"])).is_err());
+        let t = create(&core, bot.id, &input(&["greet", "greet"])).unwrap();
+        let first = thread::load_live(&core, t.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .find(|m| matches!(m, Message::User { .. }))
+            .map(thread::visible_text)
+            .unwrap();
+        assert_eq!(
+            first,
+            "Before you start, read these skills with `skill`: `greet`.\n\nGreet the user."
         );
     }
 

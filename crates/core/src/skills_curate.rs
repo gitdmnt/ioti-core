@@ -200,7 +200,7 @@ fn is_link(path: &Path) -> bool {
 /// Where an archived skill goes: managed ones under `skills-managed/.archive/<scope>/`, the user's under
 /// `skills-stash/<skill id>/`, as the directory name it had. Something there already (a skill whose creation was
 /// undone into the same place) gets a time suffix.
-fn stash_target(data_dir: &Path, s: &Skill, now: i64) -> anyhow::Result<PathBuf> {
+pub(crate) fn stash_target(data_dir: &Path, s: &Skill, now: i64) -> anyhow::Result<PathBuf> {
     let from = Path::new(&s.dir);
     let name = from
         .file_name()

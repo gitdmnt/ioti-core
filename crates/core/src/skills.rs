@@ -599,13 +599,8 @@ pub fn init(core: &Core) {
 
 pub fn sync_with_home(core: &Core, home: Option<&Path>) -> anyhow::Result<SyncReport> {
     let _guard = SYNC.lock().unwrap_or_else(|e| e.into_inner());
-    let external: Vec<String> = core.db.setting(EXTERNAL_DIRS_KEY)?.unwrap_or_else(|| {
-        EXTERNAL_DIRS_DEFAULT
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    });
-    let lock_new: bool = core.db.setting(LOCK_NEW_EXTERNAL_KEY)?.unwrap_or(false);
+    let external = external_dirs(core)?;
+    let lock_new = lock_new_external(core)?;
     let projects: Vec<(i64, PathBuf)> = core.db.with(|c| {
         let mut st = c.prepare("SELECT id, path FROM projects WHERE archived_at IS NULL")?;
         let rows = st
@@ -622,6 +617,74 @@ pub fn sync_with_home(core: &Core, home: Option<&Path>) -> anyhow::Result<SyncRe
         tx.commit()?;
         Ok(report)
     })
+}
+
+/// The external directories read (the setting, or `EXTERNAL_DIRS_DEFAULT`), as written (`~` kept).
+pub fn external_dirs(core: &Core) -> anyhow::Result<Vec<String>> {
+    Ok(core.db.setting(EXTERNAL_DIRS_KEY)?.unwrap_or_else(|| {
+        EXTERNAL_DIRS_DEFAULT
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }))
+}
+
+/// One external directory the settings screen offers (10.1): a known one or one in the setting.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExternalDir {
+    pub path: String,
+    pub on: bool,
+    pub exists: bool,
+}
+
+/// `EXTERNAL_DIRS_KNOWN`, then any other directory of the setting, each with whether it is read.
+pub fn external_dir_choices(core: &Core) -> anyhow::Result<Vec<ExternalDir>> {
+    let on = external_dirs(core)?;
+    let mut paths: Vec<String> = EXTERNAL_DIRS_KNOWN.iter().map(|s| s.to_string()).collect();
+    paths.extend(
+        on.iter()
+            .filter(|p| !paths.contains(p))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    Ok(paths
+        .into_iter()
+        .map(|path| ExternalDir {
+            on: on.contains(&path),
+            exists: expand(&path, core.home.as_deref()).is_some_and(|p| p.is_dir()),
+            path,
+        })
+        .collect())
+}
+
+/// Reads `path` from now on, or stops (its skills' rows stay, marked missing, and keep their switches and lock
+/// for when it is turned on again). Rescans.
+pub fn set_external_dir(core: &Core, path: &str, on: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expand(path, core.home.as_deref()).is_some(),
+        "`{path}` is not an absolute path"
+    );
+    let mut dirs = external_dirs(core)?;
+    dirs.retain(|d| d != path);
+    if on {
+        dirs.push(path.to_string());
+        // The order is the collision order within external skills (4.2): the known ones in their order first.
+        let rank = |d: &String| {
+            EXTERNAL_DIRS_KNOWN
+                .iter()
+                .position(|k| k == d)
+                .unwrap_or(EXTERNAL_DIRS_KNOWN.len())
+        };
+        dirs.sort_by_key(rank);
+    }
+    core.db.set_setting(EXTERNAL_DIRS_KEY, &dirs)?;
+    sync(core)?;
+    Ok(())
+}
+
+/// The setting "lock external skills when first found" (7.4).
+pub fn lock_new_external(core: &Core) -> anyhow::Result<bool> {
+    Ok(core.db.setting(LOCK_NEW_EXTERNAL_KEY)?.unwrap_or(false))
 }
 
 struct Known {

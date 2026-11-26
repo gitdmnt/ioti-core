@@ -1,9 +1,14 @@
-//! Writing skills (design-skills 4.3 and 6.6), for the two places a user or a bot puts skills in: the global
-//! directory (`Target::Shared`, every bot sees it) and one bot's own (`Target::Bot`). Repository, external and
-//! managed skills are not written here. Every write goes through these functions, so the same checks hold for the
-//! `skill_manage` tool and the settings screen.
+//! Writing skills (design-skills 4.3 and 6.6). Every write goes through these functions, so the same checks hold
+//! for the `skill_manage` tool, the review after a task and the settings screen: the place may be written
+//! (`check_writable`), the lock holds for everyone but the user (7.4), links are not followed (rule 3), the size
+//! (rule 7), the text carries no secret (rule 8) and a `SKILL.md` still loads (rule 10). The old text is saved
+//! before each write (`history::apply`, 7.5). Written are the global skills, one bot's own and the managed ones
+//! under `skills-managed/`; repository and external skills are not (SK-P1).
+
+use std::sync::LazyLock;
 
 use anyhow::{anyhow, bail, ensure};
+use regex::Regex;
 use rusqlite::params;
 
 use super::*;
@@ -12,6 +17,57 @@ use super::*;
 pub const SKILL_MAX_BYTES: usize = 20_000;
 /// A supporting file under `references/`.
 pub const REFERENCE_MAX_BYTES: usize = 100_000;
+/// The description of a managed skill, set when it is made (5.1): the list line says what work it is for.
+pub const MANAGED_DESCRIPTION_MAX_CHARS: usize = 200;
+/// A new skill this close (Jaccard of words) to a managed one is refused unless `distinct_from` names it (6.7).
+pub const SIMILAR_AT: f64 = 0.6;
+
+/// Who writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    /// The user at the settings screen. The lock does not stop the user (7.4).
+    User,
+    /// A main bot through `skill_manage`, on the user's request.
+    Bot(i64),
+    /// The review after a task of `bot` (SK-R2): writes the skills that task sees.
+    Review {
+        bot: i64,
+        task: i64,
+        project: Option<i64>,
+    },
+}
+
+impl Actor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Actor::User => "user",
+            Actor::Bot(_) => "bot",
+            Actor::Review { .. } => "review",
+        }
+    }
+
+    pub fn task(self) -> Option<i64> {
+        match self {
+            Actor::Review { task, .. } => Some(task),
+            _ => None,
+        }
+    }
+
+    /// The skills the actor may write: the ones it sees. None for the user (every skill).
+    fn view(self) -> Option<View> {
+        match self {
+            Actor::User => None,
+            Actor::Bot(bot) => Some(View {
+                bot: Some(bot),
+                project: None,
+            }),
+            Actor::Review { bot, project, .. } => Some(View {
+                bot: Some(bot),
+                project,
+            }),
+        }
+    }
+}
 
 /// Where a new skill goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +76,15 @@ pub enum Target {
     Shared,
     /// `bots/<id>/skills/`: that bot and its tasks.
     Bot(i64),
+    /// `skills-managed/project-<id>/` or `skills-managed/bot-<id>/`: made by the review (4.2, row 5).
+    Managed(Scope),
+}
+
+impl Target {
+    /// Where the review puts a skill it makes for a task (4.2): its project's, or else its bot's.
+    pub fn managed_for(bot: i64, project: Option<i64>) -> Self {
+        Target::Managed(project.map_or(Scope::Bot(bot), Scope::Project))
+    }
 }
 
 fn target_dir(core: &Core, target: Target) -> anyhow::Result<PathBuf> {
@@ -29,21 +94,62 @@ fn target_dir(core: &Core, target: Target) -> anyhow::Result<PathBuf> {
             crate::bots::get(core, id)?;
             bot_dir(&core.data_dir, id)
         }
+        Target::Managed(Scope::Project(id)) => {
+            crate::projects::get(core, id)?;
+            managed_dir(&core.data_dir).join(format!("project-{id}"))
+        }
+        Target::Managed(Scope::Bot(id)) => {
+            crate::bots::get(core, id)?;
+            managed_dir(&core.data_dir).join(format!("bot-{id}"))
+        }
+        Target::Managed(Scope::All) => bail!("a managed skill belongs to a project or a bot"),
     })
+}
+
+/// Who writes where: the review makes managed skills only, the user and a bot never do (6.6).
+fn check_target(target: Target, actor: Actor) -> anyhow::Result<()> {
+    match (target, actor) {
+        (Target::Managed(_), Actor::Review { .. }) => Ok(()),
+        (Target::Managed(_), _) => bail!("managed skills are made by the review after a task only"),
+        (_, Actor::Review { .. }) => {
+            bail!("the review makes managed skills; the user's skills are changed, not added to")
+        }
+        (Target::Bot(id), Actor::Bot(bot)) => {
+            ensure!(id == bot, "a bot makes skills for itself or for every bot");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// Writes through a temporary file, so a reader never sees half a skill.
-pub(super) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+/// A file with another name elsewhere: writing it would change that other place too (4.3 rule 3, omp).
+fn is_hard_link(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+}
+
+/// Neither a symbolic nor a hard link (4.3 rule 3).
+pub(super) fn check_not_link(path: &Path) -> anyhow::Result<()> {
     ensure!(
-        !is_link(path),
+        !is_link(path) && !is_hard_link(path),
         "{} is a link; links are not written",
         path.display()
     );
-    let tmp = path.with_extension("skill-tmp");
+    Ok(())
+}
+
+/// Writes through a temporary file in the same directory, named with a leading dot so no scan reads it, and a
+/// rename, so a reader never sees half a file (7.5 step 4, 7.6).
+pub(super) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    check_not_link(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
+    let tmp = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -51,20 +157,50 @@ pub(super) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `actor` (the bot calling; None for the user at the settings screen) may change `skill`.
-fn check_writable(skill: &Skill, actor: Option<i64>) -> anyhow::Result<()> {
+static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}",
+        r"|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}",
+        r"|glpat-[A-Za-z0-9_-]{20,}",
+        r"|xox[abposr]-[A-Za-z0-9-]{10,}",
+        r"|AKIA[0-9A-Z]{16}",
+        r"|AIza[0-9A-Za-z_-]{35}",
+        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    ))
+    .unwrap()
+});
+
+/// Refuses text with something shaped like an API key, a token or a private key (4.3 rule 8): a skill goes into
+/// prompts, and a managed one is made from a conversation.
+fn check_no_secret(text: &str) -> anyhow::Result<()> {
+    if let Some(m) = SECRET.find(text) {
+        let shown: String = m.as_str().chars().take(8).collect();
+        bail!(
+            "the text holds what looks like a secret (`{shown}…`: an API key, token or private key); skills are read into prompts, so leave it out"
+        );
+    }
+    Ok(())
+}
+
+/// Whether `actor` may change `skill`: a place that is written here, a skill the actor sees, not locked (but for
+/// the user), on disk, not a link.
+fn check_writable(skill: &Skill, actor: Actor) -> anyhow::Result<()> {
     ensure!(
-        matches!(skill.kind, Kind::Bot | Kind::Shared),
-        "`{}` is a {} skill; only the global skills and a bot's own skills are written here",
+        matches!(skill.kind, Kind::Bot | Kind::Shared | Kind::Managed),
+        "`{}` is a {} skill; only the global skills, a bot's own and the managed ones are written here",
         skill.name,
         skill.kind.as_str()
     );
-    if let (Some(bot), Scope::Bot(owner)) = (actor, skill.scope()) {
-        ensure!(owner == bot, "`{}` belongs to another bot", skill.name);
+    if let Some(view) = actor.view() {
+        ensure!(
+            in_view(skill, view),
+            "`{}` belongs to another bot or project",
+            skill.name
+        );
     }
     ensure!(
-        !skill.locked,
-        "`{}` is locked by the user; nothing is written to it",
+        actor == Actor::User || !skill.locked,
+        "`{}` is locked by the user; nothing is written to it (only the user unlocks it, in Settings > Skills)",
         skill.name
     );
     ensure!(
@@ -74,11 +210,11 @@ fn check_writable(skill: &Skill, actor: Option<i64>) -> anyhow::Result<()> {
     );
     let dir = Path::new(&skill.dir);
     ensure!(
-        !is_link(dir) && !is_link(&dir.join(SKILL_FILE)),
+        !is_link(dir),
         "`{}` is a link; links are not written",
         skill.name
     );
-    Ok(())
+    check_not_link(&dir.join(SKILL_FILE))
 }
 
 /// A new `SKILL.md` must still load as the same skill: readable frontmatter, the same name, a description.
@@ -151,34 +287,129 @@ pub(super) fn changed(core: &Core, dir: &Path) -> anyhow::Result<Skill> {
     })
 }
 
-/// What the skill `name` would clash with: a skill of that name the target's bot (or every bot, for a global
-/// skill) already sees.
-fn clash(
-    core: &Core,
-    target: Target,
-    actor: Option<i64>,
-    name: &str,
-) -> anyhow::Result<Option<Skill>> {
-    let all = core.db.with(|c| list(c))?;
-    let bot = match target {
-        Target::Bot(id) => Some(id),
-        Target::Shared => actor,
-    };
-    Ok(resolve(&all, View { bot, project: None })
-        .into_iter()
-        .find(|r| r.skill.name == name && r.shadowed_by.is_none())
-        .map(|r| r.skill.clone()))
+/// Who sees a new skill at `target`: the bot it is for, the project too for a project's managed skill. A global
+/// skill is checked against what the writing bot sees.
+fn target_view(target: Target, actor: Actor) -> View {
+    match target {
+        Target::Bot(id) => View {
+            bot: Some(id),
+            project: None,
+        },
+        Target::Managed(Scope::Project(p)) => View {
+            bot: actor.view().and_then(|v| v.bot),
+            project: Some(p),
+        },
+        Target::Managed(Scope::Bot(id)) => View {
+            bot: Some(id),
+            project: None,
+        },
+        Target::Shared | Target::Managed(Scope::All) => actor.view().unwrap_or_default(),
+    }
 }
 
-/// A new skill: `description` is what the prompt's list shows (one line), `body` the document.
+/// The words of a name and description, for the 6.7 overlap: ASCII words, and pairs of characters for the
+/// runs of other letters (Japanese has no spaces between words).
+fn words(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let lower = text.to_lowercase();
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut HashSet<String>| {
+        if run.is_empty() {
+            return;
+        }
+        if run.is_ascii() {
+            out.insert(std::mem::take(run));
+            return;
+        }
+        let chars: Vec<char> = run.chars().collect();
+        if chars.len() == 1 {
+            out.insert(run.clone());
+        }
+        for pair in chars.windows(2) {
+            out.insert(pair.iter().collect());
+        }
+        run.clear();
+    };
+    for c in lower.chars() {
+        if c.is_alphanumeric() {
+            if !run.is_empty() && run.is_ascii() != c.is_ascii() {
+                flush(&mut run, &mut out);
+            }
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let union = a.union(b).count();
+    if union == 0 {
+        return 0.0;
+    }
+    a.intersection(b).count() as f64 / union as f64
+}
+
+/// The 6.7 checks on a new skill's name and description against what the view already sees: a skill of the same
+/// name (rule 4), and, for a bot or the review, a managed skill whose words overlap by `SIMILAR_AT` or more
+/// unless `distinct_from` names it.
+fn check_new(
+    all: &[Skill],
+    view: View,
+    actor: Actor,
+    name: &str,
+    description: &str,
+    distinct_from: Option<&str>,
+) -> anyhow::Result<()> {
+    let seen = resolve(all, view);
+    if let Some(r) = seen.iter().find(|r| r.skill.name == name) {
+        let s = r.skill;
+        if s.kind == Kind::Managed {
+            bail!(
+                "a managed skill named `{name}` already exists; change that one with patch, or take another name"
+            );
+        }
+        bail!(
+            "the name `{name}` is used by the user's {} skill; change that one with patch, or take another name",
+            s.kind.as_str()
+        );
+    }
+    if actor == Actor::User {
+        return Ok(());
+    }
+    let new = words(&format!("{name} {description}"));
+    let distinct = distinct_from.unwrap_or("");
+    let similar = seen
+        .iter()
+        .filter(|r| r.skill.kind == Kind::Managed && !distinct.contains(&r.skill.name))
+        .map(|r| {
+            let old = words(&format!("{} {}", r.skill.name, r.skill.description));
+            (jaccard(&new, &old), &r.skill.name)
+        })
+        .filter(|(j, _)| *j >= SIMILAR_AT)
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((_, other)) = similar {
+        bail!(
+            "`{name}` is like `{other}`; change that one with patch, or, if this one is for different work, create it again with `distinct_from` saying how it differs from `{other}`"
+        );
+    }
+    Ok(())
+}
+
+/// A new skill: `description` is what the prompt's list shows (one line), `body` the document. `distinct_from`
+/// says how it differs from a similar managed skill (6.7) and goes into the history line.
 pub fn create(
     core: &Core,
     target: Target,
-    actor: Option<i64>,
+    actor: Actor,
     name: &str,
     description: &str,
     body: &str,
+    distinct_from: Option<&str>,
 ) -> anyhow::Result<Skill> {
+    check_target(target, actor)?;
     let name = name.trim();
     ensure!(
         valid_name(name),
@@ -189,11 +420,18 @@ pub fn create(
         !description.is_empty(),
         "the description is empty: say in one line when to use the skill"
     );
+    let max = if matches!(target, Target::Managed(_)) {
+        MANAGED_DESCRIPTION_MAX_CHARS
+    } else {
+        DESCRIPTION_MAX_CHARS
+    };
     ensure!(
-        description.chars().count() <= DESCRIPTION_MAX_CHARS,
-        "the description is over {DESCRIPTION_MAX_CHARS} characters"
+        description.chars().count() <= max,
+        "the description is over {max} characters; say first what kind of work the skill is for"
     );
     ensure!(!body.trim().is_empty(), "the body is empty");
+    check_no_secret(&description)?;
+    check_no_secret(body)?;
     let text = format!(
         "---\nname: {name}\ndescription: {}\n---\n\n{}\n",
         serde_json::to_string(&description)?,
@@ -205,14 +443,23 @@ pub fn create(
         text.len()
     );
     let root = target_dir(core, target)?;
+    ensure!(
+        !is_link(&root),
+        "{} is a link; links are not written",
+        root.display()
+    );
     // A scan first, so a skill put there by hand is seen as the clash it is.
     sync(core)?;
-    if let Some(s) = clash(core, target, actor, name)? {
-        bail!(
-            "a {} skill named `{name}` already exists; change that one, or take another name",
-            s.kind.as_str()
-        );
-    }
+    let all = core.db.with(|c| list(c))?;
+    let distinct_from = distinct_from.map(str::trim).filter(|d| !d.is_empty());
+    check_new(
+        &all,
+        target_view(target, actor),
+        actor,
+        name,
+        &description,
+        distinct_from,
+    )?;
     let dir = root.join(name);
     ensure!(!dir.exists(), "{} already exists", dir.display());
     std::fs::create_dir_all(&dir)?;
@@ -221,14 +468,26 @@ pub fn create(
         return Err(e);
     }
     let skill = resync(core, &dir)?;
-    history::record_created(core, &skill, actor, &text)?;
-    Ok(skill)
+    if let Some(task) = actor.task() {
+        core.db.with(|c| {
+            Ok(c.execute(
+                "UPDATE skills SET created_task = (SELECT id FROM tasks WHERE id = ?2) WHERE id = ?1",
+                params![skill.id, task],
+            )?)
+        })?;
+    }
+    let summary = match distinct_from {
+        Some(d) => sanitize_description(&format!("created {name}; distinct from: {d}")),
+        None => format!("created {name}"),
+    };
+    history::record_created(core, &skill, actor, &text, &summary)?;
+    Ok(core.db.with(|c| get(c, skill.id))?.unwrap_or(skill))
 }
 
 /// Replaces the one place `old` stands in `SKILL.md` (or a `references/` file `file`) with `new`.
 pub fn patch(
     core: &Core,
-    actor: Option<i64>,
+    actor: Actor,
     skill: &Skill,
     file: Option<&str>,
     old: &str,
@@ -236,6 +495,7 @@ pub fn patch(
 ) -> anyhow::Result<Skill> {
     check_writable(skill, actor)?;
     ensure!(!old.is_empty(), "`old` is empty");
+    check_no_secret(new)?;
     let dir = Path::new(&skill.dir);
     let (path, is_skill_file) = match file
         .map(str::trim)
@@ -244,11 +504,7 @@ pub fn patch(
         None => (dir.join(SKILL_FILE), true),
         Some(rel) => (reference_path(skill, rel)?, false),
     };
-    ensure!(
-        !is_link(&path),
-        "{} is a link; links are not written",
-        path.display()
-    );
+    check_not_link(&path)?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
     let n = text.matches(old).count();
@@ -279,7 +535,7 @@ pub fn patch(
     history::apply(
         core,
         skill,
-        &Origin::of(actor),
+        &Origin::by(actor),
         "patched",
         &rel,
         &path,
@@ -292,7 +548,7 @@ pub fn patch(
 /// Adds or rewrites `references/<name>.md`.
 pub fn write_file(
     core: &Core,
-    actor: Option<i64>,
+    actor: Actor,
     skill: &Skill,
     rel: &str,
     content: &str,
@@ -304,6 +560,7 @@ pub fn write_file(
         "the file would be {} bytes; the limit is {REFERENCE_MAX_BYTES}",
         content.len()
     );
+    check_no_secret(content)?;
     let parent = path.parent().expect("a file path has a parent");
     ensure!(
         !is_link(parent),
@@ -314,7 +571,7 @@ pub fn write_file(
     history::apply(
         core,
         skill,
-        &Origin::of(actor),
+        &Origin::by(actor),
         "patched",
         rel,
         &path,
@@ -325,23 +582,19 @@ pub fn write_file(
 }
 
 /// Removes a `references/<name>.md`. `SKILL.md` and the skill itself are never removed here.
-pub fn remove_file(
-    core: &Core,
-    actor: Option<i64>,
-    skill: &Skill,
-    rel: &str,
-) -> anyhow::Result<Skill> {
+pub fn remove_file(core: &Core, actor: Actor, skill: &Skill, rel: &str) -> anyhow::Result<Skill> {
     check_writable(skill, actor)?;
     let path = reference_path(skill, rel.trim())?;
     ensure!(
         path.is_file() && !is_link(&path),
         "`{rel}` is not a file of this skill"
     );
+    check_not_link(&path)?;
     let rel = rel.trim();
     history::apply(
         core,
         skill,
-        &Origin::of(actor),
+        &Origin::by(actor),
         "patched",
         rel,
         &path,
@@ -351,18 +604,19 @@ pub fn remove_file(
     changed(core, Path::new(&skill.dir))
 }
 
-/// Moves a bot's own skill to the global directory, so every bot sees it. The row, with its lock, switches and
-/// read counts, follows (7.4).
+/// The user moves a bot's own skill, or a managed one ("make it mine", 10.1), to the global directory, so every
+/// bot sees it. The row, with its lock, switches and read counts, follows (7.4). A managed skill becomes the
+/// user's and is locked at once, so the automatic writes leave it alone from then on.
 pub fn move_to_shared(core: &Core, id: i64) -> anyhow::Result<Skill> {
     let skill = core
         .db
         .with(|c| get(c, id))?
         .ok_or_else(|| anyhow!("no skill #{id}"))?;
     ensure!(
-        skill.kind == Kind::Bot,
-        "only a bot's own skill can be moved to the global directory"
+        matches!(skill.kind, Kind::Bot | Kind::Managed),
+        "only a bot's own skill or a managed one can be moved to the global directory"
     );
-    check_writable(&skill, None)?;
+    check_writable(&skill, Actor::User)?;
     let from = PathBuf::from(&skill.dir);
     let dir_name = from
         .file_name()
@@ -376,14 +630,26 @@ pub fn move_to_shared(core: &Core, id: i64) -> anyhow::Result<Skill> {
         to.display()
     );
     sync(core)?;
-    if let Some(s) = clash(core, Target::Shared, None, &skill.name)? {
+    let all = core.db.with(|c| list(c))?;
+    if let Some(s) = all.iter().find(|s| {
+        s.id != skill.id && s.name == skill.name && s.scope() == Scope::All && loadable(s)
+    }) {
         bail!(
             "a {} skill named `{}` already exists for every bot",
             s.kind.as_str(),
             skill.name
         );
     }
-    std::fs::rename(&from, &to)?;
+    let lock = skill.kind == Kind::Managed;
+    if lock {
+        set_locked(core, skill.id, true)?;
+    }
+    if let Err(e) = std::fs::rename(&from, &to) {
+        if lock {
+            set_locked(core, skill.id, skill.locked)?;
+        }
+        return Err(e.into());
+    }
     let moved = resync(core, &to)?;
     history::record(
         core,
@@ -393,43 +659,52 @@ pub fn move_to_shared(core: &Core, id: i64) -> anyhow::Result<Skill> {
             moved_from: Some(skill.dir.clone()),
             ..Origin::user()
         },
-        &format!("moved from {} to the global directory", from.display()),
+        &format!(
+            "moved from {} to the global directory{}",
+            from.display(),
+            if lock { " and locked" } else { "" }
+        ),
     )?;
     Ok(moved)
 }
 
+fn set_flag(core: &Core, id: i64, column: &str, on: bool) -> anyhow::Result<()> {
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            &format!("UPDATE skills SET {column} = ?2 WHERE id = ?1"),
+            params![id, on],
+        )?)
+    })?;
+    ensure!(n == 1, "no skill #{id}");
+    Ok(())
+}
+
 /// The user's switch: a disabled skill is out of the prompt and cannot be read, but keeps its name.
 pub fn set_disabled(core: &Core, id: i64, disabled: bool) -> anyhow::Result<()> {
-    let n = core.db.with(|c| {
-        Ok(c.execute(
-            "UPDATE skills SET disabled = ?2 WHERE id = ?1",
-            params![id, disabled],
-        )?)
-    })?;
-    ensure!(n == 1, "no skill #{id}");
-    Ok(())
+    set_flag(core, id, "disabled", disabled)
 }
 
-/// The user's pin: a pinned skill is never archived for being unused (8.2).
+/// The user's pin: the curator does not put the skill away however long it goes unread (8.2).
 pub fn set_pinned(core: &Core, id: i64, pinned: bool) -> anyhow::Result<()> {
-    let n = core.db.with(|c| {
-        Ok(c.execute(
-            "UPDATE skills SET pinned = ?2 WHERE id = ?1",
-            params![id, pinned],
-        )?)
-    })?;
-    ensure!(n == 1, "no skill #{id}");
-    Ok(())
+    set_flag(core, id, "pinned", pinned)
 }
 
-/// The user's lock: nothing automatic writes, archives, merges or renames a locked skill (7.4). Set only here.
+/// The user's lock (7.4): no automatic write of any kind, and no bot's `skill_manage`. Set only from the settings
+/// screen; nothing in the skill's files changes.
 pub fn set_locked(core: &Core, id: i64, locked: bool) -> anyhow::Result<()> {
-    let n = core.db.with(|c| {
-        Ok(c.execute(
-            "UPDATE skills SET locked = ?2 WHERE id = ?1",
-            params![id, locked],
+    set_flag(core, id, "locked", locked)
+}
+
+/// Whether `thread` read `skill` with the `skill` tool since its last compaction (6.6: a bot changes only what it
+/// has just read, so it works on the text as it is).
+pub fn read_in_epoch(core: &Core, thread: i64, skill: i64) -> anyhow::Result<bool> {
+    core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM skill_reads WHERE thread_id = ?1 AND skill_id = ?2 AND ts >= COALESCE(
+               (SELECT MIN(e.created_at) FROM events e JOIN threads t ON t.id = e.thread_id
+                 WHERE e.thread_id = ?1 AND e.epoch = t.epoch AND t.epoch > 0), 0))",
+            params![thread, skill],
+            |r| r.get(0),
         )?)
-    })?;
-    ensure!(n == 1, "no skill #{id}");
-    Ok(())
+    })
 }

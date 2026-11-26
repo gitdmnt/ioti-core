@@ -300,7 +300,7 @@ pub struct Entry {
     pub idle_days: Option<i64>,
 }
 
-fn loadable(s: &Skill) -> bool {
+pub(super) fn loadable(s: &Skill) -> bool {
     s.problem.is_none() && s.missing_at.is_none() && s.state != "archived"
 }
 
@@ -339,4 +339,63 @@ pub fn entries(skills: Vec<Skill>) -> Vec<Entry> {
             }
         })
         .collect()
+}
+
+/// What the settings screen shows of an opened skill: `SKILL.md` as it is and the other files. Not a read.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Peek {
+    pub text: String,
+    pub files: Vec<String>,
+}
+
+pub fn peek(core: &Core, id: i64) -> anyhow::Result<Peek> {
+    let skill = core
+        .db
+        .with(|c| get(c, id))?
+        .ok_or_else(|| anyhow::anyhow!("no skill #{id}"))?;
+    let dir = PathBuf::from(&skill.dir);
+    let path = dir.join(SKILL_FILE);
+    let len = std::fs::metadata(&path)?.len();
+    anyhow::ensure!(
+        len <= FILE_MAX_BYTES,
+        "{SKILL_FILE} is over {FILE_MAX_BYTES} bytes"
+    );
+    Ok(Peek {
+        text: std::fs::read_to_string(&path)?,
+        files: files_of(&dir),
+    })
+}
+
+/// How much of the prompt one bot's skill list takes (10.1): characters of its section, against
+/// `LIST_BUDGET_CHARS`. A task of a project adds that project's skills to its bot's.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ListSize {
+    pub bot_id: i64,
+    pub chars: usize,
+}
+
+pub fn list_sizes(core: &Core) -> anyhow::Result<Vec<ListSize>> {
+    let bots: Vec<i64> = core.db.with(|c| {
+        let mut st = c.prepare("SELECT id FROM bots ORDER BY sort_order, id")?;
+        let ids = st
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    })?;
+    let all = core.db.with(|c| list(c))?;
+    Ok(bots
+        .into_iter()
+        .map(|bot_id| ListSize {
+            bot_id,
+            chars: list_section(
+                &all,
+                View {
+                    bot: Some(bot_id),
+                    project: None,
+                },
+            )
+            .chars()
+            .count(),
+        })
+        .collect())
 }

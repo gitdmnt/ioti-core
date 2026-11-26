@@ -25,8 +25,8 @@ pub fn stash(
     summary: &str,
 ) -> anyhow::Result<Skill> {
     ensure!(
-        matches!(skill.kind, Kind::Bot | Kind::Shared),
-        "only the global skills and a bot's own skills are kept aside (external and repository skills stay where they are)"
+        matches!(skill.kind, Kind::Bot | Kind::Shared | Kind::Managed),
+        "only the global skills, a bot's own and the managed ones are kept aside (external and repository skills stay where they are)"
     );
     ensure!(
         skill.missing_at.is_none() && skill.state != "archived",
@@ -39,11 +39,9 @@ pub fn stash(
         "`{}` is a link; links are not moved",
         skill.name
     );
-    let to = stash_dir(&core.data_dir).join(skill.id.to_string()).join(
-        from.file_name()
-            .ok_or_else(|| anyhow!("bad skill directory"))?,
-    );
-    ensure!(!to.exists(), "{} already exists", to.display());
+    // A managed skill goes under `skills-managed/.archive/` (6.8), the user's to `skills-stash/<id>/`, as the
+    // curator puts them away.
+    let to = crate::skills_curate::stash_target(&core.data_dir, skill, now_ms())?;
     std::fs::create_dir_all(to.parent().expect("a path with a file name has a parent"))?;
     // The row first, so a crash between the two leaves a row that says where to look.
     core.db.with(|c| {
