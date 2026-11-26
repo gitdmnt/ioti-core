@@ -59,7 +59,12 @@ pub enum CoreEvent {
     },
     /// Show as an OS notification (src-tauri suppresses it while the window is focused).
     Notification(Notification),
-    /// Dock badge: items waiting on the user (queued reports, open answer forms).
+    /// The count of a bot's unread replies changed (`unread.rs`); 0 = read.
+    BotUnread {
+        bot_id: i64,
+        unread: u32,
+    },
+    /// Dock badge: items waiting on the user (queued reports, open answer forms, unread bot replies).
     Badge {
         count: u32,
     },
@@ -92,7 +97,8 @@ pub enum NotificationKind {
     /// A subscription window refuses requests until it resets.
     QuotaExhausted,
     RoutineResult,
-    LongTaskDone,
+    /// A bot replied while its conversation was not on screen (`unread.rs`).
+    BotReply,
     /// A repo's `target` directory outgrew `target_size_warn_gb`.
     DiskLow,
     /// A bot registered a project (`projects::register`).

@@ -32,12 +32,14 @@ pub(crate) async fn send_once(core: &Core, n: Notification, key: String) -> anyh
     deliver(core, &n, kind_str(n.kind), &channels, Some(key)).await
 }
 
-/// Recomputes the queued reports and open answer forms count and emits CoreEvent::Badge.
+/// Recomputes what waits on the user (queued reports, open answer forms, unread bot replies) and emits
+/// CoreEvent::Badge.
 pub fn refresh_badge(core: &Core) -> anyhow::Result<()> {
     let count: i64 = core.db.with(|c| {
         Ok(c.query_row(
             "SELECT (SELECT COUNT(*) FROM task_reports WHERE status = 'queued')
-                  + (SELECT COUNT(*) FROM user_forms WHERE status = 'open')",
+                  + (SELECT COUNT(*) FROM user_forms WHERE status = 'open')
+                  + (SELECT COALESCE(SUM(unread), 0) FROM bots)",
             [],
             |r| r.get(0),
         )?)
@@ -260,7 +262,7 @@ fn kind_str(kind: NotificationKind) -> &'static str {
         NotificationKind::QuotaLow => "quota_low",
         NotificationKind::QuotaExhausted => "quota_exhausted",
         NotificationKind::RoutineResult => "routine_result",
-        NotificationKind::LongTaskDone => "long_task_done",
+        NotificationKind::BotReply => "bot_reply",
         NotificationKind::DiskLow => "disk_low",
         NotificationKind::ProjectRegistered => "project_registered",
     }
@@ -384,7 +386,7 @@ async fn deliver(
 fn embed(core: &Core, n: &Notification) -> anyhow::Result<serde_json::Value> {
     use NotificationKind::*;
     let color = match n.kind {
-        LongTaskDone | RoutineResult | ProjectRegistered => 0x2ecc71,
+        BotReply | RoutineResult | ProjectRegistered => 0x2ecc71,
         BudgetExceeded | QuotaExhausted => 0xe74c3c,
         NeedsInput | QuotaLow | DiskLow => 0xf1c40f,
     };
@@ -581,13 +583,13 @@ mod tests {
     async fn dedupes_same_kind_and_bot() {
         let core = core();
         let mut rx = core.events.subscribe();
-        send(&core, note(NotificationKind::LongTaskDone, Some(1)))
+        send(&core, note(NotificationKind::BotReply, Some(1)))
             .await
             .unwrap();
-        send(&core, note(NotificationKind::LongTaskDone, Some(1)))
+        send(&core, note(NotificationKind::BotReply, Some(1)))
             .await
             .unwrap();
-        send(&core, note(NotificationKind::LongTaskDone, Some(2)))
+        send(&core, note(NotificationKind::BotReply, Some(2)))
             .await
             .unwrap();
         send(&core, note(NotificationKind::RoutineResult, Some(1)))

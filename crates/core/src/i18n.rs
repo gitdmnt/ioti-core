@@ -82,19 +82,6 @@ pub fn sep(lang: Lang) -> &'static str {
     }
 }
 
-/// `1h 5m`, `3m 4s`, `5s` (`1時間5分`, `3分4秒`, `5秒`).
-pub fn duration(lang: Lang, secs: u64) -> String {
-    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
-    match lang {
-        Lang::Ja if h > 0 => format!("{h}時間{m}分"),
-        Lang::Ja if m > 0 => format!("{m}分{s}秒"),
-        Lang::Ja => format!("{s}秒"),
-        Lang::En if h > 0 => format!("{h}h {m}m"),
-        Lang::En if m > 0 => format!("{m}m {s}s"),
-        Lang::En => format!("{s}s"),
-    }
-}
-
 /// A wait until a reset: `3d 4h`, `2h 05m`, `12m` (`3日4時間`, `2時間5分`, `12分`).
 pub fn wait(lang: Lang, ms: i64) -> String {
     let m = ms / 60_000;
@@ -168,14 +155,8 @@ pub enum Msg<'a> {
     },
     DiscordOpen,
     // bots.rs
-    BotFinished {
-        name: &'a str,
-    },
-    /// `12s · $0.0123`
-    BotFinishedMeta {
-        secs: u64,
-        cost: f64,
-    },
+    /// The end of a bot reply notification whose turn stopped on an error (`unread.rs`).
+    BotStopped,
     // routines.rs
     RoutineTitle {
         bot: &'a str,
@@ -266,7 +247,6 @@ impl Msg<'_> {
     pub fn text(&self, lang: Lang) -> String {
         use Lang::*;
         use Msg::*;
-        let sep = sep(lang);
         match *self {
             TestTitle => match lang {
                 Ja => "IOTI のテスト通知".into(),
@@ -326,13 +306,9 @@ impl Msg<'_> {
                 Ja => "開く".into(),
                 En => "Open".into(),
             },
-            BotFinished { name } => match lang {
-                Ja => format!("{name} の作業が終わりました"),
-                En => format!("{name} finished"),
-            },
-            BotFinishedMeta { secs, cost } => match lang {
-                Ja => format!("{}{sep}${cost:.4}", duration(lang, secs)),
-                En => format!("{secs}s{sep}${cost:.4}"),
+            BotStopped => match lang {
+                Ja => "エラーで止まりました。".into(),
+                En => "Stopped on an error.".into(),
             },
             RoutineTitle { bot, id } => match lang {
                 Ja => format!("{bot}: ルーティン #{id}"),
@@ -550,11 +526,7 @@ mod tests {
                 limit_gb: 20.0,
             },
             DiscordOpen,
-            BotFinished { name: "Ann" },
-            BotFinishedMeta {
-                secs: 75,
-                cost: 0.1,
-            },
+            BotStopped,
             RoutineTitle { bot: "Ann", id: 2 },
             RoutineCouldNotStart { error: "boom" },
             RoutineNoText,
@@ -621,11 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn durations_and_waits() {
-        assert_eq!(duration(Lang::En, 3725), "1h 2m");
-        assert_eq!(duration(Lang::Ja, 3725), "1時間2分");
-        assert_eq!(duration(Lang::Ja, 64), "1分4秒");
-        assert_eq!(duration(Lang::En, 5), "5s");
+    fn waits() {
         assert_eq!(wait(Lang::En, 7_500_000), "2h 05m");
         assert_eq!(wait(Lang::Ja, 7_500_000), "2時間5分");
         assert_eq!(wait(Lang::Ja, 100 * 3_600_000), "4日4時間");

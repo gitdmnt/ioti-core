@@ -749,6 +749,9 @@ mod tests {
             bots::create(&core, &input).unwrap()
         };
         let (bot, other) = (new_bot("Ann"), new_bot("Bob"));
+        // Ann on screen: her replies to the task report stay read and out of the badge counted below.
+        crate::unread::set_open(&core, Some(bot.id)).unwrap();
+        crate::unread::set_focused(&core, true).unwrap();
         let input = TaskInput {
             title: "A".into(),
             instruction: "go".into(),

@@ -782,7 +782,7 @@ fn start_typing(core: &Arc<Core>, live: &Arc<Live>, channel: Id<ChannelMarker>) 
             // The turn ended without a reply here (stopped in the app, or it never started).
             let Some(core) = core.upgrade() else { break };
             let idle = bots::get(&core, live.bot_id)
-                .is_ok_and(|b| matches!(b.status.as_str(), "idle" | "blocked" | "done"));
+                .is_ok_and(|b| matches!(b.status.as_str(), "idle" | "blocked"));
             if idle && started.elapsed() > Duration::from_secs(20) {
                 break;
             }

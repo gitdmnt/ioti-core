@@ -4,7 +4,8 @@
 //! next; other inputs (routines, task reports) wait and are batched into one turn.
 //!
 //! Status: `thinking` while a request streams, `working` while tools run, `waiting` while input is queued
-//! behind an interrupt or the current turn, `blocked` on error, `done` briefly after a turn that replied, then `idle`.
+//! behind an interrupt or the current turn, `blocked` on error, else `idle`. A reply that ended off screen is
+//! marked unread (`unread.rs`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,18 +19,14 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
-use crate::i18n::Msg;
 use crate::memory;
 use crate::{
-    Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, forms, now_ms,
-    persona, prefix, roles, thread, tools,
+    Core, CoreEvent, compaction, consolidate, forms, now_ms, persona, prefix, roles, thread, tools,
 };
 
 const MAX_STEPS: usize = 100;
 /// Skip a prewarm when the cache was touched this recently (Anthropic short TTL is 5 minutes).
 const PREWARM_INTERVAL: Duration = Duration::from_secs(240);
-/// How long `done` shows before falling back to `idle`.
-const DONE_HOLD: Duration = Duration::from_secs(3);
 /// How often idle bots are checked for a due consolidation.
 const IDLE_CHECK: Duration = Duration::from_secs(300);
 
@@ -53,8 +50,10 @@ pub struct Bot {
     /// Model roles (`roles.rs`). `model` is the `default` role's model; the table holds its effort and the
     /// other roles.
     pub model_roles: roles::Roles,
-    /// idle|thinking|working|waiting|blocked|done|limited (waiting for a usage limit to reset, `limits.rs`)
+    /// idle|thinking|working|waiting|blocked|limited (waiting for a usage limit to reset, `limits.rs`)
     pub status: String,
+    /// Replies that ended while its conversation was not on screen (`unread.rs`).
+    pub unread: u32,
     pub thread_id: i64,
     pub created_at: i64,
 }
@@ -78,7 +77,7 @@ pub struct BotInput {
     pub model_roles: roles::Roles,
 }
 
-const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only, b.model_roles, b.avatar_subject
+const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only, b.model_roles, b.avatar_subject, b.unread
      FROM bots b JOIN threads t ON t.bot_id = b.id AND t.kind = 'bot'";
 
 fn row(r: &Row) -> rusqlite::Result<Bot> {
@@ -99,6 +98,7 @@ fn row(r: &Row) -> rusqlite::Result<Bot> {
         created_at: r.get(9)?,
         tools_tasks_only: r.get(10)?,
         model_roles: roles::decode(r.get::<_, Option<String>>(11)?.as_deref()),
+        unread: r.get(13)?,
     })
 }
 
@@ -229,7 +229,8 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
             std::fs::remove_dir_all(spill)?;
         }
     }
-    Ok(())
+    // Its unread replies leave the Dock badge.
+    crate::notify::refresh_badge(core)
 }
 
 fn set_status(core: &Core, bot_id: i64, status: &str) {
@@ -838,7 +839,6 @@ async fn run_turn(
         attribution: attribution.clone(),
         slot: None,
     };
-    let (started, started_ms) = (Instant::now(), now_ms());
     let watcher = watch_status(core, h, &bot, &cancel);
     let result = agent::run(core, bot.thread_id, &mut ctx, &params).await;
     watcher.abort();
@@ -852,6 +852,8 @@ async fn run_turn(
         .find(|m| matches!(m, Message::Assistant { .. }))
         .map(thread::visible_text)
         .unwrap_or_default();
+    // A routine notifies with its own result (`routines::fire`).
+    let reported = !replies.is_empty();
     for r in replies {
         let _ = r.send(answer.clone());
     }
@@ -859,22 +861,16 @@ async fn run_turn(
         "waiting"
     } else if stop == StopReason::Error {
         "blocked"
-    } else if stop != StopReason::Aborted && !answer.trim().is_empty() {
-        "done"
     } else {
         "idle"
     };
     h.set_status(core, bot_id, status);
-    if status == "done" {
-        let (core, h) = (core.clone(), h.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep(DONE_HOLD).await;
-            h.set_status_if(&core, bot_id, "idle", |cur| cur == "done");
-        });
-    }
     crate::discord::turn_ended(core, bot_id, Some((&answer, stop)), &turn);
-    if stop != StopReason::Aborted {
-        notify_long_task(core, &bot, &answer, started.elapsed(), started_ms).await;
+    let failed = stop == StopReason::Error;
+    if stop != StopReason::Aborted && (failed || !answer.trim().is_empty()) {
+        // The user already has a reply sent to Discord.
+        let notify = !reported && !crate::discord::in_discord(core, bot_id);
+        crate::unread::reply_ended(core, &bot, &answer, failed, notify).await;
     }
 
     let update = matches!(
@@ -1006,55 +1002,6 @@ fn queue_idle_consolidations(core: &Arc<Core>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sends LongTaskDone when the turn ran at least `long_task_min` minutes (default 5).
-async fn notify_long_task(
-    core: &Core,
-    bot: &Bot,
-    answer: &str,
-    elapsed: Duration,
-    started_ms: i64,
-) {
-    let min = core
-        .db
-        .setting::<f64>("long_task_min")
-        .ok()
-        .flatten()
-        .unwrap_or(5.0);
-    if elapsed.as_secs_f64() < min * 60.0 {
-        return;
-    }
-    let cost: f64 = core
-        .db
-        .with(|c| {
-            Ok(c.query_row(
-                "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE thread_id = ?1 AND ts >= ?2",
-                params![bot.thread_id, started_ms],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap_or(0.0);
-    let lang = crate::i18n::lang(core);
-    let mut body = answer.lines().take(3).collect::<Vec<_>>().join("\n");
-    body.push('\n');
-    body.push_str(
-        &Msg::BotFinishedMeta {
-            secs: elapsed.as_secs(),
-            cost,
-        }
-        .text(lang),
-    );
-    let n = Notification {
-        kind: NotificationKind::LongTaskDone,
-        title: Msg::BotFinished { name: &bot.name }.text(lang),
-        body,
-        link: Some(format!("harness://bot/{}", bot.id)),
-        bot_id: Some(bot.id),
-    };
-    if let Err(e) = crate::notify::send(core, n).await {
-        tracing::warn!("bot {} long task notification failed: {e:#}", bot.id);
-    }
-}
-
 fn user(text: String) -> Message {
     Message::User {
         content: vec![Content::Text { text }],
@@ -1068,6 +1015,7 @@ mod tests {
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
+    use crate::{Notification, NotificationKind};
 
     const NOOP: &str = r#"{"ops":[]}"#;
 
@@ -1346,7 +1294,7 @@ mod tests {
         eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
         assert_eq!(
             statuses(&mut events),
-            vec!["thinking", "waiting", "thinking", "done", "idle"]
+            vec!["thinking", "waiting", "thinking", "idle"]
         );
     }
 
@@ -1372,7 +1320,7 @@ mod tests {
         let (head, rest) = seen.split_at(2);
         assert_eq!(head, ["thinking", "limited"]);
         let rest: Vec<&String> = rest.iter().filter(|s| *s != "thinking").collect();
-        assert_eq!(rest, ["done", "idle"]);
+        assert_eq!(rest, ["idle"]);
     }
 
     fn statuses(events: &mut crate::events::Receiver) -> Vec<String> {
@@ -1409,7 +1357,7 @@ mod tests {
         // Queued inputs leave the bot `thinking` until the turn ends, then `waiting` until the batch starts.
         assert_eq!(
             statuses(&mut events),
-            vec!["thinking", "waiting", "thinking", "done", "idle"]
+            vec!["thinking", "waiting", "thinking", "idle"]
         );
     }
 
@@ -1437,39 +1385,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn long_turn_sends_long_task_done() {
-        for (min, expect) in [(0.0, 1), (1000.0, 0)] {
-            let turns = vec![
-                ScriptedLlm::text("line1\nline2\nline3\nline4"),
-                ScriptedLlm::text(NOOP),
-            ];
-            let (core, _llm, _dir) = testutil::core(turns, 200_000);
-            core.db.set_setting("long_task_min", &min).unwrap();
-            let bot = new_bot(&core);
-            let mut events = core.events.subscribe();
-            send_user_message(&core, bot.id, "go".into()).unwrap();
-            eventually(|| live(&core, &bot).len() == 2).await;
-            eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
-            let mut got = Vec::new();
-            while let Ok(ev) = events.try_recv() {
-                if let CoreEvent::Notification(n) = ev {
-                    got.push(n);
-                }
-            }
-            assert_eq!(got.len(), expect);
-            if let Some(n) = got.first() {
-                assert!(matches!(n.kind, NotificationKind::LongTaskDone));
-                assert_eq!(
-                    n.link.as_deref(),
-                    Some(format!("harness://bot/{}", bot.id).as_str())
-                );
-                assert_eq!((n.title.as_str(), n.bot_id), ("Ann finished", Some(bot.id)));
-                assert!(
-                    n.body.starts_with("line1\nline2\nline3\n") && !n.body.contains("line4"),
-                    "{}",
-                    n.body
-                );
-            }
-        }
+    async fn reply_off_screen_is_unread_and_notified() {
+        let turns = vec![
+            ScriptedLlm::text("first reply"),
+            ScriptedLlm::text(NOOP),
+            ScriptedLlm::text("second reply"),
+            ScriptedLlm::text(NOOP),
+        ];
+        let (core, _llm, _dir) = testutil::core(turns, 200_000);
+        let bot = new_bot(&core);
+        let mut events = core.events.subscribe();
+        let notes = |events: &mut crate::events::Receiver| -> Vec<Notification> {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|ev| match ev {
+                    CoreEvent::Notification(n) => Some(n),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        send_user_message(&core, bot.id, "go".into()).unwrap();
+        eventually(|| get(&core, bot.id).unwrap().unread == 1).await;
+        let got = notes(&mut events);
+        let [n] = &got[..] else { panic!("{got:?}") };
+        assert!(matches!(n.kind, NotificationKind::BotReply));
+        assert_eq!(
+            (n.title.as_str(), n.body.as_str(), n.bot_id),
+            ("Ann", "first reply", Some(bot.id))
+        );
+
+        // Shown in a focused window: read, and the next reply stays read without a notification.
+        crate::unread::set_open(&core, Some(bot.id)).unwrap();
+        crate::unread::set_focused(&core, true).unwrap();
+        assert_eq!(get(&core, bot.id).unwrap().unread, 0);
+        send_user_message(&core, bot.id, "again".into()).unwrap();
+        eventually(|| live(&core, &bot).len() == 4).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        assert_eq!(get(&core, bot.id).unwrap().unread, 0);
+        assert!(notes(&mut events).is_empty());
     }
 }

@@ -23,6 +23,7 @@ pub mod slots;
 pub mod tasks;
 pub mod thread;
 pub mod tools;
+pub mod unread;
 pub mod web;
 
 // CoreProjects
@@ -48,7 +49,7 @@ pub mod stats;
 pub mod target_size;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use router::{AuthStore, Catalog, Llm};
 
@@ -67,6 +68,8 @@ pub struct Core {
     pub data_dir: PathBuf,
     /// `~` in the external skill directories (`$HOME`). None in tests, so they never read the real home.
     pub home: Option<PathBuf>,
+    /// Which bot conversation is on screen (`unread.rs`).
+    pub(crate) screen: Mutex<unread::Screen>,
 }
 
 impl Core {
@@ -122,6 +125,7 @@ impl Core {
             events: events::Bus::default(),
             data_dir,
             home: None,
+            screen: Mutex::default(),
         })
     }
 
