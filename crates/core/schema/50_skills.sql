@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS skills (
   archive_reason TEXT CHECK (archive_reason IN ('unused','merged','user','project_removed')),
   origin_dir TEXT,                       -- archived: where the directory was (restored there); `dir` is where it is
   stash_dir TEXT,                        -- archived: where it was moved (`skills-stash/` or `skills-managed/.archive/`)
+  repo_hash TEXT,                        -- the project's copy of its repository's skill of this name (7.7): that skill's hash when copied; NULL = no copy
   UNIQUE (kind, dir)
 );
 CREATE INDEX IF NOT EXISTS skills_name ON skills(name);
@@ -115,8 +116,7 @@ CREATE TABLE IF NOT EXISTS skill_reviews (
   task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   tool_calls INTEGER NOT NULL DEFAULT 0, -- the task's tool calls when it was sent to the review
   method TEXT NOT NULL CHECK (method IN ('fork','summary')),
-  result TEXT CHECK (result IN ('done','failed')), -- NULL = waiting or running
-  in_turn INTEGER NOT NULL DEFAULT 0     -- runs before the turn's integration: it may fix the repository's skills in the task's worktree (7.7)
+  result TEXT CHECK (result IN ('done','failed'))  -- NULL = waiting or running
 );
 CREATE INDEX IF NOT EXISTS skill_reviews_task ON skill_reviews(task_id, id);
 

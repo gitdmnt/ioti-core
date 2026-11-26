@@ -4,8 +4,8 @@
 //! (rule 7), the text carries no secret (rule 8) and a `SKILL.md` still loads (rule 10). The old text is saved
 //! before each write (`history::apply`, 7.5). Written are the global skills, a bot's own, the external ones
 //! (`~/.claude/skills` and the like, which Claude Code reads too: 7.6) and the managed ones under
-//! `skills-managed/`. A repository's skill is written only by the review of a task, inside that task's worktree
-//! and while the project's switch allows it (7.7); the main checkout is never written.
+//! `skills-managed/`. Nothing is written into a repository: the review of a task changes the project's copy of
+//! a repository's skill, made at its first change and read in the skill's place from then on (`repo_copy`, 7.7).
 
 use std::sync::LazyLock;
 
@@ -256,59 +256,123 @@ fn check_no_secret(text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Where the review of a task writes a skill of its repository: the skill's directory inside the task's
-/// worktree (7.7). Refused for everyone else, without a worktree, with the project's switch off, and for a
-/// review that runs after its turn was integrated (nobody would commit what it wrote).
-fn repo_place(core: &Core, skill: &Skill, actor: Actor) -> anyhow::Result<PathBuf> {
-    let Actor::Review { task, .. } = actor else {
-        bail!(
-            "`{}` is a repository skill; it is changed in the repository itself, or by the review of a task inside that task's worktree",
-            skill.name
-        );
-    };
-    let (tree, on, in_turn) = core.db.with(|c| {
-        let tree = task_tree(c, task)?;
-        let on = match &tree {
-            Some(t) => repo_autofix(c, t.project)?,
-            None => false,
-        };
-        let in_turn: bool = c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM skill_reviews WHERE task_id = ?1 AND result IS NULL AND in_turn = 1)",
-            [task],
-            |r| r.get(0),
-        )?;
-        Ok((tree, on, in_turn))
-    })?;
-    let tree = tree.ok_or_else(|| {
-        anyhow!(
-            "`{}` is a repository skill and the task has no worktree, so it is read only",
-            skill.name
-        )
-    })?;
-    ensure!(
-        on,
-        "`{}` is a repository skill, and the user switched off fixing this project's repository skills (Settings > Skills); it is read only",
-        skill.name
-    );
-    ensure!(
-        in_turn,
-        "`{}` is a repository skill; those are fixed only by the review that runs before the task's turn is integrated",
-        skill.name
-    );
-    let dir = tree
-        .dir_of(skill)
-        .ok_or_else(|| anyhow!("`{}` belongs to another repository", skill.name))?;
-    ensure!(
-        dir.join(SKILL_FILE).is_file(),
-        "`{}` is not in the task's worktree",
-        skill.name
-    );
-    Ok(dir)
+/// `from` copied to `to`: the regular files and the directories. Links are left out (4.3 rule 3).
+fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let to = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
 }
 
-/// Whether `actor` may change `skill`, and the directory it is changed in: a skill the actor sees, not locked
-/// (but for the user), on disk, not a link, and, for a repository's skill, the task's worktree (`repo_place`).
-pub(super) fn check_writable(core: &Core, skill: &Skill, actor: Actor) -> anyhow::Result<PathBuf> {
+/// The project's copy of its repository's skill `skill`, made now when there is none (7.7): nothing is written
+/// into a repository, so the review of a task changes this copy, which the project's tasks read instead of the
+/// repository's skill from then on. It is a managed skill of the project, so it is undone, archived and listed
+/// as one. Refused for everyone but the review, for a locked skill and with the project's switch off.
+fn repo_copy(core: &Core, skill: &Skill, actor: Actor) -> anyhow::Result<(Skill, bool)> {
+    let name = &skill.name;
+    let (Actor::Review { task, .. }, Scope::Project(project)) = (actor, skill.scope()) else {
+        bail!("`{name}` is a repository skill; it is changed in the repository itself");
+    };
+    ensure!(
+        actor.view().is_some_and(|v| in_view(skill, v)),
+        "`{name}` belongs to another bot or project"
+    );
+    ensure!(
+        !skill.locked,
+        "`{name}` is locked by the user; nothing is written to it or copied from it (only the user unlocks it, in Settings > Skills)"
+    );
+    ensure!(
+        core.db.with(|c| repo_autofix(c, project))?,
+        "`{name}` is a repository skill, and the user switched off fixing this project's repository skills (Settings > Skills); it is read only"
+    );
+    let root = target_dir(core, Target::Managed(Scope::Project(project)))?;
+    ensure!(
+        !is_link(&root),
+        "{} is a link; links are not written",
+        root.display()
+    );
+    sync(core)?;
+    let all = core.db.with(|c| list(c))?;
+    let source = all
+        .iter()
+        .find(|s| s.id == skill.id && loadable(s))
+        .ok_or_else(|| anyhow!("`{name}` is not on disk any more"))?;
+    if let Some(s) = all.iter().find(|s| {
+        s.kind == Kind::Managed && s.scope() == skill.scope() && s.name == *name && loadable(s)
+    }) {
+        ensure!(
+            s.repo_hash.is_some(),
+            "a managed skill named `{name}` is hidden behind the repository's skill of that name; the user removes or renames one of them first"
+        );
+        return Ok((s.clone(), false));
+    }
+    let dir = root.join(name);
+    ensure!(!dir.exists(), "{} already exists", dir.display());
+    let copied = copy_dir(Path::new(&source.dir), &dir)
+        .and_then(|()| Ok(std::fs::read_to_string(dir.join(SKILL_FILE))?))
+        .and_then(|text| Ok((resync(core, &dir)?, text)));
+    let (copy, text) = match copied {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    };
+    core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE skills SET repo_hash = ?2, priority = -1, created_task = (SELECT id FROM tasks WHERE id = ?3)
+              WHERE id = ?1",
+            params![copy.id, sha256_hex(text.as_bytes()), task],
+        )?)
+    })?;
+    history::record_created(
+        core,
+        &copy,
+        actor,
+        &text,
+        &format!("copied the repository's skill {name} to change the copy"),
+    )?;
+    let copy = core
+        .db
+        .with(|c| get(c, copy.id))?
+        .ok_or_else(|| anyhow!("the skill is gone"))?;
+    Ok((copy, true))
+}
+
+/// Runs the change `write` on the skill a write to `skill` lands on: itself, or the project's copy of a
+/// repository's skill (`repo_copy`). A copy made for a change that is then refused is taken away again, so a
+/// copy never stands in for its skill without differing from it.
+fn landed<T>(
+    core: &Core,
+    skill: &Skill,
+    actor: Actor,
+    write: impl FnOnce(&Skill) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if skill.kind != Kind::Repo {
+        return write(skill);
+    }
+    let (copy, made) = repo_copy(core, skill, actor)?;
+    let done = write(&copy);
+    if done.is_err() && made {
+        let _ = std::fs::remove_dir_all(&copy.dir);
+        let _ = std::fs::remove_dir_all(versions_dir(&core.data_dir).join(copy.id.to_string()));
+        core.db
+            .with(|c| Ok(c.execute("DELETE FROM skills WHERE id = ?1", [copy.id])?))?;
+    }
+    done
+}
+
+/// Whether `actor` may change `skill`, and its directory: a skill the actor sees, not locked (but for the
+/// user), on disk, not a link and not a repository's (7.7).
+pub(super) fn check_writable(skill: &Skill, actor: Actor) -> anyhow::Result<PathBuf> {
     if let Some(view) = actor.view() {
         ensure!(
             in_view(skill, view),
@@ -326,11 +390,12 @@ pub(super) fn check_writable(core: &Core, skill: &Skill, actor: Actor) -> anyhow
         "`{}` is not on disk any more",
         skill.name
     );
-    let dir = if skill.kind == Kind::Repo {
-        repo_place(core, skill, actor)?
-    } else {
-        PathBuf::from(&skill.dir)
-    };
+    ensure!(
+        skill.kind != Kind::Repo,
+        "`{}` is a repository skill; it is changed in the repository itself",
+        skill.name
+    );
+    let dir = PathBuf::from(&skill.dir);
     ensure!(
         !is_link(&dir),
         "`{}` is a link; links are not written",
@@ -627,7 +692,20 @@ pub fn patch(
     old: &str,
     new: &str,
 ) -> anyhow::Result<Skill> {
-    let dir = check_writable(core, skill, actor)?;
+    landed(core, skill, actor, |skill| {
+        patch_at(core, actor, skill, file, old, new)
+    })
+}
+
+fn patch_at(
+    core: &Core,
+    actor: Actor,
+    skill: &Skill,
+    file: Option<&str>,
+    old: &str,
+    new: &str,
+) -> anyhow::Result<Skill> {
+    let dir = check_writable(skill, actor)?;
     ensure!(!old.is_empty(), "`old` is empty");
     check_no_secret(new)?;
     let (path, is_skill_file) = match file
@@ -701,7 +779,19 @@ pub fn write_file(
     rel: &str,
     content: &str,
 ) -> anyhow::Result<Skill> {
-    let dir = check_writable(core, skill, actor)?;
+    landed(core, skill, actor, |skill| {
+        write_file_at(core, actor, skill, rel, content)
+    })
+}
+
+fn write_file_at(
+    core: &Core,
+    actor: Actor,
+    skill: &Skill,
+    rel: &str,
+    content: &str,
+) -> anyhow::Result<Skill> {
+    let dir = check_writable(skill, actor)?;
     let path = reference_in(&dir, rel.trim())?;
     ensure!(
         content.len() <= REFERENCE_MAX_BYTES,
@@ -733,7 +823,13 @@ pub fn write_file(
 
 /// Removes a `references/<name>.md`. `SKILL.md` and the skill itself are never removed here.
 pub fn remove_file(core: &Core, actor: Actor, skill: &Skill, rel: &str) -> anyhow::Result<Skill> {
-    let dir = check_writable(core, skill, actor)?;
+    landed(core, skill, actor, |skill| {
+        remove_file_at(core, actor, skill, rel)
+    })
+}
+
+fn remove_file_at(core: &Core, actor: Actor, skill: &Skill, rel: &str) -> anyhow::Result<Skill> {
+    let dir = check_writable(skill, actor)?;
     let path = reference_in(&dir, rel.trim())?;
     ensure!(
         path.is_file() && !is_link(&path),
@@ -768,7 +864,12 @@ pub fn move_to_shared(core: &Core, id: i64) -> anyhow::Result<Skill> {
         matches!(skill.kind, Kind::Bot | Kind::Managed),
         "only a bot's own skill or a managed one can be moved to the global directory"
     );
-    let from = check_writable(core, &skill, Actor::User)?;
+    ensure!(
+        skill.repo_hash.is_none(),
+        "`{}` is one project's copy of its repository's skill; it stands in for that skill there and is not moved",
+        skill.name
+    );
+    let from = check_writable(&skill, Actor::User)?;
     let dir_name = from
         .file_name()
         .ok_or_else(|| anyhow!("bad skill directory"))?;
@@ -817,6 +918,28 @@ pub fn move_to_shared(core: &Core, id: i64) -> anyhow::Result<Skill> {
         ),
     )?;
     Ok(moved)
+}
+
+/// The user puts a project's copy of its repository's skill away (7.7): the repository's own skill is read
+/// again. The copy is kept as any archived skill, to be brought back or deleted.
+pub fn drop_repo_copy(core: &Core, id: i64) -> anyhow::Result<Skill> {
+    let skill = core
+        .db
+        .with(|c| get(c, id))?
+        .ok_or_else(|| anyhow!("no skill #{id}"))?;
+    ensure!(
+        skill.repo_hash.is_some(),
+        "`{}` is not a copy of a repository's skill",
+        skill.name
+    );
+    stash::stash(
+        core,
+        &skill,
+        "user",
+        "archived",
+        &Origin::user(),
+        &format!("put the copy of the repository's skill {} away", skill.name),
+    )
 }
 
 fn set_flag(core: &Core, id: i64, column: &str, on: bool) -> anyhow::Result<()> {

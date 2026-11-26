@@ -72,7 +72,7 @@ impl Tool for Read {
 /// Writes skills, all through the one write path (`skills::write`). For a main bot (`Actor::Bot`), on the
 /// user's request: it makes its own skills and global ones and changes the skills it sees. For the review after
 /// a task (`Actor::Review`, design-skills 6.4): it makes managed skills and changes the skills that task sees,
-/// the repository's inside the task's worktree (7.7). A locked skill is refused to both.
+/// the repository's through the project's copy of each (7.7). A locked skill is refused to both.
 pub struct Manage {
     pub core: Arc<Core>,
     pub actor: Actor,

@@ -188,8 +188,8 @@ fn overlap(a: Scope, b: Scope) -> bool {
 
 /// Renames `skill` to `new` (7.8). The checks are those of every write (`check_writable`: the actor sees it, it
 /// is not locked, not a link) and those of a new name: valid, not the name or an old name of a skill someone
-/// could see together with this one. A repository's skill is not renamed here: its row is the main checkout's,
-/// which is not written, and the worktree's directory would have no row to move with it.
+/// could see together with this one. A repository's skill is not renamed here (nothing writes a repository),
+/// and neither is the project's copy of one: the copy stands in for the skill of its name (7.7).
 pub fn rename(core: &Core, actor: Actor, skill: &Skill, new: &str) -> anyhow::Result<Skill> {
     let new = new.trim();
     ensure!(
@@ -197,7 +197,12 @@ pub fn rename(core: &Core, actor: Actor, skill: &Skill, new: &str) -> anyhow::Re
         "`{}` is a repository skill; rename it in the repository itself",
         skill.name
     );
-    let from = write::check_writable(core, skill, actor)?;
+    ensure!(
+        skill.repo_hash.is_none(),
+        "`{}` is this project's copy of its repository's skill and keeps that name",
+        skill.name
+    );
+    let from = write::check_writable(skill, actor)?;
     ensure!(
         valid_name(new),
         "the name `{new}` must be lowercase letters, digits and hyphens, starting with a letter or digit, up to 64 characters"
@@ -338,20 +343,13 @@ fn fix_references(
                 continue;
             };
             let fixed = (|| {
-                let dir = write::check_writable(core, other, actor)?;
+                let dir = write::check_writable(other, actor)?;
                 let path = if rel == SKILL_FILE {
                     dir.join(SKILL_FILE)
                 } else {
                     write::reference_in(&dir, &rel)?
                 };
                 write::check_not_link(&path)?;
-                // The worktree's copy of a repository skill may differ from the main checkout's read above.
-                let text = std::fs::read_to_string(&path)?;
-                let next = if path == Path::new(&other.dir).join(&rel) {
-                    next.clone()
-                } else {
-                    replace_name(&text, old, &renamed.name).unwrap_or(text.clone())
-                };
                 if rel == SKILL_FILE {
                     write::check_skill_text(other, &next, text.len())?;
                 }

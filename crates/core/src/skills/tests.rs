@@ -2461,221 +2461,196 @@ fn task_in_worktree(e: &Env, bot: i64, repo: &Path) -> (Actor, PathBuf) {
     (actor, tree)
 }
 
-/// A review of `task` that runs before the integration (`in_turn`) or after it; returns its row.
-fn running_review(e: &Env, task: i64, in_turn: bool) -> i64 {
-    e.core
-        .db
-        .with(|c| {
-            c.execute(
-                "INSERT INTO skill_reviews(ts, task_id, tool_calls, method, in_turn) VALUES (0, ?1, 1, 'fork', ?2)",
-                params![task, in_turn],
-            )?;
-            Ok(c.last_insert_rowid())
-        })
-        .unwrap()
-}
-
-/// 7.7: the review fixes a repository's skill inside its task's worktree, never in the main checkout; not with
-/// the project's switch off, not without a worktree, not after the turn was integrated, not when locked.
+/// 4.2: a task that works in a worktree reads its repository's skills from that worktree; another conversation
+/// reads the main checkout.
 #[test]
-fn the_review_fixes_a_repository_skill_in_the_tasks_worktree_only() {
+fn a_task_reads_its_repositorys_skills_from_its_worktree() {
     let e = env();
     let a = new_bot(&e, "A");
     let repo = e.data.join("repo");
     let r = repo_skill(&e, &repo, "r");
-    let main = skill_file(&r);
     let (actor, tree) = task_in_worktree(&e, a.id, &repo);
     let task = actor.task().unwrap();
-    let in_tree = tree.join(".claude/skills/r").join(SKILL_FILE);
-    // The task changed its copy; the review reads and fixes that copy.
-    std::fs::write(&in_tree, main.replace("Body.", "Body of the branch.")).unwrap();
-    let project_view = View {
+    std::fs::write(
+        tree.join(".claude/skills/r").join(SKILL_FILE),
+        skill_file(&r).replace("Body.", "Body of the branch."),
+    )
+    .unwrap();
+    let view = View {
         bot: Some(a.id),
         project: Some(1),
     };
-    let tree_of = e.core.db.with(|c| task_tree(c, task)).unwrap().unwrap();
-    assert_eq!(tree_of.dir_of(&r), Some(tree.join(".claude/skills/r")));
-    let text = read_in(&e.core, project_view, None, "r", None, Some(&tree_of)).unwrap();
+    let own = read(&e.core, view, Some(task), "r", None).unwrap();
     assert!(
-        text.contains("Body of the branch.") && text.contains(&dir_str(&tree)),
-        "{text}"
+        own.contains("Body of the branch.") && own.contains(&dir_str(&tree)),
+        "{own}"
     );
-
-    // The task's own `skill` reads its worktree too (4.2); another conversation reads the main checkout.
-    let own = read(&e.core, project_view, Some(task), "r", None).unwrap();
-    assert!(own.contains("Body of the branch."), "{own}");
-    let other = read(&e.core, project_view, Some(a.thread_id), "r", None).unwrap();
+    let other = read(&e.core, view, Some(a.thread_id), "r", None).unwrap();
     assert!(
         other.contains("Body.") && !other.contains("of the branch"),
         "{other}"
     );
+}
 
-    // No review is running before the integration: refused.
-    let err = patch(&e.core, actor, &r, None, "of the branch", "fixed").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("before the task's turn is integrated"),
-        "{err}"
-    );
-    let late = running_review(&e, task, false);
-    assert!(patch(&e.core, actor, &r, None, "of the branch", "fixed").is_err());
-    e.core
-        .db
-        .with(|c| Ok(c.execute("DELETE FROM skill_reviews WHERE id = ?1", [late])?))
-        .unwrap();
-    let row = running_review(&e, task, true);
+/// 7.7: nothing is written into a repository. The review's first change to a repository's skill makes the
+/// project's copy of it and changes that; the project's tasks read the copy from then on, other projects and
+/// the main bot do not see it, and putting the copy away brings the repository's skill back.
+#[test]
+fn the_review_changes_the_projects_copy_of_a_repository_skill() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let repo = e.data.join("repo");
+    let r = repo_skill(&e, &repo, "r");
+    std::fs::create_dir_all(repo.join(".claude/skills/r/references")).unwrap();
+    std::fs::write(repo.join(".claude/skills/r/references/how.md"), "How.").unwrap();
+    let main = skill_file(&r);
+    let Actor::Review { task, .. } = review(&e, a.id) else {
+        unreachable!()
+    };
+    let actor = Actor::Review {
+        bot: a.id,
+        task,
+        project: Some(1),
+    };
+    let view = View {
+        bot: Some(a.id),
+        project: Some(1),
+    };
+    let untouched = |e: &Env| {
+        assert_eq!(skill_file(&r), main);
+        assert!(!e.rows().iter().any(|s| s.kind == Kind::Managed));
+    };
 
+    // The user and a bot do not change it, a review of another project does not see it.
+    assert!(patch(&e.core, Actor::User, &r, None, "Body.", "x").is_err());
+    assert!(patch(&e.core, Actor::Bot(a.id), &r, None, "Body.", "x").is_err());
+    let elsewhere = Actor::Review {
+        bot: a.id,
+        task,
+        project: None,
+    };
+    assert!(patch(&e.core, elsewhere, &r, None, "Body.", "x").is_err());
     // The project's switch is off: read only.
     set_repo_autofix(&e.core, 1, false).unwrap();
-    let err = patch(&e.core, actor, &r, None, "of the branch", "fixed").unwrap_err();
+    let err = patch(&e.core, actor, &r, None, "Body.", "x").unwrap_err();
     assert!(err.to_string().contains("switched off"), "{err}");
-    assert!(
-        std::fs::read_to_string(&in_tree)
-            .unwrap()
-            .contains("of the branch")
-    );
     set_repo_autofix(&e.core, 1, true).unwrap();
-
-    // Locked: refused.
+    // Locked: no copy either.
     e.lock(r.id);
-    let locked = e.row("r", Kind::Repo);
-    assert!(
-        patch(&e.core, actor, &locked, None, "of the branch", "fixed")
-            .unwrap_err()
-            .to_string()
-            .contains("locked")
-    );
+    let err = patch(&e.core, actor, &e.row("r", Kind::Repo), None, "Body.", "x").unwrap_err();
+    assert!(err.to_string().contains("locked"), "{err}");
     e.core
         .db
         .with(|c| Ok(c.execute("UPDATE skills SET locked = 0", [])?))
         .unwrap();
+    untouched(&e);
 
-    // Fixed in the worktree; the main checkout is as it was, and its row's hash too (nothing "changed outside").
-    let after = patch(&e.core, actor, &r, None, "of the branch", "fixed").unwrap();
-    write_file(&e.core, actor, &r, "references/how.md", "How.").unwrap();
-    assert!(
-        std::fs::read_to_string(&in_tree)
-            .unwrap()
-            .contains("Body fixed.")
+    // A change that is refused leaves no copy behind.
+    assert!(patch(&e.core, actor, &r, None, "not there", "x").is_err());
+    untouched(&e);
+    assert!(!managed_dir(&e.data).join("project-1/r").exists());
+
+    // The first change copies the skill, its other files too, and changes the copy.
+    let copy = patch(&e.core, actor, &r, None, "Body.", "Body fixed.").unwrap();
+    assert_eq!(
+        (
+            copy.kind,
+            copy.scope(),
+            copy.name.as_str(),
+            copy.created_task
+        ),
+        (Kind::Managed, Scope::Project(1), "r", Some(task))
     );
-    assert!(tree.join(".claude/skills/r/references/how.md").is_file());
+    assert_eq!(copy.repo_hash.as_deref(), Some(r.hash.as_str()));
+    assert!(Path::new(&copy.dir).starts_with(managed_dir(&e.data)));
+    assert_eq!(skill_file(&copy), main.replace("Body.", "Body fixed."));
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&copy.dir).join("references/how.md")).unwrap(),
+        "How."
+    );
     assert_eq!(skill_file(&r), main);
-    assert!(!repo.join(".claude/skills/r/references").exists());
+    assert_eq!(actions(&e, copy.id), ["patched", "created"]);
+    assert!(actions(&e, r.id).is_empty());
+    // A later change goes to the same copy, whichever row is named.
+    write_file(&e.core, actor, &r, "references/more.md", "More.").unwrap();
+    let copy = patch(
+        &e.core,
+        actor,
+        &copy,
+        None,
+        "Body fixed.",
+        "Body fixed twice.",
+    )
+    .unwrap();
     assert_eq!(
-        (after.hash.as_str(), after.patch_count),
-        (r.hash.as_str(), 1)
+        e.rows().iter().filter(|s| s.kind == Kind::Managed).count(),
+        1
     );
-    assert_eq!(actions(&e, r.id), ["patched", "patched"]);
-    assert_eq!(
-        review_files(&e.core, task).unwrap(),
-        [
-            ("r".to_string(), ".claude/skills/r/SKILL.md".to_string()),
-            (
-                "r".to_string(),
-                ".claude/skills/r/references/how.md".to_string()
-            )
-        ]
-    );
-    // A repository skill is not renamed, and nobody else writes it even now.
-    assert!(rename(&e.core, actor, &r, "s").is_err());
-    assert!(patch(&e.core, Actor::Bot(a.id), &r, None, "Body.", "x").is_err());
-    // Another task's review (no worktree of its own) does not write this one's.
-    let b = new_bot(&e, "B");
-    let Actor::Review { task: other, .. } = review(&e, b.id) else {
-        unreachable!()
-    };
-    running_review(&e, other, true);
-    let stranger = Actor::Review {
-        bot: b.id,
-        task: other,
-        project: Some(1),
-    };
-    let err = patch(&e.core, stranger, &r, None, "Body.", "x").unwrap_err();
-    assert!(err.to_string().contains("no worktree"), "{err}");
+    assert!(!repo.join(".claude/skills/r/references/more.md").exists());
 
-    // The review ended: closed again.
-    e.core
-        .db
-        .with(|c| {
-            Ok(c.execute(
-                "UPDATE skill_reviews SET result = 'done' WHERE id = ?1",
-                [row],
-            )?)
-        })
-        .unwrap();
-    assert!(patch(&e.core, actor, &r, None, "fixed", "again").is_err());
-
-    // Undoing is a task's work (7.7): on the task's own branch before the integration, a new task after it.
-    let line = events(&e.core, r.id).unwrap()[1].clone();
-    assert_eq!(
-        (line.files.as_slice(), line.revertable, line.changed_since),
-        (&["SKILL.md".to_string()][..], true, false)
-    );
+    // The project's tasks read the copy; the repository's own is hidden behind it, there only.
+    let all = e.rows();
+    let seen = resolve(&all, view);
+    let of = |id: i64| seen.iter().find(|x| x.skill.id == id).unwrap().shadowed_by;
+    assert_eq!((of(copy.id), of(r.id)), (None, Some(copy.id)));
     assert!(
-        revert(&e.core, line.id, false).is_err(),
-        "never written from here"
+        read(&e.core, view, None, "r", None)
+            .unwrap()
+            .contains("Body fixed twice.")
     );
-    let undo = repo_undo(&e.core, line.id, false).unwrap().unwrap();
-    assert_eq!((undo.task_id, undo.project, undo.merged), (task, 1, false));
-    assert_eq!(undo.files[0].path, ".claude/skills/r/SKILL.md");
-    let saved = std::fs::read_to_string(undo.files[0].stored.as_ref().unwrap()).unwrap();
-    assert!(saved.contains("Body of the branch."));
-    // The other line made a file: undoing it removes that file.
-    let made = events(&e.core, r.id).unwrap()[0].clone();
-    let files = repo_undo(&e.core, made.id, false).unwrap().unwrap().files;
-    assert_eq!(
-        files,
-        [RepoFile {
-            path: ".claude/skills/r/references/how.md".into(),
-            stored: None
-        }]
-    );
-    // Integrated: the main checkout has what the review left, until someone changes it again.
-    e.core
-        .db
-        .with(|c| {
-            Ok(c.execute(
-                "UPDATE tasks SET merge_state = 'merged' WHERE id = ?1",
-                [task],
-            )?)
-        })
-        .unwrap();
-    std::fs::copy(&in_tree, Path::new(&r.dir).join(SKILL_FILE)).unwrap();
-    assert!(repo_undo(&e.core, line.id, false).unwrap().unwrap().merged);
+    let main_bot = View {
+        bot: Some(a.id),
+        project: None,
+    };
+    assert!(find(&e.core, main_bot, "r").is_err());
+    let entry = |e: &Env, id: i64| {
+        entries(e.rows())
+            .into_iter()
+            .find(|x| x.skill.id == id)
+            .unwrap()
+    };
+    assert_eq!(entry(&e, r.id).shadowed_by, Some(copy.id));
+    assert!(!entry(&e, copy.id).repo_changed);
+    // The copy keeps its place over a rescan, and says so when the repository's skill changes after it.
     std::fs::write(
         Path::new(&r.dir).join(SKILL_FILE),
         main.replace("Body.", "Body, by hand."),
     )
     .unwrap();
-    assert!(events(&e.core, r.id).unwrap()[1].changed_since);
+    e.sync();
+    assert!(entry(&e, copy.id).repo_changed);
+    assert_eq!(find(&e.core, view, "r").unwrap().id, copy.id);
+
+    // It stands in for the skill of its name: not renamed, not moved to the global directory.
+    assert!(rename(&e.core, Actor::User, &copy, "s").is_err());
+    assert!(move_to_shared(&e.core, copy.id).is_err());
+    // Put away, the repository's skill is read again; only a copy is put away like this.
+    assert!(drop_repo_copy(&e.core, r.id).is_err());
+    let away = drop_repo_copy(&e.core, copy.id).unwrap();
+    assert_eq!(away.state, "archived");
+    assert_eq!(find(&e.core, view, "r").unwrap().id, r.id);
     assert!(
-        repo_undo(&e.core, line.id, false).is_err(),
-        "needs the confirmation"
+        read(&e.core, view, None, "r", None)
+            .unwrap()
+            .contains("Body, by hand.")
     );
-    let undo = repo_undo(&e.core, line.id, true).unwrap().unwrap();
-    record_repo_undo(&e.core, &undo, line.id, task).unwrap();
-    let lines = events(&e.core, r.id).unwrap();
-    assert_eq!(
-        (lines[0].action.as_str(), lines[0].task_id),
-        ("reverted", Some(task))
-    );
-    assert!(!lines[2].revertable, "handed over once");
-    // A line of another kind of skill is not this path's.
-    let g = create(
+    // The next change starts from the repository's skill as it is now.
+    let again = patch(
         &e.core,
-        Target::Shared,
-        Actor::User,
-        "g",
-        "Global",
-        "One.",
+        actor,
+        &e.row("r", Kind::Repo),
         None,
+        "by hand",
+        "anew",
     )
     .unwrap();
-    assert!(
-        repo_undo(&e.core, events(&e.core, g.id).unwrap()[0].id, false)
-            .unwrap()
-            .is_none()
-    );
+    assert_ne!(again.id, copy.id);
+    assert!(skill_file(&again).contains("Body, anew."));
+    // Undoing the copy's creation takes it out too.
+    let made = events(&e.core, again.id).unwrap().pop().unwrap();
+    assert_eq!(made.action, "created");
+    revert(&e.core, made.id, true).unwrap();
+    assert_eq!(find(&e.core, view, "r").unwrap().id, r.id);
 }
 
 fn alias_rows(e: &Env, id: i64) -> Vec<String> {

@@ -223,7 +223,7 @@ pub fn inside(dir: &Path, rel: &str) -> Result<PathBuf, String> {
 
 /// What the `skill` tool returns: the body of `SKILL.md` (frontmatter off) with the directory and the other
 /// files, or one supporting `file`. Counts the read. A task that works in a worktree reads its repository's
-/// skills from that worktree (4.2).
+/// skills from that worktree (4.2); the project's copy of one, once there is one, is read in its place (7.7).
 pub fn read(
     core: &Core,
     view: View,
@@ -235,8 +235,8 @@ pub fn read(
     read_in(core, view, thread_id, name, file, tree.as_ref())
 }
 
-/// `read` for a reader whose repository skills are those of `tree` (a task, or the review of that task, which
-/// fixes them there: 7.7). A skill the worktree does not have is read from the main checkout.
+/// `read` for a reader whose repository skills are those of `tree` (a task's worktree). A skill the worktree
+/// does not have is read from the main checkout.
 pub fn read_in(
     core: &Core,
     view: View,
@@ -338,6 +338,9 @@ pub struct Entry {
     /// Days a task ran where the skill is seen since it was last read (8.2); filled in by the caller that asks
     /// for it (`skills_curate::idle_days`), None otherwise and for skills the clock does not run for.
     pub idle_days: Option<i64>,
+    /// A project's copy of its repository's skill (`repo_hash`) whose source changed after it was copied: the
+    /// copy still hides it (7.7).
+    pub repo_changed: bool,
 }
 
 pub(super) fn loadable(s: &Skill) -> bool {
@@ -371,7 +374,17 @@ pub fn entries(skills: Vec<Skill>) -> Vec<Entry> {
             } else {
                 Vec::new()
             };
+            let repo_changed = s.repo_hash.as_ref().is_some_and(|copied| {
+                skills.iter().any(|o| {
+                    o.kind == Kind::Repo
+                        && o.scope() == s.scope()
+                        && o.name == s.name
+                        && loadable(o)
+                        && o.hash != *copied
+                })
+            });
             Entry {
+                repo_changed,
                 skill: s.clone(),
                 shadowed_by,
                 overridden_by,

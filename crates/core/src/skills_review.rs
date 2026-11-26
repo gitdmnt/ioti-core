@@ -12,8 +12,8 @@
 //!
 //! What a review writes goes through `skills::create` and the like as `Actor::Review`, so it is in the history
 //! with its task: managed skills it makes, and fixes to the skills the task sees (managed, the user's global,
-//! bot and external ones; SK-P1). A review that runs before the integration also fixes the repository's skills,
-//! inside the task's worktree, and the harness commits them to the task's branch when it ends (7.7).
+//! bot and external ones; SK-P1). A repository's skill is not written: the first change to one makes the
+//! project's copy of it, which is changed and read instead (7.7).
 //! The thread is emptied when the review ends; its requests stay in stats under kind `skill`.
 //! Nothing here fails the turn: an error or a panic ends the review only.
 
@@ -176,7 +176,6 @@ async fn start(core: &Arc<Core>, turn: Turn<'_>) -> anyhow::Result<Outcome> {
         smol,
         effort,
         cancel: cancel.child_token(),
-        in_turn: true,
     };
     // The slot is waited for as long as a fork could still start warm (7.7: at most 4 minutes).
     let wait = (WARM_MS - since_last(core, task.thread_id)?).max(0) as u64;
@@ -189,10 +188,8 @@ async fn start(core: &Arc<Core>, turn: Turn<'_>) -> anyhow::Result<Outcome> {
         if choose(mode, i64::MAX, task_left, smol_left).is_none() {
             return Ok(Outcome::Stopped);
         }
-        // Not the turn's: the turn ends (and is integrated) before this runs, so it leaves the repository's
-        // skills alone.
-        review.in_turn = false;
         let row = review.record(Method::Summary)?;
+        // Not the turn's: the turn ends before this runs.
         review.cancel = CancellationToken::new();
         let slots = core.skill_review.clone();
         tokio::spawn(async move {
@@ -224,15 +221,6 @@ async fn start(core: &Arc<Core>, turn: Turn<'_>) -> anyhow::Result<Outcome> {
         tracing::warn!("task {} skill review panicked", task.id);
         set_result(core, row, false);
     }
-    // The repository skills it fixed go into the task's branch as one commit of their own, so the integration
-    // that follows takes them along (7.7).
-    let (c, id) = (core.clone(), task.id);
-    match tokio::task::spawn_blocking(move || crate::worktree::commit_skills(&c, id)).await {
-        Ok(Ok(Some(subject))) => tracing::info!("task {id}: committed `{subject}`"),
-        Ok(Ok(None)) => {}
-        Ok(Err(e)) => tracing::warn!("task {id}: the fixed skills were not committed: {e:#}"),
-        Err(e) => tracing::warn!("task {id}: committing the fixed skills panicked: {e}"),
-    }
     Ok(Outcome::Ran(method))
 }
 
@@ -255,8 +243,6 @@ struct Review {
     smol: Model,
     effort: Option<Effort>,
     cancel: CancellationToken,
-    /// It runs before its turn is integrated: it may fix the repository's skills in the task's worktree.
-    in_turn: bool,
 }
 
 fn set_result(core: &Core, row: i64, ok: bool) {
@@ -350,13 +336,12 @@ impl Review {
     fn record(&self, method: Method) -> anyhow::Result<i64> {
         self.core.db.with(|c| {
             c.execute(
-                "INSERT INTO skill_reviews (ts, task_id, tool_calls, method, in_turn) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO skill_reviews (ts, task_id, tool_calls, method) VALUES (?1, ?2, ?3, ?4)",
                 params![
                     now_ms(),
                     self.task.id,
                     self.judgement.signals.tool_calls,
-                    method.as_str(),
-                    self.in_turn
+                    method.as_str()
                 ],
             )?;
             Ok(c.last_insert_rowid())
@@ -448,40 +433,19 @@ impl Review {
         }
     }
 
-    /// The review's four tools; its `skill` reads the repository's skills where its `skill_manage` fixes them,
-    /// in the task's worktree.
     fn review_tools(&self) -> Vec<Arc<dyn Tool>> {
         tools::review_tools(&self.core, self.bot.id, self.task.id, self.task.project_id)
-            .into_iter()
-            .map(|t| {
-                if t.def().name == "skill" {
-                    Arc::new(TreeRead {
-                        inner: t,
-                        core: self.core.clone(),
-                        view: self.view(),
-                        task: self.task.id,
-                    }) as Arc<dyn Tool>
-                } else {
-                    t
-                }
-            })
-            .collect()
     }
 
-    /// Whether this review fixes the skills of the task's repository: it runs before the integration, the task
-    /// has a worktree and the project's switch is on (7.7). `skill_manage` checks the same.
+    /// Whether this review changes the skills of the task's repository (through the project's copy of each,
+    /// 7.7): the project's switch is on. `skill_manage` checks the same.
     fn fixes_repo(&self) -> bool {
-        self.in_turn
-            && self
-                .core
+        self.task.project_id.is_some_and(|p| {
+            self.core
                 .db
-                .with(|c| {
-                    Ok(match skills::task_tree(c, self.task.id)? {
-                        Some(t) => skills::repo_autofix(c, t.project)?,
-                        None => false,
-                    })
-                })
+                .with(|c| skills::repo_autofix(c, p))
                 .unwrap_or(false)
+        })
     }
 
     /// The task's context plus one instruction; the task's tools, all refused but the review's four.
@@ -547,6 +511,9 @@ impl Review {
             .filter(|r| r.shadowed_by.is_none() && !r.skill.disabled)
             .map(|r| {
                 let from = match r.skill.kind {
+                    Kind::Managed if r.skill.repo_hash.is_some() => {
+                        "managed, this project's copy of its repository's skill"
+                    }
                     Kind::Managed => "managed",
                     Kind::Shared => "the user's, global",
                     Kind::Bot => "the user's, this bot's",
@@ -678,8 +645,9 @@ what reading the repository tells anyway, not facts about the user (those belong
 file (`references/<name>.md`, with `write_file`) to an existing skill, (d) create a new one.
 3. You can change the skills listed below unless their line says otherwise: the managed ones (earlier reviews \
 made them) and the user's own, which are the global ones, this bot's, the external ones (the user's other \
-tools read those files too) and the repository's (fixed in this task's worktree; the harness commits them to \
-its branch). A skill the user locked is never changed. Do not get around a refusal with a near copy; say in \
+tools read those files too) and the repository's (nothing is written into the repository: your first change \
+to one makes this project's copy of it, and the project's tasks read the copy from then on). A skill the user \
+locked is never changed. Do not get around a refusal with a near copy; say in \
 your answer what should change in that skill instead. Change only what needs changing, with `patch`, and keep \
 the way the skill is written; do not rewrite a whole skill. In a user's skill fix only what this task showed to \
 be wrong or missing. Change a name (`rename`) only when it misleads.
@@ -693,47 +661,6 @@ any agent would do anyway.
 or tokens.
 8. When you write nothing, answer with one line saying why and stop. When you have written, answer with one \
 line naming what you wrote.";
-
-/// `skill` for a review: the tool as the task has it (the same definition, so a fork's tool list is the
-/// task's), reading the repository's skills from the task's worktree, where `skill_manage` fixes them (7.7).
-struct TreeRead {
-    inner: Arc<dyn Tool>,
-    core: Arc<Core>,
-    view: View,
-    task: i64,
-}
-
-impl Tool for TreeRead {
-    fn def(&self) -> ToolDef {
-        self.inner.def()
-    }
-
-    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
-        Box::pin(async move {
-            let Some(name) = args.get("name").and_then(Value::as_str) else {
-                return ToolOutput::error("`name` (a string) is needed");
-            };
-            let tree = self
-                .core
-                .db
-                .with(|c| skills::task_tree(c, self.task))
-                .ok()
-                .flatten();
-            let file = args.get("file").and_then(Value::as_str);
-            match skills::read_in(
-                &self.core,
-                self.view,
-                Some(cx.thread_id),
-                name,
-                file,
-                tree.as_ref(),
-            ) {
-                Ok(text) => ToolOutput::text(text),
-                Err(e) => ToolOutput::error(e),
-            }
-        })
-    }
-}
 
 /// `task_search` of a summary review: full-text search in the reviewed task's conversation.
 struct TaskSearch {

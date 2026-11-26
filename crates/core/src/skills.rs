@@ -818,8 +818,8 @@ pub fn apply(
 fn update(conn: &Connection, id: i64, f: &Found) -> rusqlite::Result<usize> {
     let (scope_kind, scope_id) = f.scope.columns();
     conn.execute(
-        "UPDATE skills SET scope_kind = ?2, scope_id = ?3, name = ?4, description = ?5, hash = ?6, priority = ?7,
-           hide = ?8, problem = ?9, missing_at = NULL
+        "UPDATE skills SET scope_kind = ?2, scope_id = ?3, name = ?4, description = ?5, hash = ?6,
+           priority = CASE WHEN repo_hash IS NULL THEN ?7 ELSE -1 END, hide = ?8, problem = ?9, missing_at = NULL
          WHERE id = ?1",
         params![
             id,
@@ -870,6 +870,9 @@ pub struct Skill {
     /// Archived: where the directory was, so restoring puts it back there (8.4). `dir` is where it is now.
     pub origin_dir: Option<String>,
     pub stash_dir: Option<String>,
+    /// The project's copy of its repository's skill of this name, which it outranks (7.7): that skill's hash
+    /// when it was copied.
+    pub repo_hash: Option<String>,
 }
 
 impl Skill {
@@ -913,6 +916,7 @@ impl Skill {
             archive_reason: r.get("archive_reason")?,
             origin_dir: r.get("origin_dir")?,
             stash_dir: r.get("stash_dir")?,
+            repo_hash: r.get("repo_hash")?,
         })
     }
 }
@@ -962,8 +966,8 @@ pub(crate) fn in_view(s: &Skill, view: View) -> bool {
 }
 
 /// The loadable skills `view` sees (present, no problem, not archived), by name. Within a name the strongest
-/// wins (4.2: repo, bot, shared, external, managed, so a user's skill beats a managed one) and the rest are
-/// shadowed. A disabled or hidden skill still holds its name: switching off a user skill does not bring a
+/// wins (4.2: repo, bot, shared, external, managed, so a user's skill beats a managed one; a project's copy of
+/// its repository's skill beats them all, 7.7) and the rest are shadowed. A disabled or hidden skill still holds its name: switching off a user skill does not bring a
 /// same-named managed one into the list.
 pub fn resolve(skills: &[Skill], view: View) -> Vec<Resolved<'_>> {
     let mut visible: Vec<&Skill> = skills
@@ -994,7 +998,7 @@ pub fn resolve(skills: &[Skill], view: View) -> Vec<Resolved<'_>> {
     out
 }
 
-/// A task's worktree: where that task reads its repository's skills, and where its review fixes them (7.7).
+/// A task's worktree: where that task reads its repository's skills (4.2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tree {
     pub project: i64,
@@ -1014,14 +1018,13 @@ impl Tree {
     }
 }
 
-fn tree_where(conn: &Connection, column: &str, id: i64) -> anyhow::Result<Option<Tree>> {
+/// The worktree of the task whose conversation is `thread_id`, when it has one on disk.
+pub fn thread_tree(conn: &Connection, thread_id: i64) -> anyhow::Result<Option<Tree>> {
     let found = conn
         .query_row(
-            &format!(
-                "SELECT t.project_id, p.path, t.worktree FROM tasks t JOIN projects p ON p.id = t.project_id
-                  WHERE t.{column} = ?1 AND t.isolation = 'worktree' AND t.worktree IS NOT NULL"
-            ),
-            [id],
+            "SELECT t.project_id, p.path, t.worktree FROM tasks t JOIN projects p ON p.id = t.project_id
+              WHERE t.thread_id = ?1 AND t.isolation = 'worktree' AND t.worktree IS NOT NULL",
+            [thread_id],
             |r| {
                 Ok(Tree {
                     project: r.get(0)?,
@@ -1032,16 +1035,6 @@ fn tree_where(conn: &Connection, column: &str, id: i64) -> anyhow::Result<Option
         )
         .optional()?;
     Ok(found.filter(|t| t.dir.join(".git").exists()))
-}
-
-/// The worktree of task `task_id`, when it has one on disk.
-pub fn task_tree(conn: &Connection, task_id: i64) -> anyhow::Result<Option<Tree>> {
-    tree_where(conn, "id", task_id)
-}
-
-/// The worktree of the task whose conversation is `thread_id`.
-pub fn thread_tree(conn: &Connection, thread_id: i64) -> anyhow::Result<Option<Tree>> {
-    tree_where(conn, "thread_id", thread_id)
 }
 
 mod history;

@@ -133,8 +133,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ),
     ("skill_events", "moved_from", "TEXT"),
     ("skill_events", "opened_at", "INTEGER"),
-    // SK-P1: a review that runs before its turn is integrated may write the task's worktree.
-    ("skill_reviews", "in_turn", "INTEGER NOT NULL DEFAULT 0"),
+    // SK-P1: a repository's skill is fixed in a copy the project keeps (design-skills 7.7).
+    ("skills", "repo_hash", "TEXT"),
 ];
 
 /// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.
@@ -373,6 +373,10 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
         }
     }
+    // The first SK-P1 marked reviews that might write a task's worktree; nothing writes one now.
+    if has_column(conn, "skill_reviews", "in_turn")? {
+        conn.execute_batch("ALTER TABLE skill_reviews DROP COLUMN in_turn")?;
+    }
     conn.execute_batch("UPDATE bots SET sort_order = id WHERE sort_order = 0")?;
     crate::roles::migrate_legacy(conn)?;
     crate::reports::migrate_m12(conn)?;
@@ -387,6 +391,28 @@ mod tests {
     #[test]
     fn schema_applies() {
         super::Db::open_in_memory().unwrap();
+    }
+
+    /// The column the first SK-P1 added to `skill_reviews` goes, rows kept; `skills` gets `repo_hash`.
+    #[test]
+    fn the_reviews_in_turn_column_is_dropped() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE skill_reviews (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, task_id INTEGER NOT NULL,
+               tool_calls INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL, result TEXT,
+               in_turn INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO skill_reviews(id, ts, task_id, method, in_turn) VALUES (3, 1, 9, 'fork', 1);",
+        )
+        .unwrap();
+        let db = super::Db::init(conn).unwrap();
+        db.with(|c| {
+            assert!(!super::has_column(c, "skill_reviews", "in_turn")?);
+            assert!(super::has_column(c, "skills", "repo_hash")?);
+            let id: i64 = c.query_row("SELECT id FROM skill_reviews", [], |r| r.get(0))?;
+            assert_eq!(id, 3);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A database as the app before M16 left it, with rows in every table the migration touches.
