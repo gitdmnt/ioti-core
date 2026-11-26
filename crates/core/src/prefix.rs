@@ -214,6 +214,9 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          Move a task created in the wrong place with `task_move`; merge a held or blocked branch with \
          `task_merge`. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
          with `task_cancel`. \
+         A user pointing out a defect can be an implicit request to fix it; use the surrounding context and \
+         act when appropriate, not just explain. If you say you will do work, actually do it or delegate it \
+         before ending; if unable, say so. Respect requests for explanation only and instructions not to change anything. \
          Anything the user must answer or act on (a choice, a confirmation, a go-ahead, a merge, an opinion on \
          samples or drafts) goes through one of two tools, and only through them. By default, `report`: an \
          explanation for the user plus decisions, which goes into the user's decision queue (the explanation \

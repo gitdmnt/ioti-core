@@ -873,37 +873,43 @@ mod tests {
     async fn runs_after_compaction_before_the_next_epoch() {
         let rewrite =
             serde_json::json!({"ops": [{"op": "rewrite", "id": 1, "text": "Likes sencha"}]});
-        let mut script: Vec<_> = ["hello back", NOOP, "summary one", &rewrite.to_string()]
-            .map(ScriptedLlm::text)
-            .into();
+        let mut script: Vec<_> = [
+            "hello back",
+            r#"{"reconsider":false}"#,
+            NOOP,
+            "summary one",
+            &rewrite.to_string(),
+        ]
+        .map(ScriptedLlm::text)
+        .into();
         script.extend((0..4).map(|_| ScriptedLlm::text(NOOP)));
         let (core, llm, _dir) = testutil::core(script, 1_000);
         let b = bot(&core);
         assert_eq!(add(&core, b.id, "pinned", "Likes green tea"), 1);
         set_pending(&core, b.id, true);
         bots::send_user_message(&core, b.id, "hello".into()).unwrap();
-        eventually(|| llm.seen.lock().unwrap().len() >= 4).await;
+        eventually(|| llm.seen.lock().unwrap().len() >= 5).await;
         eventually(|| !memory::consolidation_pending(&core, b.id).unwrap()).await;
         {
             let seen = llm.seen.lock().unwrap();
             assert!(
-                system_text(&seen[1]).starts_with("You maintain"),
-                "update pass second"
+                system_text(&seen[2]).starts_with("You maintain"),
+                "update pass after action check"
             );
             assert!(
-                thread::visible_text(seen[2].messages.last().unwrap())
+                thread::visible_text(seen[3].messages.last().unwrap())
                     .starts_with("Context compaction"),
                 "compaction third"
             );
             assert!(
-                system_text(&seen[3]).starts_with("You consolidate"),
+                system_text(&seen[4]).starts_with("You consolidate"),
                 "consolidation last"
             );
             assert!(system_text(&seen[0]).contains("Likes green tea"));
         }
         bots::send_user_message(&core, b.id, "again".into()).unwrap();
-        eventually(|| llm.seen.lock().unwrap().len() >= 5).await;
-        let next = llm.seen.lock().unwrap()[4].clone();
+        eventually(|| llm.seen.lock().unwrap().len() >= 6).await;
+        let next = llm.seen.lock().unwrap()[5].clone();
         assert!(system_text(&next).contains("Likes sencha"));
     }
 
@@ -913,7 +919,16 @@ mod tests {
     async fn consolidate_now_rerenders_the_prefix() {
         let rewrite =
             serde_json::json!({"ops": [{"op": "rewrite", "id": 1, "text": "Likes sencha"}]});
-        let script = ["hello back", NOOP, &rewrite.to_string(), "ok", NOOP].map(ScriptedLlm::text);
+        let script = [
+            "hello back",
+            r#"{"reconsider":false}"#,
+            NOOP,
+            &rewrite.to_string(),
+            "ok",
+            r#"{"reconsider":false}"#,
+            NOOP,
+        ]
+        .map(ScriptedLlm::text);
         let (core, llm, _dir) = testutil::core(script.into(), 200_000);
         let b = bot(&core);
         assert_eq!(add(&core, b.id, "pinned", "Likes green tea"), 1);
@@ -924,12 +939,12 @@ mod tests {
         assert_eq!(r.rewritten, 1);
         {
             let seen = llm.seen.lock().unwrap();
-            assert!(system_text(&seen[1]).starts_with("You maintain"));
-            assert!(system_text(&seen[2]).starts_with("You consolidate"));
+            assert!(system_text(&seen[2]).starts_with("You maintain"));
+            assert!(system_text(&seen[3]).starts_with("You consolidate"));
         }
         bots::send_user_message(&core, b.id, "again".into()).unwrap();
-        eventually(|| llm.seen.lock().unwrap().len() >= 4).await;
-        let next = llm.seen.lock().unwrap()[3].clone();
+        eventually(|| llm.seen.lock().unwrap().len() >= 5).await;
+        let next = llm.seen.lock().unwrap()[4].clone();
         assert!(system_text(&next).contains("Likes sencha"));
         assert_eq!(thread::epoch(&core, b.thread_id).unwrap(), epoch);
     }

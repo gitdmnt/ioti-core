@@ -1,10 +1,4 @@
-//! OWNER: CoreBots. Model roles: each bot's table (`bots.model_roles`, JSON) that maps a role name to a
-//! model and a reasoning effort, so the orchestrator names a role (`task_create`) instead of a model.
-//!
-//! Built-in roles: `default`, `slow` (strong and deep), `smol` (cheap and fast), `image` (M8, unused so
-//! far). Users may add more. The `default` role's model IS the bot's `model` (never stored in the table,
-//! so it is set once); its effort is stored here and applies to the bot's own turns too. Each field falls
-//! back on its own: role, then `default`, then the bot's model (effort: no reasoning request).
+//! OWNER: CoreBots. Per-bot model roles and their fallback rules.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +13,8 @@ use crate::bots::Bot;
 pub const LEGACY_KEY: &str = "model_roles";
 pub const DEFAULT: &str = "default";
 pub const SMOL: &str = "smol";
-pub const BUILTIN: [&str; 4] = [DEFAULT, "slow", SMOL, "image"];
+pub const JUDGE: &str = "judge";
+pub const BUILTIN: [&str; 5] = [DEFAULT, "slow", SMOL, "image", JUDGE];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoleSpec {
@@ -102,14 +97,17 @@ pub fn resolve_in(roles: &Roles, role: &str, bot_model: &str) -> anyhow::Result<
         "unknown role `{role}` (available: {})",
         names(roles).join(", ")
     );
+    let smol = (role == JUDGE).then(|| roles.get(SMOL)).flatten();
     let def = roles.get(DEFAULT);
     Ok(Resolved {
         model: spec
             .and_then(|s| s.model.clone())
+            .or_else(|| smol.and_then(|s| s.model.clone()))
             .or_else(|| def.and_then(|s| s.model.clone()))
             .unwrap_or_else(|| bot_model.to_string()),
         effort: spec
             .and_then(|s| s.effort)
+            .or_else(|| smol.and_then(|s| s.effort))
             .or_else(|| def.and_then(|s| s.effort)),
     })
 }
@@ -179,7 +177,7 @@ pub(crate) fn migrate_legacy(conn: &Connection) -> anyhow::Result<()> {
     for (id, bot_model) in bots {
         let mut roles = global.clone();
         if let Some(gm) = global_default.as_ref().filter(|gm| **gm != bot_model) {
-            for b in &BUILTIN[1..] {
+            for b in ["slow", SMOL, "image"] {
                 roles.entry(b.to_string()).or_default();
             }
             for (name, spec) in roles.iter_mut() {
@@ -197,12 +195,11 @@ pub(crate) fn migrate_legacy(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The roles for the `task_create` description, e.g. `smol (openai/gpt-5-mini, low)`. `image` is left
-/// out (not a chat role).
+/// Role descriptions for task creation.
 pub fn describe(roles: &Roles, bot_model: &str) -> String {
     names(roles)
         .iter()
-        .filter(|n| n.as_str() != "image")
+        .filter(|n| n.as_str() != "image" && n.as_str() != JUDGE)
         .map(|n| {
             let r = resolve_in(roles, n, bot_model).expect("listed names resolve");
             let effort = r.effort.map_or("default effort", effort_name);
@@ -287,7 +284,7 @@ mod tests {
         assert_eq!(got("deep"), want("a/def", Some(Effort::High)));
         assert_eq!(
             names(&roles),
-            ["default", "slow", "smol", "image", "deep"].map(String::from)
+            ["default", "slow", "smol", "image", "judge", "deep"].map(String::from)
         );
         let d = describe(&roles, &bot_model);
         assert!(d.contains("smol (a/mini, medium)"), "{d}");
@@ -299,6 +296,41 @@ mod tests {
         };
         assert!(bad(" ", "a/m"));
         assert!(bad("x", "nomodel"));
+    }
+
+    #[test]
+    fn judge_inherits_each_field_from_smol_then_default() {
+        let mut roles = Roles::new();
+        assert_eq!(
+            resolve_in(&roles, JUDGE, "a/bot").unwrap(),
+            Resolved {
+                model: "a/bot".into(),
+                effort: None
+            }
+        );
+        roles.insert(DEFAULT.into(), spec(None, Some(Effort::High)));
+        roles.insert(SMOL.into(), spec(Some("a/smol"), Some(Effort::Low)));
+        assert_eq!(
+            resolve_in(&roles, JUDGE, "a/bot").unwrap(),
+            Resolved {
+                model: "a/smol".into(),
+                effort: Some(Effort::Low)
+            }
+        );
+        roles.insert(JUDGE.into(), spec(Some("a/judge"), None));
+        assert_eq!(
+            resolve_in(&roles, JUDGE, "a/bot").unwrap(),
+            Resolved {
+                model: "a/judge".into(),
+                effort: Some(Effort::Low)
+            }
+        );
+        roles.get_mut(SMOL).unwrap().effort = None;
+        assert_eq!(
+            resolve_in(&roles, JUDGE, "a/bot").unwrap().effort,
+            Some(Effort::High)
+        );
+        assert!(!describe(&roles, "a/bot").contains("judge"));
     }
 
     #[test]
