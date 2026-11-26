@@ -169,7 +169,8 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Bundled catalog plus custom models persisted at `custom_path` (created on first save).
+    /// Bundled catalog plus the judge-only models omp has no rows for (`wire::systemone`), plus custom
+    /// models persisted at `custom_path` (created on first save).
     pub fn load(custom_path: &Path) -> anyhow::Result<Self> {
         let rows: Vec<Row> = serde_json::from_str(BUNDLED).context("parse bundled catalog")?;
         let mut compat = HashMap::new();
@@ -180,6 +181,7 @@ impl Catalog {
             }
             bundled.push(row.model);
         }
+        bundled.extend(crate::wire::systemone::models());
         let custom = match std::fs::read(custom_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse custom models {}", custom_path.display()))?,
@@ -450,6 +452,21 @@ mod tests {
         assert!(catalog.all().iter().any(|m| m.provider == "openai-codex"
             && !m.is_image()
             && catalog.compat(m).hosted_image));
+    }
+
+    #[test]
+    fn bundled_judge_models_are_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::load(&dir.path().join("custom.json")).unwrap();
+        let jev = catalog.get("typesafe/jev-latest").expect("bundled Jev");
+        assert!(jev.is_judge() && !jev.is_image());
+        assert!(catalog.efforts(&jev).is_empty());
+        assert!(
+            !catalog
+                .get("anthropic/claude-haiku-4-5")
+                .unwrap()
+                .is_judge()
+        );
     }
 
     #[test]

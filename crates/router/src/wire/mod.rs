@@ -12,6 +12,7 @@ mod ollama;
 mod responses;
 #[cfg(test)]
 mod responses_tests;
+pub(crate) mod systemone;
 #[cfg(test)]
 mod thinking_tests;
 mod transform;

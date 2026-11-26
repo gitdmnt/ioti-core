@@ -13,6 +13,7 @@ pub mod consolidate;
 pub mod embed;
 pub mod forms;
 pub mod invalidate;
+pub mod judge;
 pub mod limits;
 pub mod memory;
 pub mod persona;

@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod catalog;
 pub mod gemini_cli;
+pub mod judge;
 pub mod llm;
 pub mod quota;
 pub mod scripted;
@@ -44,5 +45,14 @@ pub trait Llm: Send + Sync {
         Box::pin(async move {
             anyhow::bail!("image generation is not available for {}", model_ref(model))
         })
+    }
+
+    /// Answers typed questions with a judge-only model (`Model::is_judge`). Backends without it fail.
+    fn judge<'a>(
+        &'a self,
+        model: &'a Model,
+        _req: &'a judge::JudgeRequest,
+    ) -> BoxFuture<'a, anyhow::Result<judge::JudgeResult>> {
+        Box::pin(async move { anyhow::bail!("judging is not available for {}", model_ref(model)) })
     }
 }

@@ -12,10 +12,11 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::auth::{ResolvedAuth, request_headers};
 use crate::catalog::Compat;
+use crate::judge::{JudgeRequest, JudgeResult};
 use crate::wire::{self, Run, with_cancel};
 use crate::{
     AuthStore, Catalog, Content, Context, Event, EventStream, ImageRequest, ImageResult, Llm,
-    Model, StopReason, StreamOptions, SystemBlock,
+    Model, StopReason, StreamOptions, SystemBlock, model_ref,
 };
 
 pub use crate::wire::cost;
@@ -58,6 +59,14 @@ impl Llm for Router {
             req,
         ))
     }
+
+    fn judge<'a>(
+        &'a self,
+        model: &'a Model,
+        req: &'a JudgeRequest,
+    ) -> BoxFuture<'a, anyhow::Result<JudgeResult>> {
+        Box::pin(wire::systemone::judge(&self.auth, model, req))
+    }
 }
 
 /// Runs `producer` inline while the returned stream is polled (no spawn, so no runtime needed at call time).
@@ -93,6 +102,14 @@ where
         Box::pin(async move {
             let mut run = Run::new(tx, model);
             run.send(Event::Start);
+            if run.model.is_judge() {
+                let m = model_ref(&run.model);
+                return run.fail(
+                    Vec::new(),
+                    StopReason::Error,
+                    format!("{m} is a judge-only model: it answers typed questions for the judge role and cannot chat"),
+                );
+            }
             let mut auth = match with_cancel(&opts.cancel, resolve).await {
                 None => return run.fail(Vec::new(), StopReason::Aborted, "aborted".into()),
                 Some(Err(e)) => return run.fail(Vec::new(), StopReason::Error, format!("{e:#}")),

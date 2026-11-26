@@ -24,7 +24,8 @@ pub struct Model {
     pub max_tokens: u64,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    /// None = chat; "image" = an image generation model (`Router::generate_image`, never a chat model).
+    /// None = chat; "image" = an image generation model (`Router::generate_image`, never a chat model);
+    /// "judge" = a judge-only model (`Router::judge`: typed questions in, typed answers out, no text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
 }
@@ -33,6 +34,11 @@ impl Model {
     /// Image generation model (the `image` role), not a chat model.
     pub fn is_image(&self) -> bool {
         self.kind.as_deref() == Some("image")
+    }
+
+    /// Judge-only model (System One, e.g. TypeSafe Jev): only the `judge` role takes it.
+    pub fn is_judge(&self) -> bool {
+        self.kind.as_deref() == Some("judge")
     }
 }
 
