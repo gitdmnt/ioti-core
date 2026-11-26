@@ -15,9 +15,10 @@
 //! A task with a project works in its own git worktree (`worktree.rs`): made when its first turn starts,
 //! and after the report step the harness rebases its branch and fast-forwards the default branch to it
 //! (`integrate_turn`), before the handover. A rebase conflict sends the task back into another turn, at most
-//! `MERGE_RETRIES` times. A branch that changes files outside the task's scope (`scope.rs`) is not merged:
-//! the turn's report becomes a report card that asks the user (`reports::hold_for_scope`). The line about
-//! the integration is added to the handover.
+//! `MERGE_RETRIES` times. With the scope check on (`scope::CHECK_KEY`), a branch that changes files outside
+//! the task's scope (`scope.rs`) is not merged: the turn's report becomes a report card that asks the user
+//! (`reports::hold_for_scope`); off (the default), it is merged and the handover lists those files. The line
+//! about the integration is added to the handover.
 //! `worktree: false` (`isolation = none`) runs it in the project's main checkout instead. `move_to`
 //! (`task_move`) moves a task to another project or out of one; `merge` (`task_merge`) integrates a finished
 //! task's branch again.
@@ -146,8 +147,9 @@ impl TaskInput {
         self.scope.validate()
     }
 
-    /// The instruction as the sub-agent gets it: the four parts under their headings.
-    pub fn instruction(&self) -> String {
+    /// The instruction as the sub-agent gets it: the four parts under their headings. `checked`: the scope
+    /// check is on (`scope::CHECK_KEY`), so a change outside the globs holds the merge.
+    pub fn instruction(&self, checked: bool) -> String {
         let scope = &self.scope;
         let list = |globs: &[String]| {
             globs
@@ -169,11 +171,15 @@ impl TaskInput {
                     list(&scope.may_delete)
                 ));
             }
-            s.push_str(
+            s.push_str(if checked {
                 "The harness checks your branch against these globs before it merges: a change outside them \
                  holds the merge until the user decides. When the work needs a file outside them, leave the \
-                 file alone and report it as a decision.\n\n",
-            );
+                 file alone and report it as a decision.\n\n"
+            } else {
+                "The harness merges your branch and tells the orchestrator which files it changes outside \
+                 these globs. When the work needs a file outside them, leave the file alone and report it as a \
+                 decision.\n\n"
+            });
         }
         s.push_str(&format!(
             "Invariants:\n{}\n\n# Acceptance\n{}\n\n# Solution space\n{}",
@@ -339,7 +345,7 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
             project: input.project_id,
         },
         &input.skills,
-        &input.instruction(),
+        &input.instruction(crate::scope::checked(core)),
     )?;
     let isolation = if input.worktree == Some(false) {
         "none"
@@ -1555,17 +1561,23 @@ fn describe(core: &Core, id: i64, r: worktree::Integration, sent_back: Option<us
         Outcome::OutOfScope { files } => Some(files.clone()),
         _ => None,
     };
+    let listed = |files: &[Change]| {
+        files
+            .iter()
+            .map(|c| {
+                let kind = format!("{:?}", c.kind).to_lowercase();
+                format!("{kind} {}", c.path)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let mut line = match r.outcome {
         Outcome::None => String::new(),
         Outcome::OutOfScope { files } => format!(
             "Not merged: branch `{branch}` changes files outside the task's scope ({}). The user decides on \
              the task's report card whether they are merged or the task takes them back; branch `{branch}` \
              has the commits.",
-            files
-                .iter()
-                .map(|c| format!("{:?} {}", c.kind, c.path).to_lowercase())
-                .collect::<Vec<_>>()
-                .join(", ")
+            listed(&files)
         ),
         Outcome::Held => format!(
             "Not merged: the sub-agent held the merge (`hold_merge`). Branch `{branch}` has the commits."
@@ -1612,6 +1624,15 @@ fn describe(core: &Core, id: i64, r: worktree::Integration, sent_back: Option<us
             "Not merged yet: branch `{branch}` is stacked on a task that waits for its pull request."
         ),
     };
+    if !r.unchecked.is_empty() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&format!(
+            "Outside the task's scope (not held: the scope check is off): {}.",
+            listed(&r.unchecked)
+        ));
+    }
     if r.dirty {
         if !line.is_empty() {
             line.push(' ');
@@ -3430,7 +3451,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            input.instruction(),
+            input.instruction(true),
             "# Goal\n\
              Stop the crash on empty input.\n\n\
              # Scope and invariants\n\
@@ -3448,16 +3469,25 @@ mod tests {
              # Solution space\n\
              one fix: guard in parse()"
         );
+        // With the scope check off the globs stay, and the branch is merged anyway.
+        let off = input.instruction(false);
+        assert!(
+            off.contains(
+                "- `tests/**`\nYou may delete no file.\nThe harness merges your branch and tells \
+                 the orchestrator which files it changes outside these globs."
+            ) && !off.contains("holds the merge"),
+            "{off}"
+        );
         input.scope.may_delete = vec!["src/old.rs".into()];
         assert!(
             input
-                .instruction()
+                .instruction(true)
                 .contains("You may delete only files that match:\n- `src/old.rs`\n")
         );
         // Without globs (a task outside a project) only the invariants are left of the scope.
         input.scope.paths.clear();
         input.scope.may_delete.clear();
-        assert!(input.instruction().contains(
+        assert!(input.instruction(false).contains(
             "# Scope and invariants\nInvariants:\nThe public API stays.\n\n# Acceptance\n"
         ));
     }
@@ -3513,9 +3543,17 @@ mod tests {
     }
 
     /// A task in a temp repository that may change `src/**` only, and its first turn: one commit that adds
-    /// `src/a.txt` (in scope), adds `extra.txt` and deletes `README.md` (both out of scope).
-    async fn out_of_scope_turn(core: &Arc<Core>, bot: &Bot) -> (tempfile::TempDir, Task) {
+    /// `src/a.txt` (in scope), adds `extra.txt` and deletes `README.md` (both out of scope). `checked`: the
+    /// scope check is on (it is off by default); the turn then ends in a report card, else in the handover.
+    async fn out_of_scope_turn(
+        core: &Arc<Core>,
+        bot: &Bot,
+        checked: bool,
+    ) -> (tempfile::TempDir, Task) {
         core.db.set_setting(crate::i18n::LANG_KEY, &"ja").unwrap();
+        if checked {
+            core.db.set_setting(crate::scope::CHECK_KEY, &true).unwrap();
+        }
         let repo = crate::worktree::tests::temp_repo();
         let project = projects::create(core, repo.path().to_str().unwrap(), None, None)
             .unwrap()
@@ -3526,7 +3564,11 @@ mod tests {
         };
         input.scope.paths = vec!["src/**".into()];
         let t = create(core, bot.id, &input).unwrap();
-        eventually(|| !reports::list(core, Some(bot.id), 0).unwrap().is_empty()).await;
+        if checked {
+            eventually(|| !reports::list(core, Some(bot.id), 0).unwrap().is_empty()).await;
+        } else {
+            eventually(|| handed_over(core, bot)).await;
+        }
         eventually(|| status_is(core, t.id, "done")).await;
         (repo, t)
     }
@@ -3575,7 +3617,7 @@ mod tests {
             200_000,
         );
         let bot = new_bot(&core);
-        let (repo, t) = out_of_scope_turn(&core, &bot).await;
+        let (repo, t) = out_of_scope_turn(&core, &bot, true).await;
         let main = repo.path();
 
         // Not merged; the turn's report became a card with the harness's decision, and no bot turn started.
@@ -3657,7 +3699,7 @@ mod tests {
             200_000,
         );
         let bot = new_bot(&core);
-        let (repo, t) = out_of_scope_turn(&core, &bot).await;
+        let (repo, t) = out_of_scope_turn(&core, &bot, true).await;
         let main = repo.path();
         assert_eq!(get(&core, t.id).unwrap().merge_state, "held");
 
@@ -3679,6 +3721,51 @@ mod tests {
         assert_eq!(get(&core, t.id).unwrap().merge_state, "merged");
         assert_eq!(git(main, &["log", "--format=%s"]), "undo\nwork\ninit");
         assert!(!main.join("extra.txt").exists() && main.join("README.md").exists());
+        // The scope is as the instruction set it.
+        let scope = crate::scope::of_task(&core, t.id).unwrap().unwrap();
+        assert_eq!(scope.paths, ["src/**"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_the_scope_check_off_changes_outside_the_scope_are_merged_and_listed_to_the_bot() {
+        let (core, _llm, _dir) = testutil::core(
+            vec![
+                bash("c1", OUT_OF_SCOPE_WORK),
+                ScriptedLlm::text("Edited"),
+                filed("added src/a.txt"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        // The setting is left unset: off by default.
+        let (repo, t) = out_of_scope_turn(&core, &bot, false).await;
+        let main = repo.path();
+
+        // Merged with the addition and the deletion outside the scope, and no card.
+        assert_eq!(get(&core, t.id).unwrap().merge_state, "merged");
+        assert_eq!(git(main, &["log", "--format=%s"]), "work\ninit");
+        assert!(main.join("extra.txt").exists() && !main.join("README.md").exists());
+        assert!(reports::list(&core, Some(bot.id), 0).unwrap().is_empty());
+        // The handover lists the files outside the scope on one line, next to the merge.
+        let inputs = bot_inputs(&core, &bot);
+        let handover = inputs
+            .iter()
+            .find(|i| i.contains("Task #1 \"Edit\" done"))
+            .unwrap();
+        let line = handover
+            .lines()
+            .find(|l| l.starts_with("Merged into `main`: "))
+            .unwrap_or_default();
+        assert!(
+            line.ends_with(
+                " Outside the task's scope (not held: the scope check is off): deleted README.md, \
+                 added extra.txt."
+            ),
+            "{handover}"
+        );
         // The scope is as the instruction set it.
         let scope = crate::scope::of_task(&core, t.id).unwrap().unwrap();
         assert_eq!(scope.paths, ["src/**"]);

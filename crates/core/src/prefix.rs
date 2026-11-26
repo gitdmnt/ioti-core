@@ -209,8 +209,9 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          pass it as `project` (an id or name: registered projects are not listed here, so look them up with \
          `project_list`; or the repository's absolute path) instead of writing the path into the instruction: \
          the task then works in its own git worktree and branch, and the harness merges its commits into the \
-         default branch when a turn ends, unless they change files outside `scope`: then it holds the merge \
-         and asks the user on a report card (merge them, or send the task back). Use `worktree: false` for reading or research in the main checkout. \
+         default branch when a turn ends. Changes outside `scope` are listed in the handover; when the user \
+         turned the scope check on in the settings, they hold the merge instead and the user decides on a \
+         report card (merge them, or send the task back). Use `worktree: false` for reading or research in the main checkout. \
          Move a task created in the wrong place with `task_move`; merge a held or blocked branch with \
          `task_merge`. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
          with `task_cancel`. \

@@ -534,8 +534,8 @@ pub enum Outcome {
     None,
     /// The sub-agent asked to hold the merge.
     Held,
-    /// The branch changes these files outside the task's scope (`scope.rs`). The state is `held`: the user
-    /// decides on a report card.
+    /// The branch changes these files outside the task's scope (`scope.rs`) and the scope check is on
+    /// (`scope::CHECK_KEY`). The state is `held`: the user decides on a report card.
     OutOfScope { files: Vec<Change> },
     /// The default branch was fast-forwarded: `<old>..<new>` (short hashes), plus what `post_merge` printed
     /// when it failed.
@@ -556,6 +556,8 @@ pub struct Integration {
     pub outcome: Outcome,
     /// Uncommitted changes are left in the worktree (only commits are integrated).
     pub dirty: bool,
+    /// Files the branch changes outside the task's scope that did not hold it: the scope check is off.
+    pub unchecked: Vec<Change>,
     pub branch: String,
     pub default_branch: String,
 }
@@ -583,7 +585,8 @@ pub async fn integrate(
         let tree = tree.clone();
         blocking(move || is_dirty(&tree)).await.unwrap_or(false)
     };
-    let outcome = match run(core, &row, &tree, hold).await {
+    let mut unchecked = Vec::new();
+    let outcome = match run(core, &row, &tree, hold, &mut unchecked).await {
         Ok(o) => o,
         Err(e) => {
             set_state(core, &row, "blocked")?;
@@ -593,12 +596,20 @@ pub async fn integrate(
     Ok(Some(Integration {
         outcome,
         dirty,
+        unchecked,
         branch: row.branch(),
         default_branch: row.project.default_branch.clone(),
     }))
 }
 
-async fn run(core: &Arc<Core>, row: &Row, tree: &Path, hold: bool) -> anyhow::Result<Outcome> {
+/// `unchecked` gets the files outside the scope when the scope check is off and they do not hold the merge.
+async fn run(
+    core: &Arc<Core>,
+    row: &Row,
+    tree: &Path,
+    hold: bool,
+    unchecked: &mut Vec<Change>,
+) -> anyhow::Result<Outcome> {
     if hold {
         set_state(core, row, "held")?;
         return Ok(Outcome::Held);
@@ -635,9 +646,13 @@ async fn run(core: &Arc<Core>, row: &Row, tree: &Path, hold: bool) -> anyhow::Re
         let (r, tree) = (row.clone(), tree.to_path_buf());
         let changed = blocking(move || changes(&tree, r.base(), &r.branch())).await?;
         let files = scope.outside(&changed)?;
-        if !files.is_empty() {
-            set_state(core, row, "held")?;
-            return Ok(Outcome::OutOfScope { files });
+        if scope::checked(core) {
+            if !files.is_empty() {
+                set_state(core, row, "held")?;
+                return Ok(Outcome::OutOfScope { files });
+            }
+        } else {
+            *unchecked = files;
         }
     }
     if let Err((name, output)) = pre_merge(core, row, tree).await {

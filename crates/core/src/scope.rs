@@ -2,15 +2,28 @@
 //! against the task's branch before the integration (`worktree::integrate`).
 //!
 //! A file the branch adds or changes must match one of `paths`; a file it deletes must match one of
-//! `may_delete` (a deletion inside `paths` is still out of scope). Anything else holds the merge and goes to
-//! the user as a report card (`reports::scope_decision`); their 「取り込む」 widens the scope by exactly
-//! those files (`widen`), so the next integration passes.
+//! `may_delete` (a deletion inside `paths` is still out of scope). With the setting [`CHECK_KEY`] on, anything
+//! else holds the merge and goes to the user as a report card (`reports::hold_for_scope`); their 「取り込む」
+//! widens the scope by exactly those files (`widen`), so the next integration passes. Off (the default), the
+//! branch is merged anyway and the handover to the bot lists those files.
 
 use globset::{GlobBuilder, GlobMatcher};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::Core;
+
+/// Setting (bool, default off): changes outside a task's scope hold the merge until the user decides.
+pub const CHECK_KEY: &str = "scope_check";
+
+/// Whether [`CHECK_KEY`] is on.
+pub fn checked(core: &Core) -> bool {
+    core.db
+        .setting::<bool>(CHECK_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Scope {

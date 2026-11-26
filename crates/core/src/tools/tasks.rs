@@ -110,10 +110,10 @@ impl Orchestrate {
                     "goal": { "type": "string", "description": "What the work is for and what it is, self-contained: the sub-agent starts blank, so give the context it needs." },
                     "scope": {
                         "type": "object",
-                        "description": "What the task may change and what must stay as it is. For a task in a project the harness checks the task's branch against `paths` and `may_delete` before it merges: a file added or changed outside `paths`, or a file deleted outside `may_delete`, holds the merge and the user decides on a report card.",
+                        "description": "What the task may change and what must stay as it is. For a task in a project the harness checks the task's branch against `paths` and `may_delete` before it merges: a file added or changed outside `paths`, or a file deleted outside `may_delete`, holds the merge and the user decides on a report card when the user turned the scope check on in the settings (`scope_check`); with it off (the default) the branch is merged and the merge line of the handover lists those files.",
                         "properties": {
                             "paths": { "type": "array", "items": { "type": "string" }, "description": "Globs of the files the task may add or change, relative to the repository root: `*` and `?` stay inside one directory, `**` crosses directories, a trailing `/` means everything under that directory. E.g. `[\"crates/core/src/tasks.rs\", \"crates/core/src/tools/**\", \"src/views/*.tsx\", \"docs/\"]`. Name the tests and docs the work touches too. Required for a task in a project (not with `worktree: false`); without a project it is not checked." },
-                            "may_delete": { "type": "array", "items": { "type": "string" }, "description": "Globs (same syntax) of the files the task may delete or rename away. Default: none, so every deletion holds the merge, also inside `paths`." },
+                            "may_delete": { "type": "array", "items": { "type": "string" }, "description": "Globs (same syntax) of the files the task may delete or rename away. Default: none, so every deletion is outside the scope, also inside `paths` (it holds the merge when the scope check is on)." },
                             "invariants": { "type": "string", "description": "What must not change: behaviour, looks, interfaces, areas other work is touching, features not to add." }
                         },
                         "required": ["invariants"]
@@ -199,9 +199,9 @@ impl Orchestrate {
                 "Merge a finished task's branch into its project's default branch again: after the sub-agent \
                  held it (`hold_merge`), it ended in conflict or with a failed pre_merge hook, the main checkout \
                  blocked it, or a turn failed with commits. A conflict is not resolved here: send the task a \
-                 task_message to resolve it, and the end of its turn merges again. A branch that changes files \
-                 outside the task's `scope` is not merged here either: the user decides on the task's report \
-                 card."
+                 task_message to resolve it, and the end of its turn merges again. With the scope check on in the \
+                 settings, a branch that changes files outside the task's `scope` is not merged here either: the \
+                 user decides on the task's report card."
             }
             _ => "Cancel a queued or running task.",
         }
