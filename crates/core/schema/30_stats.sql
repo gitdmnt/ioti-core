@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS requests (
   ts INTEGER NOT NULL,
   thread_id INTEGER,
   epoch INTEGER,                      -- threads.epoch at request time
-  thread_kind TEXT NOT NULL,          -- bot|task|forget|compaction|memory|image
+  thread_kind TEXT NOT NULL,          -- bot|task|forget|compaction|memory|image|skill
   bot_id INTEGER,
   project_id INTEGER,
   provider TEXT NOT NULL,

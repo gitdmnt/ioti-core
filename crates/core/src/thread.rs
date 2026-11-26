@@ -26,7 +26,7 @@ pub enum EventItem {
     Summary { text: String },
 }
 
-/// kind: bot|task|forget
+/// kind: bot|task|forget|skill (a skill review; emptied when it ends, `skills_review.rs`)
 pub fn create(core: &Core, kind: &str, bot_id: Option<i64>) -> anyhow::Result<i64> {
     core.db.with(|c| {
         c.execute(

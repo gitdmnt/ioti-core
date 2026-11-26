@@ -1762,6 +1762,7 @@ fn review_numbers_say_when_there_is_nothing_to_report_and_projects_have_a_switch
     let e = env();
     let s = review_stats(&e.core, 30).unwrap();
     assert_eq!((s.reviews, s.cost_usd), (None, None));
+    let task = review(&e, new_bot(&e, "A").id).task().unwrap();
     e.core
         .db
         .with(|c| {
@@ -1771,8 +1772,10 @@ fn review_numbers_say_when_there_is_nothing_to_report_and_projects_have_a_switch
                    cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
                  VALUES ({0}, 7, 'skill', 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.25, 0.25, 1),
                         ({0}, 7, 'skill', 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 1);
+                 INSERT INTO skill_reviews(ts, task_id, tool_calls, method, result) VALUES ({0}, {1}, 9, 'fork', 'done');
                  INSERT INTO projects(id, name, path, default_branch, created_at) VALUES (1, 'web', '/r/web', 'main', 0);",
-                now_ms()
+                now_ms(),
+                task
             ))?;
             Ok(())
         })

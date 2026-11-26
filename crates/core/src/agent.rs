@@ -83,7 +83,7 @@ pub fn tool_defs(tools: &[Arc<dyn Tool>]) -> Vec<ToolDef> {
 /// Stats attribution for every request the loop makes.
 #[derive(Clone, Debug, Default)]
 pub struct Attribution {
-    /// bot|task|forget|compaction|memory|image
+    /// bot|task|forget|compaction|memory|image|skill (a skill review, `skills_review.rs`)
     pub thread_kind: String,
     pub bot_id: Option<i64>,
     pub project_id: Option<i64>,

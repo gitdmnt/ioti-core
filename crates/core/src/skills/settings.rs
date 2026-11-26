@@ -12,16 +12,15 @@ pub struct ReviewStats {
     pub since: i64,
     /// Tasks that finished as done in the window.
     pub tasks_done: i64,
-    /// Reviews and curator rounds that ran (one `skill` thread each); None = no `skill` request was ever
+    /// Reviews that got past the cost gate (`skill_reviews`); None = no review and no `skill` request was ever
     /// recorded, so there is nothing to report yet (not zero).
     pub reviews: Option<i64>,
-    /// Their cost in USD (requests of kind `skill`); None as for `reviews`.
+    /// The cost in USD of the requests of kind `skill` (reviews, and curator rounds that ask the model); None as
+    /// for `reviews`.
     pub cost_usd: Option<f64>,
 }
 
-/// Over the last `days` days. Reviews and curator rounds are told apart only by their thread, which is gone after
-/// the run (6.4), so both are counted.
-/// ponytail: counts curator threads as reviews too; narrow it once the review (SK-R2) keeps its own record.
+/// Over the last `days` days.
 pub fn review_stats(core: &Core, days: i64) -> anyhow::Result<ReviewStats> {
     let since = now_ms() - days * 86_400_000;
     core.db.with(|c| {
@@ -31,15 +30,20 @@ pub fn review_stats(core: &Core, days: i64) -> anyhow::Result<ReviewStats> {
             |r| r.get(0),
         )?;
         let ever: bool = c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM requests WHERE thread_kind = 'skill')",
+            "SELECT EXISTS (SELECT 1 FROM requests WHERE thread_kind = 'skill')
+                 OR EXISTS (SELECT 1 FROM skill_reviews)",
             [],
             |r| r.get(0),
         )?;
-        let (reviews, cost): (i64, f64) = c.query_row(
-            "SELECT COUNT(DISTINCT thread_id), COALESCE(SUM(cost_total), 0) FROM requests
-             WHERE thread_kind = 'skill' AND ts >= ?1",
-            params![since],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+        let reviews: i64 = c.query_row(
+            "SELECT COUNT(*) FROM skill_reviews WHERE ts >= ?1",
+            [since],
+            |r| r.get(0),
+        )?;
+        let cost: f64 = c.query_row(
+            "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE thread_kind = 'skill' AND ts >= ?1",
+            [since],
+            |r| r.get(0),
         )?;
         Ok(ReviewStats {
             since,

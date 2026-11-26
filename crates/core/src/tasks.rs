@@ -1832,6 +1832,8 @@ mod tests {
                             {"name": "nope", "verdict": "helped"}]}),
                 ),
                 ScriptedLlm::text("Reported."),
+                // The review the first turn is sent to.
+                ScriptedLlm::text("Nothing to keep: a one-off."),
                 ScriptedLlm::text(NOOP),
                 ScriptedLlm::text("Again."),
                 filed("ok"),
@@ -2163,6 +2165,7 @@ mod tests {
                 "read",
                 "report",
                 "skill",
+                "skill_manage",
                 "task_progress",
                 "task_report",
                 "web_fetch",

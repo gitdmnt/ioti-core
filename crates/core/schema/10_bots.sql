@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS bots (
   created_at INTEGER NOT NULL
 );
 
--- kind: 'bot' (the bot's eternal thread, one per bot), 'task' (one per sub-agent task, bot_id = owner), 'forget'
+-- kind: 'bot' (the bot's eternal thread, one per bot), 'task' (one per sub-agent task, bot_id = owner), 'forget',
+-- 'skill' (one per skill review, bot_id = the task's owner; emptied when the review ends)
 CREATE TABLE IF NOT EXISTS threads (
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL,
