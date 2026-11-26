@@ -16,7 +16,7 @@ pub fn versions_dir(data_dir: &Path) -> PathBuf {
 }
 
 /// Where a skill taken out by undoing its creation is put (not a scanned location).
-fn stash_dir(data_dir: &Path) -> PathBuf {
+pub fn stash_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("skills-stash")
 }
 

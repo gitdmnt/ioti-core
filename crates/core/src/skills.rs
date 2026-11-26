@@ -322,7 +322,7 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -533,15 +533,7 @@ fn load(root: &Root, dir: PathBuf, dir_name: &str, len: u64) -> Found {
     if let Some(name) = fm.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         found.name = name.to_string();
     }
-    let mut description = fm.description.unwrap_or_default();
-    if let Some(when) = fm.when_to_use.filter(|w| !w.trim().is_empty()) {
-        description.push(' ');
-        description.push_str(&when);
-    }
-    found.description = sanitize_description(&description)
-        .chars()
-        .take(DESCRIPTION_MAX_CHARS)
-        .collect();
+    found.description = listed_description(&fm);
     found.hide = fm.hide;
     found.problem = if !valid_name(&found.name) {
         Some("name must be lowercase letters, digits and hyphens, up to 64".into())
@@ -554,6 +546,19 @@ fn load(root: &Root, dir: PathBuf, dir_name: &str, len: u64) -> Found {
         None
     };
     found
+}
+
+/// What the list shows for a skill: `description` with `when_to_use` after it, sanitised and cut (4.1, 4.3 rule 6).
+pub fn listed_description(fm: &Frontmatter) -> String {
+    let mut description = fm.description.clone().unwrap_or_default();
+    if let Some(when) = fm.when_to_use.as_ref().filter(|w| !w.trim().is_empty()) {
+        description.push(' ');
+        description.push_str(when);
+    }
+    sanitize_description(&description)
+        .chars()
+        .take(DESCRIPTION_MAX_CHARS)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
