@@ -178,9 +178,16 @@ pub enum Msg<'a> {
         n: usize,
     },
     // forms.rs
-    AnswerForm,
-    FormQuestions {
-        n: usize,
+    /// The user's 「質問を送る」 on a report card, as their message to the bot: the heading. `task` = the
+    /// report's task (id, title), None for the bot's own report.
+    FormAskHead {
+        report: i64,
+        task: Option<(i64, &'a str)>,
+    },
+    /// One asked question in that message; `text` empty = just explain it.
+    FormAskItem {
+        question: &'a str,
+        text: &'a str,
     },
     // projects.rs
     ProjectRegistered {
@@ -209,21 +216,16 @@ pub enum Msg<'a> {
     DiscordImagesNotSent {
         n: usize,
     },
-    /// An answer form opened; its questions follow.
-    DiscordFormWaiting {
-        id: i64,
-        title: &'a str,
-    },
     /// After the recommended option of a question in the Discord form notice.
     DiscordRecommended,
     /// After a question of the Discord form notice that takes several options.
     DiscordMulti,
     /// How to answer the form from Discord: reply in words.
     DiscordFormFooter,
-    /// A report queue entry with decisions arrived from a task.
+    /// A report card arrived; its explanation and questions follow. `task` None = the bot's own report.
     DiscordReportWaiting {
-        task: &'a str,
-        name: &'a str,
+        id: i64,
+        task: Option<&'a str>,
     },
     // slash.rs: answers to built-in commands sent from Discord
     SlashCompacted,
@@ -335,8 +337,8 @@ impl Msg<'_> {
                 En => format!("Bot {id}"),
             },
             ReportQueue => match lang {
-                Ja => "報告のキュー".into(),
-                En => "report queue".into(),
+                Ja => "判断待ちの報告".into(),
+                En => "report waiting for you".into(),
             },
             ReportDecisions { n } => match lang {
                 Ja => format!("報告のキューで判断 {n} 件が待っています。"),
@@ -345,16 +347,24 @@ impl Msg<'_> {
                     if n == 1 { "" } else { "s" }
                 ),
             },
-            AnswerForm => match lang {
-                Ja => "回答フォーム".into(),
-                En => "answer form".into(),
+            FormAskHead {
+                report,
+                task: Some((id, title)),
+            } => match lang {
+                Ja => format!("タスク #{id}「{title}」の報告 #{report} について質問です。"),
+                En => format!("A question about report #{report} of task #{id} \"{title}\":"),
             },
-            FormQuestions { n } => match lang {
-                Ja => format!("回答フォームで質問 {n} 件が待っています。"),
-                En => format!(
-                    "{n} question{} waiting in an answer form.",
-                    if n == 1 { "" } else { "s" }
-                ),
+            FormAskHead { report, task: None } => match lang {
+                Ja => format!("報告 #{report} について質問です。"),
+                En => format!("A question about report #{report}:"),
+            },
+            FormAskItem { question, text: "" } => match lang {
+                Ja => format!("- 「{question}」: 詳しく説明してください。"),
+                En => format!("- \"{question}\": please explain this in detail."),
+            },
+            FormAskItem { question, text } => match lang {
+                Ja => format!("- 「{question}」: {text}"),
+                En => format!("- \"{question}\": {text}"),
             },
             ProjectRegistered { name } => match lang {
                 Ja => format!("project {name} を登録しました"),
@@ -423,14 +433,6 @@ impl Msg<'_> {
                 En if n == 1 => "1 image could not be sent to Discord.".into(),
                 En => format!("{n} images could not be sent to Discord."),
             },
-            DiscordFormWaiting { id, title: "" } => match lang {
-                Ja => format!("質問が届いています (フォーム #{id})"),
-                En => format!("A question is waiting (form #{id})"),
-            },
-            DiscordFormWaiting { id, title } => match lang {
-                Ja => format!("質問が届いています (フォーム #{id}): {title}"),
-                En => format!("A question is waiting (form #{id}): {title}"),
-            },
             DiscordRecommended => match lang {
                 Ja => " (おすすめ)".into(),
                 En => " (recommended)".into(),
@@ -468,13 +470,16 @@ impl Msg<'_> {
                 Ja => format!("/{name} はアプリの画面を開くコマンドなので、アプリで使ってください。"),
                 En => format!("/{name} opens a screen of the app; use it there."),
             },
-            DiscordReportWaiting { task, name } => match lang {
-                Ja => format!(
-                    "判断待ちが届いています: {task}。アプリの報告キューで確認できます。ここで話しかければ {name} が説明します。"
-                ),
-                En => format!(
-                    "A decision is waiting: {task}. It is in the report queue in the app; ask here and {name} explains it."
-                ),
+            DiscordReportWaiting {
+                id,
+                task: Some(task),
+            } => match lang {
+                Ja => format!("タスク {task} から判断のお願いが届きました (報告 #{id})。"),
+                En => format!("Task {task} needs your decision (report #{id})."),
+            },
+            DiscordReportWaiting { id, task: None } => match lang {
+                Ja => format!("判断のお願いです (報告 #{id})。"),
+                En => format!("This needs your decision (report #{id})."),
             },
         }
     }
@@ -535,8 +540,22 @@ mod tests {
             BotFallbackName { id: 4 },
             ReportQueue,
             ReportDecisions { n: 2 },
-            AnswerForm,
-            FormQuestions { n: 2 },
+            FormAskHead {
+                report: 3,
+                task: Some((5, "t")),
+            },
+            FormAskHead {
+                report: 3,
+                task: None,
+            },
+            FormAskItem {
+                question: "q",
+                text: "",
+            },
+            FormAskItem {
+                question: "q",
+                text: "why?",
+            },
             ProjectRegistered { name: "p" },
             ProjectRegisteredAt {
                 path: "/Users/u/p",
@@ -559,15 +578,14 @@ mod tests {
             DiscordLongReply,
             DiscordImagesNotSent { n: 1 },
             DiscordImagesNotSent { n: 3 },
-            DiscordFormWaiting { id: 1, title: "t" },
-            DiscordFormWaiting { id: 1, title: "" },
             DiscordRecommended,
             DiscordMulti,
             DiscordFormFooter,
             DiscordReportWaiting {
-                task: "Task #1",
-                name: "Ann",
+                id: 2,
+                task: Some("#1 t"),
             },
+            DiscordReportWaiting { id: 2, task: None },
             SlashCompacted,
             SlashNothingToCompact,
             SlashConsolidated {

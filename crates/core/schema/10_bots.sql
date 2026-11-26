@@ -67,9 +67,10 @@ CREATE TABLE IF NOT EXISTS task_deps (
   PRIMARY KEY (task_id, depends_on)
 );
 
--- The report queue (reports.rs): reports of sub-agent tasks that carry decisions for the user, taken one at a time by
--- the bot's main thread. kind: report (end of a turn, `task_report`) | ask (while working, `ask`).
--- body: JSON {outcome, commits, files, checks, risks, decisions[{id, question, options, recommended, reason}]}.
+-- The report queue (reports.rs): reports of sub-agent tasks that carry decisions for the user, each shown as a report
+-- card with its answer form in the bot's main thread. kind: report (end of a turn, `task_report`) | ask (while
+-- working, `ask`). status: queued (open) | resolved | dismissed; 'taken' is from before report cards and no longer used.
+-- body: JSON {explanation, outcome, commits, files, checks, risks, decisions[{id, question, options, recommended, reason}]}.
 -- task_id NULL: migrated from a report the bot itself wrote (M12).
 -- Content-bearing columns (forget scope): body, raw, note.
 CREATE TABLE IF NOT EXISTS task_reports (
@@ -80,11 +81,12 @@ CREATE TABLE IF NOT EXISTS task_reports (
   status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','taken','resolved','dismissed')),
   body TEXT NOT NULL DEFAULT '{}',
   raw TEXT NOT NULL DEFAULT '',         -- the task's final message of that turn, verbatim
-  note TEXT NOT NULL DEFAULT '',        -- the bot's note on resolve
+  note TEXT NOT NULL DEFAULT '',        -- what was decided (the answers), or why it closed
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,          -- last replace or merge while queued
-  taken_at INTEGER,
-  closed_at INTEGER                     -- resolved or dismissed
+  updated_at INTEGER NOT NULL,
+  taken_at INTEGER,                     -- unused since report cards
+  closed_at INTEGER,                    -- resolved or dismissed
+  card_event INTEGER                    -- the report card's harness note in the bot's thread (events.id)
 );
 CREATE INDEX IF NOT EXISTS idx_task_reports_bot ON task_reports(bot_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_task_reports_task ON task_reports(task_id, status);

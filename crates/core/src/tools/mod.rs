@@ -83,7 +83,7 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
 }
 
 /// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator),
-/// queue (the report queue), ask_user (answer forms) and the project tools.
+/// report (reports for the user: report cards with answer forms) and the project tools.
 pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     let mut all: Vec<Arc<dyn Tool>> = tasks::NAMES
         .into_iter()
@@ -95,11 +95,7 @@ pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
             }) as Arc<dyn Tool>
         })
         .collect();
-    all.push(Arc::new(reports::Queue {
-        core: core.clone(),
-        bot_id,
-    }));
-    all.push(Arc::new(reports::AskUser {
+    all.push(Arc::new(reports::BotReport {
         core: core.clone(),
         bot_id,
     }));
@@ -168,7 +164,7 @@ pub fn skill_manage_tool(core: &Arc<Core>, bot_id: i64) -> Arc<dyn Tool> {
     })
 }
 
-/// memory_search, memory_get over the owner bot's memories, task_progress, ask and task_report for its task (sub-agents).
+/// memory_search, memory_get over the owner bot's memories, task_progress, report and task_report for its task (sub-agents).
 pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(memory::Search {
@@ -183,7 +179,7 @@ pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<d
             core: core.clone(),
             task_id,
         }),
-        Arc::new(reports::Ask {
+        Arc::new(reports::TaskMidReport {
             core: core.clone(),
             task_id,
         }),

@@ -1195,8 +1195,9 @@ async fn report_step(
         }
         let ask = if n == 1 {
             "Your work turn has ended. Now file its report: call `task_report` with what this turn did (outcome, \
-             commits, files, checks, risks) and every decision only the user can make that is still open. Do no \
-             further work and do not repeat the report as text."
+             commits, files, checks, risks) and every decision only the user can make that is still open, with an \
+             `explanation` for the user when there are decisions. Every question for the user MUST be a decision; \
+             never ask one in the explanation. Do no further work and do not repeat the report as text."
         } else {
             "`task_report` was not called. Call it now; without it your final message is passed on unstructured."
         };
@@ -1340,8 +1341,8 @@ fn describe(core: &Core, id: i64, r: worktree::Integration, sent_back: Option<us
     Merge::Done((!line.is_empty()).then_some(line))
 }
 
-/// Passes the ended turn on. A filed report with decisions goes into the report queue: the owner bot gets
-/// nothing and no turn starts. Otherwise the owner bot gets `Task #id "title" status` plus the structured report
+/// Passes the ended turn on. A filed report with decisions goes into the report queue, which shows it to the
+/// user as a report card in the owner bot's chat: the bot gets a harness note and no turn starts. Otherwise the owner bot gets `Task #id "title" status` plus the structured report
 /// (or, when none was filed, the truncated final message) as system input. `merge` is the harness's line about
 /// the integration of the turn's commits. `status` is what the turn ended with: a message may have queued the
 /// task again since.
@@ -1370,7 +1371,7 @@ fn report(
             if let Some(merge) = &merge {
                 body.outcome = format!("{}\n(harness) {merge}", body.outcome);
             }
-            reports::enqueue(core, id, "report", &body, &result)?;
+            reports::submit(core, reports::Author::Task(id), "report", &body, &result)?;
             return Ok(());
         }
         Some(body) => text.push_str(&format!(
@@ -1805,7 +1806,6 @@ mod tests {
         assert_eq!(
             tools,
             [
-                "ask",
                 "bash",
                 "edit",
                 "glob",
@@ -1814,6 +1814,7 @@ mod tests {
                 "memory_get",
                 "memory_search",
                 "read",
+                "report",
                 "skill",
                 "task_progress",
                 "task_report",
@@ -1891,27 +1892,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn report_with_decisions_waits_in_the_queue() {
+    async fn a_report_card_is_answered_straight_to_the_task() {
         let decide = |call: &str, outcome: &str| {
             ScriptedLlm::tool_call(
                 call,
                 "task_report",
-                json!({"outcome": outcome, "decisions": [
+                json!({"explanation": "保存先を比べました。", "outcome": outcome, "decisions": [
                     {"id": "db", "question": "Which DB?", "options": ["sqlite", "pg"], "recommended": "sqlite", "reason": "one file"}
                 ]}),
             )
         };
+        // Only the task's turns: the owner bot never gets one, so nothing is scripted for it.
         let (core, llm, _dir) = testutil::core(
             vec![
                 ScriptedLlm::text("Need a decision"),
                 decide("r1", "Compared stores"),
                 ScriptedLlm::text("Reported."),
-                // Handed over by the user: the owner bot's turn and its memory pass.
-                ScriptedLlm::text("Explained"),
-                ScriptedLlm::text(NOOP),
                 // The answer reopens the task; it reports again with a decision.
                 ScriptedLlm::text("Half done"),
-                decide("r2", "Used sqlite"),
+                decide("r2", "Used pg"),
                 ScriptedLlm::text("Reported."),
             ],
             200_000,
@@ -1927,48 +1926,76 @@ mod tests {
                 e.status.as_str(),
                 e.kind.as_str(),
                 e.task_id,
-                e.raw.as_str()
+                e.raw.as_str(),
+                e.body.explanation.as_str()
             ),
-            ("queued", "report", Some(t.id), "Need a decision")
+            ("queued", "report", Some(t.id), "Need a decision", "保存先を比べました。")
         );
-        assert_eq!(reports::queued_counts(&core).unwrap()[&bot.id], 1);
-        // Queuing tells the owner bot nothing and starts no turn.
+        // The card is in the bot's thread as a note, with the task's explanation and the lettered questions;
+        // no bot turn starts.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(bot_inputs(&core, &bot).is_empty());
-        assert_eq!(llm.seen.lock().unwrap().len(), 3);
-
-        let taken = reports::hand_over(&core, bot.id, None).unwrap().unwrap();
-        assert_eq!((taken.id, taken.status.as_str()), (e.id, "taken"));
-        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
-        let input = &bot_inputs(&core, &bot)[0];
+        let inputs = bot_inputs(&core, &bot);
+        assert_eq!(inputs.len(), 1, "{inputs:?}");
+        let form = e.form_id.unwrap();
         assert!(
-            input.contains("outcome: Compared stores")
-                && input.contains("- [db] Which DB?\n  options: sqlite | pg\n  recommended: sqlite\n  reason: one file")
-                && input.contains(&format!("task_message {{\"id\": {}", t.id)),
-            "{input}"
+            inputs[0].starts_with(&format!(
+                "<harness-note kind=\"report\" entry=\"{}\" form=\"{form}\">\nReport card #{} from task #{} \"Store\"",
+                e.id, e.id, t.id
+            )) && inputs[0].contains("保存先を比べました。\n\n1. [db] Which DB? (one option)\n   A) sqlite (recommended)\n   B) pg\n   reason: one file"),
+            "{}",
+            inputs[0]
         );
-        assert!(reports::queued_counts(&core).unwrap().is_empty());
-        assert!(reports::hand_over(&core, bot.id, None).unwrap().is_none());
-        eventually(|| llm.seen.lock().unwrap().len() == 5).await;
+        assert_eq!(llm.seen.lock().unwrap().len(), 3);
+        let f = crate::forms::get(&core, form).unwrap();
+        assert_eq!(
+            (f.entry_id, f.task_id, f.questions[0].id.as_str()),
+            (Some(e.id), Some(t.id), "db")
+        );
 
-        // The task's next report supersedes the taken entry.
-        send_as(&core, t.id, "[db] sqlite".into(), false).unwrap();
+        // The user answers in the card: the task gets the answer and reopens, the entry is resolved and a
+        // note records it; still no bot turn.
+        let answer = crate::forms::Answer {
+            id: "db".into(),
+            selected: vec!["pg".into()],
+            other: "but keep it small".into(),
+        };
+        crate::forms::answer(&core, form, &[answer]).unwrap();
+        let closed = reports::get(&core, e.id).unwrap();
+        assert_eq!(
+            (closed.status.as_str(), closed.note.as_str()),
+            ("resolved", "db: pg (but keep it small)")
+        );
         eventually(|| reports::queued_counts(&core).unwrap().get(&bot.id) == Some(&1)).await;
+        let texts: Vec<String> = thread::load_live(&core, t.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .filter(|m| matches!(m, Message::User { .. }))
+            .map(thread::visible_text)
+            .collect();
+        assert!(
+            texts.iter().any(|x| x.contains(&format!(
+                "The user answered the decisions of your report (report card #{}):\n- [db] Which DB?\n  answer: pg\n  other: but keep it small",
+                e.id
+            ))),
+            "{texts:?}"
+        );
+        let inputs = bot_inputs(&core, &bot);
+        assert_eq!(inputs.len(), 3, "card, answer note, the new card: {inputs:?}");
+        assert!(inputs[1].starts_with("<harness-note kind=\"answer\""), "{}", inputs[1]);
+        let messages = thread::load_live(&core, bot.thread_id).unwrap().1;
+        assert!(
+            messages.iter().all(|m| thread::is_note(m)),
+            "the bot never spoke"
+        );
+        assert!(!bots::needs_model(&messages));
         let all = reports::list(&core, Some(bot.id), 5).unwrap();
-        assert_eq!(all.len(), 2);
         assert_eq!(
             (all[0].status.as_str(), all[0].raw.as_str()),
             ("queued", "Half done")
         );
-        assert_eq!(
-            (all[1].id, all[1].status.as_str(), all[1].note.as_str()),
-            (
-                e.id,
-                "resolved",
-                format!("superseded by #{}", all[0].id).as_str()
-            )
-        );
-        assert_eq!(bot_inputs(&core, &bot).len(), 1);
+        // A form that is already answered refuses a second answer and passes nothing on.
+        assert!(crate::forms::answer(&core, form, &[]).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

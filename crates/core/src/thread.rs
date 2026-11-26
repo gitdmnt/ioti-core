@@ -11,7 +11,8 @@ pub struct EventRow {
     pub id: i64,
     pub epoch: i64,
     pub created_at: i64,
-    /// Who sent a user-role message: human|bot (orchestrator → task)|system (routines, reports).
+    /// Who sent a user-role message: human|discord|bot (orchestrator → task)|system (routines, reports)|note
+    /// (a harness note, `append_note`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     #[serde(flatten)]
@@ -51,6 +52,30 @@ pub fn append_input(
     append(core, thread_id, msg, Some(origin))
 }
 
+/// How a harness note starts: `<harness-note kind="..." ...>`.
+pub const NOTE_TAG: &str = "<harness-note";
+
+/// Whether `msg` is a harness note: a user-role item the harness puts into a bot's thread without starting a
+/// turn (a report card, the answer the harness passed on). Notes are context for later turns, never something
+/// to reply to: `load_live` moves a note out of the middle of a tool exchange to before the next message, and
+/// a thread that ends in notes does not need the model (`bots::needs_model`). Told by the text, so a note
+/// stays one after a compaction re-appends it without its origin.
+pub fn is_note(msg: &Message) -> bool {
+    matches!(msg, Message::User { content, .. }
+        if matches!(content.first(), Some(Content::Text { text }) if text.starts_with(NOTE_TAG)))
+}
+
+/// Appends a harness note (origin `note`). `attrs` go into the opening tag, e.g. `kind="report" entry="3"`.
+pub fn append_note(core: &Core, thread_id: i64, attrs: &str, text: &str) -> anyhow::Result<i64> {
+    let msg = Message::User {
+        content: vec![Content::Text {
+            text: format!("{NOTE_TAG} {attrs}>\n{}\n</harness-note>", text.trim()),
+        }],
+        timestamp: now_ms(),
+    };
+    append(core, thread_id, &msg, Some("note"))
+}
+
 fn append(core: &Core, thread_id: i64, msg: &Message, origin: Option<&str>) -> anyhow::Result<i64> {
     let body = serde_json::to_string(msg)?;
     let text = plain_text(msg);
@@ -79,7 +104,9 @@ pub fn last_user_input(core: &Core, thread_id: i64) -> anyhow::Result<Option<(St
 }
 
 /// The latest summary (if any) and the messages after it: what the next request replays.
-/// Assistant messages without content (failed requests) are skipped: providers reject them.
+/// Assistant messages without content (failed requests) are skipped: providers reject them. A harness note
+/// written while a turn ran can sit inside a tool exchange; it is held back until the next message that is
+/// not a tool result (and left out while the thread ends in one), so every call stays next to its result.
 pub fn load_live(core: &Core, thread_id: i64) -> anyhow::Result<(Option<String>, Vec<Message>)> {
     core.db.with(|c| {
         let summary: Option<(i64, String)> = c
@@ -92,12 +119,30 @@ pub fn load_live(core: &Core, thread_id: i64) -> anyhow::Result<(Option<String>,
         let after = summary.as_ref().map_or(0, |s| s.0);
         let mut stmt = c.prepare("SELECT body FROM events WHERE thread_id = ?1 AND kind = 'message' AND id > ?2 ORDER BY id")?;
         let mut messages = Vec::new();
+        let mut held = Vec::new();
         for body in stmt.query_map(params![thread_id, after], |r| r.get::<_, String>(0))? {
             let msg: Message = serde_json::from_str(&body?)?;
             if matches!(&msg, Message::Assistant { content, .. } if content.is_empty()) {
                 continue;
             }
+            if is_note(&msg) {
+                held.push(msg);
+                continue;
+            }
+            if !matches!(msg, Message::ToolResult { .. }) {
+                messages.append(&mut held);
+            }
             messages.push(msg);
+        }
+        let in_exchange = match messages.last() {
+            Some(Message::ToolResult { .. }) => true,
+            Some(Message::Assistant { content, .. }) => content
+                .iter()
+                .any(|c| matches!(c, Content::ToolCall { .. })),
+            _ => false,
+        };
+        if !in_exchange {
+            messages.append(&mut held);
         }
         let summary = summary.map(|(_, body)| summary_text(&body)).transpose()?;
         Ok((summary, messages))
@@ -197,6 +242,9 @@ pub fn commit_compaction(
 
 /// Origin of a user-role row stored without one (older rows, compaction tails).
 fn infer_origin(thread_kind: &str, msg: &Message) -> &'static str {
+    if is_note(msg) {
+        return "note";
+    }
     if visible_text(msg).starts_with("<system-input>") {
         return "system";
     }
@@ -328,5 +376,66 @@ mod tests {
             .map(|r| r.origin.unwrap())
             .collect();
         assert_eq!(origins, ["human", "system", "human"]);
+    }
+
+    /// A note written in the middle of a tool exchange waits for the next message; at the end it is
+    /// replayed but asks for no reply.
+    #[test]
+    fn notes_keep_out_of_tool_exchanges_and_need_no_reply() {
+        let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
+        let t = super::create(&core, "bot", None).unwrap();
+        let call = Message::Assistant {
+            content: vec![Content::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+            }],
+            provider: "test".into(),
+            model: "m".into(),
+            api: "a".into(),
+            usage: Default::default(),
+            stop_reason: router::StopReason::ToolUse,
+            error: None,
+            timestamp: 0,
+        };
+        super::append_input(&core, t, &user("hi"), "human").unwrap();
+        super::append_message(&core, t, &call).unwrap();
+        super::append_note(&core, t, "kind=\"report\" entry=\"1\"", "card").unwrap();
+        let live = super::load_live(&core, t).unwrap().1;
+        assert_eq!(live.len(), 2, "held while the call is open");
+        let result = Message::ToolResult {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: vec![],
+            is_error: false,
+            timestamp: 0,
+        };
+        super::append_message(&core, t, &result).unwrap();
+        super::append_input(&core, t, &user("next"), "human").unwrap();
+        let live = super::load_live(&core, t).unwrap().1;
+        let kinds: Vec<_> = live
+            .iter()
+            .map(|m| match m {
+                Message::User { .. } if super::is_note(m) => "note",
+                Message::User { .. } => "user",
+                Message::Assistant { .. } => "assistant",
+                Message::ToolResult { .. } => "result",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "assistant", "result", "note", "user"]);
+        assert_eq!(
+            super::visible_text(&live[3]),
+            "<harness-note kind=\"report\" entry=\"1\">\ncard\n</harness-note>"
+        );
+        super::append_note(&core, t, "kind=\"answer\"", "answered").unwrap();
+        let live = super::load_live(&core, t).unwrap().1;
+        assert!(super::is_note(live.last().unwrap()));
+        assert!(crate::bots::needs_model(&live), "the user's message still waits");
+        let origins: Vec<_> = super::events(&core, t, None, 10)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| r.origin)
+            .collect();
+        assert_eq!(origins.last().map(String::as_str), Some("note"));
     }
 }

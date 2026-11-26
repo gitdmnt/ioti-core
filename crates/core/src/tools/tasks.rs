@@ -149,7 +149,7 @@ impl Orchestrate {
             "task_create" => {
                 "Start a sub-agent task that does the work (code, files, shell, research). Returns its id; \
                  when a turn finishes, its structured report arrives as <system-input>, or, when it carries \
-                 decisions for the user, waits in the report queue (`queue`). For work in a repository pass \
+                 decisions for the user, is shown to the user as a report card (`report`). For work in a repository pass \
                  `project` (find its id or name with `project_list`)."
             }
             "task_list" => {

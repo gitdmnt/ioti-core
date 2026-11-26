@@ -373,8 +373,8 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
         .clone()
 }
 
-/// Resets stale statuses, demotes expired memories, resumes turns interrupted by the last shutdown and
-/// starts the idle consolidation check.
+/// Resets stale statuses, demotes expired memories, gives open report queue entries from before report cards
+/// their card, resumes turns interrupted by the last shutdown and starts the idle consolidation check.
 pub fn start(core: Arc<Core>) {
     let weak = Arc::downgrade(&core);
     tokio::spawn(async move {
@@ -388,6 +388,9 @@ pub fn start(core: Arc<Core>) {
     });
     if let Err(e) = memory::demote_expired(&core) {
         tracing::warn!("demote_expired failed: {e:#}");
+    }
+    if let Err(e) = crate::reports::post_missing_cards(&core) {
+        tracing::warn!("report cards for open entries: {e:#}");
     }
     if let Err(e) = crate::limits::prune(&core) {
         tracing::warn!("limit wait prune failed: {e:#}");
@@ -721,8 +724,9 @@ fn build_context(core: &Arc<Core>, bot: &Bot) -> anyhow::Result<(Context, Vec<Ar
 }
 
 /// Whether the history ends where the model must speak next (user input, tool results, unanswered calls).
+/// Harness notes at the end do not count: they are context, not something to reply to (`thread::is_note`).
 pub(crate) fn needs_model(messages: &[Message]) -> bool {
-    match messages.last() {
+    match messages.iter().rev().find(|m| !thread::is_note(m)) {
         Some(Message::User { .. } | Message::ToolResult { .. }) => true,
         Some(Message::Assistant {
             content,
@@ -830,7 +834,7 @@ async fn run_turn(
     h.chain
         .store(if by_user { 0 } else { chain }, Ordering::SeqCst);
     // Discord has no answer form: when the conversation moves there, the bot is told which forms are
-    // unanswered; it fetches them with `ask_user` list when it needs them.
+    // unanswered; it fetches them with `report` list when it needs them.
     if from_discord
         && before.as_deref() != Some("discord")
         && let Some(note) = forms::discord_hint(core, bot_id)
@@ -1236,8 +1240,7 @@ mod tests {
             .collect()
     }
 
-    const ORCHESTRATION: [&str; 24] = [
-        "ask_user",
+    const ORCHESTRATION: [&str; 23] = [
         "bot_list",
         "bot_message",
         "memory_get",
@@ -1246,7 +1249,7 @@ mod tests {
         "project_create",
         "project_list",
         "project_update",
-        "queue",
+        "report",
         "routine_create",
         "routine_delete",
         "routine_list",

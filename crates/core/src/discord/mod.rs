@@ -16,11 +16,11 @@
 //! the thread came from Discord, the final text goes to that channel, split to 2,000 characters (tool calls
 //! stay in the app; a typing indicator shows while the bot works). Images the reply shows (Markdown images
 //! of local files, images `image_generate` saved in the turn) go as attachments of the part showing them
-//! (`images`). Queued reports are announced there too.
-//! A form opened while the conversation is here is posted with numbered questions and lettered options, and
-//! the user may answer in words. When the conversation moves here while forms are unanswered, a short note
-//! names them (`forms::discord_hint`); the bot fetches them with `ask_user` list and records a reply that
-//! answers one with `ask_user` answer (`forms::answer_from_discord`).
+//! (`images`).
+//! A report card (the explanation and its form) that opens while the conversation is here is posted as text with numbered questions and lettered options, and the user may answer in words;
+//! the bot records the answer with `report` answer, and a task's answer then goes to the task by itself. When
+//! the conversation moves here while reports are unanswered, a short note names them (`forms::discord_hint`);
+//! the bot fetches them with `report` list.
 //! Connection: twilight-gateway keeps the session (heartbeats, resume, reconnects with backoff) and
 //! twilight-http waits out rate limits; sends retry network errors, 429 and 5xx. After a new session (app
 //! start, a long sleep) messages written in that channel meanwhile are fetched once (`catch_up`).
@@ -865,7 +865,7 @@ pub fn turn_ended(
     });
 }
 
-/// Announces new answer forms and queued reports where the conversation is, once each.
+/// Posts new report cards (explanation and form) where the conversation is, once each.
 async fn watch(core: Weak<Core>, mut rx: crate::events::Receiver) {
     let mut told = HashSet::new();
     loop {
@@ -876,18 +876,11 @@ async fn watch(core: Weak<Core>, mut rx: crate::events::Receiver) {
         };
         let Some(core) = core.upgrade() else { break };
         let (bot_id, notice) = match event {
-            CoreEvent::FormChanged {
-                form_id,
-                bot_id,
-                status,
-            } if status == "open" && told.insert(("form", form_id)) => {
-                (bot_id, form_notice(&core, form_id))
-            }
             CoreEvent::ReportChanged {
                 report_id,
                 bot_id,
                 status,
-            } if status == "queued" && told.insert(("report", report_id)) => {
+            } if status == "queued" && told.insert(report_id) => {
                 (bot_id, report_notice(&core, report_id))
             }
             _ => continue,
@@ -907,19 +900,9 @@ async fn watch(core: Weak<Core>, mut rx: crate::events::Receiver) {
     }
 }
 
-fn form_notice(core: &Core, form_id: i64) -> Option<String> {
-    let f = forms::get(core, form_id).ok()?;
-    Some(render_form_notice(&f, i18n::lang(core)))
-}
-
-/// The form as Discord shows it: numbered questions, lettered options (the same labels the bot reads in
-/// `forms::render_unanswered`, so "1はB" means the same to both), then how to answer in words.
-pub(crate) fn render_form_notice(f: &forms::Form, lang: Lang) -> String {
-    let mut s = Msg::DiscordFormWaiting {
-        id: f.id,
-        title: &f.title,
-    }
-    .text(lang);
+/// The numbered questions with lettered options, then how to answer in words.
+fn form_questions(f: &forms::Form, lang: Lang) -> String {
+    let mut s = String::new();
     for (i, q) in f.questions.iter().enumerate() {
         s.push_str(&format!("\n\n**{}.** {}", i + 1, q.question.trim()));
         if q.multi && !q.options.is_empty() {
@@ -937,21 +920,29 @@ pub(crate) fn render_form_notice(f: &forms::Form, lang: Lang) -> String {
     s
 }
 
+/// The report card as Discord shows it: where it comes from, the task's explanation, then its form's
+/// questions numbered and lettered (the same labels the bot reads in `forms::render_unanswered`, so "1はB"
+/// means the same to both), then how to answer in words.
 fn report_notice(core: &Core, report_id: i64) -> Option<String> {
     let e = reports::get(core, report_id).ok()?;
-    let bot = bots::get(core, e.bot_id).ok()?;
-    let task = match (e.task_id, &e.task_title) {
-        (Some(id), Some(title)) => format!("#{id} {title}"),
-        (Some(id), None) => format!("#{id}"),
-        _ => format!("#{}", e.id),
-    };
-    Some(
-        Msg::DiscordReportWaiting {
-            task: &task,
-            name: &bot.name,
-        }
-        .text(i18n::lang(core)),
-    )
+    let f = forms::get(core, e.form_id?).ok()?;
+    Some(render_card_notice(&e, &f, i18n::lang(core)))
+}
+
+pub(crate) fn render_card_notice(e: &reports::Entry, f: &forms::Form, lang: Lang) -> String {
+    let task = e.task_id.map(|id| match &e.task_title {
+        Some(title) => format!("#{id} {title}"),
+        None => format!("#{id}"),
+    });
+    let mut s = Msg::DiscordReportWaiting {
+        id: e.id,
+        task: task.as_deref(),
+    }
+    .text(lang);
+    s.push_str("\n\n");
+    s.push_str(e.body.card_text().trim());
+    s.push_str(&form_questions(f, lang));
+    s
 }
 
 /// Sends `text` (no images) as one reply, see `send_reply`.

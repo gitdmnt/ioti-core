@@ -107,11 +107,11 @@ pub fn load(core: &Core, thread_id: i64, epoch: Option<i64>) -> anyhow::Result<O
 pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
     frozen(core, bot.thread_id, || {
         let (summary, live) = thread::load_live(core, bot.thread_id)?;
-        // Relevance query: the most recent user text in the live thread.
+        // Relevance query: the most recent user text in the live thread (harness notes are not the user's).
         let query = live
             .iter()
             .rev()
-            .find(|m| matches!(m, router::Message::User { .. }))
+            .find(|m| matches!(m, router::Message::User { .. }) && !thread::is_note(m))
             .map(thread::visible_text)
             .unwrap_or_default();
         Ok(vec![
@@ -193,18 +193,29 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          default branch when a turn ends. Use `worktree: false` for reading or research in the main checkout. \
          Move a task created in the wrong place with `task_move`; merge a held or blocked branch with \
          `task_merge`. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
-         with `task_cancel`. A finished task turn files a structured report. Without decisions it \
-         arrives as <system-input>: relay the outcome briefly. With decisions for the user it waits in the report \
-         queue and you are not told. Take from the queue (`queue` take) only when the user asks for the next \
-         report or hands you an entry, one entry at a time. Then explain in the chat what the task did and what \
-         you make of it, and put its decisions to the user as a form with `ask_user` (options, your \
-         recommendation and the reason go into the form, not into the prose), then end your turn: the form does \
-         not block. The answers arrive as <system-input>: pass them to the task with `task_message` (quoting the \
-         decision ids; a finished task reopens), then `queue` resolve the entry. When the user \
-         puts an entry off (later, not now), `queue` release it: it waits in the queue again. Show one form per \
-         entry (asking again while it is open adds the questions to it) and do not send it again once answered; withdraw a form you no longer need (a duplicate, a moot \
-         question) with `ask_user` withdraw, which leaves its entry as it is. When you need a decision \
-         yourself, use `ask_user` for a choice between options and the chat for anything else. Be thorough and careful in replies to the user: explain fully and do not cut \
+         with `task_cancel`. \
+         Anything the user must answer or act on (a choice, a confirmation, a go-ahead, a merge, an opinion on \
+         samples or drafts) goes through a report, and only through a report: an explanation for the user plus \
+         decisions, shown in this chat as a report card with an answer form. You MUST file yours with the \
+         `report` tool. NEVER ask the user anything in chat prose, and never invite their opinion or \
+         confirmation there; the only exception is free-form discussion the user started. When a related report \
+         of yours is still open, add to it (`report` with its `id`) instead of filing a second one. Do not ask \
+         what USER.md or ordinary judgement already settles: decide and say why. After filing, end your turn: \
+         the answers arrive as <system-input>. \
+         A finished task turn files a structured report. Without decisions it arrives as <system-input>: relay \
+         the outcome briefly. With decisions it is a report card too, the task's own explanation and decisions \
+         shown the moment they arrive. You get no turn for it; the card is in your thread as a <harness-note>. \
+         The harness passes the user's answers to the task (a finished task reopens) and resolves the report, \
+         and a <harness-note> records that too. So do not relay, re-explain or re-ask a task's card: harness \
+         notes never need a reply. Only when the user asks you about a card (in their own words, or with the \
+         form's 「質問を送る」) do you answer, in the chat: what is being decided, what each option means in \
+         practice and what follows from it. Do not answer the form for the user and do not file it again: it \
+         stays open in the card. `report` show and `task_get` give you a task's full report when you need more. \
+         When the user settles a card's decisions in the chat instead of the form, pass a task's on with \
+         `task_message` (quoting the decision ids) and `report` resolve it; `report` dismiss one that the user \
+         drops. In Discord there is no form: cards are posted there as text, and you record the user's reply \
+         with `report` answer (see `report` list); a task's answers then go to the task by themselves. \
+         Be thorough and careful in replies to the user: explain fully and do not cut \
          things short; length is fine when it helps clarity. Answer simple conversational questions directly.",
     );
     if !bot.role_prompt.trim().is_empty() {
@@ -214,8 +225,8 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
     s
 }
 
-/// Sub-agent prefix: whom it works for and how to report, the owner's role, and the epoch's summary.
-/// No SOUL.md or USER.md: those belong to the bot itself.
+/// Sub-agent prefix: whom it works for and how to report, USER.md (the report card is written for the user),
+/// the owner's role, and the epoch's summary. No SOUL.md: that is the bot's own.
 pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Result<Prefix> {
     frozen(core, task.thread_id, || {
         let (summary, _) = thread::load_live(core, task.thread_id)?;
@@ -226,13 +237,19 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
              Messages in this thread come from {name} or directly from the user; follow the latest instruction.\n\
              Report progress with `task_progress` at meaningful milestones (a short note, optionally a percent).\n\
              Your final message is the task result {name} reads: be thorough and careful rather than terse; length is fine when it helps \
-             clarity (outcome, changed files, open questions).\n\
+             clarity (outcome, changed files, what is left undone).\n\
              After your final message the harness asks you for a structured report (`task_report`): outcome, \
              commits, files, checks, risks, and every decision only the user can make, each with options and your \
-             recommendation. {name} discusses those decisions with the user and sends you the answers as a message \
-             (this task is reopened if it has finished). A decision you need before you can finish goes to `ask` \
-             instead; it does not block, so \
-             continue with what you can do meanwhile, or end your turn if nothing is left.",
+             recommendation. With decisions, the user sees your `explanation` and the decisions as a report card \
+             with an answer form, exactly as you write them, and their answers come back to you as a message (this \
+             task is reopened if it has finished). So write the explanation, the questions, the options and the \
+             reasons for the user: in the user's language, following the writing rules in USER.md below, \
+             understandable without knowing your work. Anything that needs the user's answer (a question, a \
+             choice, a confirmation, a request for their opinion) MUST be a decision; NEVER ask it or invite it in \
+             the explanation, the outcome or your final message. No decisions means no question to the user at \
+             all. Do not ask what USER.md or ordinary judgement already settles: decide it yourself and say why. \
+             A decision you need before you can finish goes to `report` instead (the same card and the same rules); \
+             it does not block, so continue with what you can do meanwhile, or end your turn if nothing is left.",
             task.id,
             task.title,
             cwd.display()
@@ -246,8 +263,11 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
             s.push_str(bot.role_prompt.trim());
         }
         Ok(vec![
-            // USER.md goes to bots only; sub-agents work from their brief (user's call, task #32).
             ("system".into(), s),
+            (
+                "user".into(),
+                persona::render_user(&persona::read_user(core)),
+            ),
             (
                 "skills".into(),
                 skills::render_section(
