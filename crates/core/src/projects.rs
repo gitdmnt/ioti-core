@@ -566,10 +566,7 @@ fn inspect_repo(toplevel: PathBuf) -> anyhow::Result<Found> {
             main.display()
         );
     }
-    let remote = git(&toplevel, &["remote"])?
-        .lines()
-        .any(|r| r == "origin")
-        .then(|| "origin".to_string());
+    let (remote, github_repo) = read_remote(&toplevel)?;
     let origin_head = git(
         &toplevel,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
@@ -585,16 +582,25 @@ fn inspect_repo(toplevel: PathBuf) -> anyhow::Result<Found> {
             )
         })?,
     };
-    let github_repo = remote
-        .as_deref()
-        .and_then(|r| git(&toplevel, &["remote", "get-url", r]).ok())
-        .and_then(|url| github_repo_of(&url));
     Ok(Found {
         toplevel,
         default_branch,
         remote,
         github_repo,
     })
+}
+
+/// The `origin` remote of a repository and its GitHub `owner/name`, as the repository has them now.
+fn read_remote(dir: &Path) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let remote = git(dir, &["remote"])?
+        .lines()
+        .any(|r| r == "origin")
+        .then(|| "origin".to_string());
+    let github_repo = remote
+        .as_deref()
+        .and_then(|r| git(dir, &["remote", "get-url", r]).ok())
+        .and_then(|url| github_repo_of(&url));
+    Ok((remote, github_repo))
 }
 
 /// The directory name, with a number appended while another project has the name.
@@ -862,6 +868,8 @@ fn check_pr(p: &Project) -> anyhow::Result<()> {
 /// Changes the given fields. The path cannot change.
 pub fn update(core: &Core, id: i64, patch: &Patch) -> anyhow::Result<Project> {
     let mut p = get(core, id)?;
+    // The remote follows the repository: one added or changed after registration counts.
+    (p.remote, p.github_repo) = read_remote(Path::new(&p.path))?;
     if let Some(name) = &patch.name {
         let name = name.trim();
         if name.is_empty() {
@@ -904,14 +912,16 @@ pub fn update(core: &Core, id: i64, patch: &Patch) -> anyhow::Result<Project> {
     }
     core.db.with(|c| {
         c.execute(
-            "UPDATE projects SET name = ?2, default_branch = ?3, integrate = ?4, carry = ?5, archived_at = ?6 WHERE id = ?1",
+            "UPDATE projects SET name = ?2, default_branch = ?3, integrate = ?4, carry = ?5, archived_at = ?6, remote = ?7, github_repo = ?8 WHERE id = ?1",
             rusqlite::params![
                 id,
                 p.name,
                 p.default_branch,
                 p.integrate,
                 serde_json::to_string(&p.carry)?,
-                p.archived_at
+                p.archived_at,
+                p.remote,
+                p.github_repo
             ],
         )?;
         Ok(())
@@ -1119,6 +1129,20 @@ pub(crate) mod tests {
         assert!(patch(|x| x.integrate = Some("merge".into())).is_err());
         // No GitHub remote: pull requests are not possible.
         assert!(patch(|x| x.integrate = Some("pr".into())).is_err());
+        // A GitHub remote added after registration is picked up (gh may be missing, so only the stored repo is checked).
+        sh(
+            repo.path(),
+            "git remote add origin https://github.com/me/late.git",
+        );
+        let q = patch(|x| x.carry = Some(vec![])).unwrap();
+        assert_eq!(q.remote.as_deref(), Some("origin"));
+        assert_eq!(q.github_repo.as_deref(), Some("me/late"));
+        assert_eq!(
+            get(&core, p.id).unwrap().github_repo.as_deref(),
+            Some("me/late")
+        );
+        let err = patch(|x| x.integrate = Some("pr".into())).err();
+        assert!(err.is_none_or(|e| !e.to_string().contains("no GitHub remote")));
 
         let q = patch(|x| x.carry = Some(vec!["target/".into(), " node_modules ".into()])).unwrap();
         assert_eq!(q.carry, ["target", "node_modules"]);
