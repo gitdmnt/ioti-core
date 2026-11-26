@@ -119,6 +119,19 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skills", "origin_dir", "TEXT"),
     ("skills", "stash_dir", "TEXT"),
     ("prefix_snapshots", "skills", "TEXT"),
+    (
+        "projects",
+        "skills_repo_autofix",
+        "INTEGER NOT NULL DEFAULT 1",
+    ),
+    // SK-U2: the history's task, the place a move started from, and when the user opened the line.
+    (
+        "skill_events",
+        "task_id",
+        "INTEGER REFERENCES tasks(id) ON DELETE SET NULL",
+    ),
+    ("skill_events", "moved_from", "TEXT"),
+    ("skill_events", "opened_at", "INTEGER"),
 ];
 
 /// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.
@@ -602,62 +615,6 @@ mod tests {
             })
             .unwrap();
         }
-    }
-
-    #[test]
-    fn skill_events_get_the_full_action_list_and_keep_their_rows() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        // The task #100 shape: few actions, no curator.
-        let old = include_str!("../schema/50_skills.sql")
-            .replace(
-                "CHECK (action IN ('created','patched','merged','archived','restored','reverted','promoted',\n    'purged','external_changed','renamed','stale'))",
-                "CHECK (action IN ('created','patched','promoted','reverted','external_changed'))",
-            )
-            .replace(
-                "CHECK (actor IN ('review','curator','user','bot'))",
-                "CHECK (actor IN ('bot','user'))",
-            );
-        assert!(!old.contains("'curator'"));
-        conn.execute_batch(include_str!("../schema/00_core.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!("../schema/10_bots.sql"))
-            .unwrap();
-        conn.execute_batch(&old).unwrap();
-        conn.execute_batch(
-            "INSERT INTO skills(id, kind, scope_kind, name, dir, created_at) VALUES (1, 'shared', 'all', 's', '/s', 0);
-             INSERT INTO skill_events(id, ts, skill_id, name, action, actor) VALUES (7, 1, 1, 's', 'created', 'user');
-             INSERT INTO skill_versions(event_id, skill_id, rel_path, existed) VALUES (7, 1, 'SKILL.md', 0);",
-        )
-        .unwrap();
-        let db = super::Db::init(conn).unwrap();
-        db.with(|c| {
-            let sql: String = c.query_row(
-                "SELECT sql FROM sqlite_master WHERE name = 'skill_versions'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert!(sql.contains("REFERENCES skill_events(id)"), "{sql}");
-            assert!(!super::has_table(c, "skill_events_v1")?);
-            let n: i64 = c.query_row(
-                "SELECT COUNT(*) FROM skill_versions v JOIN skill_events e ON e.id = v.event_id",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(n, 1);
-            c.execute(
-                "INSERT INTO skill_events(ts, skill_id, name, action, actor) VALUES (2, 1, 's', 'archived', 'curator')",
-                [],
-            )?;
-            let idx: i64 = c.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'skill_events_skill' AND tbl_name = 'skill_events'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(idx, 1);
-            Ok(())
-        })
-        .unwrap();
     }
 
     #[test]

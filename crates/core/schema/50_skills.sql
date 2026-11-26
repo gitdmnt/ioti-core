@@ -46,18 +46,21 @@ CREATE TABLE IF NOT EXISTS skill_reads (
 );
 CREATE INDEX IF NOT EXISTS skill_reads_skill ON skill_reads(skill_id, ts);
 
--- History of writes to a skill (design-skills 4.4 and 7.5): one row per write, so a user can see and undo it.
+-- History of changes to a skill (design-skills 4.4, 7.5 and 10.1): one row per write or move, so a user can see
+-- and undo it. The settings screen's history is the only place automatic changes are told (K11).
 -- Content-bearing column (forget scope, SK-F1): summary.
 CREATE TABLE IF NOT EXISTS skill_events (
   id INTEGER PRIMARY KEY,
   ts INTEGER NOT NULL,
   skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,                    -- the skill's name at that time
-  -- The full 4.4 list, so later units add none (widening the check means rebuilding the table, `db.rs`).
+  name TEXT NOT NULL,                    -- the skill's name at that time (before the change, for `renamed`)
   action TEXT NOT NULL CHECK (action IN ('created','patched','merged','archived','restored','reverted','promoted',
     'purged','external_changed','renamed','stale')),
   actor TEXT NOT NULL CHECK (actor IN ('review','curator','user','bot')),
-  group_id TEXT,                         -- changes undone together: one curation pass
+  task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL, -- the task the change came from
+  group_id TEXT,                         -- changes undone together (one curator round, one rename)
+  moved_from TEXT,                       -- the skill directory before this change moved it (renamed, archived)
+  opened_at INTEGER,                     -- when the user first opened the line; NULL = not seen yet
   summary TEXT NOT NULL DEFAULT ''       -- one line
 );
 CREATE INDEX IF NOT EXISTS skill_events_skill ON skill_events(skill_id, id);

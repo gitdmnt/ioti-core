@@ -279,7 +279,7 @@ pub fn patch(
     history::apply(
         core,
         skill,
-        actor,
+        &Origin::of(actor),
         "patched",
         &rel,
         &path,
@@ -314,7 +314,7 @@ pub fn write_file(
     history::apply(
         core,
         skill,
-        actor,
+        &Origin::of(actor),
         "patched",
         rel,
         &path,
@@ -341,7 +341,7 @@ pub fn remove_file(
     history::apply(
         core,
         skill,
-        actor,
+        &Origin::of(actor),
         "patched",
         rel,
         &path,
@@ -385,11 +385,14 @@ pub fn move_to_shared(core: &Core, id: i64) -> anyhow::Result<Skill> {
     }
     std::fs::rename(&from, &to)?;
     let moved = resync(core, &to)?;
-    history::note(
+    history::record(
         core,
         &moved,
         "promoted",
-        None,
+        &Origin {
+            moved_from: Some(skill.dir.clone()),
+            ..Origin::user()
+        },
         &format!("moved from {} to the global directory", from.display()),
     )?;
     Ok(moved)

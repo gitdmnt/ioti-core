@@ -1,6 +1,8 @@
-//! The history of writes and undoing them (design-skills 7.5). Every write to a bot's own or a global skill first
-//! saves the file as it was under `<data>/skill-versions/<skill id>/<event id>/<path>` and leaves a `skill_events`
-//! row, so the user can put the old text back. Undoing is itself a write, so it is saved and can be undone.
+//! The history of changes and undoing them (design-skills 7.5 and 10.1). Every write to a skill first saves the
+//! file as it was under `<data>/skill-versions/<skill id>/<event id>/<path>` and leaves a `skill_events` row, so
+//! the user can put the old text back; a move (archiving, renaming) leaves the directory it came from. Undoing is
+//! itself a change, so it is saved and can be undone. The history is the only place automatic changes are told
+//! (K11): nothing here notifies.
 
 use anyhow::{anyhow, bail, ensure};
 use rusqlite::{Connection, params};
@@ -10,14 +12,30 @@ use super::*;
 
 /// Versions kept per skill: the newest ones, plus the oldest (the skill as it was before the first write).
 const KEEP_VERSIONS: usize = 10;
+/// Lines the history screen loads at once.
+pub const FEED_LIMIT: usize = 500;
 
 pub fn versions_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("skill-versions")
 }
 
-/// Where a skill taken out by undoing its creation is put (not a scanned location).
-pub fn stash_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("skills-stash")
+/// Where the text a write left is kept beside the text it replaced, so the change can be shown after the file
+/// moved on (10.2: every change keeps its diff).
+fn after_path(data_dir: &Path, skill_id: i64, event: i64, rel: &str) -> PathBuf {
+    versions_dir(data_dir)
+        .join(skill_id.to_string())
+        .join(event.to_string())
+        .join(".after")
+        .join(rel)
+}
+
+/// Best effort: a lost copy only costs the diff, never the write.
+fn keep_after(data_dir: &Path, skill_id: i64, event: i64, rel: &str, text: &str) {
+    let path = after_path(data_dir, skill_id, event, rel);
+    let _ = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, text));
 }
 
 /// A file as it is now: its text, or None when there is none.
@@ -38,42 +56,83 @@ fn hash_of(text: Option<&str>) -> String {
     text.map(|t| sha256_hex(t.as_bytes())).unwrap_or_default()
 }
 
-fn actor_str(actor: Option<i64>) -> &'static str {
+/// `skill_events.actor` for the bot calling (`Some(bot id)`) or the user at the settings screen (None).
+pub(super) fn actor_str(actor: Option<i64>) -> &'static str {
     if actor.is_some() { "bot" } else { "user" }
+}
+
+/// What a history line carries beyond the action: who, the task it came from, the group it is undone with and
+/// the directory a move took the skill from.
+#[derive(Debug, Clone)]
+pub struct Origin {
+    /// review, curator, user or bot.
+    pub actor: &'static str,
+    pub task_id: Option<i64>,
+    pub group_id: Option<String>,
+    pub moved_from: Option<String>,
+}
+
+impl Origin {
+    pub fn user() -> Self {
+        Self::of(None)
+    }
+
+    /// The bot `actor` (its id), or the user for None.
+    pub fn of(actor: Option<i64>) -> Self {
+        Self {
+            actor: actor_str(actor),
+            task_id: None,
+            group_id: None,
+            moved_from: None,
+        }
+    }
+
+    fn in_group(mut self, group: Option<String>) -> Self {
+        self.group_id = group;
+        self
+    }
 }
 
 fn insert_event(
     conn: &Connection,
     skill: &Skill,
     action: &str,
-    actor: Option<i64>,
+    origin: &Origin,
     summary: &str,
 ) -> anyhow::Result<i64> {
+    let now = now_ms();
+    // What the user did here is not news to them: only the other lines wait to be opened. Nobody here made an
+    // outside edit (it is filed under the user), so it waits too.
+    let opened = (origin.actor == "user" && action != "external_changed").then_some(now);
     conn.execute(
-        "INSERT INTO skill_events (ts, skill_id, name, action, actor, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO skill_events (ts, skill_id, name, action, actor, task_id, group_id, moved_from, opened_at, summary)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
-            now_ms(),
+            now,
             skill.id,
             skill.name,
             action,
-            actor_str(actor),
+            origin.actor,
+            origin.task_id,
+            origin.group_id,
+            origin.moved_from,
+            opened,
             summary
         ],
     )?;
     Ok(conn.last_insert_rowid())
 }
 
-/// A line in the history for something that is not a file write (moving a skill to the global directory).
-pub(super) fn note(
+/// A line in the history for something that is not a file write (a move, "soon archived").
+pub fn record(
     core: &Core,
     skill: &Skill,
     action: &str,
-    actor: Option<i64>,
+    origin: &Origin,
     summary: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i64> {
     core.db
-        .with(|c| insert_event(c, skill, action, actor, summary))?;
-    Ok(())
+        .with(|c| insert_event(c, skill, action, origin, summary))
 }
 
 /// Records a skill made new: its `SKILL.md` did not exist before.
@@ -88,13 +147,14 @@ pub(super) fn record_created(
             c,
             skill,
             "created",
-            actor,
+            &Origin::of(actor),
             &format!("created {}", skill.name),
         )?;
         c.execute(
             "INSERT INTO skill_versions (event_id, skill_id, rel_path, existed, hash_after) VALUES (?1, ?2, ?3, 0, ?4)",
             params![event, skill.id, SKILL_FILE, sha256_hex(text.as_bytes())],
         )?;
+        keep_after(&core.data_dir, skill.id, event, SKILL_FILE, text);
         Ok(())
     })
 }
@@ -105,7 +165,7 @@ pub(super) fn record_created(
 pub(super) fn apply(
     core: &Core,
     skill: &Skill,
-    actor: Option<i64>,
+    origin: &Origin,
     action: &str,
     rel: &str,
     path: &Path,
@@ -125,16 +185,16 @@ pub(super) fn apply(
         && !known.is_empty()
         && hash_of(Some(text)) != known
     {
-        note(
+        record(
             core,
             skill,
             "external_changed",
-            None,
+            &Origin::user(),
             "SKILL.md was changed outside the app",
         )?;
     }
     let stored = core.db.with(|c| {
-        let event = insert_event(c, skill, action, actor, summary)?;
+        let event = insert_event(c, skill, action, origin, summary)?;
         let stored_path = match &old {
             None => None,
             Some(text) => {
@@ -192,17 +252,23 @@ pub(super) fn apply(
         );
         return Err(e);
     }
+    if let Some(text) = new {
+        keep_after(&core.data_dir, skill.id, stored, rel, text);
+    }
     prune(core, skill.id)
 }
 
 /// Keeps the newest versions and the oldest one; the history lines stay, only the saved text goes.
 fn prune(core: &Core, skill_id: i64) -> anyhow::Result<()> {
-    let drop: Vec<(i64, Option<String>)> = core.db.with(|c| {
+    let drop: Vec<(i64, Option<String>, i64, String)> = core.db.with(|c| {
         let mut st = c.prepare(
-            "SELECT id, stored_path FROM skill_versions WHERE skill_id = ?1 ORDER BY event_id DESC, id DESC",
+            "SELECT id, stored_path, event_id, rel_path FROM skill_versions WHERE skill_id = ?1
+             ORDER BY event_id DESC, id DESC",
         )?;
         let rows = st
-            .query_map([skill_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([skill_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let n = rows.len();
         Ok(rows
@@ -212,10 +278,11 @@ fn prune(core: &Core, skill_id: i64) -> anyhow::Result<()> {
             .map(|(_, r)| r)
             .collect())
     })?;
-    for (id, path) in drop {
+    for (id, path, event, rel) in drop {
         if let Some(p) = path {
             let _ = std::fs::remove_file(p);
         }
+        let _ = std::fs::remove_file(after_path(&core.data_dir, skill_id, event, &rel));
         core.db
             .with(|c| Ok(c.execute("DELETE FROM skill_versions WHERE id = ?1", [id])?))?;
     }
@@ -228,13 +295,28 @@ pub struct Event {
     pub id: i64,
     pub ts: i64,
     pub skill_id: i64,
+    /// The skill's name at the time of the change (before it, for `renamed`).
     pub name: String,
+    /// Its name now, when it differs.
+    pub name_now: Option<String>,
+    /// Where the skill comes from: repo, bot, shared, external, managed.
+    pub kind: Kind,
+    pub scope_kind: String,
+    pub scope_id: Option<i64>,
     pub action: String,
     pub actor: String,
+    pub task_id: Option<i64>,
+    pub group_id: Option<String>,
     pub summary: String,
+    /// Not opened by the user yet.
+    pub unread: bool,
     /// The files this write changed (from the skill directory).
     pub files: Vec<String>,
-    /// The old text is still kept, so the write can be undone.
+    /// A move: the directory the skill was in before.
+    pub moved_from: Option<String>,
+    /// An archived skill: where it is kept now.
+    pub kept_in: Option<String>,
+    /// "Undo this change" can put it back now.
     pub revertable: bool,
     /// A file is different now from what this write left (changed again since): undoing needs a confirmation.
     pub changed_since: bool,
@@ -266,84 +348,346 @@ fn kept(v: &Version) -> bool {
     !v.existed || v.stored.as_ref().is_some_and(|p| Path::new(p).is_file())
 }
 
-/// The history of one skill, newest first.
-pub fn events(core: &Core, skill_id: i64) -> anyhow::Result<Vec<Event>> {
-    let skill = core.db.with(|c| get(c, skill_id))?;
+/// The path of a written file of `skill`.
+fn file_path(skill: &Skill, rel: &str) -> anyhow::Result<PathBuf> {
+    if rel == SKILL_FILE {
+        Ok(Path::new(&skill.dir).join(SKILL_FILE))
+    } else {
+        write::reference_path(skill, rel)
+    }
+}
+
+/// The skill is on disk where its row says, in a place an undo may write (repository skills are undone inside a
+/// task's worktree, 7.7, which this does not do).
+fn on_disk(skill: &Skill) -> bool {
+    skill.kind != Kind::Repo
+        && skill.missing_at.is_none()
+        && skill.state != "archived"
+        && !write::is_link(Path::new(&skill.dir))
+}
+
+/// A row of `skill_events` as stored.
+struct Row {
+    id: i64,
+    ts: i64,
+    skill_id: i64,
+    name: String,
+    action: String,
+    actor: String,
+    task_id: Option<i64>,
+    group_id: Option<String>,
+    moved_from: Option<String>,
+    opened_at: Option<i64>,
+    summary: String,
+}
+
+const ROW_COLUMNS: &str =
+    "id, ts, skill_id, name, action, actor, task_id, group_id, moved_from, opened_at, summary";
+
+fn row_of(r: &rusqlite::Row) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: r.get(0)?,
+        ts: r.get(1)?,
+        skill_id: r.get(2)?,
+        name: r.get(3)?,
+        action: r.get(4)?,
+        actor: r.get(5)?,
+        task_id: r.get(6)?,
+        group_id: r.get(7)?,
+        moved_from: r.get(8)?,
+        opened_at: r.get(9)?,
+        summary: r.get(10)?,
+    })
+}
+
+fn event_row(conn: &Connection, id: i64) -> anyhow::Result<Row> {
+    conn.query_row(
+        &format!("SELECT {ROW_COLUMNS} FROM skill_events WHERE id = ?1"),
+        [id],
+        row_of,
+    )
+    .optional()?
+    .ok_or_else(|| anyhow!("no history line #{id}"))
+}
+
+/// How a line is undone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Undo {
+    /// Put the saved files back.
+    Files,
+    /// Bring an archived skill back from where it is kept (archived, merged, a created skill taken out).
+    Restore,
+    /// Move the directory back and put the saved `SKILL.md` back (7.8).
+    Rename,
+}
+
+fn undo_kind(row: &Row, versions: &[Version]) -> Option<Undo> {
+    match row.action.as_str() {
+        "archived" | "merged" => Some(Undo::Restore),
+        "reverted" if versions.is_empty() && row.moved_from.is_some() => Some(Undo::Restore),
+        "renamed" => Some(Undo::Rename),
+        "created" | "patched" | "reverted" => Some(Undo::Files),
+        _ => None,
+    }
+}
+
+fn changed_since(skill: &Skill, versions: &[Version]) -> bool {
+    versions.iter().any(|v| {
+        let now = file_path(skill, &v.rel)
+            .ok()
+            .and_then(|p| read_now(&p).ok().flatten());
+        hash_of(now.as_deref()) != v.hash_after
+    })
+}
+
+fn revertable(row: &Row, skill: &Skill, versions: &[Version]) -> bool {
+    match undo_kind(row, versions) {
+        None => false,
+        // While archived, the row's `dir` is where the skill is kept (`skills_curate`).
+        Some(Undo::Restore) => {
+            skill.state == "archived"
+                && skill.origin_dir.is_some()
+                && Path::new(&skill.dir).is_dir()
+        }
+        Some(Undo::Files) => on_disk(skill) && !versions.is_empty() && versions.iter().all(kept),
+        Some(Undo::Rename) => {
+            on_disk(skill)
+                && row.moved_from.is_some()
+                && !versions.is_empty()
+                && versions.iter().all(kept)
+        }
+    }
+}
+
+/// The history, newest first: every skill's (`skill_id` None) or one skill's, up to `limit` lines.
+pub fn feed(core: &Core, skill_id: Option<i64>, limit: usize) -> anyhow::Result<Vec<Event>> {
     core.db.with(|c| {
-        let mut st = c.prepare(
-            "SELECT id, ts, name, action, actor, summary FROM skill_events WHERE skill_id = ?1 ORDER BY id DESC",
-        )?;
+        let skills: HashMap<i64, Skill> = list(c)?.into_iter().map(|s| (s.id, s)).collect();
+        let mut st = c.prepare(&format!(
+            "SELECT {ROW_COLUMNS} FROM skill_events WHERE ?1 IS NULL OR skill_id = ?1 ORDER BY id DESC LIMIT ?2"
+        ))?;
         let rows = st
-            .query_map([skill_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            })?
+            .query_map(params![skill_id, limit as i64], row_of)?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(rows.len());
-        for (id, ts, name, action, actor, summary) in rows {
-            let versions = versions_of(c, id)?;
-            let changed_since = skill.as_ref().is_some_and(|s| {
-                versions.iter().any(|v| {
-                    let now = read_now(&Path::new(&s.dir).join(&v.rel)).ok().flatten();
-                    hash_of(now.as_deref()) != v.hash_after
-                })
-            });
-            let restorable =
-                action == "archived" && crate::skills_curate::archived_line(c, id)?.is_some();
+        for row in rows {
+            let Some(skill) = skills.get(&row.skill_id) else {
+                continue;
+            };
+            let versions = versions_of(c, row.id)?;
+            let changed = !versions.is_empty() && on_disk(skill) && changed_since(skill, &versions);
             out.push(Event {
-                id,
-                ts,
-                skill_id,
-                name,
-                action,
-                actor,
-                summary,
+                id: row.id,
+                ts: row.ts,
+                skill_id: row.skill_id,
+                name_now: (skill.name != row.name).then(|| skill.name.clone()),
+                kind: skill.kind,
+                scope_kind: skill.scope_kind.clone(),
+                scope_id: skill.scope_id,
+                revertable: revertable(&row, skill, &versions),
                 files: versions.iter().map(|v| v.rel.clone()).collect(),
-                revertable: restorable || (!versions.is_empty() && versions.iter().all(kept)),
-                changed_since,
+                changed_since: changed,
+                kept_in: (skill.state == "archived").then(|| skill.dir.clone()),
+                name: row.name,
+                action: row.action,
+                actor: row.actor,
+                task_id: row.task_id,
+                group_id: row.group_id,
+                summary: row.summary,
+                unread: row.opened_at.is_none(),
+                moved_from: row.moved_from,
             });
         }
         Ok(out)
     })
 }
 
-/// Puts back what a write changed. `force` is the user's confirmation when the files were changed again after
-/// that write; what is there now is saved first either way, so undoing can be undone. Allowed for a locked skill
-/// (the lock stops only automatic writes). Undoing the creation of a skill moves its directory to
-/// `skills-stash/<skill id>/`; undoing an `archived` line restores the skill (`skills_curate::restore`).
-pub fn revert(core: &Core, event_id: i64, force: bool) -> anyhow::Result<Skill> {
-    let (skill_id, action) = core
-        .db
-        .with(|c| {
-            Ok(c.query_row(
-                "SELECT skill_id, action FROM skill_events WHERE id = ?1",
-                [event_id],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            )
-            .ok())
-        })?
-        .ok_or_else(|| anyhow!("no history line #{event_id}"))?;
-    if action == "archived" {
-        // Undoing a put-away is restoring the skill to where it was (8.4).
-        return crate::skills_curate::restore(core, skill_id);
+/// The history of one skill, newest first.
+pub fn events(core: &Core, skill_id: i64) -> anyhow::Result<Vec<Event>> {
+    feed(core, Some(skill_id), usize::MAX)
+}
+
+/// The user opened a line: it loses its "not seen yet" mark.
+pub fn open_event(core: &Core, event_id: i64) -> anyhow::Result<()> {
+    core.db.with(|c| {
+        c.execute(
+            "UPDATE skill_events SET opened_at = ?2 WHERE id = ?1 AND opened_at IS NULL",
+            params![event_id, now_ms()],
+        )?;
+        Ok(())
+    })
+}
+
+/// What one write did to one file, as unified diffs.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileDiff {
+    pub rel: String,
+    /// The change itself (before to after); None when the text the write left is no longer known.
+    pub change: Option<String>,
+    /// The file changed again since: what this write left to what is there now. None = unchanged since.
+    pub since: Option<String>,
+}
+
+fn unified(a: &str, b: &str, from: &str, to: &str) -> String {
+    similar::TextDiff::from_lines(a, b)
+        .unified_diff()
+        .context_radius(3)
+        .header(from, to)
+        .to_string()
+}
+
+/// The text a write left in `rel`: its kept copy, the file now if it is still that, else the next saved version.
+fn text_after(
+    data_dir: &Path,
+    conn: &Connection,
+    skill: &Skill,
+    event: i64,
+    v: &Version,
+    now: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if v.hash_after.is_empty() {
+        return Ok(Some(String::new()));
     }
-    ensure!(
-        matches!(action.as_str(), "created" | "patched" | "reverted"),
-        "a `{action}` line is not a change to undo"
-    );
+    if let Ok(text) = std::fs::read_to_string(after_path(data_dir, skill.id, event, &v.rel)) {
+        return Ok(Some(text));
+    }
+    if hash_of(now) == v.hash_after {
+        return Ok(now.map(str::to_string));
+    }
+    let next: Option<String> = conn
+        .query_row(
+            "SELECT stored_path FROM skill_versions WHERE skill_id = ?1 AND rel_path = ?2 AND event_id > ?3
+               AND hash_before = ?4 AND stored_path IS NOT NULL ORDER BY event_id LIMIT 1",
+            params![skill.id, v.rel, event, v.hash_after],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(next.and_then(|p| std::fs::read_to_string(p).ok()))
+}
+
+/// The diffs of one history line, one per file it wrote (none for a move or a note).
+pub fn diff(core: &Core, event_id: i64) -> anyhow::Result<Vec<FileDiff>> {
+    core.db.with(|c| {
+        let row = event_row(c, event_id)?;
+        let skill = get(c, row.skill_id)?.ok_or_else(|| anyhow!("the skill is gone"))?;
+        let mut out = Vec::new();
+        for v in versions_of(c, event_id)? {
+            let before = match (&v.stored, v.existed) {
+                (Some(p), true) => std::fs::read_to_string(p).ok(),
+                (_, true) => None,
+                (_, false) => Some(String::new()),
+            };
+            let now = if on_disk(&skill) {
+                file_path(&skill, &v.rel)
+                    .ok()
+                    .and_then(|p| read_now(&p).ok().flatten())
+            } else {
+                None
+            };
+            let after = text_after(&core.data_dir, c, &skill, event_id, &v, now.as_deref())?;
+            let change = before
+                .zip(after.clone())
+                .map(|(b, a)| unified(&b, &a, "before", "after"));
+            let since = (on_disk(&skill) && hash_of(now.as_deref()) != v.hash_after).then(|| {
+                unified(
+                    after.as_deref().unwrap_or(""),
+                    now.as_deref().unwrap_or(""),
+                    "after this change",
+                    "now",
+                )
+            });
+            out.push(FileDiff {
+                rel: v.rel,
+                change,
+                since,
+            });
+        }
+        Ok(out)
+    })
+}
+
+/// Puts back what a change did. `force` is the user's confirmation when the files were changed again after
+/// that change; what is there now is saved first either way, so undoing can be undone. Allowed for a locked
+/// skill (the lock stops only automatic writes). A rename is undone with the rest of its group (7.8); an
+/// archived skill comes back from where it is kept (8.4); undoing the creation of a skill archives it.
+pub fn revert(core: &Core, event_id: i64, force: bool) -> anyhow::Result<Skill> {
+    let row = core.db.with(|c| event_row(c, event_id))?;
+    if row.action == "renamed"
+        && let Some(group) = &row.group_id
+    {
+        revert_group(core, group, force)?;
+        return core
+            .db
+            .with(|c| get(c, row.skill_id))?
+            .ok_or_else(|| anyhow!("the skill is gone"));
+    }
+    revert_one(core, &row, force, Some(format!("undo-{event_id}")))
+}
+
+/// Puts back every change of a group (one curator round, one rename), newest first. Lines that are not changes
+/// (soon archived, outside edits) are passed over. With a file changed since and no `force`, nothing is undone.
+pub fn revert_group(core: &Core, group_id: &str, force: bool) -> anyhow::Result<()> {
+    let rows: Vec<Row> = core.db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "SELECT {ROW_COLUMNS} FROM skill_events WHERE group_id = ?1 ORDER BY id DESC"
+        ))?;
+        let rows = st
+            .query_map([group_id], row_of)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })?;
+    let mut todo = Vec::new();
+    for row in rows {
+        let (skill, versions) = core.db.with(|c| {
+            Ok((
+                get(c, row.skill_id)?.ok_or_else(|| anyhow!("the skill is gone"))?,
+                versions_of(c, row.id)?,
+            ))
+        })?;
+        if undo_kind(&row, &versions).is_none() {
+            continue;
+        }
+        ensure!(
+            revertable(&row, &skill, &versions),
+            "`{}` ({}) can no longer be undone, so nothing of this group was undone",
+            row.name,
+            row.action
+        );
+        ensure!(
+            force || versions.is_empty() || !changed_since(&skill, &versions),
+            "`{}` was changed after this group; undoing needs the user's confirmation",
+            row.name
+        );
+        todo.push(row);
+    }
+    ensure!(!todo.is_empty(), "nothing in this group can be undone");
+    let undo_group = Some(format!("undo-{group_id}"));
+    for row in todo {
+        revert_one(core, &row, true, undo_group.clone())?;
+    }
+    Ok(())
+}
+
+fn revert_one(core: &Core, row: &Row, force: bool, group: Option<String>) -> anyhow::Result<Skill> {
     let skill = core
         .db
-        .with(|c| get(c, skill_id))?
+        .with(|c| get(c, row.skill_id))?
         .ok_or_else(|| anyhow!("the skill is gone"))?;
+    let versions = core.db.with(|c| versions_of(c, row.id))?;
+    let kind = undo_kind(row, &versions)
+        .ok_or_else(|| anyhow!("a `{}` line is not a change to undo", row.action))?;
+    let origin = Origin::user().in_group(group);
+    if kind == Undo::Restore {
+        ensure!(
+            revertable(row, &skill, &versions),
+            "`{}` is not kept aside any more",
+            skill.name
+        );
+        return crate::skills_curate::restore(core, skill.id);
+    }
     ensure!(
-        matches!(skill.kind, Kind::Bot | Kind::Shared),
-        "only the global skills and a bot's own skills have an undo"
+        skill.kind != Kind::Repo,
+        "a repository skill is undone in a task's worktree"
     );
     ensure!(
         skill.missing_at.is_none() && skill.state != "archived",
@@ -356,19 +700,12 @@ pub fn revert(core: &Core, event_id: i64, force: bool) -> anyhow::Result<Skill> 
         "`{}` is a link; links are not written",
         skill.name
     );
-    let versions = core.db.with(|c| versions_of(c, event_id))?;
     ensure!(
         !versions.is_empty() && versions.iter().all(kept),
         "the old text of this change is no longer kept"
     );
-    let mut files = Vec::new();
     for v in &versions {
-        let path = if v.rel == SKILL_FILE {
-            dir.join(SKILL_FILE)
-        } else {
-            write::reference_path(&skill, &v.rel)?
-        };
-        let now = read_now(&path)?;
+        let now = read_now(&file_path(&skill, &v.rel)?)?;
         if hash_of(now.as_deref()) != v.hash_after {
             ensure!(
                 force,
@@ -376,44 +713,66 @@ pub fn revert(core: &Core, event_id: i64, force: bool) -> anyhow::Result<Skill> 
                 v.rel
             );
         }
-        files.push((v, path));
     }
-    if action == "created" {
-        let to = stash_dir(&core.data_dir).join(skill.id.to_string()).join(
-            dir.file_name()
-                .ok_or_else(|| anyhow!("bad skill directory"))?,
-        );
-        ensure!(!to.exists(), "{} already exists", to.display());
-        std::fs::create_dir_all(to.parent().expect("a path with a file name has a parent"))?;
-        note(
+    if row.action == "created" {
+        return stash::stash(
             core,
             &skill,
+            "user",
             "reverted",
-            None,
-            &format!("took {} out; kept in {}", skill.name, to.display()),
-        )?;
-        std::fs::rename(&dir, &to)?;
-        sync(core)?;
-        return core
-            .db
-            .with(|c| get(c, skill.id))?
-            .ok_or_else(|| anyhow!("the skill is gone"));
+            &origin,
+            &format!("undid the creation of {}", skill.name),
+        );
     }
-    for (v, path) in files {
+    // A rename is undone as a rename back: the line has the directory it leaves and the text it replaces, so
+    // it can be undone in turn.
+    let (target, action, origin) = if kind == Undo::Rename {
+        let moved = move_back(core, &skill, row)?;
+        let origin = Origin {
+            moved_from: Some(skill.dir.clone()),
+            ..origin
+        };
+        (moved, "renamed", origin)
+    } else {
+        (skill.clone(), "reverted", origin)
+    };
+    for v in &versions {
         let old = match (&v.stored, v.existed) {
             (Some(p), true) => Some(std::fs::read_to_string(p)?),
             _ => None,
         };
+        // The line is written under the name the skill had before this undo.
         apply(
             core,
             &skill,
-            None,
-            "reverted",
+            &origin,
+            action,
             &v.rel,
-            &path,
+            &file_path(&target, &v.rel)?,
             old.as_deref(),
-            &format!("undid change #{event_id} to {}", v.rel),
+            &format!("undid change #{} to {}", row.id, v.rel),
         )?;
     }
-    write::changed(core, &dir)
+    write::changed(core, Path::new(&target.dir))
+}
+
+/// Undoing a rename, first half: the directory goes back where it was and the row follows it (the caller puts
+/// the saved `SKILL.md` with the old name back, as a file).
+fn move_back(core: &Core, skill: &Skill, row: &Row) -> anyhow::Result<Skill> {
+    let from = row
+        .moved_from
+        .as_deref()
+        .ok_or_else(|| anyhow!("the rename did not note where the skill was"))?;
+    ensure!(
+        !Path::new(from).exists(),
+        "{from} is taken by something else now; move or remove it first, then undo"
+    );
+    std::fs::rename(&skill.dir, from)?;
+    core.db.with(|c| {
+        c.execute(
+            "UPDATE skills SET dir = ?2, name = ?3 WHERE id = ?1",
+            params![skill.id, from, row.name],
+        )?;
+        get(c, skill.id)?.ok_or_else(|| anyhow!("the skill is gone"))
+    })
 }

@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS projects (
   carry TEXT NOT NULL DEFAULT '[]',      -- JSON array of relative paths cloned into a new worktree; [] = detect
   bot_id INTEGER REFERENCES bots(id) ON DELETE SET NULL, -- the bot that holds the project memory (registered it)
   archived_at INTEGER,                   -- hidden from lists and bot tools
+  skills_repo_autofix INTEGER NOT NULL DEFAULT 1, -- the review may fix the repository's skills (design-skills 7.7)
   created_at INTEGER NOT NULL
 );
 

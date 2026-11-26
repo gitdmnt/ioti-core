@@ -935,12 +935,16 @@ mod history;
 mod judge;
 mod notice;
 mod read;
+mod settings;
+mod stash;
 mod write;
 
 pub use history::*;
 pub use judge::*;
 pub use notice::*;
 pub use read::*;
+pub use settings::*;
+pub use stash::*;
 pub use write::*;
 
 #[cfg(test)]

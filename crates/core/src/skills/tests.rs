@@ -1209,6 +1209,7 @@ fn a_write_that_cannot_save_the_old_text_is_refused_and_outside_edits_are_noted(
     let e = env();
     let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
     // The versions location is a file, so nothing can be saved under it.
+    std::fs::remove_dir_all(versions_dir(&e.data)).unwrap();
     std::fs::write(versions_dir(&e.data), "block").unwrap();
     let err = patch(&e.core, None, &s, None, "Text", "Other")
         .unwrap_err()
@@ -1316,4 +1317,309 @@ fn changes_mid_epoch_are_told_once() {
             .unwrap()
             .contains("- gone (no longer available): late")
     );
+
+// ----- SK-U2: the history screen, undoing moves and groups, archiving and deleting for good -----
+
+fn set_event(e: &Env, id: i64, sql: &str) {
+    e.core
+        .db
+        .with(|c| {
+            Ok(c.execute(
+                &format!("UPDATE skill_events SET {sql} WHERE id = ?1"),
+                [id],
+            )?)
+        })
+        .unwrap();
+}
+
+#[test]
+fn undoing_a_creation_archives_it_and_it_comes_back_or_goes_for_good() {
+    let e = env();
+    let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
+    let created = events(&e.core, s.id).unwrap()[0].id;
+    let out = revert(&e.core, created, false).unwrap();
+    assert_eq!(
+        (out.state.as_str(), out.archive_reason.as_deref()),
+        ("archived", Some("user"))
+    );
+    assert_eq!(out.origin_dir.as_deref(), Some(s.dir.as_str()));
+    let kept = PathBuf::from(out.stash_dir.clone().unwrap());
+    assert!(kept.join(SKILL_FILE).is_file() && !Path::new(&s.dir).exists());
+    // A rescan leaves the archived row as it is.
+    e.sync();
+    assert_eq!(e.row("g", Kind::Shared).state, "archived");
+
+    // The line that took it out is undone by bringing it back.
+    let ev = events(&e.core, s.id).unwrap();
+    assert_eq!(ev[0].action, "reverted");
+    assert!(ev[0].revertable && ev[0].kept_in.is_some());
+    let back = revert(&e.core, ev[0].id, false).unwrap();
+    assert_eq!(back.state, "active");
+    assert!(Path::new(&s.dir).join(SKILL_FILE).is_file() && !kept.exists());
+    assert_eq!(events(&e.core, s.id).unwrap()[0].action, "restored");
+
+    // Archived again, then something else takes its place: it is not brought back over that.
+    let out = stash(&e.core, &back, "unused", "archived", &Origin::user(), "x").unwrap();
+    write_skill(&shared_dir(&e.data), "g", &skill_text("g", "by hand"));
+    let err = restore(&e.core, out.id, &Origin::user())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("taken by something else"), "{err}");
+
+    // Deleted for good: the kept files, the versions and the row.
+    purge(&e.core, out.id).unwrap();
+    assert!(!PathBuf::from(out.stash_dir.unwrap()).exists());
+    assert!(!versions_dir(&e.data).join(s.id.to_string()).exists());
+    assert!(e.core.db.with(|c| get(c, out.id)).unwrap().is_none());
+    // The skill put there by hand is seen now; only an archived skill can be deleted for good.
+    e.sync();
+    let other = e.row("g", Kind::Shared);
+    assert!(other.description.contains("by hand"));
+    assert!(purge(&e.core, other.id).is_err());
+}
+
+#[test]
+fn the_history_shows_every_skill_with_unread_marks_and_diffs() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Some(a.id),
+        "g",
+        "Global",
+        "Step one.\n",
+    )
+    .unwrap();
+    patch(&e.core, Some(a.id), &s, None, "Step one.", "Step two.").unwrap();
+    let t = create(&e.core, Target::Shared, None, "h", "Other", "Text").unwrap();
+    let all = feed(&e.core, None, FEED_LIMIT).unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|x| (x.name.as_str(), x.action.as_str()))
+            .collect::<Vec<_>>(),
+        [("h", "created"), ("g", "patched"), ("g", "created")]
+    );
+    // What the user did is seen already; what the bot did waits to be opened.
+    assert_eq!(
+        all.iter().map(|x| x.unread).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+    assert_eq!(all[1].kind, Kind::Shared);
+    open_event(&e.core, all[1].id).unwrap();
+    assert!(!feed(&e.core, None, FEED_LIMIT).unwrap()[1].unread);
+
+    let d = diff(&e.core, all[1].id).unwrap();
+    assert_eq!(d.len(), 1);
+    let change = d[0].change.clone().unwrap();
+    assert!(
+        change.contains("-Step one.") && change.contains("+Step two."),
+        "{change}"
+    );
+    assert!(d[0].since.is_none());
+    // Changed by hand afterwards: the diff from what the change left to now comes with it.
+    let path = Path::new(&s.dir).join(SKILL_FILE);
+    std::fs::write(&path, skill_file(&s).replace("Step two.", "Step 2.")).unwrap();
+    let d = diff(&e.core, all[1].id).unwrap();
+    assert!(d[0].change.as_deref().unwrap().contains("+Step two."));
+    assert!(d[0].since.as_deref().unwrap().contains("+Step 2."));
+    // The creation's diff is the whole file, taken from the next saved version.
+    let d = diff(&e.core, all[2].id).unwrap();
+    assert!(d[0].change.as_deref().unwrap().contains("+Step one."));
+    let _ = t;
+}
+
+#[test]
+fn a_rename_and_a_curator_round_are_undone_together() {
+    let e = env();
+    let s = create(&e.core, Target::Shared, None, "old", "Old", "Uses old.").unwrap();
+    let u = create(&e.core, Target::Shared, None, "user", "User", "See old.").unwrap();
+    // A rename as the review would do it (7.8): directory moved, name changed, a reference rewritten.
+    let new_dir = shared_dir(&e.data).join("new");
+    std::fs::rename(&s.dir, &new_dir).unwrap();
+    e.core
+        .db
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE skills SET dir = ?2 WHERE id = ?1",
+                params![s.id, dir_str(&new_dir)],
+            )?)
+        })
+        .unwrap();
+    let group = Origin {
+        actor: "review",
+        task_id: None,
+        group_id: Some("rename-1".into()),
+        moved_from: None,
+    };
+    let renamed = Skill {
+        dir: dir_str(&new_dir),
+        ..s.clone()
+    };
+    let text = skill_file(&renamed).replace("name: old", "name: new");
+    history::apply(
+        &e.core,
+        &renamed,
+        &Origin {
+            moved_from: Some(s.dir.clone()),
+            ..group.clone()
+        },
+        "renamed",
+        SKILL_FILE,
+        &new_dir.join(SKILL_FILE),
+        Some(&text),
+        "renamed old to new",
+    )
+    .unwrap();
+    history::apply(
+        &e.core,
+        &u,
+        &group,
+        "patched",
+        SKILL_FILE,
+        &Path::new(&u.dir).join(SKILL_FILE),
+        Some(&skill_file(&u).replace("See old.", "See new.")),
+        "reference",
+    )
+    .unwrap();
+    e.sync();
+    assert_eq!(e.row("new", Kind::Shared).id, s.id);
+
+    // Undoing the rename line undoes the whole group.
+    let line = events(&e.core, s.id).unwrap()[0].clone();
+    assert_eq!((line.action.as_str(), line.revertable), ("renamed", true));
+    revert(&e.core, line.id, false).unwrap();
+    let back = e.row("old", Kind::Shared);
+    assert_eq!((back.id, back.dir.as_str()), (s.id, s.dir.as_str()));
+    assert!(skill_file(&back).contains("name: old") && !new_dir.exists());
+    assert!(skill_file(&e.row("user", Kind::Shared)).contains("See old."));
+    // The undo is a rename back, so it can be undone in turn.
+    let undo = events(&e.core, s.id).unwrap()[0].clone();
+    assert_eq!(undo.action, "renamed");
+    revert(&e.core, undo.id, false).unwrap();
+    assert_eq!(e.row("new", Kind::Shared).id, s.id);
+
+    // A curator round: one skill archived and one patched under one group, put back at once.
+    let target = e.row("user", Kind::Shared);
+    let round = Origin {
+        actor: "curator",
+        task_id: None,
+        group_id: Some("curator-1".into()),
+        moved_from: None,
+    };
+    let gone = stash(
+        &e.core,
+        &e.row("new", Kind::Shared),
+        "merged",
+        "merged",
+        &round,
+        "merged into user",
+    )
+    .unwrap();
+    history::apply(
+        &e.core,
+        &target,
+        &round,
+        "patched",
+        SKILL_FILE,
+        &Path::new(&target.dir).join(SKILL_FILE),
+        Some(&skill_file(&target).replace("See new.", "See new; merged.")),
+        "merged in",
+    )
+    .unwrap();
+    e.sync();
+    let lines = feed(&e.core, None, FEED_LIMIT).unwrap();
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.group_id.as_deref() == Some("curator-1"))
+            .all(|l| l.revertable && l.unread)
+    );
+    revert_group(&e.core, "curator-1", false).unwrap();
+    assert_eq!(
+        e.core.db.with(|c| get(c, gone.id)).unwrap().unwrap().state,
+        "active"
+    );
+    assert!(!skill_file(&e.row("user", Kind::Shared)).contains("merged."));
+}
+
+#[test]
+fn an_external_skill_is_undone_in_place_and_soon_archived_lines_are_not_changes() {
+    let e = env();
+    let ext = e.data.join("ext");
+    e.core
+        .db
+        .set_setting(EXTERNAL_DIRS_KEY, &vec![dir_str(&ext)])
+        .unwrap();
+    write_skill(&ext, "x", &skill_text("x", "External"));
+    sync(&e.core).unwrap();
+    let x = e.row("x", Kind::External);
+    history::apply(
+        &e.core,
+        &x,
+        &Origin {
+            actor: "review",
+            task_id: None,
+            group_id: None,
+            moved_from: None,
+        },
+        "patched",
+        SKILL_FILE,
+        &Path::new(&x.dir).join(SKILL_FILE),
+        Some(&skill_text("x", "External").replace("Body.", "Better.")),
+        "fixed",
+    )
+    .unwrap();
+    let stale = record(
+        &e.core,
+        &x,
+        "stale",
+        &Origin {
+            actor: "curator",
+            ..Origin::user()
+        },
+        "soon",
+    )
+    .unwrap();
+    let lines = events(&e.core, x.id).unwrap();
+    assert_eq!(lines[0].id, stale);
+    assert!(!lines[0].revertable && lines[0].unread);
+    assert!(revert(&e.core, stale, true).is_err());
+    assert!(lines[1].revertable);
+    revert(&e.core, lines[1].id, false).unwrap();
+    assert!(skill_file(&x).contains("Body."));
+    // External skills are never kept aside.
+    assert!(stash(&e.core, &x, "unused", "archived", &Origin::user(), "").is_err());
+    set_event(&e, stale, "opened_at = 1");
+    assert!(!events(&e.core, x.id).unwrap()[0].unread);
+}
+
+#[test]
+fn review_numbers_say_when_there_is_nothing_to_report_and_projects_have_a_switch() {
+    let e = env();
+    let s = review_stats(&e.core, 30).unwrap();
+    assert_eq!((s.reviews, s.cost_usd), (None, None));
+    e.core
+        .db
+        .with(|c| {
+            c.execute_batch(&format!(
+                "INSERT INTO requests(ts, thread_id, thread_kind, provider, model, api, stop_reason, duration_ms,
+                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                   cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
+                 VALUES ({0}, 7, 'skill', 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.25, 0.25, 1),
+                        ({0}, 7, 'skill', 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 1);
+                 INSERT INTO projects(id, name, path, default_branch, created_at) VALUES (1, 'web', '/r/web', 'main', 0);",
+                now_ms()
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    let s = review_stats(&e.core, 30).unwrap();
+    assert_eq!((s.reviews, s.cost_usd), (Some(1), Some(0.75)));
+    assert!(
+        project_switches(&e.core).unwrap()[0].repo_autofix,
+        "on by default"
+    );
+    set_repo_autofix(&e.core, 1, false).unwrap();
+    assert!(!e.core.db.with(|c| repo_autofix(c, 1)).unwrap());
 }

@@ -335,8 +335,8 @@ fn insert_event(
     summary: &str,
 ) -> rusqlite::Result<usize> {
     c.execute(
-        "INSERT INTO skill_events (ts, skill_id, name, action, actor, group_id, summary)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO skill_events (ts, skill_id, name, action, actor, group_id, summary, opened_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE ?5 WHEN 'user' THEN ?1 END)",
         params![now_ms(), s.id, s.name, action, actor, group, summary],
     )
 }
