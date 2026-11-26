@@ -69,8 +69,10 @@ impl Tool for Read {
     }
 }
 
-/// Writes skills. For a main bot (`Actor::Bot`): its own skills and the global ones, on the user's request. For
-/// the review after a task (`Actor::Review`, design-skills 6.4): the managed skills that task sees.
+/// Writes skills, all through the one write path (`skills::write`). For a main bot (`Actor::Bot`), on the
+/// user's request: it makes its own skills and global ones and changes the skills it sees. For the review after
+/// a task (`Actor::Review`, design-skills 6.4): it makes managed skills and changes the skills that task sees,
+/// the repository's inside the task's worktree (7.7). A locked skill is refused to both.
 pub struct Manage {
     pub core: Arc<Core>,
     pub actor: Actor,
@@ -88,6 +90,7 @@ struct ManageArgs {
     new: Option<String>,
     content: Option<String>,
     distinct_from: Option<String>,
+    new_name: Option<String>,
 }
 
 /// `review`: the review's tool has no `scope` (the harness decides where a managed skill goes, 6.6).
@@ -95,9 +98,10 @@ fn manage_schema(review: bool) -> Value {
     let mut schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["create", "patch", "write_file", "remove_file"],
-                "description": "create: a new skill. patch: replace `old` with `new` in SKILL.md (or in `file`). write_file: add or rewrite `file` (references/<name>.md). remove_file: delete `file`. Read the skill with `skill` first before patch, write_file or remove_file." },
+            "action": { "type": "string", "enum": ["create", "patch", "rename", "write_file", "remove_file"],
+                "description": "create: a new skill. patch: replace `old` with `new` in SKILL.md (or in `file`). rename: give the skill the name `new_name` (its directory, its frontmatter and the places other skills name it follow; the old name keeps leading to it). write_file: add or rewrite `file` (references/<name>.md). remove_file: delete `file`. Read the skill with `skill` first before patch, rename, write_file or remove_file." },
             "name": { "type": "string", "description": "Skill name: lowercase letters, digits and hyphens." },
+            "new_name": { "type": "string", "description": "rename only. The new name: lowercase letters, digits and hyphens." },
             "scope": { "type": "string", "enum": ["bot", "global"],
                 "description": "create only. `bot` (default): only you and your tasks see it. `global`: every bot sees it. Ask the user when it is not clear." },
             "description": { "type": "string", "description": "create only. One line: what kind of work the skill is for. It is the whole of what the Skills list shows, so say when to use it." },
@@ -123,7 +127,7 @@ fn manage_schema(review: bool) -> Value {
 /// from the start, and the review that follows the task is the one that runs it.
 const REVIEW_DESCRIPTION: &str = "Not for your task: this tool is refused while the task runs. It is run by the skill \
     review that the harness may start after the task has ended and reported. There it creates a skill (a document \
-    on how to do one kind of work, for later tasks) or changes one made that way (read it with `skill` first).";
+    on how to do one kind of work, for later tasks) or changes an existing one (read it with `skill` first).";
 
 impl Manage {
     fn review(&self) -> bool {
@@ -143,10 +147,11 @@ impl Tool for Manage {
         ToolDef {
             name: MANAGE.into(),
             description: "Write skills when the user asks you to keep a way of working: create one (for yourself or \
-                for every bot), or change one of your own or a global skill (read it with `skill` first). Skills the \
-                user locked, and skills from other places, are refused; only the user locks and unlocks, in \
-                Settings > Skills. A new skill is readable with `skill` at once, and joins the Skills list of your \
-                prompt from the next compaction."
+                for every bot), or change or rename one you see (read it with `skill` first): your own, a global \
+                one, or one from the user's other tools (such as `~/.claude/skills`, which those tools read too). \
+                Skills the user locked and the skills inside a project's repository are refused; only the user \
+                locks and unlocks, in Settings > Skills. A new skill is readable with `skill` at once, and joins \
+                the Skills list of your prompt from the next compaction."
                 .into(),
             parameters: manage_schema(false),
         }
@@ -234,8 +239,18 @@ impl Manage {
             "remove_file" => {
                 skills::remove_file(&self.core, actor, &skill, &need(&a.file, "file")?)?
             }
+            "rename" => {
+                let done =
+                    skills::rename(&self.core, actor, &skill, &need(&a.new_name, "new_name")?)?;
+                return Ok(format!(
+                    "Renamed the skill `{}` to `{}`. `skill` finds it under both names; the Skills list of your prompt shows the new one from the next compaction.",
+                    skill.name, done.name
+                ));
+            }
             other => {
-                anyhow::bail!("unknown action `{other}`: create, patch, write_file or remove_file")
+                anyhow::bail!(
+                    "unknown action `{other}`: create, patch, rename, write_file or remove_file"
+                )
             }
         };
         Ok(format!("Changed the skill `{}`.", done.name))

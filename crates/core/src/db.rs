@@ -133,6 +133,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ),
     ("skill_events", "moved_from", "TEXT"),
     ("skill_events", "opened_at", "INTEGER"),
+    // SK-P1: a review that runs before its turn is integrated may write the task's worktree.
+    ("skill_reviews", "in_turn", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.

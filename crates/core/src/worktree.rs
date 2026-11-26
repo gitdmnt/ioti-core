@@ -633,7 +633,11 @@ async fn run(core: &Arc<Core>, row: &Row, tree: &Path, hold: bool) -> anyhow::Re
     }
     if let Some(scope) = scope::of_task(core, row.task_id)? {
         let (r, tree) = (row.clone(), tree.to_path_buf());
-        let changed = blocking(move || changes(&tree, r.base(), &r.branch())).await?;
+        let mut changed = blocking(move || changes(&tree, r.base(), &r.branch())).await?;
+        // The skill review's fixes to the repository's skills are the harness's commit, made because the
+        // project's switch allows it (design-skills 7.7): not the task's work, so not held against its scope.
+        let fixed = crate::skills::review_files(core, row.task_id)?;
+        changed.retain(|c| !fixed.iter().any(|(_, path)| *path == c.path));
         let files = scope.outside(&changed)?;
         if !files.is_empty() {
             set_state(core, row, "held")?;
@@ -769,7 +773,96 @@ async fn post_merge(_core: &Arc<Core>, _row: &Row) -> Option<String> {
     None
 }
 
-/// Integration by pull request (8.1), from step 7 on: push, open or update the PR, `pr_open`.
+/// Commits the repository skills the review of task `task_id` fixed in its worktree to the task's branch
+/// (design-skills 7.7): only those files, in one commit of their own, so the code and the skills read apart
+/// and the next integration takes them along. Some = the commit's subject; None = nothing to commit.
+pub fn commit_skills(core: &Core, task_id: i64) -> anyhow::Result<Option<String>> {
+    let files = crate::skills::review_files(core, task_id)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let Some(row) = load(core, task_id)? else {
+        return Ok(None);
+    };
+    let Some(tree) = row.live_tree() else {
+        return Ok(None);
+    };
+    with_repo(row.repo(), || {
+        let mut paths = Vec::new();
+        for (_, path) in &files {
+            let put = if tree.join(path).exists() {
+                git(&tree, &["add", "--", path])
+            } else {
+                git(
+                    &tree,
+                    &["rm", "-q", "--cached", "--ignore-unmatch", "--", path],
+                )
+            };
+            match put {
+                Ok(_) => paths.push(path.as_str()),
+                Err(e) => tracing::warn!("task {task_id}: {path} is not committed: {e:#}"),
+            }
+        }
+        let mut diff = vec!["diff", "--cached", "--name-only", "--"];
+        diff.extend(&paths);
+        let staged = git(&tree, &diff)?;
+        if paths.is_empty() || staged.is_empty() {
+            return Ok(None);
+        }
+        let mut names: Vec<&str> = files
+            .iter()
+            .filter(|(_, path)| staged.lines().any(|l| l == path))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.dedup();
+        let subject = format!("skills: {} (review of task #{task_id})", names.join(", "));
+        // The project's `pre_merge` hooks see this commit at the integration; commit hooks are for the task's own.
+        let mut commit = vec![
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            &subject,
+            "--only",
+            "--",
+        ];
+        commit.extend(&paths);
+        if let Err(e) = git(&tree, &commit) {
+            let mut reset = vec!["reset", "-q", "--"];
+            reset.extend(&paths);
+            let _ = git(&tree, &reset);
+            return Err(e);
+        }
+        Ok(Some(subject))
+    })
+}
+
+/// What the end of a pull request's body says of the repository skills the task's review fixed (design-skills
+/// 7.7): they are part of the same branch and PR. None when it fixed none.
+pub fn pr_skills_note(core: &Core, task_id: i64) -> anyhow::Result<Option<String>> {
+    let mut names: Vec<String> = crate::skills::review_files(core, task_id)?
+        .into_iter()
+        .map(|(name, _)| format!("`{name}`"))
+        .collect();
+    names.dedup();
+    Ok((!names.is_empty()).then(|| {
+        format!(
+            "Skills fixed by the skill review after this task (a commit of their own on this branch): {}",
+            names.join(", ")
+        )
+    }))
+}
+
+/// `body` of a task's pull request with `pr_skills_note` as its last paragraph.
+pub fn pr_body(core: &Core, task_id: i64, body: &str) -> anyhow::Result<String> {
+    Ok(match pr_skills_note(core, task_id)? {
+        Some(note) => format!("{}\n\n{note}\n", body.trim_end()),
+        None => body.to_string(),
+    })
+}
+
+/// Integration by pull request (8.1), from step 7 on: push, open or update the PR, `pr_open`. The body it
+/// opens the PR with goes through `pr_body` (the fixed skills at its end).
 async fn open_pr(core: &Arc<Core>, row: &Row, _tree: &Path) -> anyhow::Result<Outcome> {
     set_state(core, row, "blocked")?;
     Ok(Outcome::Blocked(

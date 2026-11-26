@@ -382,18 +382,161 @@ fn with_skills(
     if names.is_empty() {
         return Ok(instruction.to_string());
     }
+    let mut list = Vec::new();
     for name in &names {
         let s = crate::skills::find(core, view, name).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
             !s.disabled,
             "the skill `{name}` is switched off by the user"
         );
+        // The name the skill has now, when it was asked for by one it had before (design-skills 7.8).
+        list.push(format!("`{}`", s.name));
     }
-    let list: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
     Ok(format!(
-        "Before you start, read these skills with `skill`: {}.\n\n{instruction}",
+        "{SKILLS_LEAD}{}.\n\n{instruction}",
         list.join(", ")
     ))
+}
+
+const SKILLS_LEAD: &str = "Before you start, read these skills with `skill`: ";
+
+/// A skill was renamed (design-skills 7.8): the tasks that have not started yet and were told to read it under
+/// its old name `old` (`task_create`'s `skills`) are told the new one. Only the line `with_skills` wrote.
+pub(crate) fn skill_renamed(
+    core: &Core,
+    renamed: &crate::skills::Skill,
+    old: &str,
+) -> anyhow::Result<()> {
+    use crate::skills::Scope;
+    core.db.with(|c| {
+        let mut st = c.prepare(
+            "SELECT e.id, e.body, t.bot_id, t.project_id FROM tasks t
+               JOIN events e ON e.id = (SELECT MIN(id) FROM events WHERE thread_id = t.thread_id AND kind = 'message')
+              WHERE t.status = 'queued' AND t.started_at IS NULL",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (event, body, bot, project) in rows {
+            let seen = match renamed.scope() {
+                Scope::All => true,
+                Scope::Bot(id) => id == bot,
+                Scope::Project(id) => Some(id) == project,
+            };
+            let Ok(Message::User { mut content, timestamp }) = serde_json::from_str::<Message>(&body)
+            else {
+                continue;
+            };
+            let Some(Content::Text { text }) = content.first_mut() else {
+                continue;
+            };
+            let Some((line, rest)) = text
+                .strip_prefix(SKILLS_LEAD)
+                .and_then(|t| t.split_once('\n'))
+            else {
+                continue;
+            };
+            let (was, now) = (format!("`{old}`"), format!("`{}`", renamed.name));
+            if !seen || !line.contains(&was) {
+                continue;
+            }
+            *text = format!("{SKILLS_LEAD}{}\n{rest}", line.replace(&was, &now));
+            c.execute(
+                "UPDATE events SET body = ?2 WHERE id = ?1",
+                params![event, serde_json::to_string(&Message::User { content, timestamp })?],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// "Undo this change" of the skills history (design-skills 7.5, 7.7). A change to a repository's skill lives in
+/// a task's branch or, once integrated, in the default branch, and the main checkout is not written from
+/// here: the task whose review made the change puts the saved files back on its branch (not integrated yet),
+/// or a small new task of the same project does (integrated), and either goes through the ordinary
+/// integration. Every other change is undone at once (`skills::revert`).
+pub fn revert_skill_event(
+    core: &Arc<Core>,
+    event_id: i64,
+    force: bool,
+) -> anyhow::Result<crate::skills::Skill> {
+    let Some(undo) = crate::skills::repo_undo(core, event_id, force)? else {
+        return crate::skills::revert(core, event_id, force);
+    };
+    let name = &undo.skill.name;
+    let steps: Vec<String> = undo
+        .files
+        .iter()
+        .map(|f| match &f.stored {
+            Some(saved) => format!("- Make `{}` an exact copy of `{saved}` (use `cp`).", f.path),
+            None => format!("- Delete `{}`.", f.path),
+        })
+        .collect();
+    let steps = steps.join("\n");
+    let subject = format!("skills: undo the review's change to {name}");
+    let by = if undo.merged {
+        let from = get(core, undo.task_id)?;
+        let mut scope = crate::scope::Scope {
+            invariants: "Change no other file.".into(),
+            ..Default::default()
+        };
+        scope.widen(
+            &undo
+                .files
+                .iter()
+                .map(|f| crate::scope::Change {
+                    kind: if f.stored.is_some() {
+                        crate::scope::Kind::Modified
+                    } else {
+                        crate::scope::Kind::Deleted
+                    },
+                    path: f.path.clone(),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let input = TaskInput {
+            title: format!("Undo the skill review's change to `{name}`"),
+            goal: format!(
+                "The user undid a change the skill review of task #{} made to the repository's skill `{name}`. \
+                 Put the files back as they were before that change. Paths are relative to the repository root; \
+                 the saved copies are outside it.\n{steps}",
+                undo.task_id
+            ),
+            scope,
+            acceptance: format!(
+                "The files are byte for byte what the steps say and are committed in one commit with the subject \
+                 `{subject}`."
+            ),
+            solution_space: "Given: do exactly the steps, nothing else.".into(),
+            model: None,
+            role: Some(roles::SMOL.into()),
+            project_id: Some(undo.project),
+            worktree: None,
+            skills: Vec::new(),
+        };
+        create(core, from.bot_id, &input)?.id
+    } else {
+        send(
+            core,
+            undo.task_id,
+            format!(
+                "The user undid a change the skill review made on this branch to the repository's skill \
+                 `{name}`. Put the files back as they were before that change and commit them in one commit \
+                 with the subject `{subject}`; change nothing else. Paths are relative to the repository root; \
+                 the saved copies are outside it.\n{steps}"
+            ),
+        )?;
+        undo.task_id
+    };
+    crate::skills::record_repo_undo(core, &undo, event_id, by)?;
+    Ok(undo.skill)
 }
 
 pub fn get(core: &Core, id: i64) -> anyhow::Result<Task> {

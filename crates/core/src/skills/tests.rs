@@ -925,15 +925,14 @@ fn patching_is_checked_and_locks_and_owners_are_respected() {
     assert!(write_file(&e.core, Actor::Bot(a.id), &g, "references/a.md", "x").is_err());
     assert!(write_file(&e.core, Actor::User, &g, "references/a.md", "x").is_ok());
 
-    // External and repository skills are not written here.
-    write_skill(
-        &e.home.join(".claude/skills"),
-        "ext",
-        &skill_text("ext", "External"),
-    );
-    e.sync();
-    let ext = e.row("ext", Kind::External);
-    assert!(patch(&e.core, Actor::User, &ext, None, "Body.", "x").is_err());
+    // A repository skill is not written here: not by the user, not by a bot (the review fixes it in a task's
+    // worktree, `the_review_fixes_a_repository_skill_in_the_tasks_worktree_only`).
+    let repo = e.data.join("repo");
+    let r = repo_skill(&e, &repo, "r");
+    let err = patch(&e.core, Actor::User, &r, None, "Body.", "x").unwrap_err();
+    assert!(err.to_string().contains("repository skill"), "{err}");
+    assert!(patch(&e.core, Actor::Bot(a.id), &r, None, "Body.", "x").is_err());
+    assert!(skill_file(&r).contains("Body."));
 }
 
 #[test]
@@ -2139,4 +2138,864 @@ fn each_bots_list_size_is_counted() {
     let p = peek(&e.core, e.row("w", Kind::Shared).id).unwrap();
     assert!(p.text.starts_with("---\nname: w"));
     assert_eq!(e.row("w", Kind::Shared).read_count, 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The user's skills, external and repository skills, and renaming (SK-P1).
+
+/// Project 1 with its main checkout at `repo` and the skill `.claude/skills/<name>` in it.
+fn repo_skill(e: &Env, repo: &Path, name: &str) -> Skill {
+    write_skill(
+        &repo.join(".claude/skills"),
+        name,
+        &skill_text(name, "From the repository"),
+    );
+    e.core
+        .db
+        .with(|c| {
+            Ok(c.execute(
+                "INSERT OR IGNORE INTO projects(id, name, path, default_branch, created_at) VALUES (1, 'web', ?1, 'main', 0)",
+                [dir_str(repo)],
+            )?)
+        })
+        .unwrap();
+    e.sync();
+    e.row(name, Kind::Repo)
+}
+
+/// An external skill directory under the data directory (not the real home), read by the scan.
+fn external(e: &Env, name: &str, text: &str) -> Skill {
+    let ext = e.data.join("ext");
+    e.core
+        .db
+        .set_setting(EXTERNAL_DIRS_KEY, &vec![dir_str(&ext)])
+        .unwrap();
+    write_skill(&ext, name, text);
+    sync(&e.core).unwrap();
+    e.row(name, Kind::External)
+}
+
+fn actions(e: &Env, id: i64) -> Vec<String> {
+    events(&e.core, id)
+        .unwrap()
+        .into_iter()
+        .map(|x| x.action)
+        .collect()
+}
+
+/// 7.3: a bot and the review change the user's own skills (global, the bot's) and external ones; the lock, the
+/// view, links and the frontmatter check hold for all of them.
+#[test]
+fn the_users_and_external_skills_are_changed_and_locked_ones_and_links_are_not() {
+    let e = env();
+    let (a, b) = (new_bot(&e, "A"), new_bot(&e, "B"));
+    let global = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "One.",
+        None,
+    )
+    .unwrap();
+    let own = create(
+        &e.core,
+        Target::Bot(a.id),
+        Actor::User,
+        "own",
+        "Own",
+        "One.",
+        None,
+    )
+    .unwrap();
+    let ext = external(&e, "x", &skill_text("x", "External"));
+
+    for (n, actor) in [Actor::Bot(a.id), review(&e, a.id)].into_iter().enumerate() {
+        let (was, now) = (["One.", "Two."][n], ["Two.", "Three."][n]);
+        assert_eq!(
+            patch(&e.core, actor, &global, None, was, now)
+                .unwrap()
+                .patch_count,
+            n as i64 + 1
+        );
+        patch(&e.core, actor, &own, None, was, now).unwrap();
+        let (was, now) = (["Body.", "Body two."][n], ["Body two.", "Body three."][n]);
+        patch(&e.core, actor, &ext, None, was, now).unwrap();
+        write_file(&e.core, actor, &ext, "references/more.md", "More.").unwrap();
+    }
+    assert!(skill_file(&global).contains("Three.") && skill_file(&own).contains("Three."));
+    assert!(skill_file(&ext).contains("Body three."));
+    assert!(Path::new(&ext.dir).join("references/more.md").is_file());
+    // In the history as the review's, with its task, and undone in place.
+    let line = events(&e.core, ext.id).unwrap()[1].clone();
+    assert_eq!(
+        (line.actor.as_str(), line.task_id),
+        ("review", Some(700 + a.id))
+    );
+    assert!(line.revertable && line.unread);
+    // The external file has no temporary file left beside it.
+    let left: Vec<_> = std::fs::read_dir(&ext.dir)
+        .unwrap()
+        .flatten()
+        .map(|d| d.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(left.iter().all(|n| !n.starts_with('.')), "{left:?}");
+
+    // Another bot's review sees neither A's own skill nor may change it; the global and external ones it may.
+    assert!(patch(&e.core, review(&e, b.id), &own, None, "Three.", "x").is_err());
+    assert!(patch(&e.core, review(&e, b.id), &global, None, "Three.", "Four.").is_ok());
+
+    // 4.3 rule 10: the name is changed by `rename` only, and the description stays.
+    let err = patch(&e.core, review(&e, a.id), &ext, None, "name: x", "name: y").unwrap_err();
+    assert!(err.to_string().contains("`rename`"), "{err}");
+    assert!(
+        patch(
+            &e.core,
+            review(&e, a.id),
+            &ext,
+            None,
+            "description: External",
+            "description:"
+        )
+        .is_err()
+    );
+    assert!(patch(&e.core, review(&e, a.id), &ext, None, "---\nname", "name").is_err());
+    let key = format!("sk-ant-{}", "a1".repeat(20));
+    assert!(patch(&e.core, review(&e, a.id), &ext, None, "Body three.", &key).is_err());
+
+    // Locked: nothing is written by a bot or the review, whatever the action; the user still writes.
+    for s in [&global, &own, &ext] {
+        e.lock(s.id);
+    }
+    for s in [&global, &own, &ext] {
+        let s = e.core.db.with(|c| get(c, s.id)).unwrap().unwrap();
+        let before = skill_file(&s);
+        for actor in [Actor::Bot(a.id), review(&e, a.id)] {
+            let err = patch(&e.core, actor, &s, None, "---", "x").unwrap_err();
+            assert!(err.to_string().contains("locked"), "{err}");
+            assert!(write_file(&e.core, actor, &s, "references/a.md", "x").is_err());
+            assert!(rename(&e.core, actor, &s, "other-name").is_err());
+        }
+        assert_eq!(skill_file(&s), before);
+    }
+    let x = e.row("x", Kind::External);
+    assert!(remove_file(&e.core, Actor::Bot(a.id), &x, "references/more.md").is_err());
+    assert!(remove_file(&e.core, Actor::User, &x, "references/more.md").is_ok());
+
+    // A linked external skill (directory or file) is never written.
+    let real = e.data.join("elsewhere/linked");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join(SKILL_FILE), skill_text("linked", "Linked")).unwrap();
+    std::os::unix::fs::symlink(&real, e.data.join("ext/linked")).unwrap();
+    write_skill(&e.data.join("ext"), "filelink", "x");
+    std::fs::remove_file(e.data.join("ext/filelink").join(SKILL_FILE)).unwrap();
+    std::fs::write(
+        e.data.join("elsewhere/f.md"),
+        skill_text("filelink", "File link"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        e.data.join("elsewhere/f.md"),
+        e.data.join("ext/filelink").join(SKILL_FILE),
+    )
+    .unwrap();
+    sync(&e.core).unwrap();
+    for name in ["linked", "filelink"] {
+        let s = e.row(name, Kind::External);
+        for actor in [Actor::User, Actor::Bot(a.id), review(&e, a.id)] {
+            let err = patch(&e.core, actor, &s, None, "Body.", "x").unwrap_err();
+            assert!(err.to_string().contains("link"), "{err}");
+            assert!(rename(&e.core, actor, &s, "moved").is_err());
+        }
+    }
+    assert!(
+        std::fs::read_to_string(real.join(SKILL_FILE))
+            .unwrap()
+            .contains("Body.")
+    );
+}
+
+/// 7.6: a file changed outside since it was last seen is noted (`external_changed`, once), the write works on
+/// what is there now, and a change that lands between the read and the rename is never overwritten.
+#[test]
+fn an_outside_change_is_noted_and_never_overwritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let a = new_bot(&e, "A");
+    let x = external(&e, "x", &skill_text("x", "External"));
+    let path = Path::new(&x.dir).join(SKILL_FILE);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    // Claude Code (or an editor) rewrites the file; the row still has the old hash.
+    std::fs::write(
+        &path,
+        skill_file(&x).replace("Body.", "Body, edited outside."),
+    )
+    .unwrap();
+    // The text the writer remembers is gone: refused, nothing written.
+    assert!(patch(&e.core, Actor::Bot(a.id), &x, None, "Body.\n", "Mine.\n").is_err());
+    patch(
+        &e.core,
+        Actor::Bot(a.id),
+        &x,
+        None,
+        "edited outside",
+        "edited outside, then here",
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("Body, edited outside, then here."), "{text}");
+    assert_eq!(
+        actions(&e, x.id),
+        ["patched", "external_changed"],
+        "noted once"
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    // The saved version is the outside one, so undoing goes back to it and not to something older.
+    let line = events(&e.core, x.id).unwrap()[0].clone();
+    revert(&e.core, line.id, false).unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("Body, edited outside.")
+    );
+
+    // Between the temporary file and the rename the file changes once: the write is worked out again from it.
+    let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = hits.clone();
+    write::BEFORE_RENAME.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+            if p.ends_with(SKILL_FILE) {
+                seen.set(seen.get() + 1);
+                if seen.get() == 1 {
+                    let now = std::fs::read_to_string(p).unwrap();
+                    std::fs::write(p, now.replace("# x", "# x (raced)")).unwrap();
+                }
+            }
+        }));
+    });
+    let before = actions(&e, x.id).len();
+    patch(
+        &e.core,
+        Actor::Bot(a.id),
+        &x,
+        None,
+        "edited outside",
+        "kept",
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("# x (raced)") && text.contains("Body, kept."),
+        "{text}"
+    );
+    assert_eq!(hits.get(), 2);
+    assert_eq!(
+        actions(&e, x.id)[..actions(&e, x.id).len() - before],
+        ["patched", "external_changed"],
+        "the write that lost the race left no line"
+    );
+
+    // It keeps changing: after the one retry the write gives up and the outside text stays.
+    let n = std::rc::Rc::new(std::cell::Cell::new(0));
+    let m = n.clone();
+    write::BEFORE_RENAME.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+            m.set(m.get() + 1);
+            let now = std::fs::read_to_string(p).unwrap();
+            std::fs::write(p, format!("{now}outside {}\n", m.get())).unwrap();
+        }));
+    });
+    let lines = actions(&e, x.id).len();
+    let err = patch(&e.core, Actor::Bot(a.id), &x, None, "kept", "lost").unwrap_err();
+    write::BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+    assert!(err.to_string().contains("changed by someone else"), "{err}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("outside 2") && text.contains("kept") && !text.contains("lost"),
+        "{text}"
+    );
+    assert_eq!(n.get(), 2, "one retry");
+    // Only the note that it changed outside was added; no write.
+    assert_eq!(
+        actions(&e, x.id)[..actions(&e, x.id).len() - lines],
+        ["external_changed"]
+    );
+    assert!(!Path::new(&x.dir).join(".SKILL.md.tmp").exists());
+}
+
+/// A task of project 1 in a worktree (a directory git would call one) that holds a copy of the repository's
+/// skills. Returns the review of that task and the worktree.
+fn task_in_worktree(e: &Env, bot: i64, repo: &Path) -> (Actor, PathBuf) {
+    let tree = e.data.join("wt");
+    std::fs::create_dir_all(tree.join(".git")).unwrap();
+    for entry in std::fs::read_dir(repo.join(".claude/skills"))
+        .unwrap()
+        .flatten()
+    {
+        let to = tree.join(".claude/skills").join(entry.file_name());
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::copy(entry.path().join(SKILL_FILE), to.join(SKILL_FILE)).unwrap();
+    }
+    let Actor::Review { task, .. } = review(e, bot) else {
+        unreachable!()
+    };
+    e.core
+        .db
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE tasks SET project_id = 1, isolation = 'worktree', worktree = ?2 WHERE id = ?1",
+                params![task, dir_str(&tree)],
+            )?)
+        })
+        .unwrap();
+    let actor = Actor::Review {
+        bot,
+        task,
+        project: Some(1),
+    };
+    (actor, tree)
+}
+
+/// A review of `task` that runs before the integration (`in_turn`) or after it; returns its row.
+fn running_review(e: &Env, task: i64, in_turn: bool) -> i64 {
+    e.core
+        .db
+        .with(|c| {
+            c.execute(
+                "INSERT INTO skill_reviews(ts, task_id, tool_calls, method, in_turn) VALUES (0, ?1, 1, 'fork', ?2)",
+                params![task, in_turn],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .unwrap()
+}
+
+/// 7.7: the review fixes a repository's skill inside its task's worktree, never in the main checkout; not with
+/// the project's switch off, not without a worktree, not after the turn was integrated, not when locked.
+#[test]
+fn the_review_fixes_a_repository_skill_in_the_tasks_worktree_only() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let repo = e.data.join("repo");
+    let r = repo_skill(&e, &repo, "r");
+    let main = skill_file(&r);
+    let (actor, tree) = task_in_worktree(&e, a.id, &repo);
+    let task = actor.task().unwrap();
+    let in_tree = tree.join(".claude/skills/r").join(SKILL_FILE);
+    // The task changed its copy; the review reads and fixes that copy.
+    std::fs::write(&in_tree, main.replace("Body.", "Body of the branch.")).unwrap();
+    let project_view = View {
+        bot: Some(a.id),
+        project: Some(1),
+    };
+    let tree_of = e.core.db.with(|c| task_tree(c, task)).unwrap().unwrap();
+    assert_eq!(tree_of.dir_of(&r), Some(tree.join(".claude/skills/r")));
+    let text = read_in(&e.core, project_view, None, "r", None, Some(&tree_of)).unwrap();
+    assert!(
+        text.contains("Body of the branch.") && text.contains(&dir_str(&tree)),
+        "{text}"
+    );
+
+    // No review is running before the integration: refused.
+    let err = patch(&e.core, actor, &r, None, "of the branch", "fixed").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("before the task's turn is integrated"),
+        "{err}"
+    );
+    let late = running_review(&e, task, false);
+    assert!(patch(&e.core, actor, &r, None, "of the branch", "fixed").is_err());
+    e.core
+        .db
+        .with(|c| Ok(c.execute("DELETE FROM skill_reviews WHERE id = ?1", [late])?))
+        .unwrap();
+    let row = running_review(&e, task, true);
+
+    // The project's switch is off: read only.
+    set_repo_autofix(&e.core, 1, false).unwrap();
+    let err = patch(&e.core, actor, &r, None, "of the branch", "fixed").unwrap_err();
+    assert!(err.to_string().contains("switched off"), "{err}");
+    assert!(
+        std::fs::read_to_string(&in_tree)
+            .unwrap()
+            .contains("of the branch")
+    );
+    set_repo_autofix(&e.core, 1, true).unwrap();
+
+    // Locked: refused.
+    e.lock(r.id);
+    let locked = e.row("r", Kind::Repo);
+    assert!(
+        patch(&e.core, actor, &locked, None, "of the branch", "fixed")
+            .unwrap_err()
+            .to_string()
+            .contains("locked")
+    );
+    e.core
+        .db
+        .with(|c| Ok(c.execute("UPDATE skills SET locked = 0", [])?))
+        .unwrap();
+
+    // Fixed in the worktree; the main checkout is as it was, and its row's hash too (nothing "changed outside").
+    let after = patch(&e.core, actor, &r, None, "of the branch", "fixed").unwrap();
+    write_file(&e.core, actor, &r, "references/how.md", "How.").unwrap();
+    assert!(
+        std::fs::read_to_string(&in_tree)
+            .unwrap()
+            .contains("Body fixed.")
+    );
+    assert!(tree.join(".claude/skills/r/references/how.md").is_file());
+    assert_eq!(skill_file(&r), main);
+    assert!(!repo.join(".claude/skills/r/references").exists());
+    assert_eq!(
+        (after.hash.as_str(), after.patch_count),
+        (r.hash.as_str(), 1)
+    );
+    assert_eq!(actions(&e, r.id), ["patched", "patched"]);
+    assert_eq!(
+        review_files(&e.core, task).unwrap(),
+        [
+            ("r".to_string(), ".claude/skills/r/SKILL.md".to_string()),
+            (
+                "r".to_string(),
+                ".claude/skills/r/references/how.md".to_string()
+            )
+        ]
+    );
+    // A repository skill is not renamed, and nobody else writes it even now.
+    assert!(rename(&e.core, actor, &r, "s").is_err());
+    assert!(patch(&e.core, Actor::Bot(a.id), &r, None, "Body.", "x").is_err());
+    // Another task's review (no worktree of its own) does not write this one's.
+    let b = new_bot(&e, "B");
+    let Actor::Review { task: other, .. } = review(&e, b.id) else {
+        unreachable!()
+    };
+    running_review(&e, other, true);
+    let stranger = Actor::Review {
+        bot: b.id,
+        task: other,
+        project: Some(1),
+    };
+    let err = patch(&e.core, stranger, &r, None, "Body.", "x").unwrap_err();
+    assert!(err.to_string().contains("no worktree"), "{err}");
+
+    // The review ended: closed again.
+    e.core
+        .db
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE skill_reviews SET result = 'done' WHERE id = ?1",
+                [row],
+            )?)
+        })
+        .unwrap();
+    assert!(patch(&e.core, actor, &r, None, "fixed", "again").is_err());
+
+    // Undoing is a task's work (7.7): on the task's own branch before the integration, a new task after it.
+    let line = events(&e.core, r.id).unwrap()[1].clone();
+    assert_eq!(
+        (line.files.as_slice(), line.revertable, line.changed_since),
+        (&["SKILL.md".to_string()][..], true, false)
+    );
+    assert!(
+        revert(&e.core, line.id, false).is_err(),
+        "never written from here"
+    );
+    let undo = repo_undo(&e.core, line.id, false).unwrap().unwrap();
+    assert_eq!((undo.task_id, undo.project, undo.merged), (task, 1, false));
+    assert_eq!(undo.files[0].path, ".claude/skills/r/SKILL.md");
+    let saved = std::fs::read_to_string(undo.files[0].stored.as_ref().unwrap()).unwrap();
+    assert!(saved.contains("Body of the branch."));
+    // The other line made a file: undoing it removes that file.
+    let made = events(&e.core, r.id).unwrap()[0].clone();
+    let files = repo_undo(&e.core, made.id, false).unwrap().unwrap().files;
+    assert_eq!(
+        files,
+        [RepoFile {
+            path: ".claude/skills/r/references/how.md".into(),
+            stored: None
+        }]
+    );
+    // Integrated: the main checkout has what the review left, until someone changes it again.
+    e.core
+        .db
+        .with(|c| {
+            Ok(c.execute(
+                "UPDATE tasks SET merge_state = 'merged' WHERE id = ?1",
+                [task],
+            )?)
+        })
+        .unwrap();
+    std::fs::copy(&in_tree, Path::new(&r.dir).join(SKILL_FILE)).unwrap();
+    assert!(repo_undo(&e.core, line.id, false).unwrap().unwrap().merged);
+    std::fs::write(
+        Path::new(&r.dir).join(SKILL_FILE),
+        main.replace("Body.", "Body, by hand."),
+    )
+    .unwrap();
+    assert!(events(&e.core, r.id).unwrap()[1].changed_since);
+    assert!(
+        repo_undo(&e.core, line.id, false).is_err(),
+        "needs the confirmation"
+    );
+    let undo = repo_undo(&e.core, line.id, true).unwrap().unwrap();
+    record_repo_undo(&e.core, &undo, line.id, task).unwrap();
+    let lines = events(&e.core, r.id).unwrap();
+    assert_eq!(
+        (lines[0].action.as_str(), lines[0].task_id),
+        ("reverted", Some(task))
+    );
+    assert!(!lines[2].revertable, "handed over once");
+    // A line of another kind of skill is not this path's.
+    let g = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "g",
+        "Global",
+        "One.",
+        None,
+    )
+    .unwrap();
+    assert!(
+        repo_undo(&e.core, events(&e.core, g.id).unwrap()[0].id, false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn alias_rows(e: &Env, id: i64) -> Vec<String> {
+    e.core.db.with(|c| aliases_of(c, id)).unwrap()
+}
+
+#[test]
+fn names_are_replaced_as_whole_names_only() {
+    assert_eq!(
+        replace_name(
+            "Use `old-way`, /old-way and skill(old-way). old-way",
+            "old-way",
+            "new"
+        ),
+        Some("Use `new`, /new and skill(new). new".into())
+    );
+    assert_eq!(
+        replace_name("old-way-2 my-old-way old-ways xold-way", "old-way", "new"),
+        None
+    );
+    assert_eq!(
+        replace_name("old-wayold-way old-way", "old-way", "n"),
+        Some("old-wayold-way n".into())
+    );
+    assert_eq!(replace_name("Old-Way", "old-way", "n"), None);
+}
+
+/// 7.8: `rename` moves the directory, sets the frontmatter's name, keeps the row (lock, reads), leaves the old
+/// name as an alias `skill` still finds, rewrites what other skills call it, and is undone as one group.
+#[test]
+fn a_rename_keeps_the_row_rewrites_references_and_leaves_the_old_name_behind() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let bot = Actor::Bot(a.id);
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "old-way",
+        "Old",
+        "The old-way itself.",
+        None,
+    )
+    .unwrap();
+    read(&e.core, view(a.id), None, "old-way", None).unwrap();
+    let user = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "user",
+        "User",
+        "See `old-way` and /old-way, not old-way-2.",
+        None,
+    )
+    .unwrap();
+    write_file(
+        &e.core,
+        Actor::User,
+        &user,
+        "references/more.md",
+        "Then old-way again.",
+    )
+    .unwrap();
+    let locked = create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "kept",
+        "Kept",
+        "Calls old-way.",
+        None,
+    )
+    .unwrap();
+    e.lock(locked.id);
+    let other_bot = new_bot(&e, "B");
+    let theirs = create(
+        &e.core,
+        Target::Bot(other_bot.id),
+        Actor::User,
+        "theirs",
+        "Theirs",
+        "Calls old-way.",
+        None,
+    )
+    .unwrap();
+    external(
+        &e,
+        "ext",
+        &skill_text("ext", "External").replace("Body.", "Run old-way first."),
+    );
+    // A task that waits to start was told to read the skill.
+    e.core
+        .db
+        .with(|c| {
+            c.execute_batch(
+                "INSERT INTO threads(id, kind, bot_id, created_at) VALUES (900, 'task', 1, 0);
+                 INSERT INTO tasks(id, bot_id, thread_id, title, model, status, created_at, updated_at)
+                   VALUES (900, 1, 900, 't', 'test/m', 'queued', 0, 0);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let first = router::Message::User {
+        content: vec![router::Content::Text {
+            text: "Before you start, read these skills with `skill`: `old-way`, `user`.\n\nDo old-way things.".into(),
+        }],
+        timestamp: 0,
+    };
+    crate::thread::append_input(&e.core, 900, &first, "bot").unwrap();
+
+    // Refused: a bad name, a name in use, the same name.
+    for bad in ["Old Way", "user", "old-way", "../x"] {
+        assert!(rename(&e.core, bot, &s, bad).is_err(), "{bad}");
+    }
+    let done = rename(&e.core, bot, &s, "new-way").unwrap();
+    assert_eq!(
+        (done.id, done.name.as_str(), done.read_count),
+        (s.id, "new-way", 1)
+    );
+    assert_eq!(done.dir, dir_str(&shared_dir(&e.data).join("new-way")));
+    assert!(!Path::new(&s.dir).exists());
+    let text = skill_file(&done);
+    assert!(
+        text.contains("name: new-way\n") && text.contains("The old-way itself."),
+        "{text}"
+    );
+    assert_eq!(done.hash, sha256_hex(text.as_bytes()));
+    assert_eq!(
+        e.rows()
+            .iter()
+            .filter(|r| r.name == "new-way" || r.name == "old-way")
+            .count(),
+        1
+    );
+
+    // References: the user's skill and its supporting file and the external skill follow; the locked one and
+    // another bot's (which this bot does not see) stay and are named on the line.
+    assert!(
+        skill_file(&e.row("user", Kind::Shared))
+            .contains("See `new-way` and /new-way, not old-way-2.")
+    );
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&user.dir).join("references/more.md")).unwrap(),
+        "Then new-way again."
+    );
+    assert!(skill_file(&e.row("ext", Kind::External)).contains("Run new-way first."));
+    assert!(
+        skill_file(&locked).contains("Calls old-way.")
+            && skill_file(&theirs).contains("Calls old-way.")
+    );
+    let line = events(&e.core, s.id).unwrap()[0].clone();
+    assert_eq!(
+        (
+            line.action.as_str(),
+            line.name.as_str(),
+            line.name_now.as_deref()
+        ),
+        ("renamed", "old-way", Some("new-way"))
+    );
+    assert_eq!(line.moved_from.as_deref(), Some(s.dir.as_str()));
+    assert!(
+        line.summary
+            .contains("references not changed: kept, theirs"),
+        "{}",
+        line.summary
+    );
+    assert!(line.revertable && line.unread && line.actor == "bot");
+    let group = line.group_id.clone().unwrap();
+    let grouped = feed(&e.core, None, FEED_LIMIT)
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.group_id.as_deref() == Some(&group))
+        .count();
+    assert_eq!(grouped, 4, "the rename, two files of `user`, `ext`");
+    // The waiting task is told the new name; the rest of its instruction is as it was.
+    let told = crate::tasks::get(&e.core, 900).unwrap().instruction;
+    assert_eq!(
+        told,
+        "Before you start, read these skills with `skill`: `new-way`, `user`.\n\nDo old-way things."
+    );
+
+    // The old name leads to the skill and the read counts for it; the list has the new name only.
+    assert_eq!(alias_rows(&e, s.id), ["old-way"]);
+    let (found, aliased) = find_aliased(&e.core, view(a.id), "old-way").unwrap();
+    assert_eq!((found.id, aliased), (s.id, true));
+    let body = read(&e.core, view(a.id), None, "old-way", None).unwrap();
+    assert!(
+        body.contains("# Skill `new-way`") && body.contains("`old-way` is now `new-way`"),
+        "{body}"
+    );
+    assert_eq!(e.row("new-way", Kind::Shared).read_count, 2);
+    let listed = section(&e, a.id);
+    assert!(
+        listed.contains("- new-way:") && !listed.contains("- old-way"),
+        "{listed}"
+    );
+    // The old name is not free: no new skill and no other rename takes it.
+    for actor in [Actor::User, bot] {
+        let err = create(
+            &e.core,
+            Target::Shared,
+            actor,
+            "old-way",
+            "Again",
+            "Text",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("was the name of the skill `new-way`"),
+            "{err}"
+        );
+    }
+    assert!(
+        rename(
+            &e.core,
+            Actor::User,
+            &e.row("user", Kind::Shared),
+            "old-way"
+        )
+        .is_err()
+    );
+    // `patch` cannot do a rename's work.
+    assert!(patch(&e.core, bot, &done, None, "name: new-way", "name: third").is_err());
+
+    // Undoing the line undoes the group: directory, name, references. The names swap places as aliases.
+    revert(&e.core, line.id, false).unwrap();
+    let back = e.row("old-way", Kind::Shared);
+    assert_eq!((back.id, back.dir.as_str()), (s.id, s.dir.as_str()));
+    assert!(skill_file(&back).contains("name: old-way\n"));
+    assert!(skill_file(&e.row("user", Kind::Shared)).contains("See `old-way` and /old-way"));
+    assert!(skill_file(&e.row("ext", Kind::External)).contains("Run old-way first."));
+    assert_eq!(alias_rows(&e, s.id), ["new-way"]);
+    assert_eq!(
+        find(&e.core, view(a.id), "new-way").unwrap().name,
+        "old-way"
+    );
+    // And the undo is undone (a rename again), then the user frees the old name.
+    let undo = events(&e.core, s.id).unwrap()[0].clone();
+    assert_eq!(undo.action, "renamed");
+    revert(&e.core, undo.id, false).unwrap();
+    assert_eq!(e.row("new-way", Kind::Shared).id, s.id);
+    assert_eq!(alias_rows(&e, s.id), ["old-way"]);
+    assert_eq!(peek(&e.core, s.id).unwrap().aliases, ["old-way"]);
+    remove_alias(&e.core, s.id, "old-way").unwrap();
+    assert!(find(&e.core, view(a.id), "old-way").is_err());
+    assert!(
+        create(
+            &e.core,
+            Target::Shared,
+            Actor::User,
+            "old-way",
+            "Again",
+            "Text",
+            None
+        )
+        .is_ok()
+    );
+
+    // A lock goes with the row through a rename by the user, and stops everyone else's.
+    let now = e.row("new-way", Kind::Shared);
+    e.lock(now.id);
+    let now = e.row("new-way", Kind::Shared);
+    assert!(rename(&e.core, bot, &now, "fourth").is_err());
+    let fourth = rename(&e.core, Actor::User, &now, "fourth").unwrap();
+    assert!(fourth.locked && fourth.id == s.id);
+
+    // An external skill whose frontmatter has no name and CRLF lines keeps both ways of writing.
+    let crlf = external(&e, "plain", "---\r\ndescription: Plain\r\n---\r\nBody.\r\n");
+    let renamed = rename(&e.core, review(&e, a.id), &crlf, "plainer").unwrap();
+    assert_eq!(
+        skill_file(&renamed),
+        "---\r\nname: plainer\r\ndescription: Plain\r\n---\r\nBody.\r\n"
+    );
+    assert_eq!(renamed.dir, dir_str(&e.data.join("ext/plainer")));
+    // At most ten old names; the oldest go.
+    let mut cur = renamed;
+    for i in 0..11 {
+        cur = rename(&e.core, Actor::User, &cur, &format!("plain-{i}")).unwrap();
+    }
+    let old = alias_rows(&e, cur.id);
+    assert_eq!(old.len(), ALIASES_MAX);
+    assert!(!old.contains(&"plain".to_string()) && old.contains(&"plain-9".to_string()));
+}
+
+/// 6.6: `skill_manage` has `rename`, for a skill the bot has just read; afterwards `skill` answers to both names.
+#[tokio::test]
+async fn the_tool_renames_a_skill_the_bot_has_read() {
+    use crate::agent::ToolCx;
+    let e = env();
+    let a = new_bot(&e, "A");
+    create(
+        &e.core,
+        Target::Shared,
+        Actor::User,
+        "tip",
+        "A tip",
+        "Do it.",
+        None,
+    )
+    .unwrap();
+    let cx = ToolCx {
+        thread_id: a.thread_id,
+        cwd: e.data.clone(),
+        cancel: Default::default(),
+        spill_dir: None,
+        web: None,
+    };
+    let manage = crate::tools::skill_manage_tool(&e.core, a.id);
+    let read = crate::tools::skill_tool(&e.core, a.id, None);
+    let call = serde_json::json!({"action": "rename", "name": "tip", "new_name": "hint"});
+    let out = manage.call(call.clone(), &cx).await;
+    assert!(out.is_error, "not read yet");
+    read.call(serde_json::json!({"name": "tip"}), &cx).await;
+    assert!(
+        manage
+            .call(serde_json::json!({"action": "rename", "name": "tip"}), &cx)
+            .await
+            .is_error,
+        "no new name"
+    );
+    let out = manage.call(call, &cx).await;
+    assert!(!out.is_error, "{:?}", out.content);
+    assert!(shared_dir(&e.data).join("hint").join(SKILL_FILE).is_file());
+    for name in ["tip", "hint"] {
+        let out = read.call(serde_json::json!({ "name": name }), &cx).await;
+        assert!(!out.is_error, "{name}");
+    }
+    assert_eq!(e.row("hint", Kind::Shared).read_count, 3);
+    assert!(manage.def().parameters.to_string().contains("\"rename\""));
 }

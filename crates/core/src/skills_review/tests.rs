@@ -613,3 +613,323 @@ async fn start_clears_what_a_cut_off_review_left() {
     // The task's own thread is untouched.
     assert_eq!(thread::load_live(&core, t.thread_id).unwrap().1.len(), 1);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The repository's skills (7.7, SK-P1).
+
+const DEPLOY: &str = ".claude/skills/deploy/SKILL.md";
+
+/// A project whose repository has the skill `deploy`, and a task in it that may change `README.md` only.
+fn repo_task(core: &Arc<Core>, bot: &Bot) -> (tempfile::TempDir, Task) {
+    let repo = crate::worktree::tests::temp_repo();
+    std::fs::create_dir_all(repo.path().join(".claude/skills/deploy")).unwrap();
+    std::fs::write(
+        repo.path().join(DEPLOY),
+        "---\nname: deploy\ndescription: Deploying\n---\nBody.\n",
+    )
+    .unwrap();
+    crate::worktree::tests::sh(repo.path(), "git add -A && git commit -qm skill");
+    let project = crate::projects::create(core, repo.path().to_str().unwrap(), None, None)
+        .unwrap()
+        .project;
+    let mut input = TaskInput {
+        project_id: Some(project.id),
+        ..TaskInput::brief("Edit", "edit the readme")
+    };
+    input.scope.paths = vec!["README.md".into()];
+    (repo, tasks::create(core, bot.id, &input).unwrap())
+}
+
+fn bash(id: &str, command: &str) -> Vec<Content> {
+    ScriptedLlm::tool_call(id, "bash", json!({ "command": command }))
+}
+
+/// The review's two calls: read `deploy`, fix it.
+fn fix_deploy() -> [Vec<Content>; 3] {
+    [
+        ScriptedLlm::tool_call("s1", "skill", json!({"name": "deploy"})),
+        ScriptedLlm::tool_call(
+            "s2",
+            "skill_manage",
+            json!({"action": "patch", "name": "deploy", "old": "Body", "new": "The old key last"}),
+        ),
+        ScriptedLlm::text("Fixed deploy."),
+    ]
+}
+
+fn log(dir: &std::path::Path, rev: &str) -> Vec<String> {
+    crate::worktree::git(dir, &["log", "--format=%s", rev])
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// 7.7: the review fixes the repository's skill in the task's worktree (what it reads there is the branch's
+/// text), the harness commits it to the task's branch apart from the task's commit, the integration takes it
+/// along although the task's scope does not name the file, and a pull request's body would name it. Undoing
+/// it after the integration is a small new task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_fixes_a_repository_skill_in_the_worktree_and_the_branch_carries_it() {
+    let [read, patch, said] = fix_deploy();
+    let (core, llm, _dir) = testutil::core(
+        vec![
+            bash("c1", "echo task > README.md && git commit -qam task"),
+            ScriptedLlm::text("Edited."),
+            learned(),
+            ScriptedLlm::text("Reported."),
+            read,
+            patch,
+            said,
+            ScriptedLlm::text("Relayed"),
+            ScriptedLlm::text(NOOP),
+            // The undo task.
+            ScriptedLlm::text("Undone."),
+            ScriptedLlm::text("Nothing to report."),
+            ScriptedLlm::text("Relayed"),
+            ScriptedLlm::text(NOOP),
+            ScriptedLlm::text(NOOP),
+        ],
+        200_000,
+    );
+    let bot = new_bot(&core);
+    let (repo, t) = repo_task(&core, &bot);
+    let main = repo.path();
+    eventually(|| tasks::get(&core, t.id).unwrap().status == "done").await;
+    let done = tasks::get(&core, t.id).unwrap();
+    assert_eq!(done.merge_state, "merged", "{:?}", done.result);
+    assert_eq!(
+        reviews(&core),
+        [("fork".into(), Some("done".into()))],
+        "the review ran before the integration"
+    );
+    // The main checkout got the fix through the merge, as a commit of its own on top of the task's.
+    let text = std::fs::read_to_string(main.join(DEPLOY)).unwrap();
+    assert!(text.contains("The old key last."), "{text}");
+    let subject = format!("skills: deploy (review of task #{})", t.id);
+    assert_eq!(
+        log(main, "main")[..2],
+        [subject.clone(), "task".to_string()]
+    );
+    let files = crate::worktree::git(main, &["show", "--name-only", "--format=", "main"]).unwrap();
+    assert_eq!(files, DEPLOY);
+    // The history has it as the review's change to a repository skill, with the task.
+    let skill = skills::find(
+        &core,
+        View {
+            bot: Some(bot.id),
+            project: t.project_id,
+        },
+        "deploy",
+    )
+    .unwrap();
+    assert_eq!(skill.kind, Kind::Repo);
+    let line = skills::events(&core, skill.id).unwrap()[0].clone();
+    assert_eq!(
+        (line.action.as_str(), line.actor.as_str(), line.task_id),
+        ("patched", "review", Some(t.id))
+    );
+    assert!(line.revertable && !line.changed_since);
+    // The end of a pull request's body names it.
+    let body = crate::worktree::pr_body(&core, t.id, "Edits the readme.\n").unwrap();
+    assert!(body.starts_with("Edits the readme.\n\nSkills fixed by the skill review"));
+    assert!(body.trim_end().ends_with("`deploy`"), "{body}");
+    {
+        // The review was told it may fix the repository's skill.
+        let seen = llm.seen.lock().unwrap();
+        let told = texts(&seen[4]);
+        assert!(
+            told[told.len() - 1].contains("- deploy [the repository's]: Deploying\n")
+                || told[told.len() - 1].ends_with("- deploy [the repository's]: Deploying"),
+            "{told:?}"
+        );
+    }
+
+    // Undoing after the integration: a small task of the same project, told what to copy where.
+    eventually(|| llm.seen.lock().unwrap().len() >= 9).await;
+    let before = tasks::list(&core, None, true).unwrap().len();
+    tasks::revert_skill_event(&core, line.id, false).unwrap();
+    let all = tasks::list(&core, None, true).unwrap();
+    assert_eq!(all.len(), before + 1);
+    let undo = all.iter().max_by_key(|x| x.id).unwrap().clone();
+    assert_eq!(
+        (undo.project_id, undo.role.as_deref()),
+        (t.project_id, Some("smol"))
+    );
+    assert!(
+        undo.instruction
+            .contains(&format!("Make `{DEPLOY}` an exact copy of `")),
+        "{}",
+        undo.instruction
+    );
+    let lines = skills::events(&core, skill.id).unwrap();
+    assert_eq!(
+        (
+            lines[0].action.as_str(),
+            lines[0].task_id,
+            lines[1].revertable
+        ),
+        ("reverted", Some(undo.id), false)
+    );
+    assert!(tasks::revert_skill_event(&core, line.id, false).is_err());
+    eventually(|| tasks::get(&core, undo.id).unwrap().status == "done").await;
+    // Nothing wrote the main checkout from here.
+    assert!(
+        std::fs::read_to_string(main.join(DEPLOY))
+            .unwrap()
+            .contains("The old key last.")
+    );
+}
+
+/// 7.7: with the project's switch off the review leaves the repository's skill alone, and the turn is
+/// integrated as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_leaves_the_repository_skill_alone_when_the_project_says_so() {
+    let [read, patch, said] = fix_deploy();
+    let (core, llm, _dir) = testutil::core(
+        vec![
+            bash("c1", "echo task > README.md && git commit -qam task"),
+            ScriptedLlm::text("Edited."),
+            learned(),
+            ScriptedLlm::text("Reported."),
+            read,
+            patch,
+            said,
+            ScriptedLlm::text("Relayed"),
+            ScriptedLlm::text(NOOP),
+        ],
+        200_000,
+    );
+    let bot = new_bot(&core);
+    let (repo, t) = repo_task(&core, &bot);
+    skills::set_repo_autofix(&core, t.project_id.unwrap(), false).unwrap();
+    eventually(|| tasks::get(&core, t.id).unwrap().status == "done").await;
+    assert_eq!(tasks::get(&core, t.id).unwrap().merge_state, "merged");
+    assert_eq!(log(repo.path(), "main")[0], "task");
+    assert!(
+        std::fs::read_to_string(repo.path().join(DEPLOY))
+            .unwrap()
+            .contains("Body.")
+    );
+    assert_eq!(
+        count(&core, "SELECT COUNT(*) FROM skill_events"),
+        0,
+        "refused, so no history line"
+    );
+    let seen = llm.seen.lock().unwrap();
+    let told = texts(&seen[4]);
+    assert!(
+        told[told.len() - 1].contains("- deploy [the repository's]: Deploying (read only here)"),
+        "{told:?}"
+    );
+    let last = texts(&seen[6]);
+    assert!(
+        last[last.len() - 1].contains("switched off"),
+        "the tool said why: {last:?}"
+    );
+}
+
+/// 7.7: on a branch that is held the fix stays a commit of the branch (the main checkout does not get it), and
+/// undoing it is the task's own work on that branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_branch_keeps_the_fix_and_the_task_itself_undoes_it() {
+    let [read, patch, said] = fix_deploy();
+    let held = |id: &str| {
+        ScriptedLlm::tool_call(
+            id,
+            "task_report",
+            json!({"outcome": "edited", "decisions": [], "hold_merge": true,
+                "learned": ["the key server wants the old key last", "restart the agent after the swap"]}),
+        )
+    };
+    let (core, llm, _dir) = testutil::core(
+        vec![
+            bash("c1", "echo task > README.md && git commit -qam task"),
+            ScriptedLlm::text("Edited."),
+            held("r1"),
+            ScriptedLlm::text("Reported."),
+            read,
+            patch,
+            said,
+            ScriptedLlm::text("Relayed"),
+            ScriptedLlm::text(NOOP),
+            // The undo, by the same task on its branch.
+            bash(
+                "c2",
+                "git checkout -q HEAD~1 -- .claude/skills/deploy/SKILL.md && git commit -qm 'skills: undo'",
+            ),
+            ScriptedLlm::text("Undone."),
+            held("r2"),
+            ScriptedLlm::text("Reported."),
+            ScriptedLlm::text("Relayed"),
+            ScriptedLlm::text(NOOP),
+        ],
+        200_000,
+    );
+    let bot = new_bot(&core);
+    let (repo, t) = repo_task(&core, &bot);
+    let main = repo.path();
+    eventually(|| tasks::get(&core, t.id).unwrap().status == "done").await;
+    let done = tasks::get(&core, t.id).unwrap();
+    assert_eq!(done.merge_state, "held");
+    let branch = crate::worktree::branch_name(t.id);
+    assert_eq!(
+        log(main, &branch)[..2],
+        [
+            format!("skills: deploy (review of task #{})", t.id),
+            "task".to_string()
+        ]
+    );
+    assert_eq!(log(main, "main")[0], "skill");
+    assert!(
+        std::fs::read_to_string(main.join(DEPLOY))
+            .unwrap()
+            .contains("Body.")
+    );
+    let tree = std::path::PathBuf::from(done.worktree.unwrap());
+    assert!(
+        std::fs::read_to_string(tree.join(DEPLOY))
+            .unwrap()
+            .contains("The old key last.")
+    );
+    assert!(
+        crate::worktree::git(&tree, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty()
+    );
+
+    eventually(|| llm.seen.lock().unwrap().len() >= 9).await;
+    let skill_id = count(&core, "SELECT id FROM skills WHERE name = 'deploy'");
+    let line = skills::events(&core, skill_id).unwrap()[0].clone();
+    assert!(line.revertable && !line.changed_since);
+    let tasks_before = tasks::list(&core, None, true).unwrap().len();
+    tasks::revert_skill_event(&core, line.id, false).unwrap();
+    assert_eq!(
+        tasks::list(&core, None, true).unwrap().len(),
+        tasks_before,
+        "no new task"
+    );
+    eventually(|| llm.seen.lock().unwrap().len() >= 13).await;
+    eventually(|| tasks::get(&core, t.id).unwrap().status == "done").await;
+    {
+        let seen = llm.seen.lock().unwrap();
+        let asked = texts(&seen[9]);
+        assert!(
+            asked[asked.len() - 1].contains(&format!("Make `{DEPLOY}` an exact copy of `")),
+            "{asked:?}"
+        );
+    }
+    assert_eq!(log(main, &branch)[0], "skills: undo");
+    assert!(
+        std::fs::read_to_string(tree.join(DEPLOY))
+            .unwrap()
+            .contains("Body.")
+    );
+    let lines = skills::events(&core, skill_id).unwrap();
+    assert_eq!(
+        (lines[0].action.as_str(), lines[0].task_id),
+        ("reverted", Some(t.id))
+    );
+    // The second turn is not reviewed again (once per task), so nothing else was committed.
+    assert_eq!(reviews(&core).len(), 1);
+}

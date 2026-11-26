@@ -2,9 +2,9 @@
 //! the Agent Skills frontmatter, sanitises descriptions, keeps the `skills` table in step with the filesystem
 //! (carrying a lock over when a skill directory moves, 7.4) and resolves name collisions for one bot or task.
 //! Discovery itself is read-only towards skill directories; `read` (the prompt list and the `skill` tool) and
-//! `write` (global and per-bot skills only) are the submodules that use and change them; `judge` decides from
-//! numbers whether a finished task turn goes to the skill review (6.2, 6.3); `notice` tells a running
-//! conversation what changed in its frozen list.
+//! `write` (the one write path, with `rename` for a change of name, 7.8) are the submodules that use and change
+//! them; `judge` decides from numbers whether a finished task turn goes to the skill review (6.2, 6.3); `notice`
+//! tells a running conversation what changed in its frozen list.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -994,10 +994,61 @@ pub fn resolve(skills: &[Skill], view: View) -> Vec<Resolved<'_>> {
     out
 }
 
+/// A task's worktree: where that task reads its repository's skills, and where its review fixes them (7.7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tree {
+    pub project: i64,
+    /// The project's main checkout: the rows of its skills have their `dir` under it.
+    pub repo: PathBuf,
+    pub dir: PathBuf,
+}
+
+impl Tree {
+    /// `skill`'s directory inside this worktree; None for a skill that is not this repository's.
+    pub fn dir_of(&self, skill: &Skill) -> Option<PathBuf> {
+        if skill.kind != Kind::Repo || skill.scope() != Scope::Project(self.project) {
+            return None;
+        }
+        let rel = Path::new(&skill.dir).strip_prefix(&self.repo).ok()?;
+        Some(self.dir.join(rel))
+    }
+}
+
+fn tree_where(conn: &Connection, column: &str, id: i64) -> anyhow::Result<Option<Tree>> {
+    let found = conn
+        .query_row(
+            &format!(
+                "SELECT t.project_id, p.path, t.worktree FROM tasks t JOIN projects p ON p.id = t.project_id
+                  WHERE t.{column} = ?1 AND t.isolation = 'worktree' AND t.worktree IS NOT NULL"
+            ),
+            [id],
+            |r| {
+                Ok(Tree {
+                    project: r.get(0)?,
+                    repo: PathBuf::from(r.get::<_, String>(1)?),
+                    dir: PathBuf::from(r.get::<_, String>(2)?),
+                })
+            },
+        )
+        .optional()?;
+    Ok(found.filter(|t| t.dir.join(".git").exists()))
+}
+
+/// The worktree of task `task_id`, when it has one on disk.
+pub fn task_tree(conn: &Connection, task_id: i64) -> anyhow::Result<Option<Tree>> {
+    tree_where(conn, "id", task_id)
+}
+
+/// The worktree of the task whose conversation is `thread_id`.
+pub fn thread_tree(conn: &Connection, thread_id: i64) -> anyhow::Result<Option<Tree>> {
+    tree_where(conn, "thread_id", thread_id)
+}
+
 mod history;
 mod judge;
 mod notice;
 mod read;
+mod rename;
 mod settings;
 mod stash;
 mod write;
@@ -1006,6 +1057,7 @@ pub use history::*;
 pub use judge::*;
 pub use notice::*;
 pub use read::*;
+pub use rename::*;
 pub use settings::*;
 pub use stash::*;
 pub use write::*;

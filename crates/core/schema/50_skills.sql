@@ -115,6 +115,21 @@ CREATE TABLE IF NOT EXISTS skill_reviews (
   task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   tool_calls INTEGER NOT NULL DEFAULT 0, -- the task's tool calls when it was sent to the review
   method TEXT NOT NULL CHECK (method IN ('fork','summary')),
-  result TEXT CHECK (result IN ('done','failed')) -- NULL = waiting or running
+  result TEXT CHECK (result IN ('done','failed')), -- NULL = waiting or running
+  in_turn INTEGER NOT NULL DEFAULT 0     -- runs before the turn's integration: it may fix the repository's skills in the task's worktree (7.7)
 );
 CREATE INDEX IF NOT EXISTS skill_reviews_task ON skill_reviews(task_id, id);
+
+-- Names a skill had before (design-skills 7.8): a rename leaves the old name here, so `skill` still finds the skill
+-- under it and no new skill takes it until the user removes the row. At most 10 per skill.
+CREATE TABLE IF NOT EXISTS skill_aliases (
+  id INTEGER PRIMARY KEY,
+  skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+  alias TEXT NOT NULL,
+  scope_kind TEXT NOT NULL CHECK (scope_kind IN ('project','bot','all')),
+  scope_id INTEGER,
+  reason TEXT NOT NULL CHECK (reason IN ('renamed','merged')),
+  created_at INTEGER NOT NULL,
+  UNIQUE (skill_id, alias)
+);
+CREATE INDEX IF NOT EXISTS skill_aliases_alias ON skill_aliases(alias);

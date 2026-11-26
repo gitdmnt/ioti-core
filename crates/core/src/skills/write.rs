@@ -2,8 +2,10 @@
 //! for the `skill_manage` tool, the review after a task and the settings screen: the place may be written
 //! (`check_writable`), the lock holds for everyone but the user (7.4), links are not followed (rule 3), the size
 //! (rule 7), the text carries no secret (rule 8) and a `SKILL.md` still loads (rule 10). The old text is saved
-//! before each write (`history::apply`, 7.5). Written are the global skills, one bot's own and the managed ones
-//! under `skills-managed/`; repository and external skills are not (SK-P1).
+//! before each write (`history::apply`, 7.5). Written are the global skills, a bot's own, the external ones
+//! (`~/.claude/skills` and the like, which Claude Code reads too: 7.6) and the managed ones under
+//! `skills-managed/`. A repository's skill is written only by the review of a task, inside that task's worktree
+//! and while the project's switch allows it (7.7); the main checkout is never written.
 
 use std::sync::LazyLock;
 
@@ -142,19 +144,91 @@ pub(super) fn check_not_link(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The file changed between the read a write was worked out from and the moment it would have replaced it
+/// (7.6): nothing was written. The write paths work it out again from the new text, once (`again`).
+#[derive(Debug)]
+pub(super) struct Raced;
+
+impl std::fmt::Display for Raced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the file was changed by someone else while it was being written, so nothing was written; read it again with `skill`",
+        )
+    }
+}
+
+impl std::error::Error for Raced {}
+
+/// Runs a write a second time when the first found the file changed under it (7.6: once only).
+fn again<T>(mut write: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    match write() {
+        Err(e) if e.is::<Raced>() => write(),
+        r => r,
+    }
+}
+
+#[cfg(test)]
+pub(super) type Hook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called between the temporary file and the rename, to change the file as an outside editor would.
+    pub(super) static BEFORE_RENAME: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `Raced` unless `path` still holds `was` (None: no file).
+pub(super) fn check_still(path: &Path, was: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(test)]
+    BEFORE_RENAME.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f(path)
+        }
+    });
+    let now = match std::fs::read(path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if now.as_deref() != was.map(str::as_bytes) {
+        return Err(Raced.into());
+    }
+    Ok(())
+}
+
 /// Writes through a temporary file in the same directory, named with a leading dot so no scan reads it, and a
-/// rename, so a reader never sees half a file (7.5 step 4, 7.6).
-pub(super) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+/// rename, so a reader never sees half a file (7.5 step 4, 7.6). The file keeps its permissions. With `was`
+/// (the text the new one was worked out from; inner None = there was no file), the file is looked at once more
+/// just before the rename and left alone (`Raced`) when it is no longer that.
+pub(super) fn replace_atomic(
+    path: &Path,
+    text: &str,
+    was: Option<Option<&str>>,
+) -> anyhow::Result<()> {
     check_not_link(path)?;
     let name = path
         .file_name()
         .ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
     let tmp = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    let put = (|| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        if let Some(was) = was {
+            check_still(path, was)?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if put.is_err() {
         let _ = std::fs::remove_file(&tmp);
-    })?;
-    Ok(())
+    }
+    put
+}
+
+pub(super) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    replace_atomic(path, text, None)
 }
 
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
@@ -182,21 +256,59 @@ fn check_no_secret(text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `actor` may change `skill`: a place that is written here, a skill the actor sees, not locked (but for
-/// the user), on disk, not a link.
-fn check_writable(skill: &Skill, actor: Actor) -> anyhow::Result<()> {
+/// Where the review of a task writes a skill of its repository: the skill's directory inside the task's
+/// worktree (7.7). Refused for everyone else, without a worktree, with the project's switch off, and for a
+/// review that runs after its turn was integrated (nobody would commit what it wrote).
+fn repo_place(core: &Core, skill: &Skill, actor: Actor) -> anyhow::Result<PathBuf> {
+    let Actor::Review { task, .. } = actor else {
+        bail!(
+            "`{}` is a repository skill; it is changed in the repository itself, or by the review of a task inside that task's worktree",
+            skill.name
+        );
+    };
+    let (tree, on, in_turn) = core.db.with(|c| {
+        let tree = task_tree(c, task)?;
+        let on = match &tree {
+            Some(t) => repo_autofix(c, t.project)?,
+            None => false,
+        };
+        let in_turn: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM skill_reviews WHERE task_id = ?1 AND result IS NULL AND in_turn = 1)",
+            [task],
+            |r| r.get(0),
+        )?;
+        Ok((tree, on, in_turn))
+    })?;
+    let tree = tree.ok_or_else(|| {
+        anyhow!(
+            "`{}` is a repository skill and the task has no worktree, so it is read only",
+            skill.name
+        )
+    })?;
     ensure!(
-        matches!(skill.kind, Kind::Bot | Kind::Shared | Kind::Managed),
-        "`{}` is a {} skill; only the global skills, a bot's own and the managed ones are written here",
-        skill.name,
-        skill.kind.as_str()
-    );
-    // The review changes the skills it made; the user's own (global, a bot's) are opened to it by SK-P1.
-    ensure!(
-        !matches!(actor, Actor::Review { .. }) || skill.kind == Kind::Managed,
-        "`{}` is the user's skill; the review changes managed skills only for now",
+        on,
+        "`{}` is a repository skill, and the user switched off fixing this project's repository skills (Settings > Skills); it is read only",
         skill.name
     );
+    ensure!(
+        in_turn,
+        "`{}` is a repository skill; those are fixed only by the review that runs before the task's turn is integrated",
+        skill.name
+    );
+    let dir = tree
+        .dir_of(skill)
+        .ok_or_else(|| anyhow!("`{}` belongs to another repository", skill.name))?;
+    ensure!(
+        dir.join(SKILL_FILE).is_file(),
+        "`{}` is not in the task's worktree",
+        skill.name
+    );
+    Ok(dir)
+}
+
+/// Whether `actor` may change `skill`, and the directory it is changed in: a skill the actor sees, not locked
+/// (but for the user), on disk, not a link, and, for a repository's skill, the task's worktree (`repo_place`).
+pub(super) fn check_writable(core: &Core, skill: &Skill, actor: Actor) -> anyhow::Result<PathBuf> {
     if let Some(view) = actor.view() {
         ensure!(
             in_view(skill, view),
@@ -214,17 +326,23 @@ fn check_writable(skill: &Skill, actor: Actor) -> anyhow::Result<()> {
         "`{}` is not on disk any more",
         skill.name
     );
-    let dir = Path::new(&skill.dir);
+    let dir = if skill.kind == Kind::Repo {
+        repo_place(core, skill, actor)?
+    } else {
+        PathBuf::from(&skill.dir)
+    };
     ensure!(
-        !is_link(dir),
+        !is_link(&dir),
         "`{}` is a link; links are not written",
         skill.name
     );
-    check_not_link(&dir.join(SKILL_FILE))
+    check_not_link(&dir.join(SKILL_FILE))?;
+    Ok(dir)
 }
 
-/// A new `SKILL.md` must still load as the same skill: readable frontmatter, the same name, a description.
-fn check_skill_text(skill: &Skill, text: &str, old_len: usize) -> anyhow::Result<()> {
+/// A new `SKILL.md` must still load as the same skill: readable frontmatter, the same name, a description
+/// (4.3 rule 10).
+pub(super) fn check_skill_text(skill: &Skill, text: &str, old_len: usize) -> anyhow::Result<()> {
     ensure!(
         text.len() <= SKILL_MAX_BYTES || text.len() < old_len,
         "{SKILL_FILE} would be {} bytes; the limit is {SKILL_MAX_BYTES}. Shorten it, or move detail into `references/<name>.md` with write_file",
@@ -240,7 +358,7 @@ fn check_skill_text(skill: &Skill, text: &str, old_len: usize) -> anyhow::Result
         .unwrap_or_default();
     ensure!(
         name.unwrap_or(&dir_name) == skill.name,
-        "the `name` in the frontmatter must stay `{}`; a skill is renamed by creating the new one and removing the old",
+        "the `name` in the frontmatter must stay `{}`; use the `rename` action to change a skill's name",
         skill.name
     );
     let description = sanitize_description(fm.description.as_deref().unwrap_or(""));
@@ -255,8 +373,8 @@ fn check_skill_text(skill: &Skill, text: &str, old_len: usize) -> anyhow::Result
     Ok(())
 }
 
-/// `references/<name>.md`, the only supporting files that are written (4.3 rule 7).
-pub(super) fn reference_path(skill: &Skill, rel: &str) -> anyhow::Result<PathBuf> {
+/// `references/<name>.md` of the skill directory `dir`, the only supporting files that are written (4.3 rule 7).
+pub(super) fn reference_in(dir: &Path, rel: &str) -> anyhow::Result<PathBuf> {
     let file = rel.strip_prefix("references/").unwrap_or("");
     let ok = file.ends_with(".md")
         && file.len() > 3
@@ -269,11 +387,11 @@ pub(super) fn reference_path(skill: &Skill, rel: &str) -> anyhow::Result<PathBuf
         ok,
         "a supporting file is `references/<name>.md` (letters, digits, `.`, `_`, `-`), not `{rel}`"
     );
-    Ok(Path::new(&skill.dir).join("references").join(file))
+    Ok(dir.join("references").join(file))
 }
 
 /// Brings the table in line after a write and returns the row at `dir`.
-fn resync(core: &Core, dir: &Path) -> anyhow::Result<Skill> {
+pub(super) fn resync(core: &Core, dir: &Path) -> anyhow::Result<Skill> {
     sync(core)?;
     let dir = dir_str(dir);
     core.db
@@ -359,10 +477,11 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
 }
 
 /// The 6.7 checks on a new skill's name and description against what the view already sees: a skill of the same
-/// name (rule 4), and, for a bot or the review, a managed skill whose words overlap by `SIMILAR_AT` or more
+/// name (rule 4), a name one of them had before (`aliases`, 7.8), and, for a bot or the review, a managed skill whose words overlap by `SIMILAR_AT` or more
 /// unless `distinct_from` names it.
 fn check_new(
     all: &[Skill],
+    aliases: &[Alias],
     view: View,
     actor: Actor,
     name: &str,
@@ -380,6 +499,12 @@ fn check_new(
         bail!(
             "the name `{name}` is used by the user's {} skill; change that one with patch, or take another name",
             s.kind.as_str()
+        );
+    }
+    if let Some(now) = aliases.iter().find(|a| a.alias == name) {
+        bail!(
+            "`{name}` was the name of the skill `{}` until it was renamed, and `skill` still finds it under that name; take another name (the user can free the old one in Settings > Skills)",
+            now.name
         );
     }
     if actor == Actor::User {
@@ -458,9 +583,12 @@ pub fn create(
     sync(core)?;
     let all = core.db.with(|c| list(c))?;
     let distinct_from = distinct_from.map(str::trim).filter(|d| !d.is_empty());
+    let view = target_view(target, actor);
+    let aliases = core.db.with(|c| aliases_seen(c, &all, view))?;
     check_new(
         &all,
-        target_view(target, actor),
+        &aliases,
+        view,
         actor,
         name,
         &description,
@@ -499,20 +627,49 @@ pub fn patch(
     old: &str,
     new: &str,
 ) -> anyhow::Result<Skill> {
-    check_writable(skill, actor)?;
+    let dir = check_writable(core, skill, actor)?;
     ensure!(!old.is_empty(), "`old` is empty");
     check_no_secret(new)?;
-    let dir = Path::new(&skill.dir);
     let (path, is_skill_file) = match file
         .map(str::trim)
         .filter(|f| !f.is_empty() && *f != SKILL_FILE)
     {
         None => (dir.join(SKILL_FILE), true),
-        Some(rel) => (reference_path(skill, rel)?, false),
+        Some(rel) => (reference_in(&dir, rel)?, false),
     };
     check_not_link(&path)?;
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+    let rel = if is_skill_file {
+        SKILL_FILE.to_string()
+    } else {
+        file.map(|f| f.trim().to_string()).unwrap_or_default()
+    };
+    // Worked out from the file as it is now, never from an older copy (7.6); once more if it changes meanwhile.
+    again(|| {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+        let next = patched(skill, &text, old, new, is_skill_file)?;
+        history::apply(
+            core,
+            skill,
+            &Origin::by(actor),
+            "patched",
+            &rel,
+            &path,
+            Some(&next),
+            &format!("patched {rel}"),
+        )
+    })?;
+    changed(core, Path::new(&skill.dir))
+}
+
+/// `text` with the one place `old` stands in it replaced, checked as the file it would be.
+fn patched(
+    skill: &Skill,
+    text: &str,
+    old: &str,
+    new: &str,
+    is_skill_file: bool,
+) -> anyhow::Result<String> {
     let n = text.matches(old).count();
     ensure!(
         n == 1,
@@ -533,22 +690,7 @@ pub fn patch(
             next.len()
         );
     }
-    let rel = if is_skill_file {
-        SKILL_FILE.to_string()
-    } else {
-        file.map(|f| f.trim().to_string()).unwrap_or_default()
-    };
-    history::apply(
-        core,
-        skill,
-        &Origin::by(actor),
-        "patched",
-        &rel,
-        &path,
-        Some(&next),
-        &format!("patched {rel}"),
-    )?;
-    changed(core, dir)
+    Ok(next)
 }
 
 /// Adds or rewrites `references/<name>.md`.
@@ -559,8 +701,8 @@ pub fn write_file(
     rel: &str,
     content: &str,
 ) -> anyhow::Result<Skill> {
-    check_writable(skill, actor)?;
-    let path = reference_path(skill, rel.trim())?;
+    let dir = check_writable(core, skill, actor)?;
+    let path = reference_in(&dir, rel.trim())?;
     ensure!(
         content.len() <= REFERENCE_MAX_BYTES,
         "the file would be {} bytes; the limit is {REFERENCE_MAX_BYTES}",
@@ -574,39 +716,43 @@ pub fn write_file(
     );
     std::fs::create_dir_all(parent)?;
     let rel = rel.trim();
-    history::apply(
-        core,
-        skill,
-        &Origin::by(actor),
-        "patched",
-        rel,
-        &path,
-        Some(content),
-        &format!("wrote {rel}"),
-    )?;
+    again(|| {
+        history::apply(
+            core,
+            skill,
+            &Origin::by(actor),
+            "patched",
+            rel,
+            &path,
+            Some(content),
+            &format!("wrote {rel}"),
+        )
+    })?;
     changed(core, Path::new(&skill.dir))
 }
 
 /// Removes a `references/<name>.md`. `SKILL.md` and the skill itself are never removed here.
 pub fn remove_file(core: &Core, actor: Actor, skill: &Skill, rel: &str) -> anyhow::Result<Skill> {
-    check_writable(skill, actor)?;
-    let path = reference_path(skill, rel.trim())?;
+    let dir = check_writable(core, skill, actor)?;
+    let path = reference_in(&dir, rel.trim())?;
     ensure!(
         path.is_file() && !is_link(&path),
         "`{rel}` is not a file of this skill"
     );
     check_not_link(&path)?;
     let rel = rel.trim();
-    history::apply(
-        core,
-        skill,
-        &Origin::by(actor),
-        "patched",
-        rel,
-        &path,
-        None,
-        &format!("removed {rel}"),
-    )?;
+    again(|| {
+        history::apply(
+            core,
+            skill,
+            &Origin::by(actor),
+            "patched",
+            rel,
+            &path,
+            None,
+            &format!("removed {rel}"),
+        )
+    })?;
     changed(core, Path::new(&skill.dir))
 }
 
@@ -622,8 +768,7 @@ pub fn move_to_shared(core: &Core, id: i64) -> anyhow::Result<Skill> {
         matches!(skill.kind, Kind::Bot | Kind::Managed),
         "only a bot's own skill or a managed one can be moved to the global directory"
     );
-    check_writable(&skill, Actor::User)?;
-    let from = PathBuf::from(&skill.dir);
+    let from = check_writable(core, &skill, Actor::User)?;
     let dir_name = from
         .file_name()
         .ok_or_else(|| anyhow!("bad skill directory"))?;

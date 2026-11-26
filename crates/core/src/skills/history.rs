@@ -166,6 +166,8 @@ pub(super) fn record_created(
 
 /// Writes `new` to `rel` of `skill` (None removes the file), saving what is there first. Lock, owner and size
 /// checks belong to the caller. A failed save refuses the write; a failed write takes the history line back.
+/// So does a file that changed between the read here and the rename (`write::Raced`, 7.6). `path` is the file
+/// in the skill's directory, or its copy in a task's worktree for a repository skill (7.7).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     core: &Core,
@@ -180,9 +182,11 @@ pub(super) fn apply(
     let old = read_now(path)?;
     // Found changed by someone else since the last scan: say so, and the write works on what is there now.
     // (Against the table's hash now, not the caller's copy of the row, which may be older.)
+    // The row's hash is that of the file in the row's directory: a worktree's copy is not measured against it.
     let known = core
         .db
         .with(|c| get(c, skill.id))?
+        .filter(|s| Path::new(&s.dir).join(SKILL_FILE) == path)
         .map(|s| s.hash)
         .unwrap_or_default();
     if rel == SKILL_FILE
@@ -197,6 +201,13 @@ pub(super) fn apply(
             &Origin::user(),
             "SKILL.md was changed outside the app",
         )?;
+        // Seen now, so it is told once however the write goes on.
+        core.db.with(|c| {
+            Ok(c.execute(
+                "UPDATE skills SET hash = ?2 WHERE id = ?1",
+                params![skill.id, hash_of(Some(text))],
+            )?)
+        })?;
     }
     let stored = core.db.with(|c| {
         let event = insert_event(c, skill, action, origin, summary)?;
@@ -242,9 +253,10 @@ pub(super) fn apply(
                 parent.display()
             );
             std::fs::create_dir_all(parent)?;
-            write::write_atomic(path, text)
+            write::replace_atomic(path, text, Some(old.as_deref()))
         })(),
-        None if old.is_some() => std::fs::remove_file(path).map_err(Into::into),
+        None if old.is_some() => write::check_still(path, old.as_deref())
+            .and_then(|()| std::fs::remove_file(path).map_err(Into::into)),
         None => Ok(()),
     };
     if let Err(e) = done {
@@ -355,20 +367,56 @@ fn kept(v: &Version) -> bool {
 
 /// The path of a written file of `skill`.
 fn file_path(skill: &Skill, rel: &str) -> anyhow::Result<PathBuf> {
+    file_in(Path::new(&skill.dir), rel)
+}
+
+/// The path of a written file of the skill directory `dir`.
+fn file_in(dir: &Path, rel: &str) -> anyhow::Result<PathBuf> {
     if rel == SKILL_FILE {
-        Ok(Path::new(&skill.dir).join(SKILL_FILE))
+        Ok(dir.join(SKILL_FILE))
     } else {
-        write::reference_path(skill, rel)
+        write::reference_in(dir, rel)
     }
 }
 
-/// The skill is on disk where its row says, in a place an undo may write (repository skills are undone inside a
-/// task's worktree, 7.7, which this does not do).
+/// The skill is on disk where its row says, in a place an undo may write (a repository skill is undone by a
+/// task, 7.7: `repo_undo`).
 fn on_disk(skill: &Skill) -> bool {
     skill.kind != Kind::Repo
         && skill.missing_at.is_none()
         && skill.state != "archived"
         && !write::is_link(Path::new(&skill.dir))
+}
+
+/// Whether the task a repository skill's line came from has been integrated; None when the task is gone.
+fn task_merged(conn: &Connection, task_id: Option<i64>) -> anyhow::Result<Option<bool>> {
+    let Some(id) = task_id else { return Ok(None) };
+    Ok(conn
+        .query_row(
+            "SELECT merge_state = 'merged' FROM tasks WHERE id = ?1 AND project_id IS NOT NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Where the files a line wrote are now: the skill's directory, or, for a repository skill (written in a task's
+/// worktree, 7.7), the main checkout once that task is integrated and the worktree before. None when there is
+/// no such place to look at (archived, missing, the worktree cleaned up).
+fn live_dir(conn: &Connection, skill: &Skill, row: &Row) -> anyhow::Result<Option<PathBuf>> {
+    if skill.kind != Kind::Repo {
+        return Ok(on_disk(skill).then(|| PathBuf::from(&skill.dir)));
+    }
+    Ok(match task_merged(conn, row.task_id)? {
+        Some(true) => skill
+            .missing_at
+            .is_none()
+            .then(|| PathBuf::from(&skill.dir)),
+        Some(false) => task_tree(conn, row.task_id.unwrap_or_default())?
+            .and_then(|t| t.dir_of(skill))
+            .filter(|d| d.is_dir()),
+        None => None,
+    })
 }
 
 /// A row of `skill_events` as stored.
@@ -436,16 +484,31 @@ fn undo_kind(row: &Row, versions: &[Version]) -> Option<Undo> {
     }
 }
 
-fn changed_since(skill: &Skill, versions: &[Version]) -> bool {
+fn changed_since(dir: &Path, versions: &[Version]) -> bool {
     versions.iter().any(|v| {
-        let now = file_path(skill, &v.rel)
+        let now = file_in(dir, &v.rel)
             .ok()
             .and_then(|p| read_now(&p).ok().flatten());
         hash_of(now.as_deref()) != v.hash_after
     })
 }
 
-fn revertable(row: &Row, skill: &Skill, versions: &[Version]) -> bool {
+fn revertable(conn: &Connection, row: &Row, skill: &Skill, versions: &[Version]) -> bool {
+    if skill.kind == Kind::Repo {
+        // Undone by a task (7.7), once: the line that hands it over carries this line's undo group.
+        let handed: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM skill_events WHERE skill_id = ?1 AND group_id = ?2)",
+                params![skill.id, format!("undo-{}", row.id)],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        return row.action == "patched"
+            && !handed
+            && !versions.is_empty()
+            && versions.iter().all(kept)
+            && task_merged(conn, row.task_id).ok().flatten().is_some();
+    }
     match undo_kind(row, versions) {
         None => false,
         // While archived, the row's `dir` is where the skill is kept (`skills_curate`).
@@ -480,7 +543,8 @@ pub fn feed(core: &Core, skill_id: Option<i64>, limit: usize) -> anyhow::Result<
                 continue;
             };
             let versions = versions_of(c, row.id)?;
-            let changed = !versions.is_empty() && on_disk(skill) && changed_since(skill, &versions);
+            let changed = !versions.is_empty()
+                && live_dir(c, skill, &row)?.is_some_and(|d| changed_since(&d, &versions));
             out.push(Event {
                 id: row.id,
                 ts: row.ts,
@@ -489,7 +553,7 @@ pub fn feed(core: &Core, skill_id: Option<i64>, limit: usize) -> anyhow::Result<
                 kind: skill.kind,
                 scope_kind: skill.scope_kind.clone(),
                 scope_id: skill.scope_id,
-                revertable: revertable(&row, skill, &versions),
+                revertable: revertable(c, &row, skill, &versions),
                 files: versions.iter().map(|v| v.rel.clone()).collect(),
                 changed_since: changed,
                 kept_in: (skill.state == "archived").then(|| skill.dir.clone()),
@@ -582,18 +646,16 @@ pub fn diff(core: &Core, event_id: i64) -> anyhow::Result<Vec<FileDiff>> {
                 (_, true) => None,
                 (_, false) => Some(String::new()),
             };
-            let now = if on_disk(&skill) {
-                file_path(&skill, &v.rel)
-                    .ok()
-                    .and_then(|p| read_now(&p).ok().flatten())
-            } else {
-                None
-            };
+            let live = live_dir(c, &skill, &row)?;
+            let now = live
+                .as_deref()
+                .and_then(|d| file_in(d, &v.rel).ok())
+                .and_then(|p| read_now(&p).ok().flatten());
             let after = text_after(&core.data_dir, c, &skill, event_id, &v, now.as_deref())?;
             let change = before
                 .zip(after.clone())
                 .map(|(b, a)| unified(&b, &a, "before", "after"));
-            let since = (on_disk(&skill) && hash_of(now.as_deref()) != v.hash_after).then(|| {
+            let since = (live.is_some() && hash_of(now.as_deref()) != v.hash_after).then(|| {
                 unified(
                     after.as_deref().unwrap_or(""),
                     now.as_deref().unwrap_or(""),
@@ -653,13 +715,14 @@ pub fn revert_group(core: &Core, group_id: &str, force: bool) -> anyhow::Result<
             continue;
         }
         ensure!(
-            revertable(&row, &skill, &versions),
+            core.db
+                .with(|c| Ok(revertable(c, &row, &skill, &versions)))?,
             "`{}` ({}) can no longer be undone, so nothing of this group was undone",
             row.name,
             row.action
         );
         ensure!(
-            force || versions.is_empty() || !changed_since(&skill, &versions),
+            force || versions.is_empty() || !changed_since(Path::new(&skill.dir), &versions),
             "`{}` was changed after this group; undoing needs the user's confirmation",
             row.name
         );
@@ -684,7 +747,8 @@ fn revert_one(core: &Core, row: &Row, force: bool, group: Option<String>) -> any
     let origin = Origin::user().in_group(group);
     if kind == Undo::Restore {
         ensure!(
-            revertable(row, &skill, &versions),
+            core.db
+                .with(|c| Ok(revertable(c, row, &skill, &versions)))?,
             "`{}` is not kept aside any more",
             skill.name
         );
@@ -692,7 +756,7 @@ fn revert_one(core: &Core, row: &Row, force: bool, group: Option<String>) -> any
     }
     ensure!(
         skill.kind != Kind::Repo,
-        "a repository skill is undone in a task's worktree"
+        "a repository skill is undone by a task in its worktree (`tasks::revert_skill_event`)"
     );
     ensure!(
         skill.missing_at.is_none() && skill.state != "archived",
@@ -778,6 +842,136 @@ fn move_back(core: &Core, skill: &Skill, row: &Row) -> anyhow::Result<Skill> {
             "UPDATE skills SET dir = ?2, name = ?3 WHERE id = ?1",
             params![skill.id, from, row.name],
         )?;
+        // The name it had until now becomes the old one; the name it has again is no alias any more (7.8).
+        rename::alias_swap(c, skill, &row.name)?;
         get(c, skill.id)?.ok_or_else(|| anyhow!("the skill is gone"))
+    })
+}
+
+/// One file the undo of a repository skill's change puts back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoFile {
+    /// From the repository root.
+    pub path: String,
+    /// The saved text to copy there; None = the write made the file, so it is removed.
+    pub stored: Option<String>,
+}
+
+/// What undoing a review's change to a repository skill takes (7.7): the change lives in a task's branch or,
+/// once integrated, in the default branch, and neither is written from here. A task does it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoUndo {
+    pub skill: Skill,
+    pub project: i64,
+    /// The task whose review made the change.
+    pub task_id: i64,
+    /// That task is integrated: the undo is a new task. Otherwise the task itself undoes it on its branch.
+    pub merged: bool,
+    pub files: Vec<RepoFile>,
+}
+
+/// The undo of history line `event_id` when it is a change to a repository skill; None for any other line
+/// (`revert` undoes those). `force` as in `revert`: the user's confirmation when the files changed again since.
+pub fn repo_undo(core: &Core, event_id: i64, force: bool) -> anyhow::Result<Option<RepoUndo>> {
+    core.db.with(|c| {
+        let row = event_row(c, event_id)?;
+        let skill = get(c, row.skill_id)?.ok_or_else(|| anyhow!("the skill is gone"))?;
+        if skill.kind != Kind::Repo {
+            return Ok(None);
+        }
+        let versions = versions_of(c, row.id)?;
+        ensure!(
+            revertable(c, &row, &skill, &versions),
+            "this change to `{}` can no longer be undone",
+            skill.name
+        );
+        let (Scope::Project(project), Some(task_id)) = (skill.scope(), row.task_id) else {
+            bail!("the change did not come from a task of a project");
+        };
+        let merged = task_merged(c, Some(task_id))?.unwrap_or(false);
+        if let Some(dir) = live_dir(c, &skill, &row)? {
+            ensure!(
+                force || !changed_since(&dir, &versions),
+                "`{}` was changed after this write; undoing needs the user's confirmation",
+                skill.name
+            );
+        }
+        let repo: String =
+            c.query_row("SELECT path FROM projects WHERE id = ?1", [project], |r| {
+                r.get(0)
+            })?;
+        let rel_dir = Path::new(&skill.dir)
+            .strip_prefix(&repo)
+            .map_err(|_| anyhow!("`{}` is not inside its repository", skill.name))?;
+        let files = versions
+            .iter()
+            .map(|v| RepoFile {
+                path: dir_str(&rel_dir.join(&v.rel)),
+                stored: v.stored.clone().filter(|_| v.existed),
+            })
+            .collect();
+        Ok(Some(RepoUndo {
+            skill,
+            project,
+            task_id,
+            merged,
+            files,
+        }))
+    })
+}
+
+/// The history line for a repository skill's undo handed to task `by` (`tasks::revert_skill_event`). It carries
+/// the undo group of line `event_id`, which is how that line is known to be undone already.
+pub fn record_repo_undo(
+    core: &Core,
+    undo: &RepoUndo,
+    event_id: i64,
+    by: i64,
+) -> anyhow::Result<()> {
+    let origin = Origin {
+        task_id: Some(by),
+        ..Origin::user().in_group(Some(format!("undo-{event_id}")))
+    };
+    record(
+        core,
+        &undo.skill,
+        "reverted",
+        &origin,
+        &format!("undoing change #{event_id} was handed to task #{by}"),
+    )?;
+    Ok(())
+}
+
+/// The files of repository skills the review of task `task_id` wrote, as (skill name, path from the repository
+/// root): what the harness commits to the task's branch after the review, leaves out of the task's scope check
+/// and names at the end of a pull request's body (7.7).
+pub fn review_files(core: &Core, task_id: i64) -> anyhow::Result<Vec<(String, String)>> {
+    core.db.with(|c| {
+        let mut st = c.prepare(
+            "SELECT DISTINCT s.name, s.dir, v.rel_path, p.path
+               FROM skill_events e
+               JOIN skill_versions v ON v.event_id = e.id
+               JOIN skills s ON s.id = e.skill_id
+               JOIN projects p ON p.id = s.scope_id
+              WHERE e.task_id = ?1 AND e.actor = 'review' AND s.kind = 'repo' AND s.scope_kind = 'project'
+              ORDER BY s.name, v.rel_path",
+        )?;
+        let rows = st
+            .query_map([task_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(name, dir, rel, repo)| {
+                let dir = Path::new(&dir).strip_prefix(&repo).ok()?.join(rel);
+                Some((name, dir_str(&dir)))
+            })
+            .collect())
     })
 }
