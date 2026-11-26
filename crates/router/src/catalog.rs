@@ -236,6 +236,26 @@ impl Catalog {
             .collect()
     }
 
+    /// `all()` for pickers: providers keep their catalog order, and inside each one the newest
+    /// model comes first. The catalog has no release dates, so "newest" is the id in version order
+    /// descending (digit runs compare as numbers: `gpt-5.10` > `gpt-5.9`).
+    pub fn all_newest_first(&self) -> Vec<Model> {
+        let mut models = self.all();
+        let mut order: Vec<String> = Vec::new();
+        for m in &models {
+            if !order.contains(&m.provider) {
+                order.push(m.provider.clone());
+            }
+        }
+        let rank = |m: &Model| order.iter().position(|p| *p == m.provider);
+        models.sort_by(|a, b| {
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| version_cmp(&b.id, &a.id))
+        });
+        models
+    }
+
     /// `provider/id`
     pub fn get(&self, model_ref: &str) -> Option<Model> {
         let custom = self.custom.read().unwrap();
@@ -310,6 +330,42 @@ impl Catalog {
     }
 }
 
+/// Compares ids chunk by chunk: digit runs as numbers, everything else as text.
+fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn chunks(s: &str) -> Vec<(bool, &str)> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for (i, c) in s.char_indices() {
+            let digit = c.is_ascii_digit();
+            if i > start && s[start..].chars().next().unwrap().is_ascii_digit() != digit {
+                out.push((!digit, &s[start..i]));
+                start = i;
+            }
+        }
+        if start < s.len() {
+            out.push((
+                s[start..].starts_with(|c: char| c.is_ascii_digit()),
+                &s[start..],
+            ));
+        }
+        out
+    }
+    let (ca, cb) = (chunks(a), chunks(b));
+    for (x, y) in ca.iter().zip(&cb) {
+        let ord = match (x.0, y.0) {
+            (true, true) => {
+                let (nx, ny) = (x.1.trim_start_matches('0'), y.1.trim_start_matches('0'));
+                nx.len().cmp(&ny.len()).then_with(|| nx.cmp(ny))
+            }
+            _ => x.1.cmp(y.1),
+        };
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+    ca.len().cmp(&cb.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +386,30 @@ mod tests {
             headers: Default::default(),
             kind: None,
         }
+    }
+
+    #[test]
+    fn newest_first_keeps_provider_groups_and_orders_versions_descending() {
+        let catalog = Catalog::from_models(vec![
+            custom_model("a", "gpt-5.9"),
+            custom_model("a", "gpt-5.10"),
+            custom_model("a", "gpt-5"),
+            custom_model("b", "claude-opus-4-8"),
+            custom_model("b", "claude-opus-5"),
+            custom_model("b", "claude-opus-4-10"),
+        ]);
+        let ids: Vec<String> = catalog.all_newest_first().iter().map(model_ref).collect();
+        assert_eq!(
+            ids,
+            [
+                "a/gpt-5.10",
+                "a/gpt-5.9",
+                "a/gpt-5",
+                "b/claude-opus-5",
+                "b/claude-opus-4-10",
+                "b/claude-opus-4-8"
+            ]
+        );
     }
 
     #[test]
