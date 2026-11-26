@@ -1,6 +1,8 @@
 //! OWNER: CoreBots. Memory recall: each message the user sends is searched in the bot's memory, and the titles
-//! the search finds go after it as a harness note (`kind="recall"`), so the bot sees what it knows without
+//! of the close matches go after it as a harness note (`kind="recall"`), so the bot sees what it knows without
 //! having to think of `memory_search`. Titles only: the bot reads a body with `memory_get` when it matters.
+//! A match counts when its relevance reaches `MIN_SCORE`; a message of almost no content words (`作業して`,
+//! `OK`) is not searched.
 //!
 //! The note is stored in the thread like any message and replayed as it was, never rebuilt: the frozen prefix
 //! and everything after the message stay byte for byte what the provider cached. Left out are pinned memories,
@@ -23,9 +25,18 @@ pub const MAX_CHARS: usize = 400;
 pub const TITLE_CHARS: usize = 80;
 /// Matches taken per scope before the filters.
 const CANDIDATES: usize = 50;
+/// The relevance (`memory::search_scored`: bm25, sign turned) a memory needs to be named. Set on the last 40
+/// messages of two bots (docs/roadmap.md M10): from 6 to 8 were mostly memories sharing a common word or two
+/// with a long message (`タスク`, `フォーム`, `判断待ち`), from 8 up mostly the ones about what it asks.
+pub const MIN_SCORE: f64 = 8.0;
+/// The content words (`memory::content_words`) a message needs, in chars together, to be searched at all:
+/// `作業して` (`作業`), `OK`, `続けて` (none) and `両方に渡せよ` (`両方`) fall short. One word of 2 or 3 chars
+/// rarely reaches `MIN_SCORE` alone; two of 2 (`小説` and `構想`) already name what the message is about.
+pub const MIN_CONTENT_CHARS: usize = 4;
 
 const ATTRS: &str = "kind=\"recall\"";
-const HEAD: &str = "Memories found for the message above (titles only; read one with `memory_get` when it matters):";
+/// The note's first line: what the lines are and how to read one (the note's tag says the harness put it).
+const HEAD: &str = "Memory titles; memory_get reads one:";
 
 /// What the user typed in `content`: its texts, a loaded skill (`slash::expand`) and its `/skill:<name>` left out.
 pub fn typed(content: &[Content]) -> String {
@@ -75,44 +86,63 @@ pub fn attach(core: &Core, bot: &Bot, query: &str, messages: &mut Vec<Message>) 
     }
 }
 
-/// The memories to name for `query`: `memory::search` over the bot's scope and the projects it leads (the scopes
-/// of `memory_search`), indexed and search ones not in `skip`, at most `LIMIT` lines within `MAX_CHARS`. The log
-/// memory of a consolidation and the memories it merged into another are left out: they repeat what others hold.
+/// The memories to name for `query`: those of [`candidates`] with a relevance of `MIN_SCORE` or more, the
+/// closest first, at most `LIMIT` lines within `MAX_CHARS`. A message of under `MIN_CONTENT_CHARS` in content
+/// words is not searched: none.
 pub fn find(
     core: &Core,
     bot_id: i64,
     query: &str,
     skip: &HashSet<i64>,
 ) -> anyhow::Result<Vec<Memory>> {
-    if query.trim().is_empty() {
+    let content: usize = memory::content_words(query)
+        .iter()
+        .map(|w| w.chars().count())
+        .sum();
+    if content < MIN_CONTENT_CHARS {
         return Ok(Vec::new());
     }
+    let mut out = Vec::new();
+    let mut chars = 0;
+    for (m, score) in candidates(core, bot_id, query, skip)? {
+        let n = line(&m).chars().count();
+        if score < MIN_SCORE || out.len() == LIMIT || chars + n > MAX_CHARS {
+            break;
+        }
+        chars += n;
+        out.push(m);
+    }
+    Ok(out)
+}
+
+/// `memory::search_scored` over the bot's scope and the projects it leads (the scopes of `memory_search`):
+/// indexed and search memories not in `skip`, by relevance, the closest first. The log memory of a
+/// consolidation and the memories it merged into another are left out: they repeat what others hold.
+fn candidates(
+    core: &Core,
+    bot_id: i64,
+    query: &str,
+    skip: &HashSet<i64>,
+) -> anyhow::Result<Vec<(Memory, f64)>> {
     let mut scopes = vec![Scope::Bot(bot_id)];
     scopes.extend(
         memory::led_projects(core, bot_id)?
             .into_iter()
             .map(|(id, _)| Scope::Project(id)),
     );
-    let mut seen = skip.clone();
     let mut out = Vec::new();
-    let mut chars = 0;
     for scope in scopes {
-        for m in memory::search(core, scope, query, None, CANDIDATES)? {
-            if m.visibility == "pinned"
-                || m.source == "consolidation"
-                || m.title.starts_with("merged into #")
-                || !seen.insert(m.id)
+        for (m, score) in memory::search_scored(core, scope, query, None, CANDIDATES)? {
+            if m.visibility != "pinned"
+                && m.source != "consolidation"
+                && !m.title.starts_with("merged into #")
+                && !skip.contains(&m.id)
             {
-                continue;
+                out.push((m, score));
             }
-            let n = line(&m).chars().count();
-            if out.len() == LIMIT || chars + n > MAX_CHARS {
-                return Ok(out);
-            }
-            chars += n;
-            out.push(m);
         }
     }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
     Ok(out)
 }
 
@@ -203,6 +233,23 @@ mod tests {
         memory::add(core, scope, &NewMemory::new(visibility, text, "user")).unwrap()
     }
 
+    /// 1000 memories of no scope, none with the tests' words: bm25 weighs a word by how rare it is in the
+    /// whole store, and in a store of a few memories every word is common. Each some 215 chars long, as bm25
+    /// also lowers a match in a memory longer than the average (the capped titles' memories are as long).
+    fn crowd(core: &Core) {
+        core.db
+            .with(|c| {
+                c.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                     INSERT INTO memories(visibility, text, created_at, updated_at)
+                     SELECT 'search', 'filler note ' || i || ' ' || ?1, 0, 0 FROM n",
+                    ["x".repeat(200)],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// The bot's turns: the requests that carry tools (the memory passes carry none).
     fn turns(llm: &ScriptedLlm) -> Vec<Context> {
         llm.seen
@@ -231,8 +278,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_users_message_gets_the_titles_its_words_find() {
         let (core, llm, _dir, bot) = setup();
-        let pinned = add(&core, Scope::Bot(bot.id), "pinned", "zephyr is pinned");
-        let indexed = add(&core, Scope::Bot(bot.id), "indexed", "zephyr is indexed");
+        crowd(&core);
+        let pinned = add(
+            &core,
+            Scope::Bot(bot.id),
+            "pinned",
+            "fact: zephyr is pinned",
+        );
+        let indexed = add(
+            &core,
+            Scope::Bot(bot.id),
+            "indexed",
+            "fact: zephyr is indexed",
+        );
         let found: Vec<i64> = (0..7)
             .map(|i| {
                 add(
@@ -255,13 +313,13 @@ mod tests {
             .map(|pid| add(&core, Scope::Project(pid), "search", "quokka in the project"))
             .unwrap();
 
-        say(&core, &llm, &bot, "what about zephyr").await;
+        say(&core, &llm, &bot, "what about zephyr fact").await;
         let t = turns(&llm);
         let first = t[0].messages.clone();
         // The note comes right after the message; pinned, indexed (in the prefix) and unrelated ones stay out.
         assert_eq!(
             thread::visible_text(&first[first.len() - 2]),
-            "what about zephyr"
+            "what about zephyr fact"
         );
         let named = note_ids(first.last().unwrap());
         assert_eq!(named.len(), LIMIT);
@@ -282,7 +340,7 @@ mod tests {
         );
 
         // The next turn replays the stored note as it was and names only what is new.
-        say(&core, &llm, &bot, "zephyr again").await;
+        say(&core, &llm, &bot, "zephyr fact again").await;
         let t = turns(&llm);
         assert_eq!(t[1].system, t[0].system, "the prefix does not change");
         assert_eq!(
@@ -350,11 +408,12 @@ mod tests {
                     &core,
                     Scope::Bot(bot.id),
                     "search",
-                    &format!("zephyr {i} {long}"),
+                    &format!("zephyr kestrel {i} {long}"),
                 )
             })
             .collect();
-        let found = find(&core, bot.id, "zephyr", &HashSet::new()).unwrap();
+        crowd(&core);
+        let found = find(&core, bot.id, "zephyr kestrel", &HashSet::new()).unwrap();
         let chars: usize = found.iter().map(|m| line(m).chars().count()).sum();
         assert!(chars <= MAX_CHARS, "{chars}");
         assert!(!found.is_empty() && found.len() < LIMIT, "{}", found.len());
@@ -365,11 +424,11 @@ mod tests {
         );
         // `skip` is left out; a pinned memory never comes.
         let skip: HashSet<i64> = ids.iter().copied().take(5).collect();
-        let rest = find(&core, bot.id, "zephyr", &skip).unwrap();
+        let rest = find(&core, bot.id, "zephyr kestrel", &skip).unwrap();
         assert_eq!(rest.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ids[5]]);
-        add(&core, Scope::Bot(bot.id), "pinned", "quokka pinned");
+        add(&core, Scope::Bot(bot.id), "pinned", "quokka wombat pinned");
         assert!(
-            find(&core, bot.id, "quokka", &HashSet::new())
+            find(&core, bot.id, "quokka wombat", &HashSet::new())
                 .unwrap()
                 .is_empty()
         );
@@ -378,6 +437,55 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A memory that shares only a common word with the message stays out, and a message of almost no
+    /// content words is not searched at all.
+    #[test]
+    fn weak_matches_and_wordless_messages_get_nothing() {
+        let (core, _llm, _dir, bot) = setup();
+        crowd(&core);
+        let about = add(&core, Scope::Bot(bot.id), "search", "zephyr kestrel task");
+        for i in 0..30 {
+            add(
+                &core,
+                Scope::Bot(bot.id),
+                "search",
+                &format!("task {i} done"),
+            );
+        }
+        let searches = || -> i64 {
+            core.db
+                .with(|c| {
+                    Ok(c.query_row(
+                        "SELECT COALESCE(SUM(n), 0) FROM memory_ops WHERE op IN ('search_hit', 'search_miss')",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let found = find(&core, bot.id, "the zephyr kestrel task", &HashSet::new()).unwrap();
+        assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), [about]);
+        let all = candidates(&core, bot.id, "the zephyr kestrel task", &HashSet::new()).unwrap();
+        assert_eq!(all.len(), 31, "the task ones match too");
+        assert!(
+            all.iter()
+                .all(|(m, s)| (m.id == about) == (*s >= MIN_SCORE)),
+            "{:?}",
+            all.iter().map(|(m, s)| (m.id, *s)).collect::<Vec<_>>()
+        );
+
+        let before = searches();
+        for q in ["作業して", "OK", "続けて", "両方に渡せよ"] {
+            assert!(
+                find(&core, bot.id, q, &HashSet::new()).unwrap().is_empty(),
+                "{q}"
+            );
+        }
+        assert_eq!(searches(), before, "none of them was searched");
+        find(&core, bot.id, "kestrel", &HashSet::new()).unwrap();
+        assert_eq!(searches(), before + 1);
     }
 
     #[test]

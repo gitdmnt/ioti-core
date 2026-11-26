@@ -509,6 +509,20 @@ pub fn search(
     visibility: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<Vec<Memory>> {
+    Ok(search_scored(core, scope, query, visibility, limit)?
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect())
+}
+
+/// [`search`], each match with its relevance ([`FullText::score_sql`]), in the same order.
+pub fn search_scored(
+    core: &Core,
+    scope: Scope,
+    query: &str,
+    visibility: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<Vec<(Memory, f64)>> {
     let (bot_id, project_id) = scope.ids();
     let ft = FullText::new(query);
     let found = if ft.is_empty() {
@@ -516,14 +530,30 @@ pub fn search(
     } else {
         let q = ft.sql("memories_fts", "m.id", MEMORY_TEXT);
         core.db.with(|c| {
+            // Rows and, per short term, rows holding it: the idf of the short terms' share of the score.
+            let (rows, df) = match ft.df_sql("memories m", MEMORY_TEXT) {
+                Some(sql) => c.query_row(&sql, [], |r| {
+                    let df = (1..=ft.short.len())
+                        .map(|i| Ok(r.get::<_, Option<i64>>(i)?.unwrap_or(0)))
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok((r.get(0)?, df))
+                })?,
+                None => (0, Vec::new()),
+            };
             let mut stmt = c.prepare(&format!(
-                "{} SELECT {COLS} FROM memories m {}
+                "{} SELECT {COLS}, {} FROM memories m {}
                  WHERE {} AND {SCOPE} AND (?3 IS NULL OR m.visibility = ?3)
                  ORDER BY {}, m.updated_at DESC, m.id DESC LIMIT ?4",
-                q.with, q.join, q.filter, q.order
+                q.with,
+                ft.score_sql(MEMORY_TEXT, rows, &df),
+                q.join,
+                q.filter,
+                q.order
             ))?;
-            let rows =
-                stmt.query_map(params![bot_id, project_id, visibility, limit as i64], row)?;
+            let rows = stmt
+                .query_map(params![bot_id, project_id, visibility, limit as i64], |r| {
+                    Ok((row(r)?, r.get::<_, f64>(COLS.split(',').count())?))
+                })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?
     };
@@ -562,11 +592,7 @@ pub(crate) struct FullTextSql {
 impl FullText {
     pub(crate) fn new(q: &str) -> Self {
         let mut terms: Vec<String> = Vec::new();
-        for word in q
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .take(32)
-        {
+        for word in words(q) {
             for t in std::iter::once(word.to_string()).chain(word_pieces(word)) {
                 let t = t.to_ascii_lowercase();
                 if !terms.contains(&t) {
@@ -640,6 +666,45 @@ impl FullText {
             order: format!("ft.score IS NULL, ft.score, {hits} DESC"),
         }
     }
+
+    /// SQL counting, over `from` (rows of the FTS table's content), the rows and, for each short term, the
+    /// rows holding it in `cols`; `None` without short terms. Feeds [`FullText::score_sql`].
+    pub(crate) fn df_sql(&self, from: &str, cols: &[&str]) -> Option<String> {
+        if self.short.is_empty() {
+            return None;
+        }
+        let sums: Vec<String> = self
+            .short
+            .iter()
+            .map(|t| {
+                let any: Vec<String> = cols.iter().map(|c| short_match(c, t)).collect();
+                format!("sum({})", any.join(" OR "))
+            })
+            .collect();
+        Some(format!("SELECT count(*), {} FROM {from}", sums.join(", ")))
+    }
+
+    /// SQL of a match's relevance, higher closer, for the statement [`FullText::sql`] builds: the bm25 FTS5
+    /// gives its long terms with the sign turned (FTS5's is negative), plus for each short term it holds what
+    /// FTS5's bm25 gives one occurrence of a term in a row of average length, the term's idf
+    /// `ln((N - n + 0.5) / (n + 0.5))` (at least 1e-6), `n` of the `rows` rows holding it (`df`, from
+    /// [`FullText::df_sql`]).
+    pub(crate) fn score_sql(&self, cols: &[&str], rows: i64, df: &[i64]) -> String {
+        let mut parts = Vec::new();
+        if !self.long.is_empty() {
+            parts.push("-COALESCE(ft.score, 0)".to_string());
+        }
+        for (t, n) in self.short.iter().zip(df) {
+            let (rows, n) = (rows as f64, *n as f64);
+            let idf = ((rows - n + 0.5) / (n + 0.5)).ln().max(1e-6);
+            let any: Vec<String> = cols.iter().map(|c| short_match(c, t)).collect();
+            parts.push(format!("({}) * {idf:.6}", any.join(" OR ")));
+        }
+        if parts.is_empty() {
+            return "0.0".into();
+        }
+        format!("(0.0 + {})", parts.join(" + "))
+    }
 }
 
 /// SQL: does `col` hold the short term `t` (ASCII as a whole word, else as a substring)?
@@ -680,9 +745,30 @@ fn script(c: char) -> Script {
 /// Hiragana that stand alone as particles; any other single one between kanji is okurigana inside a word.
 const PARTICLES: &str = "のをはがにでともへやか";
 
+/// The words of a query: its runs of letters and digits, at most 32.
+fn words(q: &str) -> impl Iterator<Item = &str> {
+    q.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(32)
+}
+
+/// The content words of `q` ([`word_pieces`] of each of its words), lowercased, each once: what is left of a
+/// message without its particles, endings and single characters (`作業して` → `作業`, `続けて` → none).
+pub(crate) fn content_words(q: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in words(q).flat_map(word_pieces) {
+        let t = t.to_ascii_lowercase();
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
 /// The content words of a word without spaces (a Japanese sentence has none): runs of kanji, of katakana and
 /// of other letters or digits, 2 characters or more. Hiragana runs (particles, endings) are dropped, except
-/// that a lone non-particle one between kanji joins them (`埋め込み` → `埋め込`). One run gives nothing.
+/// that a lone non-particle one between kanji joins them (`埋め込み` → `埋め込`). A word of one such run is
+/// its own content word (`記憶`, `OK`); one of hiragana only, or of a single character, has none.
 fn word_pieces(word: &str) -> Vec<String> {
     let mut runs: Vec<(Script, String)> = Vec::new();
     for c in word.chars() {
@@ -691,9 +777,6 @@ fn word_pieces(word: &str) -> Vec<String> {
             Some((r, t)) if *r == s => t.push(c),
             _ => runs.push((s, c.to_string())),
         }
-    }
-    if runs.len() < 2 {
-        return Vec::new();
     }
     let mut joined: Vec<(Script, String)> = Vec::new();
     let mut i = 0;
@@ -1689,6 +1772,51 @@ mod tests {
                 "記憶"
             ]
         );
+    }
+
+    /// Relevance: a word most memories hold weighs next to nothing, a rare one much, more of the words more;
+    /// a short term counts its idf. The order stays `search`'s.
+    #[test]
+    fn scores_weigh_rare_words_and_short_terms() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let a = bot(&core);
+        let common = put(&core, Scope::Bot(a), "search", "common note");
+        for i in 0..20 {
+            put(&core, Scope::Bot(a), "search", &format!("common note {i}"));
+        }
+        let both = put(&core, Scope::Bot(a), "search", "common zephyr kestrel");
+        let one = put(&core, Scope::Bot(a), "search", "common zephyr");
+        let short = put(&core, Scope::Bot(a), "search", "記憶 の話");
+        let q = "common zephyr kestrel 記憶";
+        let scored = search_scored(&core, Scope::Bot(a), q, None, 50).unwrap();
+        let score = |id: i64| scored.iter().find(|(m, _)| m.id == id).unwrap().1;
+        assert!(score(both) > score(one), "{scored:?}");
+        assert!(score(one) > 1.0 && score(common) < 1e-3, "{scored:?}");
+        let rows: f64 = core
+            .db
+            .with(|c| Ok(c.query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0))?))
+            .unwrap() as f64;
+        let idf = ((rows - 1.0 + 0.5) / 1.5).ln();
+        assert!(
+            (score(short) - idf).abs() < 1e-3,
+            "{} vs {idf}",
+            score(short)
+        );
+        let order: Vec<i64> = scored.iter().map(|(m, _)| m.id).collect();
+        assert_eq!(
+            ids(&search(&core, Scope::Bot(a), q, None, 50).unwrap()),
+            order
+        );
+
+        // A message's content words: its particles, endings and single characters go.
+        assert_eq!(content_words("作業して"), ["作業"]);
+        assert_eq!(content_words("OK"), ["ok"]);
+        assert!(content_words("続けて").is_empty());
+        assert_eq!(
+            content_words("なんかモデル切り替えると落ちるわ"),
+            ["モデル", "切り替"]
+        );
+        assert_eq!(content_words("記憶 SKの埋め込み"), ["記憶", "sk", "埋め込"]);
     }
 
     #[test]
