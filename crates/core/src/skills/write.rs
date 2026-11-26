@@ -409,3 +409,27 @@ pub fn set_disabled(core: &Core, id: i64, disabled: bool) -> anyhow::Result<()> 
     ensure!(n == 1, "no skill #{id}");
     Ok(())
 }
+
+/// The user's pin: a pinned skill is never archived for being unused (8.2).
+pub fn set_pinned(core: &Core, id: i64, pinned: bool) -> anyhow::Result<()> {
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE skills SET pinned = ?2 WHERE id = ?1",
+            params![id, pinned],
+        )?)
+    })?;
+    ensure!(n == 1, "no skill #{id}");
+    Ok(())
+}
+
+/// The user's lock: nothing automatic writes, archives, merges or renames a locked skill (7.4). Set only here.
+pub fn set_locked(core: &Core, id: i64, locked: bool) -> anyhow::Result<()> {
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE skills SET locked = ?2 WHERE id = ?1",
+            params![id, locked],
+        )?)
+    })?;
+    ensure!(n == 1, "no skill #{id}");
+    Ok(())
+}
