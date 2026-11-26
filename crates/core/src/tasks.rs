@@ -5,7 +5,7 @@
 //! `max_concurrent_tasks` (default 4) turns run at once; the rest stay `queued`. When a turn ends (done or
 //! failed, not cancelled or interrupted), the report step asks the sub-agent for a structured report
 //! (`task_report`). A report without decisions goes to the owner bot as system input and starts its turn; one
-//! with decisions goes into the report queue (`reports.rs`) and starts nothing.
+//! with decisions becomes a report card in the owner bot's chat (`reports.rs`) and starts nothing.
 //!
 //! Status: `queued` → `thinking` (request streaming) / `working` (tools running) → `done` | `failed` | `cancelled`.
 //! A turn refused by a usage limit stays `thinking` with `limit_wait` set until the window resets (`limits.rs`).
@@ -1929,7 +1929,13 @@ mod tests {
                 e.raw.as_str(),
                 e.body.explanation.as_str()
             ),
-            ("queued", "report", Some(t.id), "Need a decision", "保存先を比べました。")
+            (
+                "queued",
+                "report",
+                Some(t.id),
+                "Need a decision",
+                "保存先を比べました。"
+            )
         );
         // The card is in the bot's thread as a note, with the task's explanation and the lettered questions;
         // no bot turn starts.
@@ -1981,13 +1987,18 @@ mod tests {
             "{texts:?}"
         );
         let inputs = bot_inputs(&core, &bot);
-        assert_eq!(inputs.len(), 3, "card, answer note, the new card: {inputs:?}");
-        assert!(inputs[1].starts_with("<harness-note kind=\"answer\""), "{}", inputs[1]);
-        let messages = thread::load_live(&core, bot.thread_id).unwrap().1;
-        assert!(
-            messages.iter().all(|m| thread::is_note(m)),
-            "the bot never spoke"
+        assert_eq!(
+            inputs.len(),
+            3,
+            "card, answer note, the new card: {inputs:?}"
         );
+        assert!(
+            inputs[1].starts_with("<harness-note kind=\"answer\""),
+            "{}",
+            inputs[1]
+        );
+        let messages = thread::load_live(&core, bot.thread_id).unwrap().1;
+        assert!(messages.iter().all(thread::is_note), "the bot never spoke");
         assert!(!bots::needs_model(&messages));
         let all = reports::list(&core, Some(bot.id), 5).unwrap();
         assert_eq!(
@@ -2363,7 +2374,8 @@ mod tests {
         // The same directory, not one removed and made again.
         assert_eq!(std::fs::metadata(&tree).unwrap().ino(), inode);
         std::fs::write(tree.parent().unwrap().join("go"), "").unwrap();
-        eventually(|| bot_inputs(&core, &bot).len() == 1).await;
+        // The report card's note, then the final report.
+        eventually(|| bot_inputs(&core, &bot).len() == 2).await;
         assert_eq!(git(main, &["log", "--format=%s", "main"]), "two\none\ninit");
         eventually(|| get(&core, t.id).unwrap().worktree.is_none()).await;
         eventually(|| llm.seen.lock().unwrap().len() == 10).await;

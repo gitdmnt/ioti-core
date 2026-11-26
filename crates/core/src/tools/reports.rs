@@ -259,7 +259,8 @@ impl BotReport {
                     e.id,
                     e.body.decisions.len(),
                     match a.id {
-                        Some(old) => format!(", replacing report #{old} with everything in one card"),
+                        Some(old) =>
+                            format!(", replacing report #{old} with everything in one card"),
                         None => String::new(),
                     }
                 );

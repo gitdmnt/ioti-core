@@ -430,7 +430,10 @@ mod tests {
         super::append_note(&core, t, "kind=\"answer\"", "answered").unwrap();
         let live = super::load_live(&core, t).unwrap().1;
         assert!(super::is_note(live.last().unwrap()));
-        assert!(crate::bots::needs_model(&live), "the user's message still waits");
+        assert!(
+            crate::bots::needs_model(&live),
+            "the user's message still waits"
+        );
         let origins: Vec<_> = super::events(&core, t, None, 10)
             .unwrap()
             .into_iter()

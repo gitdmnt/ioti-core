@@ -277,8 +277,10 @@ pub fn show(e: &Entry) -> String {
 /// answer, the task's explanation and the form's questions (lettered as Discord shows them).
 fn render_card(e: &Entry, f: &forms::Form, superseded: &[i64]) -> String {
     let then = match e.task_id {
-        Some(_) => "The harness passes the user's answers to the task and resolves the report: nothing to do \
-                    unless the user asks you about it.",
+        Some(_) => {
+            "The harness passes the user's answers to the task and resolves the report: nothing to do \
+                    unless the user asks you about it."
+        }
         None => "The user's answers arrive as <system-input>.",
     };
     let mut out = format!(
@@ -349,7 +351,10 @@ pub fn queued_counts(core: &Core) -> anyhow::Result<HashMap<i64, i64>> {
 pub enum Author {
     Task(i64),
     /// The bot itself; `into` names one of its open reports to add to.
-    Bot { bot_id: i64, into: Option<i64> },
+    Bot {
+        bot_id: i64,
+        into: Option<i64>,
+    },
 }
 
 /// Files a report and shows it to the user: a new entry with its answer form, a report card in the owner
@@ -379,9 +384,7 @@ pub fn submit(
             .collect::<rusqlite::Result<_>>()?)
         })?,
         Author::Bot { into: None, .. } => Vec::new(),
-        Author::Bot {
-            into: Some(id), ..
-        } => {
+        Author::Bot { into: Some(id), .. } => {
             let e = get(core, id)
                 .ok()
                 .filter(|e| e.bot_id == bot_id && e.task_id.is_none() && e.status == "queued");
@@ -413,7 +416,10 @@ pub fn submit(
         explanation.push(&body.explanation);
         explanation.retain(|t| !t.trim().is_empty());
         let outcome = match body.outcome.as_str() {
-            "" => prev.last().map(|p| p.body.outcome.clone()).unwrap_or_default(),
+            "" => prev
+                .last()
+                .map(|p| p.body.outcome.clone())
+                .unwrap_or_default(),
             o => o.to_owned(),
         };
         body = Body {
@@ -578,7 +584,11 @@ pub(crate) fn answered(core: &Arc<Core>, entry_id: i64, f: &forms::Form) -> anyh
         Some(t) => {
             let text = format!(
                 "The user answered the decisions of your {} (report card #{}){via}:\n{answers}",
-                if e.kind == "ask" { "question" } else { "report" },
+                if e.kind == "ask" {
+                    "question"
+                } else {
+                    "report"
+                },
                 e.id
             );
             tasks::send(core, t, text).map_err(|err| (Some(t), err))
@@ -617,7 +627,11 @@ pub(crate) fn answered(core: &Arc<Core>, entry_id: i64, f: &forms::Form) -> anyh
                         Some(_) => format!("report #{} ({})", e.id, origin(&e)),
                         None => format!("your report #{}", e.id),
                     },
-                    if via.is_empty() { "" } else { " (you recorded their reply with report answer)" }
+                    if via.is_empty() {
+                        ""
+                    } else {
+                        " (you recorded their reply with report answer)"
+                    }
                 ),
             )?;
         }
@@ -932,20 +946,33 @@ mod tests {
             );
         }
 
-        let (out, err) = call(&sub_a, "report", json!({"explanation": "c", "decisions": []})).await;
+        let (out, err) = call(
+            &sub_a,
+            "report",
+            json!({"explanation": "c", "decisions": []}),
+        )
+        .await;
         assert!(err && out.contains("nothing to decide"), "{out}");
         let (out, err) = call(&sub_a, "report", report("first", &["x"])).await;
-        assert!(!err && out.starts_with("Shown to the user as report card #1 (1 decision"), "{out}");
+        assert!(
+            !err && out.starts_with("Shown to the user as report card #1 (1 decision"),
+            "{out}"
+        );
         // A task has one open report: the next one supersedes it with everything in one new card.
         let (out, _) = call(&sub_a, "report", report("second", &["x", "y"])).await;
-        assert!(out.starts_with("Shown to the user as report card #2 (2 decision"), "{out}");
+        assert!(
+            out.starts_with("Shown to the user as report card #2 (2 decision"),
+            "{out}"
+        );
         let old = get(&core, 1).unwrap();
         assert_eq!(
             (old.status.as_str(), old.note.as_str()),
             ("resolved", "superseded by #2")
         );
         assert_eq!(
-            crate::forms::get(&core, old.form_id.unwrap()).unwrap().status,
+            crate::forms::get(&core, old.form_id.unwrap())
+                .unwrap()
+                .status,
             "dismissed"
         );
         let e = get(&core, 2).unwrap();
@@ -964,8 +991,9 @@ mod tests {
 
         let (out, _) = call(&main, "report", json!({"action": "list"})).await;
         assert!(
-            out.starts_with("#2 queued ask from task #1 \"A\", 2 decision(s): first\n#3 queued ask from task #2")
-                && out.contains("You have 2 unanswered report(s):\nReport #2 (task #1 \"A\"):"),
+            out.starts_with(
+                "#2 queued ask from task #1 \"A\", 2 decision(s): first\n#3 queued ask from task #2"
+            ) && out.contains("You have 2 unanswered report(s):\nReport #2 (task #1 \"A\"):"),
             "{out}"
         );
         let (out, _) = call(&theirs, "report", json!({"action": "list"})).await;
@@ -975,13 +1003,34 @@ mod tests {
 
         // The bot's own report: a card like a task's; adding to it supersedes it, a task's cannot be added to.
         let (out, err) = call(&main, "report", report("merge?", &["m"])).await;
-        assert!(!err && out.starts_with("Shown to the user as report card #4"), "{out}");
-        let (out, err) = call(&main, "report", json!({"id": 2, "explanation": "e", "decisions": [decision("q")]})).await;
+        assert!(
+            !err && out.starts_with("Shown to the user as report card #4"),
+            "{out}"
+        );
+        let (out, err) = call(
+            &main,
+            "report",
+            json!({"id": 2, "explanation": "e", "decisions": [decision("q")]}),
+        )
+        .await;
         assert!(err && out.contains("not one of your open reports"), "{out}");
-        let (out, err) = call(&theirs, "report", json!({"id": 4, "explanation": "e", "decisions": [decision("q")]})).await;
+        let (out, err) = call(
+            &theirs,
+            "report",
+            json!({"id": 4, "explanation": "e", "decisions": [decision("q")]}),
+        )
+        .await;
         assert!(err && out.contains("not one of your open reports"), "{out}");
-        let (out, err) = call(&main, "report", json!({"id": 4, "explanation": "and samples", "decisions": [decision("s")]})).await;
-        assert!(!err && out.contains("#5") && out.contains("replacing report #4"), "{out}");
+        let (out, err) = call(
+            &main,
+            "report",
+            json!({"id": 4, "explanation": "and samples", "decisions": [decision("s")]}),
+        )
+        .await;
+        assert!(
+            !err && out.contains("#5") && out.contains("replacing report #4"),
+            "{out}"
+        );
         let mine = get(&core, 5).unwrap();
         assert_eq!((mine.task_id, mine.body.decisions.len()), (None, 2));
         assert_eq!(get(&core, 4).unwrap().status, "resolved");
@@ -1000,21 +1049,41 @@ mod tests {
         crate::forms::answer(&core, mine.form_id.unwrap(), &answers(&["m", "s"])).unwrap();
         assert_eq!(get(&core, 5).unwrap().note, "m: b; s: b");
         eventually(|| {
-            thread::load_live(&core, bot.thread_id).unwrap().1.iter().any(|m| {
-                thread::visible_text(m).contains("The user answered your report #5:\n- [m] m?\n  answer: b")
-            })
+            thread::load_live(&core, bot.thread_id)
+                .unwrap()
+                .1
+                .iter()
+                .any(|m| {
+                    thread::visible_text(m)
+                        .contains("The user answered your report #5:\n- [m] m?\n  answer: b")
+                })
         })
         .await;
 
         // The user's 「破棄」 dismisses the card and leaves a note; the task is not told.
         dismiss(&core, None, 3).unwrap();
-        assert!(notes(&core, &bot).last().unwrap().contains("The user dismissed report card #3"));
-        let (out, _) = call(&main, "report", json!({"action": "resolve", "id": 2, "note": "x: a"})).await;
+        assert!(
+            notes(&core, &bot)
+                .last()
+                .unwrap()
+                .contains("The user dismissed report card #3")
+        );
+        let (out, _) = call(
+            &main,
+            "report",
+            json!({"action": "resolve", "id": 2, "note": "x: a"}),
+        )
+        .await;
         assert_eq!(out, "Resolved #2. 0 open.");
         let (out, err) = call(&main, "report", json!({"action": "resolve", "id": 2})).await;
         assert!(err && out.contains("already resolved"), "{out}");
         let (out, _) = call(&main, "report", json!({"action": "history"})).await;
-        assert!(out.lines().next().unwrap().starts_with("#2 resolved"), "{out}");
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("#2 resolved ask from task #1 \"A\"")
+                    && l.ends_with("(note: x: a)")),
+            "{out}"
+        );
         let (out, _) = call(&main, "report", json!({"action": "show", "id": 2})).await;
         assert!(
             out.starts_with("Queue entry #2 (ask, resolved) from task #1 \"A\".\nnote: x: a\nexplanation (for the user): first"),
@@ -1022,5 +1091,64 @@ mod tests {
         );
         let (out, err) = call(&theirs, "report", json!({"action": "show", "id": 2})).await;
         assert!(err && out.contains("not found"), "{out}");
+    }
+
+    /// Open reports from before cards get one at startup, and the removed `ask_user`'s open forms become the
+    /// bot's own reports.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn old_open_entries_and_forms_get_cards() {
+        let (core, _llm, _dir) =
+            testutil::core((0..10).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let body = serde_json::to_string(&Body {
+            outcome: "old".into(),
+            decisions: vec![Decision {
+                id: "x".into(),
+                question: "x?".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        core.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO task_reports(bot_id, status, body, taken_at, created_at, updated_at) VALUES (?1, 'taken', ?2, 1, 1, 1)",
+                    params![bot.id, body],
+                )?;
+                c.execute(
+                    "INSERT INTO user_forms(bot_id, title, questions, created_at) VALUES (?1, 'Pick', '[{\"id\":\"q\",\"question\":\"q?\",\"options\":[],\"multi\":false,\"reason\":\"\"}]', 1)",
+                    [bot.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        post_missing_cards(&core).unwrap();
+        let open = list(&core, Some(bot.id), 0).unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(
+            (open[0].status.as_str(), open[0].body.card_text()),
+            ("queued", "old")
+        );
+        assert_eq!(
+            (
+                open[1].body.card_text(),
+                open[1].body.decisions[0].id.as_str()
+            ),
+            ("Pick", "q")
+        );
+        assert_eq!(crate::forms::get(&core, 1).unwrap().status, "dismissed");
+        assert_eq!(notes(&core, &bot).len(), 2);
+        // Run again: nothing more.
+        post_missing_cards(&core).unwrap();
+        assert_eq!(notes(&core, &bot).len(), 2);
     }
 }

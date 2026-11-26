@@ -25,9 +25,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Msg};
-use crate::{
-    Core, CoreEvent, bots, notify, now_ms, reports, thread,
-};
+use crate::{Core, CoreEvent, bots, notify, now_ms, reports, thread};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Question {
@@ -277,7 +275,12 @@ pub fn explain(core: &Arc<Core>, id: i64, asks: &[Ask]) -> anyhow::Result<()> {
         );
     }
     let text = render_explain(&f, asks, i18n::lang(core));
-    bots::send_user_input(core, f.bot_id, vec![router::Content::Text { text }], "human")
+    bots::send_user_input(
+        core,
+        f.bot_id,
+        vec![router::Content::Text { text }],
+        "human",
+    )
 }
 
 /// The request as the user's message: a heading naming the report (and its task), then each asked
@@ -623,7 +626,10 @@ mod tests {
             testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
         let bot = new_bot(&core, "Ann");
         let f = file(&core, bot.id);
-        assert_eq!((f.entry_id, f.task_id, f.questions[1].multi), (Some(1), None, true));
+        assert_eq!(
+            (f.entry_id, f.task_id, f.questions[1].multi),
+            (Some(1), None, true)
+        );
 
         // 「質問を送る」: the user's own message, in their language; the form stays open.
         let ask = |id: &str, text: &str| Ask {
@@ -684,7 +690,11 @@ mod tests {
         ];
         let done = answer(&core, f.id, &full).unwrap();
         assert_eq!(done.answers.len(), 2, "unknown ids are dropped");
-        assert_eq!(done.answers[0].selected, vec!["b"], "single choice keeps one");
+        assert_eq!(
+            done.answers[0].selected,
+            vec!["b"],
+            "single choice keeps one"
+        );
         assert_eq!(done.answers[1].selected, vec!["b", "a"], "multi keeps all");
         assert_eq!(
             render_answer_lines(&done),
@@ -693,8 +703,14 @@ mod tests {
         assert_eq!(reports::get(&core, 1).unwrap().status, "resolved");
         // The first answer wins: a second one is refused and says why.
         let err = format!("{:#}", answer(&core, f.id, &full).unwrap_err());
-        assert!(err.contains("already answered") && err.contains("not sent"), "{err}");
-        assert!(explain(&core, f.id, &[ask("x", "")]).is_err(), "closed forms explain nothing");
+        assert!(
+            err.contains("already answered") && err.contains("not sent"),
+            "{err}"
+        );
+        assert!(
+            explain(&core, f.id, &[ask("x", "")]).is_err(),
+            "closed forms explain nothing"
+        );
 
         // Dismissing a card closes its form.
         let g = file(&core, bot.id);
@@ -713,7 +729,10 @@ mod tests {
             tools::task_tools(&core, bot.id),
             tools::task_tools(&core, other.id),
         );
-        assert!(discord_hint(&core, bot.id).is_none(), "no open report, no note");
+        assert!(
+            discord_hint(&core, bot.id).is_none(),
+            "no open report, no note"
+        );
         let say = |text: &str, origin: &str| {
             let msg = router::Message::User {
                 content: vec![router::Content::Text { text: text.into() }],
@@ -774,7 +793,8 @@ mod tests {
             "{note}"
         );
         let e = reports::get(&core, 1).unwrap();
-        let notice = crate::discord::render_card_notice(&e, &get(&core, 1).unwrap(), i18n::Lang::Ja);
+        let notice =
+            crate::discord::render_card_notice(&e, &get(&core, 1).unwrap(), i18n::Lang::Ja);
         assert!(
             notice.starts_with("判断のお願いです (報告 #1)。\n\nPick\n\n**1.** x?\n  A) a\n  B) b (おすすめ)\n  C) c\n\n**2.** y? (複数選べます)\n")
                 && notice.contains("言葉で返事をすれば回答になります"),
@@ -784,9 +804,16 @@ mod tests {
         // Another bot's report is not found; a partial answer records nothing and the report stays open.
         let (out, err) = call(&theirs, "report", answer_1(full.clone())).await;
         assert!(err && out.contains("not found"), "{out}");
-        let (out, err) = call(&main, "report", answer_1(json!([{"id": "x", "selected": ["b"]}]))).await;
+        let (out, err) = call(
+            &main,
+            "report",
+            answer_1(json!([{"id": "x", "selected": ["b"]}])),
+        )
+        .await;
         assert!(
-            err && out.contains("answer every question") && out.contains("`y`") && out.contains("stays open"),
+            err && out.contains("answer every question")
+                && out.contains("`y`")
+                && out.contains("stays open"),
             "{out}"
         );
         let (out, err) = call(&main, "report", answer_1(full.clone())).await;
@@ -795,10 +822,14 @@ mod tests {
             "{out}"
         );
         let f = get(&core, 1).unwrap();
-        assert_eq!((f.status.as_str(), f.via.as_deref()), ("answered", Some("discord")));
+        assert_eq!(
+            (f.status.as_str(), f.via.as_deref()),
+            ("answered", Some("discord"))
+        );
         assert_eq!(f.answers[1].other, "c only for now");
         eventually(|| {
-            thread_text(&core, bot.id).contains("The user answered your report #1 in Discord (you recorded their reply")
+            thread_text(&core, bot.id)
+                .contains("The user answered your report #1 in Discord (you recorded their reply")
         })
         .await;
         // The first answer wins, here too.
@@ -822,7 +853,10 @@ mod tests {
             json!({"action": "answer", "id": 2, "answers": [{"id": "z", "other": "later"}]}),
         )
         .await;
-        assert!(err && out.contains("form #2 was already answered;"), "{out}");
+        assert!(
+            err && out.contains("form #2 was already answered;"),
+            "{out}"
+        );
         assert!(discord_hint(&core, bot.id).is_none());
         let (out, _) = call(&main, "report", json!({"action": "list"})).await;
         assert_eq!(out, "No report is open.");
