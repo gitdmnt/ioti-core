@@ -149,10 +149,11 @@ pub fn files_of(dir: &Path) -> Vec<String> {
             let path = e.path();
             if kind.is_dir() && depth < 3 {
                 walk(base, &path, depth + 1, out);
-            } else if kind.is_file() && !(depth == 0 && name == SKILL_FILE) {
-                if let Ok(rel) = path.strip_prefix(base) {
-                    out.push(rel.to_string_lossy().into_owned());
-                }
+            } else if kind.is_file()
+                && !(depth == 0 && name == SKILL_FILE)
+                && let Ok(rel) = path.strip_prefix(base)
+            {
+                out.push(rel.to_string_lossy().into_owned());
             }
         }
     }
@@ -228,7 +229,7 @@ pub fn read(
                     out.push_str(&format!("- {f}\n"));
                 }
             }
-            out.push_str("\n");
+            out.push('\n');
             out.push_str(body.trim_start_matches(['\r', '\n']));
             (out, false)
         }

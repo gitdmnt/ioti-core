@@ -302,15 +302,32 @@ pub fn send(core: &Arc<Core>, id: i64, text: String) -> anyhow::Result<()> {
     send_as(core, id, text, true)
 }
 
+/// The skills a task sees: its bot's, plus its project's (design-skills 5.2).
+fn skill_view(t: &Task) -> crate::skills::View {
+    crate::skills::View {
+        bot: Some(t.bot_id),
+        project: t.project_id,
+    }
+}
+
 /// `send` with the source: `human` = from the UI, else from the orchestrator (`task_message`).
 ///
 /// A finished task is `queued` again before this returns, not when its next turn picks the message up: the
 /// clean-up (`worktree::settle`, `sweep_stale`) only takes a finished task's worktree, so a worktree the task
 /// is about to use again is never removed and made again (task #77: the message and the queue entry's
 /// resolve came in the same millisecond).
+///
+/// A human message that invokes a skill (`/skill:<name>`, `slash.rs`) gets the skill in front of it.
 pub(crate) fn send_as(core: &Arc<Core>, id: i64, text: String, human: bool) -> anyhow::Result<()> {
     anyhow::ensure!(!text.trim().is_empty(), "message is empty");
     let t = get(core, id)?;
+    let text = match human.then(|| crate::slash::parse_in(core, skill_view(&t), &text, false)) {
+        Some(Some(crate::slash::Command::Skill(name, _))) => {
+            crate::slash::expand(core, skill_view(&t), Some(t.thread_id), name, &text)
+                .map_err(anyhow::Error::msg)?
+        }
+        _ => text,
+    };
     let h = handle(core, id, t.bot_id);
     // The turn lock orders this against the status writes of the running turn: before its end writes
     // `done`, the cancel below keeps it from writing; after, the status read here is the finished one.
@@ -1521,6 +1538,52 @@ mod tests {
         assert_eq!((m.visibility.as_str(), m.stale), ("pinned", false));
         assert_eq!(memory::triggers(&core, untouched).unwrap().len(), 1);
         assert!(memory::triggers(&core, expire).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_human_skill_command_loads_the_skill_into_the_task() {
+        let (core, _llm, dir) =
+            testutil::core((0..12).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let bot = new_bot(&core);
+        let d = crate::skills::shared_dir(dir.path()).join("greet");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            "---\nname: greet\ndescription: Greets\n---\nSay hello first.\n",
+        )
+        .unwrap();
+        crate::skills::sync(&core).unwrap();
+        let t = new_task(&core, &bot, "Greet");
+        eventually(|| status_is(&core, t.id, "done")).await;
+        let inputs = |core: &Core| -> Vec<String> {
+            thread::load_live(core, t.thread_id)
+                .unwrap()
+                .1
+                .iter()
+                .filter(|m| matches!(m, Message::User { .. }))
+                .map(thread::visible_text)
+                .collect()
+        };
+        send(&core, t.id, "/skill:greet Taro".into()).unwrap();
+        eventually(|| inputs(&core).iter().any(|m| m.contains("Say hello first."))).await;
+        let sent = inputs(&core)
+            .into_iter()
+            .find(|m| m.contains("Say hello first."))
+            .unwrap();
+        assert!(
+            sent.starts_with("<skill-invocation name=\"greet\">")
+                && sent.ends_with("\n\n/skill:greet Taro"),
+            "{sent}"
+        );
+        assert!(send(&core, t.id, "/skill:nope-xyz".into()).is_err());
+        // The orchestrator's `task_message` text goes as it is.
+        send_as(&core, t.id, "/skill:greet from the bot".into(), false).unwrap();
+        eventually(|| {
+            inputs(&core)
+                .iter()
+                .any(|m| m == "/skill:greet from the bot")
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

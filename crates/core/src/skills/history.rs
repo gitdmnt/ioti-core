@@ -101,6 +101,7 @@ pub(super) fn record_created(
 
 /// Writes `new` to `rel` of `skill` (None removes the file), saving what is there first. Lock, owner and size
 /// checks belong to the caller. A failed save refuses the write; a failed write takes the history line back.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     core: &Core,
     skill: &Skill,

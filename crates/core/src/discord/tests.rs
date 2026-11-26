@@ -223,3 +223,25 @@ fn avatars_reach_discord_as_png_jpeg_or_gif() {
         image::ImageFormat::Png
     );
 }
+
+#[test]
+fn a_command_mentioning_the_bot_in_a_server_is_still_a_command() {
+    let me = Id::new_checked(ME);
+    let m = message(
+        1,
+        OWNER,
+        Some(3),
+        &format!("<@{ME}> /compact the plan"),
+        &[ME],
+    );
+    assert_eq!(
+        crate::slash::builtin(&clean_text(&m, me)),
+        Some((crate::slash::Builtin::Compact, "the plan"))
+    );
+    let m = message(2, OWNER, None, "/skill:greet hi", &[]);
+    assert_eq!(
+        crate::slash::builtin(&clean_text(&m, me)),
+        None,
+        "a skill goes to the conversation"
+    );
+}

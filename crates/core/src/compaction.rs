@@ -62,13 +62,14 @@ pub async fn maybe_compact(
     if estimate(ctx) <= threshold(model) {
         return Ok(false);
     }
-    compact(core, thread_id, model, ctx, opts, attribution).await?;
+    compact(core, thread_id, model, ctx, opts, attribution, None).await?;
     Ok(true)
 }
 
 /// Summarizes `ctx` with its own frozen prefix, writes a `summary` event at a new epoch, re-appends the
 /// last few user-facing messages and drops the prefix snapshot (the next request re-renders memory).
 /// `opts` are the turn's request options; only the output cap differs, which no provider keys its cache on.
+/// `focus`: what the user asked the summary to keep (`/compact <focus>`, omp's custom instructions).
 pub async fn compact(
     core: &Core,
     thread_id: i64,
@@ -76,11 +77,12 @@ pub async fn compact(
     ctx: &Context,
     opts: &StreamOptions,
     attribution: &Attribution,
+    focus: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut req = ctx.clone();
     req.messages.push(Message::User {
         content: vec![Content::Text {
-            text: SUMMARY_PROMPT.into(),
+            text: summary_prompt(focus),
         }],
         timestamp: now_ms(),
     });
@@ -114,6 +116,15 @@ pub async fn compact(
         tracing::warn!("record_memory_op failed: {e:#}");
     }
     Ok(())
+}
+
+fn summary_prompt(focus: Option<&str>) -> String {
+    match focus.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) => format!(
+            "{SUMMARY_PROMPT}\n\nThe user asked for this compaction; keep in particular what bears on: {f}"
+        ),
+        None => SUMMARY_PROMPT.into(),
+    }
 }
 
 /// The last `KEEP_MESSAGES` user-facing messages, text only, starting with a user message.
@@ -250,6 +261,7 @@ mod tests {
             &ctx,
             &StreamOptions::default(),
             &attribution,
+            None,
         )
         .await
         .unwrap();

@@ -37,6 +37,7 @@ pub mod forget;
 
 // Skills
 pub mod skills;
+pub mod slash;
 
 // StatsNotify
 pub mod calendar;

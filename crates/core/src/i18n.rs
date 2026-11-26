@@ -244,6 +244,19 @@ pub enum Msg<'a> {
         task: &'a str,
         name: &'a str,
     },
+    // slash.rs: answers to built-in commands sent from Discord
+    SlashCompacted,
+    SlashNothingToCompact,
+    SlashConsolidated {
+        merged: usize,
+        rewritten: usize,
+        demoted: usize,
+        promoted: usize,
+    },
+    /// The command opens a screen of the app.
+    SlashAppOnly {
+        name: &'a str,
+    },
     // src-tauri shell.rs
     TrayShow,
     TrayQuit,
@@ -454,6 +467,31 @@ impl Msg<'_> {
                 Ja => "ここに言葉で返事をすれば回答になります。例: 「1はB、2はおすすめで」。一部だけ答えた場合は残りを聞き返します。アプリの回答フォームでも答えられます。".into(),
                 En => "Reply here in your own words to answer, e.g. \"1: B, 2: as recommended\". If you answer only some questions, I ask about the rest. You can also answer in the app's answer form.".into(),
             },
+            SlashCompacted => match lang {
+                Ja => "会話を圧縮しました。".into(),
+                En => "Compacted the conversation.".into(),
+            },
+            SlashNothingToCompact => match lang {
+                Ja => "圧縮する会話がありません。".into(),
+                En => "There is nothing to compact.".into(),
+            },
+            SlashConsolidated {
+                merged,
+                rewritten,
+                demoted,
+                promoted,
+            } => match lang {
+                Ja => format!(
+                    "記憶を統合しました。統合 {merged}、書き換え {rewritten}、降格 {demoted}、昇格 {promoted}。"
+                ),
+                En => format!(
+                    "Consolidated the memory: {merged} merged, {rewritten} rewritten, {demoted} demoted, {promoted} promoted."
+                ),
+            },
+            SlashAppOnly { name } => match lang {
+                Ja => format!("/{name} はアプリの画面を開くコマンドなので、アプリで使ってください。"),
+                En => format!("/{name} opens a screen of the app; use it there."),
+            },
             DiscordReportWaiting { task, name } => match lang {
                 Ja => format!(
                     "判断待ちが届いています: {task}。アプリの報告キューで確認できます。ここで話しかければ {name} が説明します。"
@@ -558,6 +596,15 @@ mod tests {
                 task: "Task #1",
                 name: "Ann",
             },
+            SlashCompacted,
+            SlashNothingToCompact,
+            SlashConsolidated {
+                merged: 1,
+                rewritten: 2,
+                demoted: 0,
+                promoted: 0,
+            },
+            SlashAppOnly { name: "settings" },
             TrayShow,
             TrayQuit,
         ]);

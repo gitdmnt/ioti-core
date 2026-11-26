@@ -262,6 +262,11 @@ enum Input {
     Resume,
     /// Run a consolidation pass (idle or on request), then re-render the prefix at the next turn.
     Consolidate(Option<oneshot::Sender<Result<consolidate::Report, String>>>),
+    /// Compact the conversation now (`/compact`); the reply says whether there was anything to compact.
+    Compact {
+        focus: Option<String>,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
 }
 
 struct Handle {
@@ -405,19 +410,32 @@ pub fn send_user_message(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow:
 }
 
 /// `send_user_message` with any content (text and images) and the origin to record (`human` or `discord`).
+/// A text that invokes a skill (`/skill:<name>`, `slash.rs`) gets the skill in front of it; an unknown or
+/// switched-off skill is an error and nothing is sent.
 pub fn send_user_input(
     core: &Arc<Core>,
     bot_id: i64,
     content: Vec<Content>,
     origin: &'static str,
 ) -> anyhow::Result<()> {
-    get(core, bot_id)?;
+    let bot = get(core, bot_id)?;
+    let content =
+        crate::slash::expand_content(core, skill_view(bot_id), Some(bot.thread_id), content)
+            .map_err(anyhow::Error::msg)?;
     let h = handle(core, bot_id);
     h.turn.lock().unwrap().cancel();
     if h.busy.load(Ordering::SeqCst) {
         h.set_status(core, bot_id, "waiting");
     }
     h.send(Input::User { content, origin })
+}
+
+/// The skills a bot's own conversation sees (no project's: design-skills 5.2).
+pub fn skill_view(bot_id: i64) -> crate::skills::View {
+    crate::skills::View {
+        bot: Some(bot_id),
+        project: None,
+    }
 }
 
 /// Queues a non-user input (routine prompt, task report). Pending inputs are batched into one turn.
@@ -509,12 +527,22 @@ async fn queue(
         h.pending.fetch_sub(batch.len(), Ordering::SeqCst);
         let (jobs, batch): (Vec<Input>, Vec<Input>) = batch
             .into_iter()
-            .partition(|i| matches!(i, Input::Consolidate(_)));
+            .partition(|i| matches!(i, Input::Consolidate(_) | Input::Compact { .. }));
         if !jobs.is_empty() {
             h.busy.store(true, Ordering::SeqCst);
-            let result = consolidate_between_turns(&core, &h, bot_id).await;
+            let mut consolidations = Vec::new();
             for job in jobs {
-                if let Input::Consolidate(Some(reply)) = job {
+                match job {
+                    Input::Compact { focus, reply } => {
+                        let _ = reply.send(compact_between_turns(&core, &h, bot_id, focus).await);
+                    }
+                    Input::Consolidate(reply) => consolidations.push(reply),
+                    _ => {}
+                }
+            }
+            if !consolidations.is_empty() {
+                let result = consolidate_between_turns(&core, &h, bot_id).await;
+                for reply in consolidations.into_iter().flatten() {
                     let _ = reply.send(result.clone());
                 }
             }
@@ -557,6 +585,58 @@ async fn consolidate_between_turns(
     });
     result.map_err(|e| {
         tracing::warn!("bot {bot_id} memory consolidation failed: {e:#}");
+        format!("{e:#}")
+    })
+}
+
+/// `/compact` between turns: the same request as the compaction after a turn (prefix, history, tools and
+/// options of the bot's turns, so it reads the conversation from the cache), then consolidation, as after an
+/// automatic compaction. Ok(false): the live history has nothing to summarize.
+async fn compact_between_turns(
+    core: &Arc<Core>,
+    h: &Handle,
+    bot_id: i64,
+    focus: Option<String>,
+) -> Result<bool, String> {
+    let _serial = h.maint.lock().await;
+    let result: anyhow::Result<bool> = async {
+        let bot = get(core, bot_id)?;
+        let model = core
+            .catalog
+            .get(&bot.model)
+            .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
+        let (ctx, _) = build_context(core, &bot)?;
+        if !ctx
+            .messages
+            .iter()
+            .any(|m| !thread::visible_text(m).trim().is_empty())
+        {
+            return Ok(false);
+        }
+        let attribution = Attribution {
+            thread_kind: "bot".into(),
+            bot_id: Some(bot_id),
+            ..Default::default()
+        };
+        let opts = turn_opts(core, &bot);
+        compaction::compact(
+            core,
+            bot.thread_id,
+            &model,
+            &ctx,
+            &opts,
+            &attribution,
+            focus.as_deref(),
+        )
+        .await?;
+        if let Err(e) = run_consolidation(core, h, bot_id).await {
+            tracing::warn!("bot {bot_id} memory consolidation failed: {e:#}");
+        }
+        Ok(true)
+    }
+    .await;
+    result.map_err(|e| {
+        tracing::warn!("bot {bot_id} compaction failed: {e:#}");
         format!("{e:#}")
     })
 }
@@ -700,7 +780,7 @@ async fn run_turn(
                 system.push(format!("<system-input>\n{}\n</system-input>", text.trim()));
                 replies.extend(reply);
             }
-            Input::Resume | Input::Consolidate(_) => {}
+            Input::Resume | Input::Consolidate(_) | Input::Compact { .. } => {}
         }
     }
     // Discord has no answer form: when the conversation moves there, the bot is told which forms are
@@ -855,8 +935,16 @@ async fn maintain(
     else {
         return;
     };
-    if let Err(e) =
-        compaction::compact(&core, bot.thread_id, &model, &ctx, &opts, &attribution).await
+    if let Err(e) = compaction::compact(
+        &core,
+        bot.thread_id,
+        &model,
+        &ctx,
+        &opts,
+        &attribution,
+        None,
+    )
+    .await
     {
         return tracing::warn!("bot {} compaction failed: {e:#}", bot.id);
     }
@@ -881,6 +969,17 @@ pub async fn consolidate(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<consol
     get(core, bot_id)?;
     let (tx, rx) = oneshot::channel();
     handle(core, bot_id).send(Input::Consolidate(Some(tx)))?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("bot runtime stopped"))?
+        .map_err(anyhow::Error::msg)
+}
+
+/// Compacts the bot's conversation now (`/compact`, `focus`: what the summary should keep). Queued behind the
+/// running turn and its memory work. Ok(false): nothing to compact.
+pub async fn compact(core: &Arc<Core>, bot_id: i64, focus: Option<String>) -> anyhow::Result<bool> {
+    get(core, bot_id)?;
+    let (tx, rx) = oneshot::channel();
+    handle(core, bot_id).send(Input::Compact { focus, reply: tx })?;
     rx.await
         .map_err(|_| anyhow::anyhow!("bot runtime stopped"))?
         .map_err(anyhow::Error::msg)

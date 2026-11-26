@@ -685,6 +685,7 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
     let images_ok =
         (core.catalog.get(&bot.model)).is_some_and(|m| m.input.iter().any(|i| i == "image"));
     let mut content = Vec::new();
+    let mut commands = Vec::new();
     let (mut skipped, mut last) = (0, None);
     for m in &batch {
         if m.id.get() <= seen || !accepts(&cfg, me, m) {
@@ -692,6 +693,11 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
         }
         last = Some(m);
         let text = clean_text(m, me);
+        // A built-in command (`/compact`, slash.rs) runs on its own and is answered here; it is not a message.
+        if let Some((b, args)) = crate::slash::builtin(&text) {
+            commands.push((b, args.to_string(), m.channel_id));
+            continue;
+        }
         if !text.is_empty() {
             content.push(Content::Text { text });
         }
@@ -728,12 +734,32 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
             tracing::warn!("discord bot {} notice: {e:#}", live.bot_id);
         }
     }
+    for (b, args, channel) in commands {
+        let (core, live) = (core.clone(), live.clone());
+        tokio::spawn(async move {
+            let text = if b.app_only() {
+                Msg::SlashAppOnly { name: b.name() }.text(lang)
+            } else {
+                match crate::slash::run(&core, live.bot_id, b, &args).await {
+                    Ok(done) => crate::slash::done_text(&done, lang),
+                    Err(e) => format!("/{}: {e:#}", b.name()),
+                }
+            };
+            if let Err(e) = send_text(&live, channel, &text, lang).await {
+                tracing::warn!("discord bot {} command answer: {e:#}", live.bot_id);
+            }
+        });
+    }
     if content.is_empty() {
         return Ok(());
     }
     start_typing(core, live, channel);
     if let Err(e) = bots::send_user_input(core, live.bot_id, content, "discord") {
         stop_typing(live);
+        // A skill that is not there or switched off (`/skill:<name>`): say so where the user wrote.
+        if let Err(e) = send_text(live, channel, &format!("{e:#}"), lang).await {
+            tracing::warn!("discord bot {} notice: {e:#}", live.bot_id);
+        }
         return Err(e);
     }
     Ok(())
