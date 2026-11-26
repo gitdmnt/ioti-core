@@ -32,12 +32,12 @@ fn target_dir(core: &Core, target: Target) -> anyhow::Result<PathBuf> {
     })
 }
 
-fn is_link(path: &Path) -> bool {
+pub(super) fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// Writes through a temporary file, so a reader never sees half a skill.
-fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+pub(super) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     ensure!(
         !is_link(path),
         "{} is a link; links are not written",
@@ -114,7 +114,7 @@ fn check_skill_text(skill: &Skill, text: &str, old_len: usize) -> anyhow::Result
 }
 
 /// `references/<name>.md`, the only supporting files that are written (4.3 rule 7).
-fn reference_path(skill: &Skill, rel: &str) -> anyhow::Result<PathBuf> {
+pub(super) fn reference_path(skill: &Skill, rel: &str) -> anyhow::Result<PathBuf> {
     let file = rel.strip_prefix("references/").unwrap_or("");
     let ok = file.ends_with(".md")
         && file.len() > 3
@@ -140,7 +140,7 @@ fn resync(core: &Core, dir: &Path) -> anyhow::Result<Skill> {
 }
 
 /// After a change to an existing skill: the row in line with the file, and counted as changed.
-fn changed(core: &Core, dir: &Path) -> anyhow::Result<Skill> {
+pub(super) fn changed(core: &Core, dir: &Path) -> anyhow::Result<Skill> {
     let row = resync(core, dir)?;
     core.db.with(|c| {
         c.execute(
@@ -220,7 +220,9 @@ pub fn create(
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
     }
-    resync(core, &dir)
+    let skill = resync(core, &dir)?;
+    history::record_created(core, &skill, actor, &text)?;
+    Ok(skill)
 }
 
 /// Replaces the one place `old` stands in `SKILL.md` (or a `references/` file `file`) with `new`.
@@ -269,7 +271,21 @@ pub fn patch(
             next.len()
         );
     }
-    write_atomic(&path, &next)?;
+    let rel = if is_skill_file {
+        SKILL_FILE.to_string()
+    } else {
+        file.map(|f| f.trim().to_string()).unwrap_or_default()
+    };
+    history::apply(
+        core,
+        skill,
+        actor,
+        "patched",
+        &rel,
+        &path,
+        Some(&next),
+        &format!("patched {rel}"),
+    )?;
     changed(core, dir)
 }
 
@@ -294,7 +310,17 @@ pub fn write_file(
         "`references` is a link; links are not written"
     );
     std::fs::create_dir_all(parent)?;
-    write_atomic(&path, content)?;
+    let rel = rel.trim();
+    history::apply(
+        core,
+        skill,
+        actor,
+        "patched",
+        rel,
+        &path,
+        Some(content),
+        &format!("wrote {rel}"),
+    )?;
     changed(core, Path::new(&skill.dir))
 }
 
@@ -311,7 +337,17 @@ pub fn remove_file(
         path.is_file() && !is_link(&path),
         "`{rel}` is not a file of this skill"
     );
-    std::fs::remove_file(&path)?;
+    let rel = rel.trim();
+    history::apply(
+        core,
+        skill,
+        actor,
+        "patched",
+        rel,
+        &path,
+        None,
+        &format!("removed {rel}"),
+    )?;
     changed(core, Path::new(&skill.dir))
 }
 
@@ -348,7 +384,15 @@ pub fn move_to_shared(core: &Core, id: i64) -> anyhow::Result<Skill> {
         );
     }
     std::fs::rename(&from, &to)?;
-    resync(core, &to)
+    let moved = resync(core, &to)?;
+    history::note(
+        core,
+        &moved,
+        "promoted",
+        None,
+        &format!("moved from {} to the global directory", from.display()),
+    )?;
+    Ok(moved)
 }
 
 /// The user's switch: a disabled skill is out of the prompt and cannot be read, but keeps its name.

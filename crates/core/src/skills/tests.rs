@@ -1052,3 +1052,206 @@ fn entries_tell_a_hidden_skill_from_one_overridden_for_a_bot() {
     );
     assert_eq!(ext.shadowed_by, Some(shared.skill.id));
 }
+
+fn skill_file(s: &Skill) -> String {
+    std::fs::read_to_string(Path::new(&s.dir).join(SKILL_FILE)).unwrap()
+}
+
+#[test]
+fn a_global_skill_patched_by_a_bot_is_put_back_by_the_user() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Some(a.id),
+        "g",
+        "Global",
+        "Step one.",
+    )
+    .unwrap();
+    let first = skill_file(&s);
+    let patched = patch(&e.core, Some(a.id), &s, None, "Step one.", "Step two.").unwrap();
+    assert!(skill_file(&patched).contains("Step two."));
+
+    let ev = events(&e.core, s.id).unwrap();
+    assert_eq!(
+        ev.iter().map(|x| x.action.as_str()).collect::<Vec<_>>(),
+        ["patched", "created"]
+    );
+    assert_eq!(
+        (ev[0].actor.as_str(), ev[0].files.clone()),
+        ("bot", vec!["SKILL.md".to_string()])
+    );
+    assert!(ev[0].revertable && !ev[0].changed_since);
+    // The old text sits outside the skill directory.
+    let saved = versions_dir(&e.data)
+        .join(s.id.to_string())
+        .join(ev[0].id.to_string())
+        .join("SKILL.md");
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), first);
+
+    let back = revert(&e.core, ev[0].id, false).unwrap();
+    assert_eq!(skill_file(&back), first);
+    let ev = events(&e.core, s.id).unwrap();
+    assert_eq!(ev[0].action, "reverted");
+    assert_eq!(ev[0].actor, "user");
+    // The undo is saved too, so it can be undone.
+    revert(&e.core, ev[0].id, false).unwrap();
+    assert!(skill_file(&e.row("g", Kind::Shared)).contains("Step two."));
+}
+
+#[test]
+fn undoing_is_allowed_on_a_locked_skill_and_asks_after_a_later_change() {
+    let e = env();
+    let s = create(&e.core, Target::Shared, None, "g", "Global", "Step one.").unwrap();
+    patch(&e.core, None, &s, None, "Step one.", "Step two.").unwrap();
+    // Someone edits the file by hand after the write.
+    let path = Path::new(&s.dir).join(SKILL_FILE);
+    let by_hand = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("Step two.", "Step 2, by hand.");
+    std::fs::write(&path, &by_hand).unwrap();
+    e.lock(s.id);
+    let id = events(&e.core, s.id).unwrap()[0].id;
+    assert!(events(&e.core, s.id).unwrap()[0].changed_since);
+    let err = revert(&e.core, id, false).unwrap_err().to_string();
+    assert!(err.contains("confirmation"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
+    // Confirmed: undone, and the hand edit is kept as a version.
+    revert(&e.core, id, true).unwrap();
+    assert!(skill_file(&e.row("g", Kind::Shared)).contains("Step one."));
+    let last = events(&e.core, s.id).unwrap()[0].id;
+    revert(&e.core, last, true).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
+}
+
+#[test]
+fn supporting_files_come_back_and_created_ones_go_away() {
+    let e = env();
+    let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
+    write_file(&e.core, None, &s, "references/a.md", "A\n").unwrap();
+    write_file(&e.core, None, &s, "references/a.md", "B\n").unwrap();
+    remove_file(&e.core, None, &s, "references/a.md").unwrap();
+    let file = Path::new(&s.dir).join("references/a.md");
+    let ids: Vec<i64> = events(&e.core, s.id)
+        .unwrap()
+        .iter()
+        .map(|x| x.id)
+        .collect();
+    // newest first: removed, rewritten, written, created
+    revert(&e.core, ids[0], false).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "B\n");
+    revert(&e.core, ids[1], false).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "A\n");
+    // A file the write made is removed again.
+    revert(&e.core, ids[2], false).unwrap();
+    assert!(!file.exists());
+    // Undoing the creation takes the skill out of the global directory, keeping it aside.
+    revert(&e.core, ids[3], false).unwrap();
+    assert!(!Path::new(&s.dir).exists());
+    assert!(
+        stash_dir_for_test(&e, s.id)
+            .join("g")
+            .join(SKILL_FILE)
+            .is_file()
+    );
+    assert!(
+        find(
+            &e.core,
+            View {
+                bot: None,
+                project: None
+            },
+            "g"
+        )
+        .is_err(),
+        "a skill that was taken out is not found"
+    );
+}
+
+fn stash_dir_for_test(e: &Env, id: i64) -> PathBuf {
+    e.data.join("skills-stash").join(id.to_string())
+}
+
+#[test]
+fn only_the_newest_versions_and_the_first_are_kept() {
+    let e = env();
+    let s = create(&e.core, Target::Shared, None, "g", "Global", "v0").unwrap();
+    for i in 0..14 {
+        patch(
+            &e.core,
+            None,
+            &s,
+            None,
+            &format!("v{i}"),
+            &format!("v{}", i + 1),
+        )
+        .unwrap();
+    }
+    let ev = events(&e.core, s.id).unwrap();
+    assert_eq!(ev.len(), 15);
+    let kept: Vec<bool> = ev.iter().map(|x| x.revertable).collect();
+    assert!(kept[..10].iter().all(|k| *k), "the newest ten");
+    assert!(kept[10..14].iter().all(|k| !*k), "older ones are dropped");
+    assert!(kept[14], "the first, the skill as made, stays");
+    let id = ev[11].id;
+    assert!(
+        revert(&e.core, id, true)
+            .unwrap_err()
+            .to_string()
+            .contains("no longer kept")
+    );
+}
+
+#[test]
+fn a_write_that_cannot_save_the_old_text_is_refused_and_outside_edits_are_noted() {
+    let e = env();
+    let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
+    // The versions location is a file, so nothing can be saved under it.
+    std::fs::write(versions_dir(&e.data), "block").unwrap();
+    let err = patch(&e.core, None, &s, None, "Text", "Other")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nothing was written"), "{err}");
+    assert!(skill_file(&s).contains("Text"));
+    assert_eq!(
+        events(&e.core, s.id).unwrap().len(),
+        1,
+        "no history line for a write that did not happen"
+    );
+    std::fs::remove_file(versions_dir(&e.data)).unwrap();
+
+    // A change by hand since the last scan is noted before the write works on the new text.
+    let path = Path::new(&s.dir).join(SKILL_FILE);
+    std::fs::write(&path, skill_file(&s).replace("Text", "Text by hand")).unwrap();
+    patch(&e.core, None, &s, None, "by hand", "by hand, then bot").unwrap();
+    let actions: Vec<String> = events(&e.core, s.id)
+        .unwrap()
+        .into_iter()
+        .map(|x| x.action)
+        .collect();
+    assert_eq!(actions, ["patched", "external_changed", "created"]);
+}
+
+#[test]
+fn moving_to_the_global_directory_is_in_the_history() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let s = create(
+        &e.core,
+        Target::Bot(a.id),
+        Some(a.id),
+        "mine",
+        "Mine",
+        "Text",
+    )
+    .unwrap();
+    move_to_shared(&e.core, s.id).unwrap();
+    let ev = events(&e.core, s.id).unwrap();
+    assert_eq!(ev[0].action, "promoted");
+    assert!(
+        revert(&e.core, ev[0].id, true).is_err(),
+        "a move is not a file write to undo"
+    );
+}

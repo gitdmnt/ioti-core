@@ -43,3 +43,31 @@ CREATE TABLE IF NOT EXISTS skill_reads (
   is_file INTEGER NOT NULL DEFAULT 0     -- a supporting file was read, not SKILL.md
 );
 CREATE INDEX IF NOT EXISTS skill_reads_skill ON skill_reads(skill_id, ts);
+
+-- History of writes to a skill (design-skills 4.4 and 7.5): one row per write, so a user can see and undo it.
+-- Content-bearing column (forget scope, SK-F1): summary.
+CREATE TABLE IF NOT EXISTS skill_events (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,                    -- the skill's name at that time
+  action TEXT NOT NULL CHECK (action IN ('created','patched','promoted','reverted','external_changed')),
+  actor TEXT NOT NULL CHECK (actor IN ('bot','user')),
+  group_id TEXT,                         -- reserved for changes undone together (the curator)
+  summary TEXT NOT NULL DEFAULT ''       -- one line
+);
+CREATE INDEX IF NOT EXISTS skill_events_skill ON skill_events(skill_id, id);
+
+-- The file before a write, one row per file written. The old text sits in `<data>/skill-versions/<skill id>/<event
+-- id>/<rel_path>` (outside the skill directory); a row without `stored_path` is a file that did not exist.
+CREATE TABLE IF NOT EXISTS skill_versions (
+  id INTEGER PRIMARY KEY,
+  event_id INTEGER NOT NULL REFERENCES skill_events(id) ON DELETE CASCADE,
+  skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+  rel_path TEXT NOT NULL,                -- from the skill directory
+  existed INTEGER NOT NULL,              -- the file was there before the write
+  hash_before TEXT NOT NULL DEFAULT '',
+  hash_after TEXT NOT NULL DEFAULT '',   -- '' = the write removed the file
+  stored_path TEXT
+);
+CREATE INDEX IF NOT EXISTS skill_versions_event ON skill_versions(event_id);

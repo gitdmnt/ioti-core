@@ -919,9 +919,11 @@ pub fn resolve(skills: &[Skill], view: View) -> Vec<Resolved<'_>> {
     out
 }
 
+mod history;
 mod read;
 mod write;
 
+pub use history::*;
 pub use read::*;
 pub use write::*;
 
