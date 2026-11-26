@@ -500,8 +500,8 @@ pub fn list(core: &Core, scope: Scope, visibility: Option<&str>) -> anyhow::Resu
     })
 }
 
-/// FTS5 search over text, title and invalidate_note (bm25 order); falls back to substring match
-/// (CJK text has no word breaks for FTS). Not counted as use: callers that show results to an agent `touch` them.
+/// Full-text search over text, title and invalidate_note ([`FullText`]: any of the query's terms). Not counted
+/// as use: callers that show results to an agent `touch` them.
 pub fn search(
     core: &Core,
     scope: Scope,
@@ -510,29 +510,23 @@ pub fn search(
     limit: usize,
 ) -> anyhow::Result<Vec<Memory>> {
     let (bot_id, project_id) = scope.ids();
-    let fts = fts_query(query);
-    let found = core.db.with(|c| {
-        let mut out: Vec<Memory> = Vec::new();
-        if !fts.is_empty() {
+    let ft = FullText::new(query);
+    let found = if ft.is_empty() {
+        Vec::new()
+    } else {
+        let q = ft.sql("memories_fts", "m.id", MEMORY_TEXT);
+        core.db.with(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT {COLS} FROM memories_fts f JOIN memories m ON m.id = f.rowid
-                 WHERE memories_fts MATCH ?4 AND {SCOPE} AND (?3 IS NULL OR m.visibility = ?3)
-                 ORDER BY bm25(memories_fts) LIMIT ?5"
+                "{} SELECT {COLS} FROM memories m {}
+                 WHERE {} AND {SCOPE} AND (?3 IS NULL OR m.visibility = ?3)
+                 ORDER BY {}, m.updated_at DESC, m.id DESC LIMIT ?4",
+                q.with, q.join, q.filter, q.order
             ))?;
-            let rows = stmt.query_map(params![bot_id, project_id, visibility, fts, limit as i64], row)?;
-            out = rows.collect::<rusqlite::Result<_>>()?;
-        }
-        if out.is_empty() && !query.trim().is_empty() {
-            let mut stmt = c.prepare(&format!(
-                "SELECT {COLS} FROM memories m
-                 WHERE (instr(lower(m.text), lower(?4)) > 0 OR instr(lower(m.title), lower(?4)) > 0) AND {SCOPE} AND (?3 IS NULL OR m.visibility = ?3)
-                 ORDER BY m.updated_at DESC LIMIT ?5"
-            ))?;
-            let rows = stmt.query_map(params![bot_id, project_id, visibility, query.trim(), limit as i64], row)?;
-            out = rows.collect::<rusqlite::Result<_>>()?;
-        }
-        Ok(out)
-    })?;
+            let rows =
+                stmt.query_map(params![bot_id, project_id, visibility, limit as i64], row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?
+    };
     let op = if found.is_empty() {
         "search_miss"
     } else {
@@ -544,18 +538,191 @@ pub fn search(
     Ok(found)
 }
 
-/// `"a" OR "b"` from the query's words; empty when there are none.
-pub(crate) fn fts_query(q: &str) -> String {
-    let words: Vec<String> = q
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .take(32)
-        .map(|w| format!("\"{w}\""))
-        .collect();
-    words.join(" OR ")
+/// The memory columns a [`FullText`] query reads (those `memories_fts` indexes).
+const MEMORY_TEXT: &[&str] = &["m.text", "m.title", "m.invalidate_note"];
+
+/// A full-text query over the trigram FTS5 indexes (`memories_fts`, `events_fts`): a row matches when it
+/// holds any of the terms. Terms of 3 or more characters go to FTS5, which matches them as substrings and
+/// ranks by bm25; shorter ones (`記憶`, `SK`), which no trigram holds, are checked on the text itself: ASCII
+/// ones as whole words (`SK` not in `task`), others as substrings.
+pub(crate) struct FullText {
+    long: Vec<String>,
+    short: Vec<String>,
 }
 
-/// Memories of one visibility ranked for `query`: FTS matches first, then the most recent, up to `limit`.
+/// SQL of a [`FullText`] query: `with` starts the statement, `join` follows the searched table, `filter`
+/// goes in WHERE, `order` leads ORDER BY (FTS matches by bm25, then rows by how many short terms they hold).
+pub(crate) struct FullTextSql {
+    pub with: String,
+    pub join: String,
+    pub filter: String,
+    pub order: String,
+}
+
+impl FullText {
+    pub(crate) fn new(q: &str) -> Self {
+        let mut terms: Vec<String> = Vec::new();
+        for word in q
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .take(32)
+        {
+            for t in std::iter::once(word.to_string()).chain(word_pieces(word)) {
+                let t = t.to_ascii_lowercase();
+                if !terms.contains(&t) {
+                    terms.push(t);
+                }
+            }
+        }
+        terms.truncate(64);
+        let (long, short) = terms.into_iter().partition(|t| t.chars().count() >= 3);
+        Self { long, short }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.long.is_empty() && self.short.is_empty()
+    }
+
+    /// Lowercased terms, for finding where a match is in a text.
+    pub(crate) fn terms(&self) -> impl Iterator<Item = &str> {
+        self.long.iter().chain(&self.short).map(String::as_str)
+    }
+
+    /// `table` is the FTS5 table, `rowid` the searched rows' id expression and `cols` the text columns
+    /// short terms are looked for in. Terms are alphanumeric, so they are inlined as SQL literals.
+    pub(crate) fn sql(&self, table: &str, rowid: &str, cols: &[&str]) -> FullTextSql {
+        let hits = self
+            .short
+            .iter()
+            .map(|t| {
+                let any: Vec<String> = cols.iter().map(|c| short_match(c, t)).collect();
+                format!("({})", any.join(" OR "))
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        if self.long.is_empty() {
+            return FullTextSql {
+                with: String::new(),
+                join: String::new(),
+                filter: if hits.is_empty() {
+                    "0".into()
+                } else {
+                    format!("{hits} > 0")
+                },
+                order: if hits.is_empty() {
+                    "1".into()
+                } else {
+                    format!("{hits} DESC")
+                },
+            };
+        }
+        let phrases: Vec<String> = self
+            .long
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect();
+        let with = format!(
+            "WITH ft AS MATERIALIZED (SELECT rowid AS id, bm25({table}) AS score FROM {table} WHERE {table} MATCH '{}')",
+            phrases.join(" OR ").replace('\'', "''")
+        );
+        if hits.is_empty() {
+            return FullTextSql {
+                with,
+                join: format!("JOIN ft ON ft.id = {rowid}"),
+                filter: "1".into(),
+                order: "ft.score".into(),
+            };
+        }
+        FullTextSql {
+            with,
+            join: format!("LEFT JOIN ft ON ft.id = {rowid}"),
+            filter: format!("(ft.id IS NOT NULL OR {hits} > 0)"),
+            order: format!("ft.score IS NULL, ft.score, {hits} DESC"),
+        }
+    }
+}
+
+/// SQL: does `col` hold the short term `t` (ASCII as a whole word, else as a substring)?
+fn short_match(col: &str, t: &str) -> String {
+    let t = t.replace('\'', "''");
+    if t.is_ascii() {
+        format!("(' ' || lower({col}) || ' ') GLOB '*[^a-z0-9]{t}[^a-z0-9]*'")
+    } else {
+        format!("instr(lower({col}), '{t}') > 0")
+    }
+}
+
+/// Script of a character, for cutting Japanese text into words.
+#[derive(Clone, Copy, PartialEq)]
+enum Script {
+    Han,
+    Katakana,
+    Hiragana,
+    Other,
+}
+
+fn script(c: char) -> Script {
+    match c {
+        '\u{3041}'..='\u{309F}' => Script::Hiragana,
+        '\u{30A0}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}' => {
+            Script::Katakana
+        }
+        '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{20000}'..='\u{3FFFF}'
+        | '々'
+        | '〆' => Script::Han,
+        _ => Script::Other,
+    }
+}
+
+/// Hiragana that stand alone as particles; any other single one between kanji is okurigana inside a word.
+const PARTICLES: &str = "のをはがにでともへやか";
+
+/// The content words of a word without spaces (a Japanese sentence has none): runs of kanji, of katakana and
+/// of other letters or digits, 2 characters or more. Hiragana runs (particles, endings) are dropped, except
+/// that a lone non-particle one between kanji joins them (`埋め込み` → `埋め込`). One run gives nothing.
+fn word_pieces(word: &str) -> Vec<String> {
+    let mut runs: Vec<(Script, String)> = Vec::new();
+    for c in word.chars() {
+        let s = script(c);
+        match runs.last_mut() {
+            Some((r, t)) if *r == s => t.push(c),
+            _ => runs.push((s, c.to_string())),
+        }
+    }
+    if runs.len() < 2 {
+        return Vec::new();
+    }
+    let mut joined: Vec<(Script, String)> = Vec::new();
+    let mut i = 0;
+    while i < runs.len() {
+        let (s, t) = &runs[i];
+        let okurigana = *s == Script::Hiragana
+            && t.chars().count() == 1
+            && !PARTICLES.contains(t.as_str())
+            && matches!(joined.last(), Some((Script::Han, _)))
+            && matches!(runs.get(i + 1), Some((Script::Han, _)));
+        if okurigana {
+            let last = &mut joined.last_mut().unwrap().1;
+            last.push_str(t);
+            last.push_str(&runs[i + 1].1);
+            i += 2;
+        } else {
+            joined.push(runs[i].clone());
+            i += 1;
+        }
+    }
+    joined
+        .into_iter()
+        .filter(|(s, t)| *s != Script::Hiragana && t.chars().count() >= 2)
+        .map(|(_, t)| t)
+        .collect()
+}
+
+/// Memories of one visibility ranked for `query`: full-text matches first ([`FullText`]), then the most recent,
+/// up to `limit`.
 pub fn relevant(
     core: &Core,
     scope: Scope,
@@ -564,16 +731,19 @@ pub fn relevant(
     limit: usize,
 ) -> anyhow::Result<Vec<Memory>> {
     let (bot_id, project_id) = scope.ids();
-    let fts = fts_query(query);
+    let ft = FullText::new(query);
     core.db.with(|c| {
         let mut out: Vec<Memory> = Vec::new();
-        if !fts.is_empty() {
+        if !ft.is_empty() {
+            let q = ft.sql("memories_fts", "m.id", MEMORY_TEXT);
             let mut stmt = c.prepare(&format!(
-                "SELECT {COLS} FROM memories_fts f JOIN memories m ON m.id = f.rowid
-                 WHERE memories_fts MATCH ?4 AND m.visibility = ?3 AND {SCOPE} ORDER BY bm25(memories_fts) LIMIT ?5"
+                "{} SELECT {COLS} FROM memories m {}
+                 WHERE {} AND m.visibility = ?3 AND {SCOPE}
+                 ORDER BY {}, m.created_at DESC, m.id DESC LIMIT ?4",
+                q.with, q.join, q.filter, q.order
             ))?;
             out = stmt
-                .query_map(params![bot_id, project_id, visibility, fts, limit as i64], row)?
+                .query_map(params![bot_id, project_id, visibility, limit as i64], row)?
                 .collect::<rusqlite::Result<_>>()?;
         }
         let mut stmt = c.prepare(&format!(
@@ -1409,7 +1579,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // CJK has no word breaks: substring fallback.
+        // Two characters, fewer than a trigram: matched on the text.
         assert_eq!(
             search(&core, Scope::Bot(a), "東京", None, 10)
                 .unwrap()
@@ -1458,6 +1628,67 @@ mod tests {
                 .is_empty()
         );
         assert!(add(&core, Scope::Bot(b), &NewMemory::new("bogus", "x", "user")).is_err());
+    }
+
+    /// Trigram FTS for Japanese words, the text itself for terms shorter than a trigram (ASCII as whole words),
+    /// and the content words of a Japanese sentence (the prompt's Relevant memory searches the user's message).
+    #[test]
+    fn japanese_and_short_terms() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (a, b) = (bot(&core), bot(&core));
+        let emb = put(&core, Scope::Bot(a), "indexed", "埋め込みモデルを選んだ");
+        let heat = add(
+            &core,
+            Scope::Bot(a),
+            &NewMemory {
+                title: Some("ヒートマップの色".into()),
+                ..NewMemory::new("indexed", "統計画面の上に置く", "self")
+            },
+        )
+        .unwrap();
+        let mem = put(&core, Scope::Bot(a), "indexed", "記憶の検索が当たらない");
+        let sk = put(&core, Scope::Bot(a), "indexed", "SK-P1 の設計を決めた");
+        put(
+            &core,
+            Scope::Bot(a),
+            "indexed",
+            "the task runner asks twice",
+        );
+        put(&core, Scope::Bot(b), "indexed", "埋め込みと記憶");
+        let found = |q: &str| ids(&search(&core, Scope::Bot(a), q, None, 10).unwrap());
+        assert_eq!(found("埋め込み"), [emb]);
+        assert_eq!(found("ヒートマップ"), [heat]);
+        assert_eq!(found("記憶"), [mem]);
+        assert_eq!(found("SK"), [sk], "a whole word: not in task or asks");
+        assert_eq!(found("sk p1"), [sk]);
+        // Any of the words, long and short alike.
+        let mut any = found("ヒートマップ 記憶");
+        any.sort();
+        assert_eq!(any, [heat, mem]);
+        assert!(found("見つからない語").is_empty());
+
+        let ranked = relevant(
+            &core,
+            Scope::Bot(a),
+            "indexed",
+            "埋め込みの件と記憶の検索はどうなった",
+            2,
+        )
+        .unwrap();
+        assert_eq!(ids(&ranked), [emb, mem]);
+        // Terms: the word itself, then its kanji, katakana and letter runs.
+        let t = FullText::new("SKの埋め込みとヒートマップ表示, 記憶");
+        assert_eq!(
+            t.terms().collect::<Vec<_>>(),
+            [
+                "skの埋め込みとヒートマップ表示",
+                "埋め込",
+                "ヒートマップ",
+                "sk",
+                "表示",
+                "記憶"
+            ]
+        );
     }
 
     #[test]

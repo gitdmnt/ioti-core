@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx, ToolOutput};
+use crate::memory::FullText;
 use crate::{Core, CoreEvent, now_ms, thread};
 
 mod skills;
@@ -79,8 +80,8 @@ const SEARCH_PROMPT: &str = "You are the forget agent. The user wants something 
 memories and history. Find every place the target appears or is implied: memories, conversation events, \
 sub-agent task titles and notes, project hooks (name and command), the report queue (task reports with their decisions), answer forms (questions put to the user and the answers), tool \
 output files referenced by events, and skills: automatic and stashed skills, saved old versions of skills, and the \
-skill history and feedback lines (search_skills). search_memories and search_events take SQLite FTS5 \
-queries; try names, synonyms, related terms and prefixes (word*). Read candidates before proposing. Delete items that \
+skill history and feedback lines (search_skills). search_memories and search_events find any of the query's \
+words (Japanese needs no spaces); try names, synonyms and related terms. Read candidates before proposing. Delete items that \
 are entirely about the target; rewrite items that mix the target with other useful information so the target is gone \
 and the rest survives. Deleting a tool call or tool result event also deletes its pair. Rewriting an event replaces \
 all its text parts with the new text; tool calls are kept and thinking is dropped. Every proposal needs a short reason \
@@ -91,8 +92,8 @@ const VERIFY_PROMPT: &str = "You verify that a forget operation succeeded. Searc
 contains or implies the target: memories, conversation events, task titles and notes, project hooks, the report \
 queue, answer forms, referenced tool output files, and skills (search_skills: automatic and stashed skills, saved \
 old versions, history and feedback lines). \
-search_memories and search_events take SQLite FTS5 queries; try names, synonyms, related terms and prefixes (word*). \
-Call report_residual once for every remaining item. Never repeat the forgotten content. When done, reply DONE.";
+search_memories and search_events find any of the query's words (Japanese needs no spaces); try names, synonyms and \
+related terms. Call report_residual once for every remaining item. Never repeat the forgotten content. When done, reply DONE.";
 
 // ---------- public API ----------
 
@@ -1410,23 +1411,27 @@ impl Sx {
         let b = self.bot_id;
         self.core.db.with(|c| match name {
             "search_memories" => {
+                let q = FullText::new(arg_str(&args, "query")?).sql("memories_fts", "m.id", &["m.text", "m.title", "m.invalidate_note"]);
                 let mut st = c.prepare(&format!(
-                    "SELECT m.id, m.visibility, m.text, m.title, m.invalidate_note FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid \
-                     WHERE memories_fts MATCH ?2 AND {MEMORY_SCOPE} ORDER BY rank LIMIT ?3"
+                    "{} SELECT m.id, m.visibility, m.text, m.title, m.invalidate_note FROM memories m {} \
+                     WHERE {} AND {MEMORY_SCOPE} ORDER BY {}, m.id LIMIT ?2",
+                    q.with, q.join, q.filter, q.order
                 ))?;
-                let rows = st.query_map(params![b, arg_str(&args, "query")?, arg_limit(&args)], |r| {
+                let rows = st.query_map(params![b, arg_limit(&args)], |r| {
                     let text = memory_preview(&r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?);
                     Ok(format!("memory {} [{}]: {text}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })?;
                 lines(rows)
             }
             "search_events" => {
+                let q = FullText::new(arg_str(&args, "query")?).sql("events_fts", "e.id", &["x.text"]);
                 let mut st = c.prepare(&format!(
-                    "SELECT e.id, e.thread_id, t.kind, e.kind, e.body FROM events_fts \
-                     JOIN events e ON e.id = events_fts.rowid JOIN threads t ON t.id = e.thread_id \
-                     WHERE events_fts MATCH ?2 AND {THREAD_SCOPE} ORDER BY rank LIMIT ?3"
+                    "{} SELECT e.id, e.thread_id, t.kind, e.kind, e.body FROM events_fts x \
+                     JOIN events e ON e.id = x.rowid JOIN threads t ON t.id = e.thread_id {} \
+                     WHERE {} AND {THREAD_SCOPE} ORDER BY {}, e.id LIMIT ?2",
+                    q.with, q.join, q.filter, q.order
                 ))?;
-                let rows = st.query_map(params![b, arg_str(&args, "query")?, arg_limit(&args)], |r| {
+                let rows = st.query_map(params![b, arg_limit(&args)], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
                 })?;
                 let mut out = Vec::new();
@@ -1699,12 +1704,12 @@ fn tool_def(name: &str) -> ToolDef {
     let skill_path = json!({ "type": "string", "description": "Path as shown by search_skills (from the data directory)" });
     let (description, properties, required): (&str, Value, &[&str]) = match name {
         "search_memories" => (
-            "Full-text search (SQLite FTS5 query) over memories in scope (text, title and invalidate note).",
+            "Full-text search over memories in scope (text, title and invalidate note): any of the words.",
             json!({ "query": query, "limit": limit }),
             &["query"],
         ),
         "search_events" => (
-            "Full-text search (SQLite FTS5 query) over conversation events in scope. Lists referenced tool output files.",
+            "Full-text search over conversation events in scope: any of the words. Lists referenced tool output files.",
             json!({ "query": query, "limit": limit }),
             &["query"],
         ),
@@ -2593,6 +2598,53 @@ mod tests {
         apply(core.clone(), job).await.unwrap();
         assert_eq!(count(&core, "SELECT count(*) FROM user_forms"), 1);
         assert!(core.db.with(|c| form_text(c, 2)).unwrap().contains("Zebra"));
+    }
+
+    /// search_events and search_memories find Japanese words (trigram FTS) and two-character ones.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_finds_japanese_words() {
+        let core = core(vec![]);
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
+                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0), (2, 'bot', 2, 0);
+                     INSERT INTO memories(id, bot_id, visibility, text, created_at, updated_at)
+                       VALUES (1, 1, 'search', '埋め込みの記憶を消す', 0, 0), (2, 2, 'search', '埋め込み', 0, 0);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let user = |t: &str| Message::User {
+            content: vec![text(t)],
+            timestamp: 0,
+        };
+        let heat = insert_event(&core, 1, &user("ヒートマップの色を直したい"));
+        insert_event(&core, 1, &user("tea time"));
+        insert_event(&core, 2, &user("ヒートマップ"));
+        let sx = Sx {
+            core: core.clone(),
+            job_id: 0,
+            bot_id: Some(1),
+        };
+        let events = sx
+            .handle("search_events", json!({ "query": "ヒートマップ" }))
+            .unwrap();
+        assert!(
+            events.starts_with(&format!("event {heat} (thread 1,")) && events.lines().count() == 1,
+            "{events}"
+        );
+        let short = sx
+            .handle("search_events", json!({ "query": "色" }))
+            .unwrap();
+        assert!(short.starts_with(&format!("event {heat} ")), "{short}");
+        for q in ["埋め込み", "記憶"] {
+            let found = sx.handle("search_memories", json!({ "query": q })).unwrap();
+            assert!(
+                found.starts_with("memory 1 ") && !found.contains("memory 2"),
+                "{q}: {found}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

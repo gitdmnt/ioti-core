@@ -48,6 +48,7 @@ impl Db {
         // One transaction: a crash mid-migration leaves the old schema intact.
         let tx = conn.unchecked_transaction()?;
         let memories_v1 = memories_v2_prepare(&tx)?;
+        let retokenized = trigram_prepare(&tx)?;
         drop_draft_reports(&tx)?;
         for sql in SCHEMA {
             tx.execute_batch(sql)?;
@@ -58,6 +59,7 @@ impl Db {
         if memories_v1 {
             memories_v2_copy(&tx)?;
         }
+        trigram_fill(&tx, &retokenized)?;
         tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
@@ -301,6 +303,47 @@ fn drop_draft_reports(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch("DROP TABLE IF EXISTS report_items; DROP TABLE reports;")?;
     }
     conn.execute_batch("DROP TABLE IF EXISTS questions;")?;
+    Ok(())
+}
+
+/// The FTS indexes made before they used the trigram tokenizer (Japanese words never matched: unicode61
+/// takes a whole sentence without spaces for one word). Drops them so the schema creates trigram ones;
+/// `trigram_fill` then indexes the existing rows. Returns the dropped tables.
+fn trigram_prepare(conn: &Connection) -> anyhow::Result<Vec<&'static str>> {
+    use rusqlite::OptionalExtension;
+    let mut dropped = Vec::new();
+    for table in ["memories_fts", "events_fts"] {
+        let sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if sql.is_some_and(|s| !s.contains("trigram")) {
+            conn.execute_batch(&format!("DROP TABLE {table}"))?;
+            dropped.push(table);
+        }
+    }
+    Ok(dropped)
+}
+
+fn trigram_fill(conn: &Connection, tables: &[&str]) -> anyhow::Result<()> {
+    if tables.contains(&"memories_fts") {
+        conn.execute_batch("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")?;
+    }
+    if tables.contains(&"events_fts") {
+        let mut events = conn.prepare("SELECT id, kind, body FROM events ORDER BY id")?;
+        let mut rows = events.query([])?;
+        let mut ins = conn.prepare("INSERT INTO events_fts(rowid, text) VALUES (?1, ?2)")?;
+        while let Some(r) = rows.next()? {
+            let (id, kind, body): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            // An event the indexer cannot read is left out, as relocate does.
+            if let Ok(text) = crate::forget::index_text(&kind, &body) {
+                ins.execute(rusqlite::params![id, text])?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -652,6 +695,12 @@ mod tests {
                 assert_eq!(broken, 0);
                 let check: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
                 assert_eq!(check, "ok");
+                // Trigram FTS finds a Japanese word wherever a substring search does.
+                let n = |sql: &str| -> rusqlite::Result<i64> { c.query_row(sql, [], |r| r.get(0)) };
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH '\"埋め込み\"'")?,
+                    n("SELECT COUNT(*) FROM memories WHERE instr(text, '埋め込み') OR instr(title, '埋め込み') OR instr(invalidate_note, '埋め込み')")?
+                );
                 Ok(())
             })
             .unwrap();
@@ -893,6 +942,75 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!((fts, old), (8, 0));
+        }
+    }
+
+    /// Indexes made with the unicode61 tokenizer are rebuilt as trigram ones with the rows they held, so
+    /// Japanese words match; a second open leaves them alone.
+    #[test]
+    fn fts_indexes_become_trigram() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let msg = router::Message::User {
+            content: vec![router::Content::Text {
+                text: "ヒートマップの色を直したい".into(),
+            }],
+            timestamp: 1,
+        };
+        super::Db::open(&path).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE memories_fts; DROP TABLE events_fts;
+                 CREATE VIRTUAL TABLE memories_fts USING fts5(text, title, invalidate_note, content='memories', content_rowid='id');
+                 CREATE VIRTUAL TABLE events_fts USING fts5(text, content='', contentless_delete=1);
+                 INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'p/m', 0);
+                 INSERT INTO threads(id, kind, bot_id, epoch, created_at) VALUES (1, 'bot', 1, 0, 0);
+                 INSERT INTO memories(id, bot_id, visibility, title, text, created_at, updated_at)
+                   VALUES (4, 1, 'indexed', 'SK の設計', '埋め込みで記憶を探す', 0, 0);
+                 INSERT INTO events(id, thread_id, epoch, kind, body, created_at)
+                   VALUES (6, 1, 0, 'summary', '{\"text\":\"埋め込みの話をした\"}', 0);
+                 INSERT INTO events_fts(rowid, text) VALUES (6, '埋め込みの話をした');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events(id, thread_id, epoch, kind, body, created_at) VALUES (7, 1, 0, 'message', ?1, 0)",
+                [serde_json::to_string(&msg).unwrap()],
+            )
+            .unwrap();
+            let old: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH '\"埋め込み\"'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(old, 0, "unicode61 takes the sentence for one word");
+        }
+        for _ in 0..2 {
+            let db = super::Db::open(&path).unwrap();
+            db.with(|c| {
+                let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memories_fts', 'events_fts') AND sql LIKE '%trigram%'"),
+                    2
+                );
+                assert_eq!(
+                    n("SELECT rowid FROM memories_fts WHERE memories_fts MATCH '\"埋め込み\"'"),
+                    4
+                );
+                assert_eq!(
+                    n("SELECT rowid FROM events_fts WHERE events_fts MATCH '\"埋め込み\"'"),
+                    6
+                );
+                assert_eq!(
+                    n("SELECT rowid FROM events_fts WHERE events_fts MATCH '\"ヒートマップ\"'"),
+                    7
+                );
+                assert_eq!(n("SELECT COUNT(*) FROM events_fts"), 2, "indexed once");
+                Ok(())
+            })
+            .unwrap();
         }
     }
 }

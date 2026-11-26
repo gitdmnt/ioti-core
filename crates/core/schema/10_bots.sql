@@ -125,7 +125,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(thread_id, id);
 -- rowid = events.id; text = plain text extracted from body. Inserts are maintained by thread.rs (extraction needs Rust);
 -- the delete trigger keeps FK cascades (thread/bot deletion) from leaving orphaned index rows.
-CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, content='', contentless_delete=1);
+-- Trigram (substring match: Japanese has no spaces between words) and keeps the text: query terms shorter than a
+-- trigram are matched on it (memory::FullText). db.rs rebuilds an index made with another tokenizer.
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
   DELETE FROM events_fts WHERE rowid = old.id;
 END;
@@ -165,7 +167,8 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS memories_bot ON memories(bot_id, visibility);
 CREATE INDEX IF NOT EXISTS memories_project ON memories(project_id, visibility);
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, title, invalidate_note, content='memories', content_rowid='id');
+-- Trigram like events_fts; short query terms are matched on the memories columns.
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, title, invalidate_note, content='memories', content_rowid='id', tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
   INSERT INTO memories_fts(rowid, text, title, invalidate_note) VALUES (new.id, new.text, new.title, new.invalidate_note);
 END;

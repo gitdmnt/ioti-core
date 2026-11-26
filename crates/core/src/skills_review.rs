@@ -673,23 +673,19 @@ const SEARCH_CHARS: usize = 1_500;
 
 impl TaskSearch {
     fn search(&self, query: &str) -> anyhow::Result<String> {
-        let fts = crate::memory::fts_query(query);
-        anyhow::ensure!(!fts.is_empty(), "`query` needs at least one word");
-        let words: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect();
+        let ft = crate::memory::FullText::new(query);
+        anyhow::ensure!(!ft.is_empty(), "`query` needs at least one word");
+        let words: Vec<String> = ft.terms().map(str::to_lowercase).collect();
+        let q = ft.sql("events_fts", "e.id", &["x.text"]);
         let bodies: Vec<String> = self.core.db.with(|c| {
-            let mut st = c.prepare(
-                "SELECT body FROM events WHERE thread_id = ?1 AND kind = 'message'
-                   AND id IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?2)
-                 ORDER BY id LIMIT ?3",
-            )?;
+            let mut st = c.prepare(&format!(
+                "{} SELECT e.body FROM events e JOIN events_fts x ON x.rowid = e.id {}
+                 WHERE e.thread_id = ?1 AND e.kind = 'message' AND {}
+                 ORDER BY e.id LIMIT ?2",
+                q.with, q.join, q.filter
+            ))?;
             let rows = st
-                .query_map(params![self.thread_id, fts, SEARCH_HITS as i64], |r| {
-                    r.get(0)
-                })?
+                .query_map(params![self.thread_id, SEARCH_HITS as i64], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         })?;
