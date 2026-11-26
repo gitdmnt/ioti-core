@@ -64,7 +64,7 @@ pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// memory_search, memory_get, memory_write over the bot's memories and the projects it leads.
+/// memory_search, memory_get, memory_add, memory_update, memory_remove over the bot's memories and the projects it leads.
 pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(memory::Search {
@@ -75,7 +75,15 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
             core: core.clone(),
             bot_id,
         }),
-        Arc::new(memory::Write {
+        Arc::new(memory::Add {
+            core: core.clone(),
+            bot_id,
+        }),
+        Arc::new(memory::Update {
+            core: core.clone(),
+            bot_id,
+        }),
+        Arc::new(memory::Remove {
             core: core.clone(),
             bot_id,
         }),

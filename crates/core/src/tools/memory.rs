@@ -1,4 +1,4 @@
-//! memory_search, memory_get, memory_write.
+//! memory_search, memory_get, memory_add, memory_update, memory_remove.
 
 use std::sync::Arc;
 
@@ -14,7 +14,9 @@ use crate::{Core, now_ms};
 
 pub const SEARCH: &str = "memory_search";
 pub const GET: &str = "memory_get";
-pub const WRITE: &str = "memory_write";
+pub const ADD: &str = "memory_add";
+pub const UPDATE: &str = "memory_update";
+pub const REMOVE: &str = "memory_remove";
 
 /// The bot's own scope plus every project it leads.
 fn scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
@@ -219,16 +221,84 @@ impl Tool for Get {
     }
 }
 
-pub struct Write {
+/// Shared by memory_add and memory_update: the visibility, title, expiry, trigger and note fields.
+fn change_properties() -> serde_json::Map<String, Value> {
+    let Value::Object(m) = json!({
+        "visibility": { "type": "string", "enum": memory::VISIBILITIES, "description":
+            "pinned = full text always in your prompt (durable working knowledge needed in most conversations; small budget, keep few and short; facts about the user belong in USER.md instead); \
+             indexed = only the title is in your prompt, read the body with memory_get (default); \
+             search = found only with memory_search." },
+        "title": { "type": "string", "description": "One short line shown in the memory index. Default: the first line of text." },
+        "expires_in": { "type": "string", "description": "e.g. 30m, 12h, 7d, 2w; or `never` to clear. On expiry the memory moves to `search` (it is not deleted). Default: permanent." },
+        "expires_at": { "type": "string", "description": "Same as expires_in, as YYYY-MM-DD or RFC 3339." },
+        "triggers": {
+            "type": "array",
+            "description": "Machine-checked invalidation: when the target emits the event, `expire` moves this memory to `search` and `review` marks it as needing review. Events: task done|failed|ended, memory changed|removed.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "task:<id> or memory:<id>" },
+                    "event": { "type": "string" },
+                    "action": { "type": "string", "enum": memory::TRIGGER_ACTIONS }
+                },
+                "required": ["target", "event", "action"]
+            }
+        },
+        "invalidate_note": { "type": "string", "description": "When this stops being true, in words (e.g. `once the v3 API ships`). Checked later." }
+    }) else {
+        unreachable!()
+    };
+    m
+}
+
+const FROZEN: &str = "Memory shown in your prompt is frozen until the conversation is next compacted, so changes \
+    appear there later (search and memory_get see them immediately).";
+
+/// expires_in / expires_at -> `Some(new expiry)`; `never` clears it.
+fn expiry(
+    expires_in: Option<&str>,
+    expires_at: Option<&str>,
+) -> anyhow::Result<Option<Option<i64>>> {
+    if let Some(s) = expires_in {
+        if matches!(s.trim(), "never" | "") {
+            return Ok(Some(None));
+        }
+        return Ok(Some(Some(now_ms() + memory::parse_duration(s)?)));
+    }
+    expires_at
+        .map(|s| memory::parse_time(s).map(Some))
+        .transpose()
+}
+
+/// Records the memory op in the stats and turns the result into the tool's output.
+fn finish(
+    core: &Core,
+    bot_id: i64,
+    op: &str,
+    visibility: &str,
+    result: anyhow::Result<String>,
+) -> ToolOutput {
+    match result {
+        Ok(msg) => {
+            if let Err(e) =
+                crate::stats::record_memory_op(core, Some(bot_id), op, Some(visibility), 1)
+            {
+                tracing::warn!("record_memory_op failed: {e:#}");
+            }
+            ToolOutput::text(msg)
+        }
+        Err(e) => ToolOutput::error(format!("{e:#}.")),
+    }
+}
+
+pub struct Add {
     pub core: Arc<Core>,
     pub bot_id: i64,
 }
 
 #[derive(Deserialize)]
-struct WriteArgs {
-    action: String,
-    id: Option<i64>,
-    text: Option<String>,
+struct AddArgs {
+    text: String,
     visibility: Option<String>,
     title: Option<String>,
     project_id: Option<i64>,
@@ -239,175 +309,175 @@ struct WriteArgs {
     invalidate_note: Option<String>,
 }
 
-fn write_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "action": { "type": "string", "enum": ["add", "update", "remove"] },
-            "id": { "type": "integer", "description": "update/remove: the memory id (#id)." },
-            "text": { "type": "string", "description": "add (required) / update: one self-contained fact." },
-            "visibility": { "type": "string", "enum": memory::VISIBILITIES, "description":
-                "pinned = full text always in your prompt (durable working knowledge needed in most conversations; small budget, keep few and short; facts about the user belong in USER.md instead); \
-                 indexed = only the title is in your prompt, read the body with memory_get (default); \
-                 search = found only with memory_search." },
-            "title": { "type": "string", "description": "One short line shown in the memory index. Default: the first line of text." },
-            "project_id": { "type": "integer", "description": "add only: store in a project you lead instead of your own memory." },
-            "expires_in": { "type": "string", "description": "e.g. 30m, 12h, 7d, 2w; or `never` to clear. On expiry the memory moves to `search` (it is not deleted). Default: permanent." },
-            "expires_at": { "type": "string", "description": "Same as expires_in, as YYYY-MM-DD or RFC 3339." },
-            "triggers": {
-                "type": "array",
-                "description": "Machine-checked invalidation: when the target emits the event, `expire` moves this memory to `search` and `review` marks it as needing review. Events: task done|failed|ended, memory changed|removed.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string", "description": "task:<id> or memory:<id>" },
-                        "event": { "type": "string" },
-                        "action": { "type": "string", "enum": memory::TRIGGER_ACTIONS }
-                    },
-                    "required": ["target", "event", "action"]
-                }
-            },
-            "invalidate_note": { "type": "string", "description": "When this stops being true, in words (e.g. `once the v3 API ships`). Checked later." }
-        },
-        "required": ["action"]
-    })
+fn add_schema() -> Value {
+    let mut p = change_properties();
+    p.insert(
+        "text".into(),
+        json!({ "type": "string", "description": "One self-contained fact." }),
+    );
+    p.insert("project_id".into(), json!({ "type": "integer", "description": "Store in a project you lead instead of your own memory." }));
+    json!({ "type": "object", "properties": p, "required": ["text"] })
 }
 
-/// expires_in / expires_at -> `Some(new expiry)`; `never` clears it.
-fn expiry(a: &WriteArgs) -> anyhow::Result<Option<Option<i64>>> {
-    if let Some(s) = a.expires_in.as_deref() {
-        if matches!(s.trim(), "never" | "") {
-            return Ok(Some(None));
-        }
-        return Ok(Some(Some(now_ms() + memory::parse_duration(s)?)));
-    }
-    a.expires_at
-        .as_deref()
-        .map(|s| memory::parse_time(s).map(Some))
-        .transpose()
-}
-
-impl Tool for Write {
+impl Tool for Add {
     fn def(&self) -> ToolDef {
         ToolDef {
-            name: WRITE.into(),
-            description: "Add, update or remove one long-term memory. Memories are permanent unless you set an expiry or \
-                a trigger. Memory shown in your prompt is frozen until the conversation is next compacted, so changes \
-                appear there later (search and memory_get see them immediately)."
-                .into(),
-            parameters: write_schema(),
+            name: ADD.into(),
+            description: format!(
+                "Add one long-term memory. Memories are permanent unless you set an expiry or a trigger. {FROZEN}"
+            ),
+            parameters: add_schema(),
         }
     }
 
     fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let a: WriteArgs = match parse(WRITE, args, &write_schema()) {
+            let a: AddArgs = match parse(ADD, args, &add_schema()) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
             let core = &self.core;
-            let expires_at = match expiry(&a) {
+            let expires_at = match expiry(a.expires_in.as_deref(), a.expires_at.as_deref()) {
                 Ok(e) => e,
                 Err(e) => return ToolOutput::error(format!("{e:#}.")),
             };
-            let need_id = || {
-                a.id.ok_or_else(|| {
-                    ToolOutput::error(format!(
-                        "`{}` needs `id`. Find ids with `memory_search`.",
-                        a.action
-                    ))
-                })
-            };
-            let (op, visibility, result) = match a.action.as_str() {
-                "add" => {
-                    let Some(text) = a.text.clone() else {
-                        return ToolOutput::error("`add` needs `text`: the fact to store.");
-                    };
-                    let scope = a.project_id.map_or(Scope::Bot(self.bot_id), Scope::Project);
-                    match scopes(core, self.bot_id) {
-                        Ok(s) if s.contains(&scope) => {}
-                        Ok(_) => {
-                            return ToolOutput::error(
-                                "You can only write to projects you lead. Omit `project_id` to store it in your own memory.",
-                            );
-                        }
-                        Err(e) => {
-                            return ToolOutput::error(format!(
-                                "Memory unavailable: {e:#}. Try again later."
-                            ));
-                        }
-                    }
-                    let m = NewMemory {
-                        text,
-                        visibility: a.visibility.clone(),
-                        title: a.title.clone(),
-                        source: "self".into(),
-                        expires_at: expires_at.flatten(),
-                        invalidate_note: a.invalidate_note.clone(),
-                        triggers: a.triggers.clone(),
-                    };
-                    let r = memory::add(core, scope, &m).map(|id| format!("Stored as #{id}."));
-                    ("add", a.visibility.clone().unwrap_or("indexed".into()), r)
+            let scope = a.project_id.map_or(Scope::Bot(self.bot_id), Scope::Project);
+            match scopes(core, self.bot_id) {
+                Ok(s) if s.contains(&scope) => {}
+                Ok(_) => {
+                    return ToolOutput::error(
+                        "You can only write to projects you lead. Omit `project_id` to store it in your own memory.",
+                    );
                 }
-                "update" | "replace" => {
-                    let id = match need_id() {
-                        Ok(id) => id,
-                        Err(e) => return e,
-                    };
-                    let m = match owned(core, self.bot_id, id) {
-                        Ok(m) => m,
-                        Err(e) => return e,
-                    };
-                    let p = Patch {
-                        text: a.text.clone(),
-                        visibility: a.visibility.clone(),
-                        title: a.title.clone(),
-                        expires_at,
-                        invalidate_note: a.invalidate_note.clone(),
-                        stale: None,
-                        triggers: a.triggers.clone(),
-                    };
-                    (
-                        "replace",
-                        a.visibility.clone().unwrap_or(m.visibility),
-                        memory::update(core, id, &p).map(|()| format!("Updated #{id}.")),
-                    )
-                }
-                "remove" => {
-                    let id = match need_id() {
-                        Ok(id) => id,
-                        Err(e) => return e,
-                    };
-                    match owned(core, self.bot_id, id) {
-                        Ok(m) => (
-                            "remove",
-                            m.visibility,
-                            memory::delete(core, id).map(|()| format!("Removed #{id}.")),
-                        ),
-                        Err(e) => return e,
-                    }
-                }
-                other => {
+                Err(e) => {
                     return ToolOutput::error(format!(
-                        "Unknown action `{other}`; use add, update or remove."
+                        "Memory unavailable: {e:#}. Try again later."
                     ));
                 }
-            };
-            match result {
-                Ok(msg) => {
-                    if let Err(e) = crate::stats::record_memory_op(
-                        core,
-                        Some(self.bot_id),
-                        op,
-                        Some(&visibility),
-                        1,
-                    ) {
-                        tracing::warn!("record_memory_op failed: {e:#}");
-                    }
-                    ToolOutput::text(msg)
-                }
-                Err(e) => ToolOutput::error(format!("{e:#}.")),
             }
+            let visibility = a.visibility.clone().unwrap_or("indexed".into());
+            let m = NewMemory {
+                text: a.text,
+                visibility: a.visibility,
+                title: a.title,
+                source: "self".into(),
+                expires_at: expires_at.flatten(),
+                invalidate_note: a.invalidate_note,
+                triggers: a.triggers,
+            };
+            let r = memory::add(core, scope, &m).map(|id| format!("Stored as #{id}."));
+            finish(core, self.bot_id, "add", &visibility, r)
+        })
+    }
+}
+
+pub struct Update {
+    pub core: Arc<Core>,
+    pub bot_id: i64,
+}
+
+#[derive(Deserialize)]
+struct UpdateArgs {
+    id: i64,
+    text: Option<String>,
+    visibility: Option<String>,
+    title: Option<String>,
+    expires_in: Option<String>,
+    expires_at: Option<String>,
+    #[serde(default)]
+    triggers: Vec<TriggerSpec>,
+    invalidate_note: Option<String>,
+}
+
+fn update_schema() -> Value {
+    let mut p = change_properties();
+    p.insert("id".into(), json!({ "type": "integer", "description": "The memory id (#id). Find ids with memory_search." }));
+    p.insert("text".into(), json!({ "type": "string", "description": "The new text: one self-contained fact. Omit to keep it." }));
+    json!({ "type": "object", "properties": p, "required": ["id"] })
+}
+
+impl Tool for Update {
+    fn def(&self) -> ToolDef {
+        ToolDef {
+            name: UPDATE.into(),
+            description: format!(
+                "Change one long-term memory by id; fields you omit stay as they are. {FROZEN}"
+            ),
+            parameters: update_schema(),
+        }
+    }
+
+    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let a: UpdateArgs = match parse(UPDATE, args, &update_schema()) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            let core = &self.core;
+            let expires_at = match expiry(a.expires_in.as_deref(), a.expires_at.as_deref()) {
+                Ok(e) => e,
+                Err(e) => return ToolOutput::error(format!("{e:#}.")),
+            };
+            let m = match owned(core, self.bot_id, a.id) {
+                Ok(m) => m,
+                Err(e) => return e,
+            };
+            let visibility = a.visibility.clone().unwrap_or(m.visibility);
+            let p = Patch {
+                text: a.text,
+                visibility: a.visibility,
+                title: a.title,
+                expires_at,
+                invalidate_note: a.invalidate_note,
+                stale: None,
+                triggers: a.triggers,
+            };
+            let r = memory::update(core, a.id, &p).map(|()| format!("Updated #{}.", a.id));
+            finish(core, self.bot_id, "replace", &visibility, r)
+        })
+    }
+}
+
+pub struct Remove {
+    pub core: Arc<Core>,
+    pub bot_id: i64,
+}
+
+#[derive(Deserialize)]
+struct RemoveArgs {
+    id: i64,
+}
+
+fn remove_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "id": { "type": "integer", "description": "The memory id (#id). Find ids with memory_search." } },
+        "required": ["id"]
+    })
+}
+
+impl Tool for Remove {
+    fn def(&self) -> ToolDef {
+        ToolDef {
+            name: REMOVE.into(),
+            description: format!("Delete one long-term memory by id. {FROZEN}"),
+            parameters: remove_schema(),
+        }
+    }
+
+    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let a: RemoveArgs = match parse(REMOVE, args, &remove_schema()) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            let core = &self.core;
+            let m = match owned(core, self.bot_id, a.id) {
+                Ok(m) => m,
+                Err(e) => return e,
+            };
+            let r = memory::delete(core, a.id).map(|()| format!("Removed #{}.", a.id));
+            finish(core, self.bot_id, "remove", &m.visibility, r)
         })
     }
 }
@@ -419,7 +489,7 @@ mod tests {
     use crate::bots::{self, BotInput};
 
     #[tokio::test]
-    async fn write_get_and_search_bump_usage() {
+    async fn add_get_and_search_bump_usage() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let bot = bots::create(
             &core,
@@ -438,13 +508,21 @@ mod tests {
             spill_dir: None,
             web: None,
         };
-        let write = Write {
+        let add = Add {
             core: core.clone(),
             bot_id: bot,
         };
-        let out = write
+        let update = Update {
+            core: core.clone(),
+            bot_id: bot,
+        };
+        let remove = Remove {
+            core: core.clone(),
+            bot_id: bot,
+        };
+        let out = add
             .call(
-                json!({"action": "add", "text": "Release is on Friday", "title": "Release date", "expires_in": "7d"}),
+                json!({"text": "Release is on Friday", "title": "Release date", "expires_in": "7d"}),
                 &cx,
             )
             .await;
@@ -457,11 +535,8 @@ mod tests {
             ("indexed", "Release date", "self")
         );
         assert!(m.expires_at.unwrap() > now_ms());
-        let bad = write
-            .call(
-                json!({"action": "add", "text": "x", "expires_in": "soon"}),
-                &cx,
-            )
+        let bad = add
+            .call(json!({"text": "x", "expires_in": "soon"}), &cx)
             .await;
         assert!(bad.is_error);
 
@@ -481,11 +556,20 @@ mod tests {
         assert_eq!(m.hit_count, 2);
         assert!(m.last_used_at.is_some());
 
-        let out = write
-            .call(json!({"action": "update", "id": m.id, "visibility": "pinned", "expires_in": "never"}), &cx)
+        let out = update
+            .call(
+                json!({"id": m.id, "visibility": "pinned", "expires_in": "never"}),
+                &cx,
+            )
             .await;
         assert!(!out.is_error, "{out:?}");
         let m = memory::get(&core, m.id).unwrap();
         assert_eq!((m.visibility.as_str(), m.expires_at), ("pinned", None));
+
+        let out = remove.call(json!({"id": m.id}), &cx).await;
+        assert!(!out.is_error, "{out:?}");
+        assert!(memory::get(&core, m.id).is_err());
+        let out = remove.call(json!({"id": m.id}), &cx).await;
+        assert!(out.is_error);
     }
 }

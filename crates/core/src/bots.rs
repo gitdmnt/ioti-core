@@ -1240,12 +1240,14 @@ mod tests {
             .collect()
     }
 
-    const ORCHESTRATION: [&str; 23] = [
+    const ORCHESTRATION: [&str; 25] = [
         "bot_list",
         "bot_message",
+        "memory_add",
         "memory_get",
+        "memory_remove",
         "memory_search",
-        "memory_write",
+        "memory_update",
         "project_create",
         "project_list",
         "project_update",
