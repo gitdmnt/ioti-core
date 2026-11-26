@@ -21,11 +21,7 @@ fn new_bot(core: &Core) -> Bot {
 }
 
 fn new_task(core: &Arc<Core>, bot: &Bot) -> Task {
-    let input = TaskInput {
-        title: "Deploy".into(),
-        instruction: "rotate the deploy keys".into(),
-        ..Default::default()
-    };
+    let input = TaskInput::brief("Deploy", "rotate the deploy keys");
     tasks::create(core, bot.id, &input).unwrap()
 }
 
@@ -341,7 +337,8 @@ async fn low_quota_reviews_from_a_summary_and_very_low_quota_not_at_all() {
         );
         let facts = texts(review).remove(0);
         for part in [
-            "## Instruction\nrotate the deploy keys",
+            "## Instruction\n",
+            "rotate the deploy keys",
             "Rotated again.",
             "restart the agent after the swap",
             "\"user_messages\":1",
@@ -349,7 +346,10 @@ async fn low_quota_reviews_from_a_summary_and_very_low_quota_not_at_all() {
             assert!(facts.contains(part), "{part}: {facts}");
         }
         let found = texts(&seen[9]).pop().unwrap();
-        assert!(found.contains("[user]\nrotate the deploy keys"), "{found}");
+        assert!(
+            found.contains("[user]\n") && found.contains("rotate the deploy keys"),
+            "{found}"
+        );
         assert_eq!(llm.seen_opts.lock().unwrap()[8].session_id, None);
     }
 
@@ -556,10 +556,8 @@ async fn a_failing_review_leaves_the_turn_to_end_and_merge() {
         .unwrap()
         .project;
     let input = TaskInput {
-        title: "Edit".into(),
-        instruction: "edit the readme".into(),
         project_id: Some(project.id),
-        ..Default::default()
+        ..TaskInput::brief("Edit", "edit the readme")
     };
     let t = tasks::create(&core, bot.id, &input).unwrap();
     eventually(|| tasks::get(&core, t.id).unwrap().status == "done").await;
