@@ -670,6 +670,7 @@ fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
     all.push(tools::skill_tool(core, bot.id, None));
     all.push(tools::skill_manage_tool(core, bot.id));
     all.extend(tools::task_tools(core, bot.id));
+    all.extend(tools::routine_tools(core, bot.id));
     all
 }
 
@@ -1194,7 +1195,7 @@ mod tests {
             .collect()
     }
 
-    const ORCHESTRATION: [&str; 17] = [
+    const ORCHESTRATION: [&str; 22] = [
         "ask_user",
         "memory_get",
         "memory_search",
@@ -1203,6 +1204,11 @@ mod tests {
         "project_list",
         "project_update",
         "queue",
+        "routine_create",
+        "routine_delete",
+        "routine_list",
+        "routine_run",
+        "routine_update",
         "skill",
         "skill_manage",
         "task_cancel",

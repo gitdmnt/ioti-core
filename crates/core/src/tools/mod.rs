@@ -6,6 +6,7 @@ pub mod image;
 mod memory;
 mod projects;
 mod reports;
+mod routines;
 mod search;
 pub(crate) mod shell;
 mod skills;
@@ -111,6 +112,20 @@ pub fn project_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
         .into_iter()
         .map(|name| {
             Arc::new(projects::Projects {
+                core: core.clone(),
+                bot_id,
+                name,
+            }) as Arc<dyn Tool>
+        })
+        .collect()
+}
+
+/// routine_list, routine_create, routine_update, routine_delete, routine_run over the bot's own routines.
+pub fn routine_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
+    routines::NAMES
+        .into_iter()
+        .map(|name| {
+            Arc::new(routines::Routines {
                 core: core.clone(),
                 bot_id,
                 name,
