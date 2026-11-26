@@ -184,6 +184,8 @@ fn current_skill_md(c: &Connection, data_dir: &Path, rel: &str) -> anyhow::Resul
 }
 
 /// Where a skill keeps anything: its directory when it is automatic, its stash and its saved versions.
+// ponytail: an archived automatic skill is found by `dir`; when SK-C1 keeps the archive place in its own column
+// (`stash_dir`, 4.4), add it here and in `owner`.
 fn skill_dirs(data_dir: &Path, s: &skills::Skill) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let dir = PathBuf::from(&s.dir);
