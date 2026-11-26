@@ -318,6 +318,10 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
     let found = core.catalog.get(&model);
     anyhow::ensure!(found.is_some(), "unknown model `{model}`");
     anyhow::ensure!(
+        !found.as_ref().is_some_and(|m| m.is_judge()),
+        "`{model}` is a judge-only model (typed judgements, no text); tasks need a chat role"
+    );
+    anyhow::ensure!(
         !found.is_some_and(|m| m.is_image()),
         "`{model}` is an image model; tasks need a chat role (generate images with `image_generate`)"
     );
@@ -3039,6 +3043,73 @@ mod tests {
             .iter()
             .map(|c| c.system.iter().map(|b| b.text.clone()).collect())
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_create_refuses_a_judge_only_model_but_not_a_chat_or_image_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = |id: &str, kind: Option<&str>| router::Model {
+            id: id.into(),
+            kind: kind.map(Into::into),
+            ..testutil::model(200_000)
+        };
+        let catalog = Arc::new(router::Catalog::from_models(vec![
+            testutil::model(200_000),
+            model("jev", Some("judge")),
+            model("flare", Some("image")),
+        ]));
+        let core = Core::open_in_memory(
+            dir.path().to_path_buf(),
+            Arc::new(ScriptedLlm::default()),
+            catalog,
+        )
+        .unwrap();
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                model_roles: serde_json::from_value(json!({
+                    "judge": {"model": "test/jev"},
+                    "slow": {"model": "test/jev"},
+                    "image": {"model": "test/flare"},
+                }))
+                .unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows = || {
+            core.db
+                .with(
+                    |c| Ok(c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0))?),
+                )
+                .unwrap()
+        };
+        let with = |role: Option<&str>, model: Option<&str>| TaskInput {
+            role: role.map(Into::into),
+            model: model.map(Into::into),
+            ..TaskInput::brief("T", "Do it.")
+        };
+        for input in [
+            with(Some("judge"), None),
+            with(Some("slow"), None),
+            with(None, Some("test/jev")),
+        ] {
+            let err = create(&core, bot.id, &input).unwrap_err().to_string();
+            assert!(
+                err.contains("`test/jev` is a judge-only model")
+                    && err.contains("need a chat role"),
+                "{err}"
+            );
+        }
+        let err = create(&core, bot.id, &with(Some("image"), None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is an image model"), "{err}");
+        assert_eq!(rows(), 0);
+        create(&core, bot.id, &with(None, None)).unwrap();
+        assert_eq!(rows(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
