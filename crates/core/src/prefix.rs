@@ -25,6 +25,17 @@ pub struct Prefix {
     pub hashes: BTreeMap<String, String>,
 }
 
+impl Prefix {
+    /// The text of section `name` (`system`, `memory`, ...); None when the epoch rendered it empty.
+    pub fn section(&self, name: &str) -> Option<&str> {
+        let want = self.hashes.get(name)?;
+        self.blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .find(|t| hash(t) == *want)
+    }
+}
+
 /// Stable 64-bit FNV-1a, hex. Stored hashes are compared across app versions, so no `DefaultHasher`.
 pub fn hash(text: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;

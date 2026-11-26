@@ -17,6 +17,7 @@ pub mod limits;
 pub mod memory;
 pub mod persona;
 pub mod prefix;
+pub mod recall;
 pub mod reports;
 pub mod roles;
 pub mod routines;

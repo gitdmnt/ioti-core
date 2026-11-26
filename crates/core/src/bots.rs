@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::memory;
 use crate::{
-    Core, CoreEvent, compaction, consolidate, forms, now_ms, persona, prefix, roles, skills,
-    thread, tools,
+    Core, CoreEvent, compaction, consolidate, forms, now_ms, persona, prefix, recall, roles,
+    skills, thread, tools,
 };
 
 const MAX_STEPS: usize = 100;
@@ -1027,11 +1027,14 @@ async fn run_turn(
     let mut from_discord = false;
     // A user message ends the chain of letters; otherwise the turn continues the longest one in the batch.
     let (mut by_user, mut chain) = (false, 0);
+    // What the user wrote in this batch: the query of the memory recall (`recall.rs`).
+    let mut said = Vec::new();
     for input in batch {
         match input {
             Input::User { content, origin } => {
                 from_discord |= origin == "discord";
                 by_user = true;
+                said.push(recall::typed(&content));
                 let msg = Message::User {
                     content,
                     timestamp: now_ms(),
@@ -1076,6 +1079,10 @@ async fn run_turn(
     let (mut ctx, tools) = build_context(core, &bot)?;
     if !needs_model(&ctx.messages) {
         return Ok(());
+    }
+    // Only a batch with a message from the user gets a recall, after its inputs (before the skills notice; `recall.rs`).
+    if by_user {
+        recall::attach(core, &bot, &said.join("\n"), &mut ctx.messages);
     }
     tell_skills(
         core,

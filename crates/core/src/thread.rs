@@ -67,13 +67,17 @@ pub fn is_note(msg: &Message) -> bool {
 
 /// Appends a harness note (origin `note`). `attrs` go into the opening tag, e.g. `kind="report" entry="3"`.
 pub fn append_note(core: &Core, thread_id: i64, attrs: &str, text: &str) -> anyhow::Result<i64> {
-    let msg = Message::User {
+    append(core, thread_id, &note(attrs, text), Some("note"))
+}
+
+/// The message `append_note` stores, for a caller that also hands it to the running turn.
+pub fn note(attrs: &str, text: &str) -> Message {
+    Message::User {
         content: vec![Content::Text {
             text: format!("{NOTE_TAG} {attrs}>\n{}\n</harness-note>", text.trim()),
         }],
         timestamp: now_ms(),
-    };
-    append(core, thread_id, &msg, Some("note"))
+    }
 }
 
 fn append(core: &Core, thread_id: i64, msg: &Message, origin: Option<&str>) -> anyhow::Result<i64> {
