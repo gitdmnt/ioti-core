@@ -5,6 +5,9 @@
 //! saved it during the turn (the images the app shows under that tool block). Only image files in the
 //! bot's working directory or its thread's tool outputs are sent, the same files its file tools can read.
 //!
+//! Files the reply embeds (`![[path]]`) are expanded first (`embeds`); a long one is attached like an
+//! image, with a mark where the embed stood.
+//!
 //! The text keeps a mark (one private-use character) where each image goes: the Markdown image becomes
 //! its alt text, a bare path of an attached image becomes the file name, and a generated image the text
 //! does not mention goes after the text. The reply is split as usual; each image goes with the first part
@@ -18,7 +21,8 @@ use regex::Regex;
 use router::{Content, Message};
 use sha2::Digest as _;
 
-use super::split;
+use super::{embeds, split};
+use crate::i18n::Lang;
 
 /// Discord takes at most this many attachments per message.
 pub const PER_MESSAGE: usize = 10;
@@ -175,13 +179,33 @@ impl Collect<'_> {
         }
         let (data, ext) = fit(data, MAX_FILE)?;
         let stem = real.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-        let name = self.unique_name(stem, ext);
+        let name = self.unique_name(stem, ext, "image");
         self.keys.push((real.to_path_buf(), hash));
         self.images.push(Image { name, data });
         Some(self.images.len() - 1)
     }
 
-    fn unique_name(&mut self, stem: &str, ext: &str) -> String {
+    /// The index of a file an embed attaches (`name`: its file name), the same text attached once.
+    fn add_file(&mut self, name: &str, data: Vec<u8>) -> Option<usize> {
+        let hash: [u8; 32] = sha2::Sha256::digest(&data).into();
+        if let Some(i) = self.keys.iter().position(|(_, h)| *h == hash) {
+            return Some(i);
+        }
+        if self.images.len() >= MAX_IMAGES {
+            return None;
+        }
+        let p = Path::new(name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("txt");
+        let ext: String = ext.chars().filter(char::is_ascii_alphanumeric).collect();
+        let name = self.unique_name(stem, if ext.is_empty() { "txt" } else { &ext }, "file");
+        // No path: a path names an image (`add`), and embeds of one file may show different lines.
+        self.keys.push((PathBuf::new(), hash));
+        self.images.push(Image { name, data });
+        Some(self.images.len() - 1)
+    }
+
+    fn unique_name(&mut self, stem: &str, ext: &str, fallback: &str) -> String {
         let mut clean: String = stem
             .chars()
             .map(|c| {
@@ -193,7 +217,7 @@ impl Collect<'_> {
             })
             .collect();
         if clean.trim_matches('_').is_empty() {
-            clean = "image".into();
+            clean = fallback.into();
         }
         let mut name = format!("{clean}.{ext}");
         let mut n = 2;
@@ -205,8 +229,9 @@ impl Collect<'_> {
     }
 }
 
-/// Takes the images out of the final text (see the module docs). Reads files: call off the async runtime.
-pub fn prepare(text: &str, generated: &[PathBuf], roots: &Roots) -> Reply {
+/// Takes the images out of the final text and expands the files it embeds (see the module docs and
+/// `embeds`). Reads files: call off the async runtime.
+pub fn prepare(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> Reply {
     let mut c = Collect {
         roots,
         images: Vec::new(),
@@ -214,6 +239,7 @@ pub fn prepare(text: &str, generated: &[PathBuf], roots: &Roots) -> Reply {
         names: HashSet::new(),
     };
     let text = unmark(text);
+    let text = embeds::expand(&text, lang, |name, data| c.add_file(name, data).map(mark));
     // Paths as written, with their image, for bare mentions.
     let mut written: Vec<(String, usize)> = Vec::new();
     let mut out = String::with_capacity(text.len());
@@ -416,7 +442,7 @@ mod tests {
             "猫です: ![白い猫](cat.png)\n\n犬も ![](<{abs}>) どうぞ。\nもう一度 ![猫](file://{}/cat.png)",
             roots.cwd.display()
         );
-        let r = prepare(&text, &[], &roots);
+        let r = prepare(&text, &[], &roots, Lang::En);
         let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             names,
@@ -441,7 +467,7 @@ mod tests {
             "```md\n![a](cat.png)\n```\n`![b](cat.png)` ![c](https://example.com/x.png) ![d](missing.png) \
              ![e](notes.txt) ![f]({secret}) ![g](../../secret.png)"
         );
-        let r = prepare(&text, &[], &roots);
+        let r = prepare(&text, &[], &roots, Lang::En);
         assert!(r.images.is_empty(), "{:?}", r.images.len());
         assert_eq!(r.text, text);
     }
@@ -500,7 +526,7 @@ mod tests {
             "1枚目は {} に保存しました。\n\n気に入りましたか？",
             a.display()
         );
-        let r = prepare(&text, &[a.clone(), b.clone()], &roots);
+        let r = prepare(&text, &[a.clone(), b.clone()], &roots, Lang::En);
         assert_eq!(r.images.len(), 2);
         assert_eq!(
             unmark(&r.text),
@@ -516,7 +542,7 @@ mod tests {
         );
         // Linked as a Markdown image too (or a copy with the same bytes): still attached once.
         std::fs::copy(&a, roots.cwd.join("copy.png")).unwrap();
-        let r = prepare("![できた](copy.png)", &[a, b], &roots);
+        let r = prepare("![できた](copy.png)", &[a, b], &roots, Lang::En);
         assert_eq!(r.images.len(), 2);
         assert_eq!(marks(&r.text), [0, 1]);
         assert_eq!(unmark(&r.text), "できた\n");
@@ -527,7 +553,7 @@ mod tests {
         let (_dir, roots) = setup();
         let a = roots.outputs.join("image-1-1.png");
         std::fs::write(&a, png(8, 8, 5)).unwrap();
-        let r = prepare("", &[a], &roots);
+        let r = prepare("", &[a], &roots, Lang::En);
         assert_eq!(
             parts(&r.text, split::LIMIT),
             [Part {
@@ -535,7 +561,7 @@ mod tests {
                 images: vec![0]
             }]
         );
-        let r = prepare("![](cat.png)", &[], &roots);
+        let r = prepare("![](cat.png)", &[], &roots, Lang::En);
         assert_eq!(
             parts(&r.text, split::LIMIT),
             [Part {
@@ -560,7 +586,7 @@ mod tests {
             filler(30),
             filler(30)
         );
-        let r = prepare(&text, &[], &roots);
+        let r = prepare(&text, &[], &roots, Lang::En);
         let parts = parts(&r.text, 200);
         assert!(parts.len() > 2);
         let with: Vec<(usize, &Vec<usize>)> = (parts.iter().enumerate())
@@ -607,6 +633,31 @@ mod tests {
     }
 
     #[test]
+    fn embedded_files_arrive_as_code_blocks_or_attachments() {
+        let (dir, roots) = setup();
+        let short = dir.path().join("short.py");
+        let long = dir.path().join("メモ.md");
+        std::fs::write(&short, "print(1)\nprint(2)\n").unwrap();
+        std::fs::write(&long, "- item\n".repeat(400)).unwrap();
+        let text = format!(
+            "短い方:\n![[{}#L2]]\n長い方:\n![[{}]]\n![](cat.png)",
+            short.display(),
+            long.display()
+        );
+        let r = prepare(&text, &[], &roots, Lang::Ja);
+        let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["file.md", "cat.png"]);
+        assert_eq!(r.images[0].data, "- item\n".repeat(400).into_bytes());
+        let parts = parts(&r.text, split::LIMIT);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            parts[0].content, "短い方:\n```py\nprint(2)\n```\n長い方:",
+            "the code block where the embed stood, the attachments' lines dropped"
+        );
+        assert_eq!(parts[0].images, [0, 1]);
+    }
+
+    #[test]
     fn attachment_names_are_plain_and_unique() {
         let (_dir, roots) = setup();
         std::fs::write(roots.cwd.join("猫 写真.png"), png(4, 4, 9)).unwrap();
@@ -616,6 +667,7 @@ mod tests {
             "![](<猫 写真.png>) ![](cat.png) ![](b/cat.png)",
             &[],
             &roots,
+            Lang::En,
         );
         let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["image.png", "cat.png", "cat-2.png"]);

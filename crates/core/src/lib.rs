@@ -10,6 +10,7 @@ pub mod bot_icon;
 pub mod bots;
 pub mod compaction;
 pub mod consolidate;
+pub mod embed;
 pub mod forms;
 pub mod invalidate;
 pub mod limits;

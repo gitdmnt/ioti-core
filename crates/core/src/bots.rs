@@ -1551,6 +1551,48 @@ mod tests {
         assert_eq!(last(c), "three");
     }
 
+    /// A file the reply embeds (`![[path]]`) is read by the app and the Discord bridge, never by the model:
+    /// the thread keeps the line as written, and no later request (the next turn, its memory pass, a
+    /// compaction) carries the file's contents.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_embedded_file_stays_out_of_the_model_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "# Notes\n\nSECRET-CONTENTS-4711\n").unwrap();
+        let reply = format!("中身です:\n![[{}#L1-L3]]", file.display());
+        let mut turns = vec![ScriptedLlm::text(&reply)];
+        turns.extend((0..9).map(|_| ScriptedLlm::text(NOOP)));
+        let (core, llm, _data) = testutil::core(turns, 200_000);
+        let bot = new_bot(&core);
+        let prompt = |b: &Bot| prefix::for_bot(&core, b).unwrap().blocks[0].text.clone();
+        assert!(prompt(&bot).contains("`![[/absolute/path#L10-L20]]`"));
+        send_user_message(&core, bot.id, "notes.md を見せて".into()).unwrap();
+        eventually(|| llm.seen.lock().unwrap().len() == 2).await;
+        send_user_message(&core, bot.id, "ありがとう".into()).unwrap();
+        eventually(|| llm.seen.lock().unwrap().len() == 4).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        assert!(compact(&core, bot.id, None).await.unwrap());
+
+        let stored = thread::events(&core, bot.thread_id, None, 100).unwrap();
+        let stored = serde_json::to_string(&stored).unwrap();
+        assert!(
+            stored.contains(&serde_json::to_string(&reply).unwrap()),
+            "{stored}"
+        );
+        assert!(!stored.contains("SECRET-CONTENTS"));
+        let seen = llm.seen.lock().unwrap();
+        assert!(seen.len() >= 5, "the compaction asked too");
+        for ctx in seen.iter() {
+            assert!(
+                !serde_json::to_string(ctx)
+                    .unwrap()
+                    .contains("SECRET-CONTENTS")
+            );
+        }
+        let next = serde_json::to_string(&seen[2]).unwrap();
+        assert!(next.contains(&serde_json::to_string(&reply).unwrap()));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn reply_off_screen_is_unread_and_notified() {
         let turns = vec![

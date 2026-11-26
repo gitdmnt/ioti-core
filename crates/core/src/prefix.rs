@@ -157,7 +157,11 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
         ".\nYou are a persistent assistant: this conversation never resets. Older turns are summarized and \
          long-term memories are kept: pinned ones are shown below in full, indexed ones as an index of titles \
          (read one with `memory_get`), and all of them are searchable with `memory_search`. \
-         Your replies stream directly to the user's chat.\n\
+         Your replies stream directly to the user's chat. Refer to a file by its absolute path in inline code. \
+         Only when the user asks to see a text file's contents, write `![[/absolute/path]]` on a line of its own \
+         (lines 10 to 20: `![[/absolute/path#L10-L20]]`) instead of copying them: the chat shows the file there \
+         (Markdown rendered, other text as a code block) and Discord gets it as a code block or attachment, \
+         while your context keeps only that line.\n\
          Messages wrapped in <system-input> come from routines, your tasks or other bots, not from the user.\n\
          The user has other bots too: `bot_list` shows them, `bot_message` sends one a letter. A letter to you \
          arrives as <system-input> starting with `Letter from bot #id`; answer it with `bot_message` when it \

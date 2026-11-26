@@ -16,7 +16,7 @@
 //! the thread came from Discord, the final text goes to that channel, split to 2,000 characters (tool calls
 //! stay in the app; a typing indicator shows while the bot works). Images the reply shows (Markdown images
 //! of local files, images `image_generate` saved in the turn) go as attachments of the part showing them
-//! (`images`).
+//! (`images`). Files the reply embeds (`![[path]]`) go in a code block, or attached when long (`embeds`).
 //! A report card (the explanation and its form) that opens while the conversation is here is posted as text with numbered questions and lettered options, and the user may answer in words;
 //! the bot records the answer with `report` answer, and a task's answer then goes to the task by itself. When
 //! the conversation moves here while reports are unanswered, a short note names them (`forms::discord_hint`);
@@ -26,6 +26,7 @@
 //! twilight-http waits out rate limits; sends retry network errors, 429 and 5xx. After a new session (app
 //! start, a long sleep) messages written in that channel meanwhile are fetched once (`catch_up`).
 
+mod embeds;
 mod images;
 mod split;
 
@@ -856,7 +857,8 @@ pub fn turn_ended(
             return;
         };
         let reply =
-            tokio::task::spawn_blocking(move || images::prepare(&text, &generated, &roots)).await;
+            tokio::task::spawn_blocking(move || images::prepare(&text, &generated, &roots, lang))
+                .await;
         let reply = match reply {
             Ok(r) => r,
             Err(e) => return tracing::warn!("discord bot {bot_id} reply images: {e}"),

@@ -223,9 +223,22 @@ pub enum Msg<'a> {
     },
     /// Caption of a reply sent as a file because it is too long for messages.
     DiscordLongReply,
-    /// `n` images of a reply could not be uploaded (no Attach Files permission, too large).
+    /// `n` attachments (images, embedded files) of a reply could not be uploaded (no Attach Files
+    /// permission, too large).
     DiscordImagesNotSent {
         n: usize,
+    },
+    /// A file the reply embeds (`![[path]]`) does not exist (or the path is not absolute).
+    DiscordEmbedMissing {
+        path: &'a str,
+    },
+    /// A file the reply embeds is too large to show.
+    DiscordEmbedTooLarge {
+        path: &'a str,
+    },
+    /// A file the reply embeds is not text.
+    DiscordEmbedNotText {
+        path: &'a str,
     },
     /// After the recommended option of a question in the Discord form notice.
     DiscordRecommended,
@@ -481,9 +494,21 @@ impl Msg<'_> {
                 En => "The reply is long, so the full text is in the file.".into(),
             },
             DiscordImagesNotSent { n } => match lang {
-                Ja => format!("画像 {n} 枚は Discord に送れませんでした。"),
-                En if n == 1 => "1 image could not be sent to Discord.".into(),
-                En => format!("{n} images could not be sent to Discord."),
+                Ja => format!("添付 {n} 件は Discord に送れませんでした。"),
+                En if n == 1 => "1 attachment could not be sent to Discord.".into(),
+                En => format!("{n} attachments could not be sent to Discord."),
+            },
+            DiscordEmbedMissing { path } => match lang {
+                Ja => format!("ファイルがありません: `{path}`"),
+                En => format!("File not found: `{path}`"),
+            },
+            DiscordEmbedTooLarge { path } => match lang {
+                Ja => format!("大きすぎて表示できません: `{path}`"),
+                En => format!("Too large to show: `{path}`"),
+            },
+            DiscordEmbedNotText { path } => match lang {
+                Ja => format!("テキストのファイルではありません: `{path}`"),
+                En => format!("Not a text file: `{path}`"),
             },
             DiscordRecommended => match lang {
                 Ja => " (おすすめ)".into(),
@@ -644,6 +669,9 @@ mod tests {
             DiscordLongReply,
             DiscordImagesNotSent { n: 1 },
             DiscordImagesNotSent { n: 3 },
+            DiscordEmbedMissing { path: "/a.md" },
+            DiscordEmbedTooLarge { path: "/a.md" },
+            DiscordEmbedNotText { path: "/a.md" },
             DiscordRecommended,
             DiscordMulti,
             DiscordFormFooter,
