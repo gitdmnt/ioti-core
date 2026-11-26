@@ -367,7 +367,7 @@ pub struct Filter {
 
 impl Filter {
     /// WHERE body for a requests alias `r` and a time column `ts`.
-    fn clause(&self, ts: &str, r: &str) -> (String, Vec<Value>) {
+    pub(crate) fn clause(&self, ts: &str, r: &str) -> (String, Vec<Value>) {
         let mut sql = String::from("1=1");
         let mut params = Vec::new();
         let mut add = |cond: String, v: Value| {

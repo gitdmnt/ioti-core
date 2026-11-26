@@ -48,6 +48,7 @@ pub mod slash;
 
 // StatsNotify
 pub mod calendar;
+pub mod heatmap;
 pub mod i18n;
 pub mod notify;
 pub mod stats;
