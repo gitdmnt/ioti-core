@@ -2850,9 +2850,6 @@ mod tests {
                               (2, 0, 3, 'zebra-care', 'patched', 'bot', 'zebra');
                      INSERT INTO skill_versions(event_id, skill_id, rel_path, existed, stored_path)
                        VALUES (1, 1, 'SKILL.md', 1, '{}');
-                     CREATE TABLE IF NOT EXISTS skill_feedback(
-                       id INTEGER PRIMARY KEY, ts INTEGER, skill_id INTEGER REFERENCES skills(id) ON DELETE CASCADE,
-                       task_id INTEGER, verdict TEXT, note TEXT NOT NULL DEFAULT '');
                      INSERT INTO skill_feedback(ts, skill_id, verdict, note) VALUES (0, 1, 'wrong', 'zebra again'),
                        (0, 3, 'helped', 'zebra');",
                     d.join("skills/old-zebra").display(),

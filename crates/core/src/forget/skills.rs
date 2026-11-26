@@ -21,8 +21,7 @@ const SEARCH_MAX_FILES: usize = 30;
 const SKILL_SCOPE: &str = "(?1 IS NULL OR s.scope_kind = 'all' OR (s.scope_kind = 'bot' AND s.scope_id = ?1) \
      OR (s.scope_kind = 'project' AND s.scope_id IN (SELECT id FROM projects WHERE bot_id = ?1)))";
 
-/// Lines made from conversations, as (table, column); each row has a `skill_id`. A table that does not exist yet
-/// (`skill_feedback` before SK-R1) is skipped, so a new one only needs its line here. Rows are addressed by rowid.
+/// Lines made from conversations, as (table, column); each row has a `skill_id` and is addressed by rowid.
 const LINES: &[(&str, &str)] = &[("skill_events", "summary"), ("skill_feedback", "note")];
 
 pub(super) fn line_column(table: &str) -> anyhow::Result<&'static str> {
@@ -31,16 +30,6 @@ pub(super) fn line_column(table: &str) -> anyhow::Result<&'static str> {
         .find(|(t, _)| *t == table)
         .map(|(_, col)| *col)
         .ok_or_else(|| anyhow!("table must be skill_events or skill_feedback"))
-}
-
-fn has_table(c: &Connection, table: &str) -> anyhow::Result<bool> {
-    Ok(c.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        [table],
-        |_| Ok(()),
-    )
-    .optional()?
-    .is_some())
 }
 
 fn rel_of(data_dir: &Path, path: &Path) -> String {
@@ -264,9 +253,6 @@ pub(super) fn line_text(
 ) -> anyhow::Result<String> {
     let col = line_column(table)?;
     let missing = || anyhow!("{table} {id} not found");
-    if !has_table(c, table)? {
-        return Err(missing());
-    }
     c.query_row(
         &format!(
             "SELECT x.{col} FROM {table} x JOIN skills s ON s.id = x.skill_id WHERE x.rowid = ?2 AND {SKILL_SCOPE}"
@@ -333,9 +319,6 @@ pub(super) fn search(
         }
     }
     for (table, col) in LINES {
-        if !has_table(c, table)? {
-            continue;
-        }
         let mut st = c.prepare(&format!(
             "SELECT x.rowid, s.id, s.name, x.{col} FROM {table} x JOIN skills s ON s.id = x.skill_id \
              WHERE {SKILL_SCOPE} AND instr(lower(x.{col}), lower(?2)) ORDER BY x.rowid LIMIT 20"
@@ -431,7 +414,6 @@ pub(super) fn apply_items(
 ) -> anyhow::Result<(i64, FileChanges)> {
     let mut changed = 0i64;
     let mut files = FileChanges::default();
-    let feedback = has_table(tx, "skill_feedback")?;
     for item in items {
         let PlanItem::DeleteSkill { id, .. } = item else {
             continue;
@@ -441,10 +423,7 @@ pub(super) fn apply_items(
         };
         files.dirs.extend(skill_dirs(data_dir, &s));
         listing_threads(tx, &s.scope_kind, s.scope_id, threads)?;
-        if feedback {
-            tx.execute("DELETE FROM skill_feedback WHERE skill_id = ?1", [id])?;
-        }
-        // skill_events, skill_versions and skill_reads go with the row.
+        // skill_events, skill_versions, skill_reads and skill_feedback go with the row.
         changed += tx.execute("DELETE FROM skills WHERE id = ?1", [id])? as i64;
     }
     for item in items {
@@ -453,12 +432,10 @@ pub(super) fn apply_items(
                 table, id, text, ..
             } => {
                 let col = line_column(table)?;
-                if has_table(tx, table)? {
-                    changed += tx.execute(
-                        &format!("UPDATE {table} SET {col} = ?2 WHERE rowid = ?1"),
-                        params![id, text],
-                    )? as i64;
-                }
+                changed += tx.execute(
+                    &format!("UPDATE {table} SET {col} = ?2 WHERE rowid = ?1"),
+                    params![id, text],
+                )? as i64;
             }
             PlanItem::RewriteSkillFile { path, .. } | PlanItem::DeleteSkillFile { path, .. } => {
                 let abs = data_dir.join(path);
