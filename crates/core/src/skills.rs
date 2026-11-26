@@ -37,7 +37,7 @@ pub const DESCRIPTION_MAX_CHARS: usize = 1_024;
 const READ_MAX_BYTES: u64 = 1 << 20;
 
 /// Where a skill comes from, strongest first (4.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Repo,
@@ -798,6 +798,9 @@ pub struct Skill {
     pub merged_into: Option<i64>,
     pub archived_at: Option<i64>,
     pub archive_reason: Option<String>,
+    /// Archived: where the directory was, so restoring puts it back there (8.4). `dir` is where it is now.
+    pub origin_dir: Option<String>,
+    pub stash_dir: Option<String>,
 }
 
 impl Skill {
@@ -839,6 +842,8 @@ impl Skill {
             merged_into: r.get("merged_into")?,
             archived_at: r.get("archived_at")?,
             archive_reason: r.get("archive_reason")?,
+            origin_dir: r.get("origin_dir")?,
+            stash_dir: r.get("stash_dir")?,
         })
     }
 }

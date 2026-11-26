@@ -104,7 +104,7 @@ fn over_budget(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
 }
 
 /// Last activity in the bot's own thread (ms), if any.
-fn last_activity(core: &Core, bot_id: i64) -> anyhow::Result<Option<i64>> {
+pub(crate) fn last_activity(core: &Core, bot_id: i64) -> anyhow::Result<Option<i64>> {
     core.db.with(|c| {
         Ok(c.query_row(
             "SELECT MAX(e.created_at) FROM events e JOIN threads t ON t.id = e.thread_id

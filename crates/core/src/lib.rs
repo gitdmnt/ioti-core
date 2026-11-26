@@ -39,6 +39,7 @@ pub mod forget;
 
 // Skills
 pub mod skills;
+pub mod skills_curate;
 pub mod slash;
 
 // StatsNotify

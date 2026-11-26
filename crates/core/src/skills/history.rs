@@ -294,6 +294,8 @@ pub fn events(core: &Core, skill_id: i64) -> anyhow::Result<Vec<Event>> {
                     hash_of(now.as_deref()) != v.hash_after
                 })
             });
+            let restorable =
+                action == "archived" && crate::skills_curate::archived_line(c, id)?.is_some();
             out.push(Event {
                 id,
                 ts,
@@ -303,7 +305,7 @@ pub fn events(core: &Core, skill_id: i64) -> anyhow::Result<Vec<Event>> {
                 actor,
                 summary,
                 files: versions.iter().map(|v| v.rel.clone()).collect(),
-                revertable: !versions.is_empty() && versions.iter().all(kept),
+                revertable: restorable || (!versions.is_empty() && versions.iter().all(kept)),
                 changed_since,
             });
         }
@@ -314,7 +316,7 @@ pub fn events(core: &Core, skill_id: i64) -> anyhow::Result<Vec<Event>> {
 /// Puts back what a write changed. `force` is the user's confirmation when the files were changed again after
 /// that write; what is there now is saved first either way, so undoing can be undone. Allowed for a locked skill
 /// (the lock stops only automatic writes). Undoing the creation of a skill moves its directory to
-/// `skills-stash/<skill id>/`.
+/// `skills-stash/<skill id>/`; undoing an `archived` line restores the skill (`skills_curate::restore`).
 pub fn revert(core: &Core, event_id: i64, force: bool) -> anyhow::Result<Skill> {
     let (skill_id, action) = core
         .db
@@ -327,6 +329,10 @@ pub fn revert(core: &Core, event_id: i64, force: bool) -> anyhow::Result<Skill> 
             .ok())
         })?
         .ok_or_else(|| anyhow!("no history line #{event_id}"))?;
+    if action == "archived" {
+        // Undoing a put-away is restoring the skill to where it was (8.4).
+        return crate::skills_curate::restore(core, skill_id);
+    }
     ensure!(
         matches!(action.as_str(), "created" | "patched" | "reverted"),
         "a `{action}` line is not a change to undo"

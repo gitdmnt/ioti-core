@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS skills (
   merged_into INTEGER REFERENCES skills(id) ON DELETE SET NULL,
   archived_at INTEGER,
   archive_reason TEXT CHECK (archive_reason IN ('unused','merged','user','project_removed')),
+  origin_dir TEXT,                       -- archived: where the directory was (restored there); `dir` is where it is
+  stash_dir TEXT,                        -- archived: where it was moved (`skills-stash/` or `skills-managed/.archive/`)
   UNIQUE (kind, dir)
 );
 CREATE INDEX IF NOT EXISTS skills_name ON skills(name);
@@ -51,9 +53,11 @@ CREATE TABLE IF NOT EXISTS skill_events (
   ts INTEGER NOT NULL,
   skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
   name TEXT NOT NULL,                    -- the skill's name at that time
-  action TEXT NOT NULL CHECK (action IN ('created','patched','promoted','reverted','external_changed')),
-  actor TEXT NOT NULL CHECK (actor IN ('bot','user')),
-  group_id TEXT,                         -- reserved for changes undone together (the curator)
+  -- The full 4.4 list, so later units add none (widening the check means rebuilding the table, `db.rs`).
+  action TEXT NOT NULL CHECK (action IN ('created','patched','merged','archived','restored','reverted','promoted',
+    'purged','external_changed','renamed','stale')),
+  actor TEXT NOT NULL CHECK (actor IN ('review','curator','user','bot')),
+  group_id TEXT,                         -- changes undone together: one curation pass
   summary TEXT NOT NULL DEFAULT ''       -- one line
 );
 CREATE INDEX IF NOT EXISTS skill_events_skill ON skill_events(skill_id, id);

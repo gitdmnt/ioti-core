@@ -269,6 +269,8 @@ enum Input {
     Resume,
     /// Run a consolidation pass (idle or on request), then re-render the prefix at the next turn.
     Consolidate(Option<oneshot::Sender<Result<consolidate::Report, String>>>),
+    /// Run the idle skill curation pass (`skills_curate`) in this bot's serial slot.
+    Curate,
     /// Compact the conversation now (`/compact`); the reply says whether there was anything to compact.
     Compact {
         focus: Option<String>,
@@ -562,9 +564,12 @@ async fn queue(
             batch.push(more);
         }
         h.pending.fetch_sub(batch.len(), Ordering::SeqCst);
-        let (jobs, batch): (Vec<Input>, Vec<Input>) = batch
-            .into_iter()
-            .partition(|i| matches!(i, Input::Consolidate(_) | Input::Compact { .. }));
+        let (jobs, batch): (Vec<Input>, Vec<Input>) = batch.into_iter().partition(|i| {
+            matches!(
+                i,
+                Input::Consolidate(_) | Input::Compact { .. } | Input::Curate
+            )
+        });
         if !jobs.is_empty() {
             h.busy.store(true, Ordering::SeqCst);
             let mut consolidations = Vec::new();
@@ -574,6 +579,7 @@ async fn queue(
                         let _ = reply.send(compact_between_turns(&core, &h, bot_id, focus).await);
                     }
                     Input::Consolidate(reply) => consolidations.push(reply),
+                    Input::Curate => curate_between_turns(&core, &h).await,
                     _ => {}
                 }
             }
@@ -625,6 +631,25 @@ async fn consolidate_between_turns(
         format!("{e:#}")
     })
 }
+
+/// The idle skill curation pass, between turns and under `h.maint` like the memory work (8.1). It writes no
+/// prompt section and asks no model, so the prefix stays as it is.
+async fn curate_between_turns(core: &Arc<Core>, h: &Handle) {
+    let _serial = h.maint.lock().await;
+    match crate::skills_curate::idle_pass(core, now_ms()) {
+        Ok(Some(r)) if !r.changes.is_empty() || !r.failed.is_empty() => tracing::info!(
+            "skill curation: {} changes, {} failed",
+            r.changes.len(),
+            r.failed.len()
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("skill curation failed: {e:#}"),
+    }
+    CURATION_QUEUED.store(false, Ordering::SeqCst);
+}
+
+/// An idle curation pass is queued and has not run yet (curation is one pass for every bot's skills).
+static CURATION_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// `/compact` between turns: the same request as the compaction after a turn (prefix, history, tools and
 /// options of the bot's turns, so it reads the conversation from the cache), then consolidation, as after an
@@ -828,7 +853,7 @@ async fn run_turn(
                 replies.extend(reply);
                 chain = chain.max(c);
             }
-            Input::Resume | Input::Consolidate(_) | Input::Compact { .. } => {}
+            Input::Resume | Input::Consolidate(_) | Input::Compact { .. } | Input::Curate => {}
         }
     }
     h.chain
@@ -1030,13 +1055,24 @@ pub async fn compact(core: &Arc<Core>, bot_id: i64, focus: Option<String>) -> an
         .map_err(anyhow::Error::msg)
 }
 
-/// Queues an idle consolidation for every bot that is due (`consolidate::due`).
+/// Queues an idle consolidation for every bot that is due (`consolidate::due`), and the skill curation pass
+/// to the first bot idle for an hour when it is due (`skills_curate::due`, 8.1).
 fn queue_idle_consolidations(core: &Arc<Core>) -> anyhow::Result<()> {
     let now = now_ms();
+    let mut curate =
+        !CURATION_QUEUED.load(Ordering::SeqCst) && crate::skills_curate::due(core, now)?;
     for bot in list(core)? {
         let h = handle(core, bot.id);
         if h.busy.load(Ordering::SeqCst) || h.pending.load(Ordering::SeqCst) > 0 {
             continue;
+        }
+        if curate
+            && consolidate::last_activity(core, bot.id)?
+                .is_none_or(|a| now - a >= consolidate::IDLE_MS)
+        {
+            curate = false;
+            CURATION_QUEUED.store(true, Ordering::SeqCst);
+            h.send(Input::Curate)?;
         }
         let last = *h.last_consolidation.lock().unwrap();
         if consolidate::due(core, bot.id, now, last)? {

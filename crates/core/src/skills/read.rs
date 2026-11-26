@@ -273,6 +273,9 @@ pub struct Entry {
     /// Stronger skills of the same name that hide this one only from the bots or projects they belong to
     /// (a bot's own skill over a global one).
     pub overridden_by: Vec<i64>,
+    /// Days a task ran where the skill is seen since it was last read (8.2); filled in by the caller that asks
+    /// for it (`skills_curate::idle_days`), None otherwise and for skills the clock does not run for.
+    pub idle_days: Option<i64>,
 }
 
 fn loadable(s: &Skill) -> bool {
@@ -310,6 +313,7 @@ pub fn entries(skills: Vec<Skill>) -> Vec<Entry> {
                 skill: s.clone(),
                 shadowed_by,
                 overridden_by,
+                idle_days: None,
             }
         })
         .collect()
