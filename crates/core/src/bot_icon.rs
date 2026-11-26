@@ -142,9 +142,10 @@ pub fn on_created(core: &Arc<Core>, bot: &bots::Bot) {
         Ok(s) => s,
         Err(e) => return tracing::warn!("bot {} icon: {e:#}", bot.id),
     };
+    let spawner = core.clone();
     let core = core.clone();
     let bot = bot.clone();
-    tokio::spawn(async move {
+    spawner.spawn(async move {
         let r = async {
             let avatar = draw(&core, &bot, &subject).await?;
             // Only over the placeholder: an image the user set meanwhile stays.

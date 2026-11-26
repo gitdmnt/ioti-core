@@ -349,8 +349,8 @@ pub fn bot_updated(core: &Arc<Core>, bot_id: i64) {
     let Some(live) = live(core, bot_id) else {
         return;
     };
-    let core = core.clone();
-    tokio::spawn(async move { sync_profile(&core, &live).await });
+    let task = core.clone();
+    core.spawn(async move { sync_profile(&task, &live).await });
 }
 
 fn invite_url(app: Id<ApplicationMarker>) -> String {

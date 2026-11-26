@@ -245,3 +245,37 @@ fn a_command_mentioning_the_bot_in_a_server_is_still_a_command() {
         "a skill goes to the conversation"
     );
 }
+
+/// A synchronous Tauri command runs on the main thread, outside tokio: `bot_updated` must not panic there.
+#[tokio::test]
+async fn bot_updated_from_a_thread_outside_the_runtime_does_not_panic() {
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    let bot = new_bot(&core);
+    core.attach_runtime();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let live = Arc::new(Live {
+        bot_id: bot.id,
+        http: Client::new("token".into()),
+        cancel: CancellationToken::new(),
+        status: Mutex::new(Status::default()),
+        me: Mutex::new(None),
+        typing: Mutex::new(None),
+        send: tokio::sync::Mutex::new(()),
+        greet: tokio::sync::Mutex::new(()),
+        inbox: tx,
+    });
+    // The profile is already in sync, so the spawned task ends without calling Discord.
+    let hash = sha2::Sha256::digest(format!("{}\0{}", bot.name, bot.avatar));
+    let key: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    edit_state(&core, bot.id, |s| s.profile = Some(key));
+    CONNS.lock().unwrap().insert(conn_key(&core, bot.id), live);
+    let c = core.clone();
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        bot_updated(&c, bot.id);
+        crate::bots::cancel(&c, bot.id);
+    })
+    .join()
+    .expect("no panic outside the runtime");
+    disconnect(&core, bot.id);
+}

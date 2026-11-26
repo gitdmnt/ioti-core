@@ -893,7 +893,7 @@ fn handle(core: &Arc<Core>, id: i64, bot_id: i64) -> Arc<Handle> {
                 human: AtomicBool::new(false),
                 filed: Mutex::default(),
             });
-            tokio::spawn(queue(Arc::downgrade(core), id, h.clone(), slots, rx));
+            core.spawn(queue(Arc::downgrade(core), id, h.clone(), slots, rx));
             h
         })
         .clone()

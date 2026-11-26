@@ -167,7 +167,8 @@ pub fn start(core: Arc<Core>, bot_id: Option<i64>, target: String) -> anyhow::Re
         .lock()
         .unwrap()
         .insert(run_key(&core, job_id), cancel.clone());
-    tokio::spawn(async move {
+    let spawner = core.clone();
+    spawner.spawn(async move {
         let r = run_pass(&core, job_id, bot_id, &model, &target, false, cancel).await;
         RUNNING.lock().unwrap().remove(&run_key(&core, job_id));
         let ok = matches!(r, Ok(s) if !matches!(s, StopReason::Error | StopReason::Aborted));

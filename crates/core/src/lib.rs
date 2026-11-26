@@ -76,6 +76,8 @@ pub struct Core {
     pub(crate) screen: Mutex<unread::Screen>,
     /// One skill review runs at a time (`skills_review.rs`, design-skills 6.5).
     pub(crate) skill_review: Arc<tokio::sync::Semaphore>,
+    /// The tokio runtime the background work runs on, remembered by `spawn` and `bots::start` (see `Core::spawn`).
+    rt: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 impl Core {
@@ -133,7 +135,31 @@ impl Core {
             home: None,
             screen: Mutex::default(),
             skill_review: Arc::new(tokio::sync::Semaphore::new(1)),
+            rt: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Remembers the current tokio runtime for `spawn`. Call it from inside the runtime; outside one it does nothing.
+    pub fn attach_runtime(&self) {
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let _ = self.rt.set(h);
+        }
+    }
+
+    /// Spawns on the runtime even when the caller is not inside it: a synchronous Tauri command runs on the main
+    /// thread, where a bare `tokio::spawn` panics. Every spawn reachable from such a caller goes through here.
+    pub fn spawn<F>(&self, fut: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.attach_runtime();
+        match self.rt.get() {
+            Some(h) => h.spawn(fut),
+            None => {
+                panic!("Core::spawn called before the tokio runtime was attached (bots::start)")
+            }
+        }
     }
 
     pub fn emit(&self, event: CoreEvent) {

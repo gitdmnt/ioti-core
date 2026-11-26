@@ -370,7 +370,7 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
                 last_consolidation: Mutex::new(None),
                 chain: AtomicU32::new(0),
             });
-            tokio::spawn(queue(Arc::downgrade(core), bot_id, h.clone(), rx));
+            core.spawn(queue(Arc::downgrade(core), bot_id, h.clone(), rx));
             h
         })
         .clone()
@@ -379,6 +379,7 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
 /// Resets stale statuses, demotes expired memories, gives open report queue entries from before report cards
 /// their card, resumes turns interrupted by the last shutdown and starts the idle consolidation check.
 pub fn start(core: Arc<Core>) {
+    core.attach_runtime();
     let weak = Arc::downgrade(&core);
     tokio::spawn(async move {
         loop {
