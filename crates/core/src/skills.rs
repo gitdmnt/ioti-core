@@ -1,7 +1,8 @@
 //! OWNER: Skills. Skill discovery (design-skills 4, SK-S1): finds `<name>/SKILL.md` in the 4.2 locations, reads
 //! the Agent Skills frontmatter, sanitises descriptions, keeps the `skills` table in step with the filesystem
 //! (carrying a lock over when a skill directory moves, 7.4) and resolves name collisions for one bot or task.
-//! Read-only towards skill directories: nothing here creates, writes or moves a file.
+//! Discovery itself is read-only towards skill directories; `read` (the prompt list and the `skill` tool) and
+//! `write` (global and per-bot skills only) are the submodules that use and change them.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -573,12 +574,20 @@ pub struct SyncReport {
 /// Serialises syncs: each scans outside the DB lock, and two interleaved ones could apply an older scan last.
 static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Scans every location and brings the table in line. Home is `$HOME`.
+/// Scans every location and brings the table in line (`~` is `core.home`).
 pub fn sync(core: &Core) -> anyhow::Result<SyncReport> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    sync_with_home(core, home.as_deref())
+    sync_with_home(core, core.home.as_deref())
+}
+
+/// At start: makes the global skills directory (the user drops skills there; a missing one reads as "no global
+/// skills" and nobody would know where to put them) and syncs. Neither failing stops the app.
+pub fn init(core: &Core) {
+    if let Err(e) = std::fs::create_dir_all(shared_dir(&core.data_dir)) {
+        tracing::warn!("skills: cannot create the global skills directory: {e}");
+    }
+    if let Err(e) = sync(core) {
+        tracing::warn!("skills: first scan failed: {e:#}");
+    }
 }
 
 pub fn sync_with_home(core: &Core, home: Option<&Path>) -> anyhow::Result<SyncReport> {
@@ -909,6 +918,12 @@ pub fn resolve(skills: &[Skill], view: View) -> Vec<Resolved<'_>> {
     }
     out
 }
+
+mod read;
+mod write;
+
+pub use read::*;
+pub use write::*;
 
 #[cfg(test)]
 mod tests;

@@ -573,10 +573,17 @@ fn write_journal(core: &Core, thread_id: i64, step: usize, p: &LoopParams) -> an
 /// Estimated tokens (chars / 4) per context section.
 pub fn sections(core: &Core, thread_id: Option<i64>, ctx: &Context) -> BTreeMap<String, u64> {
     let snapshot = thread_id.and_then(|id| prefix::load(core, id, None).ok().flatten());
-    let mut s: BTreeMap<String, u64> = ["system", "tools", "memory", "history", "tool_results"]
-        .iter()
-        .map(|k| (k.to_string(), 0))
-        .collect();
+    let mut s: BTreeMap<String, u64> = [
+        "system",
+        "tools",
+        "skills",
+        "memory",
+        "history",
+        "tool_results",
+    ]
+    .iter()
+    .map(|k| (k.to_string(), 0))
+    .collect();
     for block in &ctx.system {
         let h = prefix::hash(&block.text);
         let section = snapshot

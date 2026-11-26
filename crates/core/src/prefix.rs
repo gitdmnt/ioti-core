@@ -1,6 +1,6 @@
 //! OWNER: CoreBots. Frozen system prefix per (thread, compaction epoch).
 //!
-//! Section names match the stats sections (`system`, `memory`, `history`) so `cache_break` can name them.
+//! Section names match the stats sections (`system`, `skills`, `memory`, `history`) so `cache_break` can name them.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,6 +13,7 @@ use crate::bots::Bot;
 use crate::memory;
 use crate::persona;
 use crate::projects::{self, Project};
+use crate::skills;
 use crate::tasks::Task;
 use crate::thread;
 use crate::worktree;
@@ -122,6 +123,16 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
             (
                 "user".into(),
                 persona::render_user(&persona::read_user(core)),
+            ),
+            (
+                "skills".into(),
+                skills::render_section(
+                    core,
+                    skills::View {
+                        bot: Some(bot.id),
+                        project: None,
+                    },
+                ),
             ),
             ("memory".into(), render_bot_memory(core, bot.id, &query)?),
             (
@@ -234,6 +245,16 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
         Ok(vec![
             // USER.md goes to bots only; sub-agents work from their brief (user's call, task #32).
             ("system".into(), s),
+            (
+                "skills".into(),
+                skills::render_section(
+                    core,
+                    skills::View {
+                        bot: Some(bot.id),
+                        project: task.project_id,
+                    },
+                ),
+            ),
             (
                 "history".into(),
                 summary

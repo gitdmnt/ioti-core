@@ -8,6 +8,7 @@ mod projects;
 mod reports;
 mod search;
 pub(crate) mod shell;
+mod skills;
 mod tasks;
 mod web_fetch;
 mod web_search;
@@ -116,6 +117,25 @@ pub fn project_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
             }) as Arc<dyn Tool>
         })
         .collect()
+}
+
+/// `skill`: reads the skills the bot sees, plus the ones of `project` for a task in one.
+pub fn skill_tool(core: &Arc<Core>, bot_id: i64, project: Option<i64>) -> Arc<dyn Tool> {
+    Arc::new(skills::Read {
+        core: core.clone(),
+        view: crate::skills::View {
+            bot: Some(bot_id),
+            project,
+        },
+    })
+}
+
+/// `skill_manage`: the bot writes its own and the global skills (the bot's own thread only).
+pub fn skill_manage_tool(core: &Arc<Core>, bot_id: i64) -> Arc<dyn Tool> {
+    Arc::new(skills::Manage {
+        core: core.clone(),
+        bot_id,
+    })
 }
 
 /// memory_search, memory_get over the owner bot's memories, task_progress, ask and task_report for its task (sub-agents).

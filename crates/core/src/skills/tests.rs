@@ -559,3 +559,496 @@ fn sync_does_not_touch_skill_directories() {
     assert_eq!(snapshot(&e.data), data_before);
     assert!(!shared_dir(&e.data).exists() && !managed_dir(&e.data).exists());
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Global skills end to end: the directory, the prompt list, reads, writes, precedence.
+
+fn new_bot(e: &Env, name: &str) -> crate::bots::Bot {
+    crate::bots::create(
+        &e.core,
+        &crate::bots::BotInput {
+            name: name.into(),
+            model: "test/m".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn view(bot: i64) -> View {
+    View {
+        bot: Some(bot),
+        project: None,
+    }
+}
+
+fn section(e: &Env, bot: i64) -> String {
+    render_section(&e.core, view(bot))
+}
+
+#[test]
+fn start_makes_the_global_directory() {
+    let e = env();
+    assert!(!shared_dir(&e.data).exists());
+    init(&e.core);
+    assert!(shared_dir(&e.data).is_dir());
+    // Starting again leaves what is there alone.
+    write_skill(&shared_dir(&e.data), "kept", &skill_text("kept", "Kept"));
+    init(&e.core);
+    assert!(shared_dir(&e.data).join("kept").is_dir());
+}
+
+#[test]
+fn every_bot_sees_a_global_skill_and_a_hand_placed_one_is_found() {
+    let e = env();
+    let (a, b) = (new_bot(&e, "A"), new_bot(&e, "B"));
+    init(&e.core);
+    assert_eq!(section(&e, a.id), "", "no skills, no section");
+
+    // Put down by hand after the start; the next render scans.
+    write_skill(
+        &shared_dir(&e.data),
+        "writing",
+        &skill_text("writing", "How to write"),
+    );
+    for bot in [a.id, b.id] {
+        let s = section(&e, bot);
+        assert!(s.starts_with("# Skills\n"), "{s}");
+        assert!(s.contains("- writing: How to write\n"), "{s}");
+    }
+    // A bot's own skill is its own.
+    write_skill(
+        &bot_dir(&e.data, a.id),
+        "mine",
+        &skill_text("mine", "Only A"),
+    );
+    assert!(section(&e, a.id).contains("- mine: Only A"));
+    assert!(!section(&e, b.id).contains("mine"));
+}
+
+#[test]
+fn a_bots_skill_beats_the_global_one_of_its_name_for_that_bot_only() {
+    let e = env();
+    let (a, b) = (new_bot(&e, "A"), new_bot(&e, "B"));
+    write_skill(&shared_dir(&e.data), "x", &skill_text("x", "Global x"));
+    write_skill(&bot_dir(&e.data, a.id), "x", &skill_text("x", "A's x"));
+    assert!(section(&e, a.id).contains("- x: A's x"));
+    assert!(!section(&e, a.id).contains("Global x"));
+    assert!(section(&e, b.id).contains("- x: Global x"));
+
+    let text = read(&e.core, view(a.id), None, "x", None).unwrap();
+    assert!(text.contains("# x"), "{text}");
+    assert_eq!(e.row("x", Kind::Bot).read_count, 1);
+    assert_eq!(e.row("x", Kind::Shared).read_count, 0);
+    read(&e.core, view(b.id), None, "x", None).unwrap();
+    assert_eq!(e.row("x", Kind::Shared).read_count, 1);
+}
+
+#[test]
+fn a_read_counts_and_returns_the_body_directory_and_files() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let dir = write_skill(&shared_dir(&e.data), "doc", &skill_text("doc", "Docs"));
+    std::fs::create_dir_all(dir.join("references")).unwrap();
+    std::fs::write(dir.join("references/more.md"), "More text\n").unwrap();
+    e.sync();
+    e.core
+        .db
+        .with(|c| Ok(c.execute("UPDATE skills SET state = 'stale'", [])?))
+        .unwrap();
+
+    let text = read(&e.core, view(a.id), Some(7), "doc", None).unwrap();
+    assert!(text.contains(&dir.display().to_string()), "{text}");
+    assert!(text.contains("- references/more.md"), "{text}");
+    assert!(text.contains("Body."), "{text}");
+    assert!(
+        !text.contains("description:"),
+        "frontmatter is not returned: {text}"
+    );
+    let row = e.row("doc", Kind::Shared);
+    assert_eq!((row.read_count, row.state.as_str()), (1, "active"));
+    assert!(row.last_read_at.is_some());
+
+    let more = read(
+        &e.core,
+        view(a.id),
+        Some(7),
+        "doc",
+        Some("references/more.md"),
+    )
+    .unwrap();
+    assert_eq!(more, "More text\n");
+    assert_eq!(e.row("doc", Kind::Shared).read_count, 2);
+    let (n, files): (i64, i64) = e
+        .core
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*), SUM(is_file) FROM skill_reads WHERE thread_id = 7 AND bot_id = ?1",
+                [a.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((n, files), (2, 1));
+
+    for bad in ["../outside", "/etc/passwd", "references/../../x", ""] {
+        let r = read(&e.core, view(a.id), None, "doc", Some(bad));
+        // An empty `file` means the skill itself.
+        assert_eq!(r.is_ok(), bad.is_empty(), "{bad}: {r:?}");
+    }
+    let err = read(&e.core, view(a.id), None, "nope", None).unwrap_err();
+    assert!(err.contains("Available: doc"), "{err}");
+}
+
+#[test]
+fn a_link_out_of_the_skill_directory_is_not_followed() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let dir = write_skill(&shared_dir(&e.data), "doc", &skill_text("doc", "Docs"));
+    let secret = e.home.join("secret.txt");
+    std::fs::write(&secret, "secret").unwrap();
+    std::os::unix::fs::symlink(&secret, dir.join("leak.md")).unwrap();
+    let err = read(&e.core, view(a.id), None, "doc", Some("leak.md")).unwrap_err();
+    assert!(err.contains("outside"), "{err}");
+}
+
+#[test]
+fn a_disabled_skill_is_neither_listed_nor_read_and_keeps_its_name() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    write_skill(&shared_dir(&e.data), "x", &skill_text("x", "Global x"));
+    write_skill(
+        &e.home.join(".claude/skills"),
+        "x",
+        &skill_text("x", "External x"),
+    );
+    e.sync();
+    set_disabled(&e.core, e.row("x", Kind::Shared).id, true).unwrap();
+    assert_eq!(section(&e, a.id), "");
+    assert!(
+        read(&e.core, view(a.id), None, "x", None)
+            .unwrap_err()
+            .contains("switched off")
+    );
+}
+
+#[test]
+fn the_list_keeps_names_and_cuts_descriptions_to_the_budget() {
+    let e = env();
+    let long = "d".repeat(900);
+    for i in 0..30 {
+        write_skill(
+            &shared_dir(&e.data),
+            &format!("skill-{i:02}"),
+            &skill_text(&format!("skill-{i:02}"), &long),
+        );
+    }
+    e.sync();
+    let all = e.rows();
+    let s = list_section(&all, View::default());
+    assert!(
+        s.chars().count() < LIST_BUDGET_CHARS + 300,
+        "{}",
+        s.chars().count()
+    );
+    for i in 0..30 {
+        assert!(s.contains(&format!("- skill-{i:02}")), "names stay");
+    }
+    // Under the budget, a description is cut at 250 characters.
+    let few = &all[..3];
+    let s = list_section(few, View::default());
+    assert!(
+        s.contains(&"d".repeat(249)) && !s.contains(&"d".repeat(251)),
+        "{s}"
+    );
+}
+
+#[test]
+fn a_bot_creates_a_skill_for_itself_or_for_every_bot_and_the_other_checks_hold() {
+    let e = env();
+    let (a, b) = (new_bot(&e, "A"), new_bot(&e, "B"));
+    let mine = create(
+        &e.core,
+        Target::Bot(a.id),
+        Some(a.id),
+        "mine",
+        "A's \"own\" way",
+        "# Mine\n\nSteps.",
+    )
+    .unwrap();
+    assert_eq!((mine.kind, mine.scope()), (Kind::Bot, Scope::Bot(a.id)));
+    assert_eq!(mine.description, "A's \"own\" way");
+    let all = create(
+        &e.core,
+        Target::Shared,
+        Some(a.id),
+        "everyone",
+        "Shared way",
+        "Body",
+    )
+    .unwrap();
+    assert_eq!((all.kind, all.scope()), (Kind::Shared, Scope::All));
+    assert!(shared_dir(&e.data).join("everyone/SKILL.md").is_file());
+
+    assert!(read(&e.core, view(b.id), None, "everyone", None).is_ok());
+    assert!(read(&e.core, view(b.id), None, "mine", None).is_err());
+
+    // Same name as a skill the target sees; bad names and empty parts.
+    let err = create(&e.core, Target::Shared, None, "everyone", "d", "b").unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    let err = create(&e.core, Target::Bot(b.id), Some(b.id), "everyone", "d", "b").unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    for (n, d, body) in [
+        ("Bad Name", "d", "b"),
+        ("../x", "d", "b"),
+        ("ok", " ", "b"),
+        ("ok", "d", ""),
+    ] {
+        assert!(
+            create(&e.core, Target::Shared, None, n, d, body).is_err(),
+            "{n:?}"
+        );
+    }
+    assert!(
+        create(
+            &e.core,
+            Target::Shared,
+            None,
+            "big",
+            "d",
+            &"x".repeat(SKILL_MAX_BYTES)
+        )
+        .is_err()
+    );
+    assert!(create(&e.core, Target::Bot(999), None, "orphan", "d", "b").is_err());
+}
+
+#[test]
+fn patching_is_checked_and_locks_and_owners_are_respected() {
+    let e = env();
+    let (a, b) = (new_bot(&e, "A"), new_bot(&e, "B"));
+    let s = create(
+        &e.core,
+        Target::Shared,
+        Some(a.id),
+        "g",
+        "Global",
+        "Step one.",
+    )
+    .unwrap();
+    let after = patch(&e.core, Some(b.id), &s, None, "Step one.", "Step two.").unwrap();
+    assert_eq!(after.patch_count, 1);
+    assert!(
+        std::fs::read_to_string(format!("{}/SKILL.md", s.dir))
+            .unwrap()
+            .contains("Step two.")
+    );
+
+    // Not once, not at all, a changed name, a lost frontmatter.
+    let g = e.row("g", Kind::Shared);
+    assert!(patch(&e.core, None, &g, None, "nothing like this", "x").is_err());
+    assert!(patch(&e.core, None, &g, None, "name: g", "name: h").is_err());
+    assert!(patch(&e.core, None, &g, None, "---\nname", "--\nname").is_err());
+    assert!(patch(&e.core, None, &g, None, "", "x").is_err());
+
+    // One bot's skill is not another's to change.
+    let mine = create(
+        &e.core,
+        Target::Bot(a.id),
+        Some(a.id),
+        "mine",
+        "Mine",
+        "Text",
+    )
+    .unwrap();
+    assert!(patch(&e.core, Some(b.id), &mine, None, "Text", "Other").is_err());
+    assert!(patch(&e.core, Some(a.id), &mine, None, "Text", "Other").is_ok());
+
+    // A locked skill takes nothing.
+    e.lock(g.id);
+    let g = e.row("g", Kind::Shared);
+    assert!(
+        patch(&e.core, None, &g, None, "Step two.", "x")
+            .unwrap_err()
+            .to_string()
+            .contains("locked")
+    );
+    assert!(write_file(&e.core, None, &g, "references/a.md", "x").is_err());
+
+    // External and repository skills are not written here.
+    write_skill(
+        &e.home.join(".claude/skills"),
+        "ext",
+        &skill_text("ext", "External"),
+    );
+    e.sync();
+    let ext = e.row("ext", Kind::External);
+    assert!(patch(&e.core, None, &ext, None, "Body.", "x").is_err());
+}
+
+#[test]
+fn supporting_files_are_written_under_references_only() {
+    let e = env();
+    let s = create(&e.core, Target::Shared, None, "g", "Global", "Text").unwrap();
+    write_file(&e.core, None, &s, "references/a.md", "A\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(format!("{}/references/a.md", s.dir)).unwrap(),
+        "A\n"
+    );
+    patch(&e.core, None, &s, Some("references/a.md"), "A", "B").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(format!("{}/references/a.md", s.dir)).unwrap(),
+        "B\n"
+    );
+    for bad in [
+        "a.md",
+        "references/../SKILL.md",
+        "references/a.sh",
+        "/etc/x.md",
+        "references/.md",
+    ] {
+        assert!(write_file(&e.core, None, &s, bad, "x").is_err(), "{bad}");
+    }
+    remove_file(&e.core, None, &s, "references/a.md").unwrap();
+    assert!(!Path::new(&s.dir).join("references/a.md").exists());
+    assert!(remove_file(&e.core, None, &s, "SKILL.md").is_err());
+}
+
+#[test]
+fn a_bots_skill_moves_to_the_global_directory_with_its_row() {
+    let e = env();
+    let (a, b) = (new_bot(&e, "A"), new_bot(&e, "B"));
+    let s = create(
+        &e.core,
+        Target::Bot(a.id),
+        Some(a.id),
+        "mine",
+        "Mine",
+        "Text",
+    )
+    .unwrap();
+    read(&e.core, view(a.id), None, "mine", None).unwrap();
+    let moved = move_to_shared(&e.core, s.id).unwrap();
+    assert_eq!(
+        (moved.id, moved.kind, moved.scope()),
+        (s.id, Kind::Shared, Scope::All)
+    );
+    assert_eq!(moved.read_count, 1);
+    assert!(!bot_dir(&e.data, a.id).join("mine").exists());
+    assert!(read(&e.core, view(b.id), None, "mine", None).is_ok());
+    // Only a bot's own skill moves, and not onto a name taken.
+    assert!(move_to_shared(&e.core, moved.id).is_err());
+    let again = create(
+        &e.core,
+        Target::Bot(a.id),
+        Some(a.id),
+        "mine",
+        "Mine",
+        "Text",
+    );
+    assert!(
+        again.is_err(),
+        "a global skill of that name is visible to the bot"
+    );
+}
+
+#[tokio::test]
+async fn the_tools_read_and_write_for_a_bot() {
+    use crate::agent::ToolCx;
+    let e = env();
+    let a = new_bot(&e, "A");
+    let cx = ToolCx {
+        thread_id: a.thread_id,
+        cwd: e.data.clone(),
+        cancel: Default::default(),
+        spill_dir: None,
+        web: None,
+    };
+    let manage = crate::tools::skill_manage_tool(&e.core, a.id);
+    let skill = crate::tools::skill_tool(&e.core, a.id, None);
+    let text = |o: &crate::agent::ToolOutput| match &o.content[0] {
+        router::Content::Text { text } => text.clone(),
+        _ => unreachable!(),
+    };
+    let out = manage
+        .call(
+            serde_json::json!({"action": "create", "name": "tip", "scope": "global", "description": "A tip", "body": "Do it."}),
+            &cx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert!(shared_dir(&e.data).join("tip/SKILL.md").is_file());
+    let out = skill.call(serde_json::json!({"name": "tip"}), &cx).await;
+    assert!(
+        !out.is_error && text(&out).contains("Do it."),
+        "{}",
+        text(&out)
+    );
+    let out = manage
+        .call(
+            serde_json::json!({"action": "create", "name": "tip", "description": "d", "body": "b"}),
+            &cx,
+        )
+        .await;
+    assert!(out.is_error);
+    let out = manage
+        .call(serde_json::json!({"action": "create", "name": "mine", "description": "d", "body": "b"}), &cx)
+        .await;
+    assert!(
+        !out.is_error && text(&out).contains("bots/"),
+        "default scope is the bot's: {}",
+        text(&out)
+    );
+    let out = manage
+        .call(serde_json::json!({"action": "patch", "name": "tip", "old": "Do it.", "new": "Do that."}), &cx)
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    let out = skill.call(serde_json::json!({"name": "tip"}), &cx).await;
+    assert!(text(&out).contains("Do that."));
+    assert_eq!(e.row("tip", Kind::Shared).read_count, 2);
+}
+
+#[test]
+fn bot_and_sub_agent_prefixes_carry_the_list_in_its_place() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    write_skill(
+        &shared_dir(&e.data),
+        "writing",
+        &skill_text("writing", "How to write"),
+    );
+    let p = crate::prefix::for_bot(&e.core, &a).unwrap();
+    let names: Vec<_> = p.hashes.keys().cloned().collect();
+    assert!(names.contains(&"skills".to_string()), "{names:?}");
+    let at = |name: &str| p.blocks.iter().position(|b| b.text.contains(name));
+    let (user_at, skills_at) = (at("# Skills"), at("- writing: How to write"));
+    assert_eq!(user_at, skills_at);
+    assert!(skills_at.is_some());
+}
+
+#[test]
+fn entries_tell_a_hidden_skill_from_one_overridden_for_a_bot() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    write_skill(&bot_dir(&e.data, a.id), "x", &skill_text("x", "A's x"));
+    write_skill(&shared_dir(&e.data), "x", &skill_text("x", "Global x"));
+    write_skill(
+        &e.home.join(".claude/skills"),
+        "x",
+        &skill_text("x", "External x"),
+    );
+    e.sync();
+    let all = entries(e.rows());
+    let of = |kind| all.iter().find(|s| s.skill.kind == kind).unwrap();
+    let (bot, shared, ext) = (of(Kind::Bot), of(Kind::Shared), of(Kind::External));
+    assert_eq!(
+        (bot.shadowed_by, bot.overridden_by.is_empty()),
+        (None, true)
+    );
+    assert_eq!(
+        (shared.shadowed_by, shared.overridden_by.clone()),
+        (None, vec![bot.skill.id])
+    );
+    assert_eq!(ext.shadowed_by, Some(shared.skill.id));
+}

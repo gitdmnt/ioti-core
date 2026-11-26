@@ -31,3 +31,15 @@ CREATE TABLE IF NOT EXISTS skills (
   UNIQUE (kind, dir)
 );
 CREATE INDEX IF NOT EXISTS skills_name ON skills(name);
+
+-- One row per read through the `skill` tool (design-skills 4.4): numbers and ids only. `skills.read_count` and
+-- `last_read_at` are the running totals of these.
+CREATE TABLE IF NOT EXISTS skill_reads (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+  thread_id INTEGER,
+  bot_id INTEGER,
+  is_file INTEGER NOT NULL DEFAULT 0     -- a supporting file was read, not SKILL.md
+);
+CREATE INDEX IF NOT EXISTS skill_reads_skill ON skill_reads(skill_id, ts);

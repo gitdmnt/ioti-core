@@ -1028,7 +1028,7 @@ fn prepare(
     };
     let prefix = prefix::for_task(core, &bot, task, &cwd)?;
     let (_, messages) = thread::load_live(core, task.thread_id)?;
-    let mut tools = task_tools(core, &bot, task.id);
+    let mut tools = task_tools(core, &bot, task.id, task.project_id);
     if let (Some(p), Some(_)) = (&project, &task.worktree) {
         // The task's `bash` refuses commands that name the main checkout (design 5.3).
         let bash: Arc<dyn Tool> = Arc::new(tools::shell::WorktreeBash {
@@ -1074,10 +1074,16 @@ fn prepare(
     Ok((ctx, params, needs_model))
 }
 
-/// Coding tools (filtered by `bot.tools` when non-empty), `memory_search`, `memory_get` and `task_progress`.
-fn task_tools(core: &Arc<Core>, bot: &bots::Bot, task_id: i64) -> Vec<Arc<dyn Tool>> {
+/// Coding tools (filtered by `bot.tools` when non-empty), `memory_search`, `memory_get`, `skill` and `task_progress`.
+fn task_tools(
+    core: &Arc<Core>,
+    bot: &bots::Bot,
+    task_id: i64,
+    project_id: Option<i64>,
+) -> Vec<Arc<dyn Tool>> {
     let mut all = tools::configured(core, bot.id, &bot.tools);
     all.extend(tools::sub_agent_tools(core, bot.id, task_id));
+    all.push(tools::skill_tool(core, bot.id, project_id));
     all
 }
 
@@ -1745,6 +1751,7 @@ mod tests {
                 "memory_get",
                 "memory_search",
                 "read",
+                "skill",
                 "task_progress",
                 "task_report",
                 "web_fetch",

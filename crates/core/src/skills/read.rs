@@ -1,0 +1,315 @@
+//! Using skills: the list the prompt carries (design-skills 5.1) and the `skill` tool's lookup and read (5.3), which
+//! counts the reads.
+
+use std::path::{Component, Path};
+
+use rusqlite::params;
+
+use super::*;
+
+/// One list line: a description is cut to this many characters.
+pub const LIST_DESCRIPTION_CHARS: usize = 250;
+/// What the list may take in all (about 1 % of a 200k-token window). Over it, the descriptions of the skills read
+/// longest ago are cut to `SHORT_DESCRIPTION_CHARS`, then dropped; names always stay.
+pub const LIST_BUDGET_CHARS: usize = 6_000;
+const SHORT_DESCRIPTION_CHARS: usize = 80;
+/// A file the `skill` tool returns is cut here (it goes into the conversation).
+const FILE_MAX_BYTES: u64 = 256 * 1024;
+const FILES_LISTED: usize = 50;
+
+fn cut(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let mut s: String = text.chars().take(chars.saturating_sub(1)).collect();
+    s.push('…');
+    s
+}
+
+/// The prompt section for `view` (empty without a listed skill, so the section is skipped). Names come in order;
+/// the same skills give the same text, so a frozen prefix is not disturbed by anything but a changed list.
+pub fn list_section(skills: &[Skill], view: View) -> String {
+    let mut entries: Vec<(&str, String, Option<i64>)> = resolve(skills, view)
+        .into_iter()
+        .filter(Resolved::listed)
+        .map(|r| {
+            (
+                r.skill.name.as_str(),
+                cut(&r.skill.description, LIST_DESCRIPTION_CHARS),
+                r.skill.last_read_at,
+            )
+        })
+        .collect();
+    if entries.is_empty() {
+        return String::new();
+    }
+    let size = |entries: &[(&str, String, Option<i64>)]| -> usize {
+        entries
+            .iter()
+            .map(|(n, d, _)| n.chars().count() + d.chars().count() + 5)
+            .sum()
+    };
+    if size(&entries) > LIST_BUDGET_CHARS {
+        // The skills read longest ago give up their descriptions first (never read counts as longest ago).
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by_key(|&i| (entries[i].2.unwrap_or(i64::MIN), i));
+        for &i in &order {
+            if size(&entries) <= LIST_BUDGET_CHARS {
+                break;
+            }
+            entries[i].1 = cut(&entries[i].1, SHORT_DESCRIPTION_CHARS);
+        }
+        for &i in &order {
+            if size(&entries) <= LIST_BUDGET_CHARS {
+                break;
+            }
+            entries[i].1.clear();
+        }
+    }
+    let mut out = String::from(
+        "# Skills\n\nA skill is a document on how to do one kind of work. When your task matches one, read it with \
+         `skill` before you start.\n\n",
+    );
+    for (name, description, _) in entries {
+        out.push_str("- ");
+        out.push_str(name);
+        if !description.is_empty() {
+            out.push_str(": ");
+            out.push_str(&description);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The prompt section for `view`, after a scan so a file the user just put down is in it.
+pub fn render_section(core: &Core, view: View) -> String {
+    if let Err(e) = sync(core) {
+        tracing::warn!("skills: scan failed: {e:#}");
+    }
+    match core.db.with(|c| list(c)) {
+        Ok(all) => list_section(&all, view),
+        Err(e) => {
+            tracing::warn!("skills: cannot list: {e:#}");
+            String::new()
+        }
+    }
+}
+
+/// The skill `view` gets under `name`: the strongest of that name (4.2), disabled or not. Scans once more before
+/// giving up, so a skill put down since the last scan is found.
+pub fn find(core: &Core, view: View, name: &str) -> Result<Skill, String> {
+    let name = name.trim();
+    for attempt in 0..2 {
+        let all = core.db.with(|c| list(c)).map_err(|e| format!("{e:#}"))?;
+        let found = resolve(&all, view)
+            .into_iter()
+            .find(|r| r.skill.name == name && r.shadowed_by.is_none())
+            .map(|r| r.skill.clone());
+        if let Some(s) = found {
+            return Ok(s);
+        }
+        if attempt == 1 {
+            let mut names: Vec<&str> = resolve(&all, view)
+                .into_iter()
+                .filter(Resolved::listed)
+                .map(|r| r.skill.name.as_str())
+                .collect();
+            names.dedup();
+            return Err(if names.is_empty() {
+                format!("There is no skill `{name}` (no skills are available).")
+            } else {
+                format!(
+                    "There is no skill `{name}`. Available: {}.",
+                    names.join(", ")
+                )
+            });
+        }
+        sync(core).map_err(|e| format!("{e:#}"))?;
+    }
+    unreachable!()
+}
+
+/// The supporting files of a skill directory (relative paths, `SKILL.md` and dot entries left out), at most
+/// `FILES_LISTED`. Links are not followed.
+pub fn files_of(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = e.file_type() else { continue };
+            if name.starts_with('.') || kind.is_symlink() || out.len() >= FILES_LISTED {
+                continue;
+            }
+            let path = e.path();
+            if kind.is_dir() && depth < 3 {
+                walk(base, &path, depth + 1, out);
+            } else if kind.is_file() && !(depth == 0 && name == SKILL_FILE) {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    out.push(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, 0, &mut out);
+    out
+}
+
+/// `rel` inside `dir`: relative, no `..`, and (links resolved) still inside.
+pub fn inside(dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let p = Path::new(rel);
+    if rel.is_empty()
+        || p.is_absolute()
+        || p.components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(format!(
+            "`{rel}` must be a path relative to the skill directory, without `..`."
+        ));
+    }
+    let root =
+        std::fs::canonicalize(dir).map_err(|e| format!("cannot open the skill directory: {e}"))?;
+    let full = std::fs::canonicalize(root.join(p))
+        .map_err(|_| format!("`{rel}` does not exist in the skill directory."))?;
+    if !full.starts_with(&root) {
+        return Err(format!("`{rel}` leads outside the skill directory."));
+    }
+    Ok(full)
+}
+
+/// What the `skill` tool returns: the body of `SKILL.md` (frontmatter off) with the directory and the other
+/// files, or one supporting `file`. Counts the read.
+pub fn read(
+    core: &Core,
+    view: View,
+    thread_id: Option<i64>,
+    name: &str,
+    file: Option<&str>,
+) -> Result<String, String> {
+    let skill = find(core, view, name)?;
+    if skill.disabled {
+        return Err(format!(
+            "The skill `{}` is switched off by the user; it cannot be read.",
+            skill.name
+        ));
+    }
+    let dir = PathBuf::from(&skill.dir);
+    let (text, is_file) = match file.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(rel) => {
+            let path = inside(&dir, rel)?;
+            let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("`{rel}` is not a file."));
+            }
+            if meta.len() > FILE_MAX_BYTES {
+                return Err(format!(
+                    "`{rel}` is over {FILE_MAX_BYTES} bytes; read part of it with `bash`."
+                ));
+            }
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read `{rel}` as text: {e}"))?;
+            (text, true)
+        }
+        None => {
+            let raw = std::fs::read_to_string(dir.join(SKILL_FILE))
+                .map_err(|e| format!("cannot read {SKILL_FILE} of `{}`: {e}", skill.name))?;
+            let body = parse_frontmatter(&raw).map_or(raw.as_str(), |(_, b)| b);
+            let mut out = format!("# Skill `{}`\nDirectory: {}\n", skill.name, dir.display());
+            let files = files_of(&dir);
+            if !files.is_empty() {
+                out.push_str("Other files (read with `file`):\n");
+                for f in files {
+                    out.push_str(&format!("- {f}\n"));
+                }
+            }
+            out.push_str("\n");
+            out.push_str(body.trim_start_matches(['\r', '\n']));
+            (out, false)
+        }
+    };
+    if let Err(e) = record_read(core, &skill, view.bot, thread_id, is_file) {
+        tracing::warn!("skills: cannot record a read: {e:#}");
+    }
+    Ok(text)
+}
+
+/// One more read: the counters, the history row, and a stale skill is active again (8.2).
+pub fn record_read(
+    core: &Core,
+    skill: &Skill,
+    bot_id: Option<i64>,
+    thread_id: Option<i64>,
+    is_file: bool,
+) -> anyhow::Result<()> {
+    let now = now_ms();
+    core.db.with(|c| {
+        c.execute(
+            "UPDATE skills SET read_count = read_count + 1, last_read_at = ?2,
+               state = CASE WHEN state = 'stale' THEN 'active' ELSE state END WHERE id = ?1",
+            params![skill.id, now],
+        )?;
+        c.execute(
+            "INSERT INTO skill_reads (ts, skill_id, thread_id, bot_id, is_file) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now, skill.id, thread_id, bot_id, is_file],
+        )?;
+        Ok(())
+    })
+}
+
+/// A row with what the settings screen shows of its name collisions.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Entry {
+    #[serde(flatten)]
+    pub skill: Skill,
+    /// A stronger skill of the same name hides this one from everyone it would reach.
+    pub shadowed_by: Option<i64>,
+    /// Stronger skills of the same name that hide this one only from the bots or projects they belong to
+    /// (a bot's own skill over a global one).
+    pub overridden_by: Vec<i64>,
+}
+
+fn loadable(s: &Skill) -> bool {
+    s.problem.is_none() && s.missing_at.is_none() && s.state != "archived"
+}
+
+/// Every row, by name, with its collisions worked out (see `Entry`).
+pub fn entries(skills: Vec<Skill>) -> Vec<Entry> {
+    let stronger = |s: &Skill, o: &Skill| {
+        loadable(s)
+            && loadable(o)
+            && o.id != s.id
+            && o.name == s.name
+            && (o.priority, o.id) < (s.priority, s.id)
+            && o.priority < s.priority
+    };
+    skills
+        .iter()
+        .map(|s| {
+            let shadowed_by = skills
+                .iter()
+                .filter(|o| stronger(s, o) && (o.scope() == Scope::All || o.scope() == s.scope()))
+                .min_by_key(|o| o.priority)
+                .map(|o| o.id);
+            let overridden_by = if shadowed_by.is_none() && s.scope() == Scope::All {
+                skills
+                    .iter()
+                    .filter(|o| stronger(s, o))
+                    .map(|o| o.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Entry {
+                skill: s.clone(),
+                shadowed_by,
+                overridden_by,
+            }
+        })
+        .collect()
+}

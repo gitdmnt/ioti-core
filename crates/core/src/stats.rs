@@ -17,6 +17,7 @@ const SECTION_ORDER: &[&str] = &[
     "system",
     "soul",
     "user",
+    "skills",
     "memory",
     "history",
     "tool_results",

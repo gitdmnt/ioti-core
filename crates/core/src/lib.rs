@@ -63,6 +63,8 @@ pub struct Core {
     pub events: events::Bus,
     /// The database, bot workspaces, large tool outputs, etc. live under here.
     pub data_dir: PathBuf,
+    /// `~` in the external skill directories (`$HOME`). None in tests, so they never read the real home.
+    pub home: Option<PathBuf>,
 }
 
 impl Core {
@@ -76,7 +78,13 @@ impl Core {
         // Worktrees of the removed issue workers (M3). Task worktrees live under `worktree_root`.
         let _ = std::fs::remove_dir_all(data_dir.join("worktrees"));
         let db = Db::open(&data_dir.join("harness.db"))?;
-        let core = Self::with_db(db, data_dir, llm, catalog, auth);
+        let mut core = Self::with_db(db, data_dir, llm, catalog, auth);
+        Arc::get_mut(&mut core).expect("fresh Core").home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        // The global skills directory exists from the start (the user drops skills there), and the table is
+        // brought in line with whatever is on disk.
+        skills::init(&core);
         tools::init_x_search(&web::WebEnv::new(&core, None));
         Ok(core)
     }
@@ -111,6 +119,7 @@ impl Core {
             auth,
             events: events::Bus::default(),
             data_dir,
+            home: None,
         })
     }
 
