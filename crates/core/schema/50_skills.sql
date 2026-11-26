@@ -71,3 +71,30 @@ CREATE TABLE IF NOT EXISTS skill_versions (
   stored_path TEXT
 );
 CREATE INDEX IF NOT EXISTS skill_versions_event ON skill_versions(event_id);
+
+-- What a task's report said of the skills it read (design-skills 6.3, `task_report`'s `skill_feedback`): one row
+-- per skill named, written when the turn is judged (`skills::judge`). Names the task cannot see are dropped.
+-- Content-bearing column (forget scope, SK-F1): note.
+CREATE TABLE IF NOT EXISTS skill_feedback (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+  task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('helped','partial','wrong','outdated')),
+  note TEXT NOT NULL DEFAULT ''          -- one line
+);
+CREATE INDEX IF NOT EXISTS skill_feedback_skill ON skill_feedback(skill_id, ts);
+
+-- One row per ended task turn (design-skills 6.2): what the difficulty judgement counts that no other table keeps
+-- (how often a task ran, failed, or stumbled while integrating), and what the judgement said. Numbers only.
+CREATE TABLE IF NOT EXISTS task_turns (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  status TEXT NOT NULL CHECK (status IN ('done','failed')),
+  merge_trouble INTEGER NOT NULL DEFAULT 0, -- the integration hit a rebase conflict or a failed pre_merge hook
+  tool_calls INTEGER NOT NULL DEFAULT 0, -- the task's tool calls so far (at the judgement when judged)
+  hard TEXT,                             -- the signals that hit, comma-separated ('' = none); NULL = not judged
+  review INTEGER                         -- 1 = the 6.3 conditions send the task to review; NULL = not judged
+);
+CREATE INDEX IF NOT EXISTS task_turns_task ON task_turns(task_id, id);

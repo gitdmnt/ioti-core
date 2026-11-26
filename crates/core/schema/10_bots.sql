@@ -70,7 +70,8 @@ CREATE TABLE IF NOT EXISTS task_deps (
 -- The report queue (reports.rs): reports of sub-agent tasks that carry decisions for the user, each shown as a report
 -- card with its answer form in the bot's main thread. kind: report (end of a turn, `task_report`) | ask (while
 -- working, `ask`). status: queued (open) | resolved | dismissed; 'taken' is from before report cards and no longer used.
--- body: JSON {explanation, outcome, commits, files, checks, risks, decisions[{id, question, options, recommended, reason}]}.
+-- body: JSON {explanation, outcome, commits, files, checks, risks, decisions[{id, question, options, recommended, reason}],
+-- learned, skill_feedback[{name, verdict, note}]} (the last two from `task_report` only, design-skills 6.3).
 -- task_id NULL: migrated from a report the bot itself wrote (M12).
 -- Content-bearing columns (forget scope): body, raw, note.
 CREATE TABLE IF NOT EXISTS task_reports (

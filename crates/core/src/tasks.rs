@@ -896,6 +896,10 @@ async fn run_turn(
         Err(e) => Err(e.context("the turn did not start: the task's worktree could not be made")),
     };
     let mut merge = None;
+    // The difficulty judgement of a turn that ends done (design-skills 6.2, 6.3) and whether its integration
+    // stumbled; both go into `task_turns` at the end.
+    let mut judged = None;
+    let mut merge_trouble = false;
     let (result, ran) = match prepared {
         Ok((mut ctx, mut params, needs_model)) => {
             params.slot = Some(slot.clone());
@@ -915,13 +919,22 @@ async fn run_turn(
                     if cancel.is_cancelled() {
                         break r;
                     }
-                    let hold = h
-                        .filed
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|b| b.hold_merge);
-                    match integrate_turn(core, id, hold, sent_back).await {
+                    let filed = h.filed.lock().unwrap().clone();
+                    // Once per turn, on its first report: after the report, before the integration (7.7).
+                    // SK-R2 runs the skill review here when `review` is set.
+                    if sent_back == 0 {
+                        judged = crate::skills::judge(core, &task, filed.as_ref())
+                            .inspect_err(|e| tracing::warn!("task {id} skill judgement: {e:#}"))
+                            .ok()
+                            .flatten();
+                    }
+                    let hold = filed.as_ref().is_some_and(|b| b.hold_merge);
+                    let integrated = integrate_turn(core, id, hold, sent_back).await;
+                    merge_trouble |= matches!(integrated, Merge::Back(_))
+                        || get(core, id).is_ok_and(|t| {
+                            matches!(t.merge_state.as_str(), "conflict" | "hook_failed")
+                        });
+                    match integrated {
                         Merge::Done(line) => {
                             merge = line;
                             break r;
@@ -977,6 +990,13 @@ async fn run_turn(
         tracing::warn!("task {id} merge state: {e:#}");
     }
     if ran.is_some() || result.is_err() {
+        // A turn that went on and failed after its report is not reviewed (6.2).
+        let judged = judged.filter(|_| status == "done");
+        if let Err(e) =
+            crate::skills::record_turn(core, &task, status, merge_trouble, judged.as_ref())
+        {
+            tracing::warn!("task {id} turn record: {e:#}");
+        }
         let filed = h.filed.lock().unwrap().take();
         report(
             core,
@@ -1197,7 +1217,10 @@ async fn report_step(
             "Your work turn has ended. Now file its report: call `task_report` with what this turn did (outcome, \
              commits, files, checks, risks) and every decision only the user can make that is still open, with an \
              `explanation` for the user when there are decisions. Every question for the user MUST be a decision; \
-             never ask one in the explanation. Do no further work and do not repeat the report as text."
+             never ask one in the explanation. In `learned`, put 0 to 3 short lines a later agent doing this kind \
+             of work would want and could not get from the repository (none is fine). In `skill_feedback`, rate \
+             each skill you read with `skill` (helped, partial, wrong or outdated, with a one-line note). Do no \
+             further work and do not repeat the report as text."
         } else {
             "`task_report` was not called. Call it now; without it your final message is passed on unstructured."
         };
@@ -1585,6 +1608,87 @@ mod tests {
                 .any(|m| m == "/skill:greet from the bot")
         })
         .await;
+    }
+
+    /// design-skills 6.2 and 6.3: a turn's report feeds `skill_feedback`, and every ended turn is judged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_report_feeds_the_skill_judgement() {
+        let (core, _llm, dir) = testutil::core(
+            vec![
+                ScriptedLlm::tool_call("r1", "skill", json!({"name": "greet"})),
+                ScriptedLlm::text("Greeted."),
+                ScriptedLlm::tool_call(
+                    "report",
+                    "task_report",
+                    json!({"outcome": "ok", "decisions": [], "learned": [" say it twice ", ""],
+                        "skill_feedback": [
+                            {"name": "greet", "verdict": "wrong", "note": "says hello\nsecond line"},
+                            {"name": "nope", "verdict": "helped"}]}),
+                ),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text(NOOP),
+                ScriptedLlm::text("Again."),
+                filed("ok"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let d = crate::skills::shared_dir(dir.path()).join("greet");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            "---\nname: greet\ndescription: Greets\n---\nSay hello first.\n",
+        )
+        .unwrap();
+        crate::skills::sync(&core).unwrap();
+        let t = new_task(&core, &bot, "Greet");
+        type Turn = (String, i64, Option<String>, Option<bool>);
+        let turns = |core: &Core| -> Vec<Turn> {
+            core.db
+                .with(|c| {
+                    let mut st = c.prepare(
+                        "SELECT status, tool_calls, hard, review FROM task_turns WHERE task_id = ?1 ORDER BY id",
+                    )?;
+                    let rows = st
+                        .query_map([t.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok(rows)
+                })
+                .unwrap()
+        };
+        eventually(|| turns(&core).len() == 1).await;
+        // The skill call and the report: not hard, but the skill was called wrong.
+        assert_eq!(
+            turns(&core),
+            vec![("done".into(), 2, Some(String::new()), Some(true))]
+        );
+        let feedback: Vec<(String, String, Option<i64>)> = core
+            .db
+            .with(|c| {
+                let mut st = c.prepare(
+                    "SELECT s.name, f.verdict || ':' || f.note, f.task_id FROM skill_feedback f JOIN skills s ON s.id = f.skill_id",
+                )?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(
+            feedback,
+            vec![("greet".into(), "wrong:says hello".into(), Some(t.id))]
+        );
+
+        // A direct message from the user makes the task hard, and it had read a skill; but it went to review
+        // one tool call ago, far fewer than `again_after`.
+        send(&core, t.id, "once more".into()).unwrap();
+        eventually(|| turns(&core).len() == 2).await;
+        assert_eq!(
+            turns(&core)[1],
+            ("done".into(), 3, Some("user_messages".into()), Some(false))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

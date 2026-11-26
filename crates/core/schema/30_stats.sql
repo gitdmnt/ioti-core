@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   truncated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_thread ON tool_calls(thread_id);
 
 CREATE TABLE IF NOT EXISTS quota_snapshots (
   ts INTEGER NOT NULL,

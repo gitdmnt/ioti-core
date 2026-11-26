@@ -68,6 +68,20 @@ fn task_report_schema() -> Value {
             "risks": strings("Risks, unverified points, known gaps."),
             "decisions": decisions_schema("Every decision only the user can make that is still open, including ones you reported earlier and got no answer to (this report replaces your open one). Every question, choice or confirmation for the user MUST be a decision here (it becomes the answer form); NEVER ask anything in `explanation`, `outcome` or your final message instead. Not what USER.md or ordinary judgement settles: decide that yourself and say why in the outcome. Empty when there is none, and then you ask the user nothing at all."),
             "hold_merge": { "type": "boolean", "description": "Only for a task in a git worktree: true keeps the harness from integrating this turn's commits into the default branch (say why in `outcome`). Default false." },
+            "learned": strings("0 to 3 short lines: steps or pitfalls a later agent doing this kind of work would want to know and could not get from reading the repository. Empty when there are none."),
+            "skill_feedback": {
+                "type": "array",
+                "description": "One entry per skill you read with `skill` in this task: how it served you. Empty when you read none.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "The skill's name." },
+                        "verdict": { "type": "string", "enum": ["helped", "partial", "wrong", "outdated"] },
+                        "note": { "type": "string", "description": "One line: what helped, or what was missing, wrong or out of date." }
+                    },
+                    "required": ["name", "verdict"]
+                }
+            },
         },
         "required": ["outcome", "decisions"]
     })

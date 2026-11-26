@@ -69,6 +69,55 @@ pub struct Body {
     /// `task_report` only: the harness must not integrate the turn's commits (design-projects 5.4).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_merge: bool,
+    /// `task_report` only: at most `LEARNED_MAX` short lines a later agent doing the same kind of work would
+    /// want and could not get from the repository (design-skills 6.3). Read by the skill review, not the bot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learned: Vec<String>,
+    /// `task_report` only: how each skill the task read served it (design-skills 6.3, `skill_feedback`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_feedback: Vec<SkillFeedback>,
+}
+
+/// How many `learned` lines a report keeps.
+pub const LEARNED_MAX: usize = 3;
+/// A `skill_feedback` note is cut to this many characters.
+const NOTE_CHARS: usize = 200;
+/// How the message with the user's answers to a task's card starts. The skill review's difficulty judgement
+/// leaves these out of the user's direct messages to the task (`skills::judge`).
+pub const ANSWER_LEAD: &str = "The user answered the decisions of your";
+
+/// What a task's report says of one skill it read.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SkillFeedback {
+    pub name: String,
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Helped,
+    Partial,
+    Wrong,
+    Outdated,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Helped => "helped",
+            Verdict::Partial => "partial",
+            Verdict::Wrong => "wrong",
+            Verdict::Outdated => "outdated",
+        }
+    }
+
+    /// The skill misled the task: the review looks at it to improve it (design-skills 6.3, 7).
+    pub fn needs_fix(self) -> bool {
+        matches!(self, Verdict::Wrong | Verdict::Outdated)
+    }
 }
 
 impl Body {
@@ -171,6 +220,23 @@ pub fn validate(b: &Body) -> anyhow::Result<Body> {
             multi: d.multi,
         });
     }
+    // One line per skill, the last word on a skill named twice; empty names dropped.
+    let mut skill_feedback: Vec<SkillFeedback> = Vec::new();
+    for f in &b.skill_feedback {
+        let name = f.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        skill_feedback.retain(|o| o.name != name);
+        let line = f.note.trim().lines().next().unwrap_or("").trim();
+        skill_feedback.push(SkillFeedback {
+            name: name.into(),
+            verdict: f.verdict,
+            note: line.chars().take(NOTE_CHARS).collect(),
+        });
+    }
+    let mut learned = clean(&b.learned);
+    learned.truncate(LEARNED_MAX);
     Ok(Body {
         explanation: b.explanation.trim().into(),
         outcome: b.outcome.trim().into(),
@@ -180,6 +246,8 @@ pub fn validate(b: &Body) -> anyhow::Result<Body> {
         risks: clean(&b.risks),
         decisions,
         hold_merge: b.hold_merge,
+        learned,
+        skill_feedback,
     })
 }
 
@@ -583,7 +651,7 @@ pub(crate) fn answered(core: &Arc<Core>, entry_id: i64, f: &forms::Form) -> anyh
     let passed = match e.task_id {
         Some(t) => {
             let text = format!(
-                "The user answered the decisions of your {} (report card #{}){via}:\n{answers}",
+                "{ANSWER_LEAD} {} (report card #{}){via}:\n{answers}",
                 if e.kind == "ask" {
                     "question"
                 } else {
@@ -905,6 +973,35 @@ mod tests {
         assert!(
             bad(json!([{"id": "x", "question": "q"}, {"id": "x", "question": "r"}]))
                 .contains("used twice")
+        );
+    }
+
+    #[test]
+    fn validate_keeps_three_learned_and_one_line_per_skill() {
+        let b: Body = serde_json::from_value(json!({
+            "learned": ["a", " ", "b", "c", "d"],
+            "skill_feedback": [
+                {"name": " greet ", "verdict": "helped", "note": "first"},
+                {"name": "", "verdict": "wrong"},
+                {"name": "greet", "verdict": "outdated", "note": " line one \nline two"}
+            ]
+        }))
+        .unwrap();
+        let b = validate(&b).unwrap();
+        assert_eq!(b.learned, ["a", "b", "c"]);
+        assert_eq!(
+            b.skill_feedback,
+            [SkillFeedback {
+                name: "greet".into(),
+                verdict: Verdict::Outdated,
+                note: "line one".into(),
+            }]
+        );
+        assert!(
+            serde_json::from_value::<Body>(
+                json!({"skill_feedback": [{"name": "x", "verdict": "great"}]})
+            )
+            .is_err()
         );
     }
 
