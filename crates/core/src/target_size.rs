@@ -157,7 +157,7 @@ async fn check_targets(core: &Core, targets: Vec<Watched>) -> anyhow::Result<Vec
 }
 
 pub fn start(core: Arc<Core>) {
-    tokio::spawn(async move {
+    core.clone().spawn(async move {
         tokio::time::sleep(FIRST_CHECK_AFTER).await;
         let mut interval = tokio::time::interval(CHECK_EVERY);
         loop {

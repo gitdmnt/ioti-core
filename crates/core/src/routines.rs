@@ -146,7 +146,7 @@ pub fn due(
 
 /// Minute ticker. Occurrences missed while the app was closed are not replayed.
 pub fn start(core: Arc<Core>) {
-    tokio::spawn(async move {
+    core.clone().spawn(async move {
         let mut since = Local::now();
         loop {
             let secs_left = 60 - u64::from(chrono::Timelike::second(&Local::now()));

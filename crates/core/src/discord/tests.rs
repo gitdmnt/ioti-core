@@ -251,7 +251,6 @@ fn a_command_mentioning_the_bot_in_a_server_is_still_a_command() {
 async fn bot_updated_from_a_thread_outside_the_runtime_does_not_panic() {
     let (core, _llm, _dir) = testutil::core(vec![], 200_000);
     let bot = new_bot(&core);
-    core.attach_runtime();
     let (tx, _rx) = mpsc::unbounded_channel();
     let live = Arc::new(Live {
         bot_id: bot.id,

@@ -379,9 +379,8 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
 /// Resets stale statuses, demotes expired memories, gives open report queue entries from before report cards
 /// their card, resumes turns interrupted by the last shutdown and starts the idle consolidation check.
 pub fn start(core: Arc<Core>) {
-    core.attach_runtime();
     let weak = Arc::downgrade(&core);
-    tokio::spawn(async move {
+    core.clone().spawn(async move {
         loop {
             tokio::time::sleep(IDLE_CHECK).await;
             let Some(core) = weak.upgrade() else { break };
@@ -812,7 +811,7 @@ fn watch_status(
         bot.id,
         bot.thread_id,
     );
-    tokio::spawn(async move {
+    core.clone().spawn(async move {
         loop {
             let event = match rx.recv().await {
                 Ok(CoreEvent::Stream { thread_id, event }) if thread_id == thread => event,

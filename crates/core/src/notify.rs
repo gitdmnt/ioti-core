@@ -80,7 +80,7 @@ pub async fn test_send(core: &Core, channel: &str) -> anyhow::Result<()> {
 
 /// Budget and quota alert loop.
 pub fn start(core: Arc<Core>) {
-    tokio::spawn(async move {
+    core.clone().spawn(async move {
         if let Err(e) = refresh_badge(&core) {
             tracing::warn!("badge: {e:#}");
         }

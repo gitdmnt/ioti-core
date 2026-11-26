@@ -457,11 +457,13 @@ mod tests {
         let Ok(dir) = std::env::var("HARNESS_BACKFILL_DIR") else {
             return;
         };
+        let rt = tokio::runtime::Runtime::new().unwrap();
         let core = Core::open(
             dir.into(),
             Arc::new(router::ScriptedLlm::new([])),
             Arc::new(router::Catalog::from_models(vec![])),
             Arc::new(router::AuthStore::in_memory()),
+            rt.handle().clone(),
         )
         .unwrap();
         let plan = infer_task_projects(&core, false).unwrap();

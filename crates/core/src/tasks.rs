@@ -1326,7 +1326,7 @@ fn watch_status(
 ) -> tokio::task::JoinHandle<()> {
     let mut rx = core.events.subscribe();
     let (core, h, cancel) = (core.clone(), h.clone(), cancel.clone());
-    tokio::spawn(async move {
+    core.clone().spawn(async move {
         loop {
             let event = match rx.recv().await {
                 Ok(CoreEvent::Stream { thread_id, event }) if thread_id == thread => event,

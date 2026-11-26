@@ -1612,7 +1612,7 @@ pub struct OtlpCursor {
 /// Exports new rows every 30 s while setting `otlp_endpoint` is set. A failed batch leaves the cursor in place,
 /// so the next tick retries it.
 pub fn start_otlp(core: std::sync::Arc<Core>) {
-    tokio::spawn(async move {
+    core.clone().spawn(async move {
         let mut tick = tokio::time::interval(OTLP_INTERVAL);
         loop {
             tick.tick().await;

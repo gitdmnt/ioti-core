@@ -238,8 +238,8 @@ pub fn status(core: &Core, bot_id: i64) -> Status {
 /// Connects every bot that has a token, and announces forms and queued reports to Discord.
 pub fn start(core: Arc<Core>) {
     let events = core.events.subscribe();
-    tokio::spawn(watch(Arc::downgrade(&core), events));
-    tokio::spawn(async move {
+    core.spawn(watch(Arc::downgrade(&core), events));
+    core.clone().spawn(async move {
         for bot in bots::list(&core).unwrap_or_default() {
             connect(&core, bot.id).await;
         }
@@ -771,8 +771,9 @@ fn start_typing(core: &Arc<Core>, live: &Arc<Live>, channel: Id<ChannelMarker>) 
     if let Some(old) = live.typing.lock().unwrap().replace(token.clone()) {
         old.cancel();
     }
+    let rt = core.clone();
     let (core, live) = (Arc::downgrade(core), live.clone());
-    tokio::spawn(async move {
+    rt.spawn(async move {
         let started = Instant::now();
         while started.elapsed() < TYPING_MAX && !token.is_cancelled() {
             let _ = live.http.create_typing_trigger(channel).await;
@@ -850,7 +851,7 @@ pub fn turn_ended(
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    core.clone().spawn(async move {
         let Some(channel) = reply_channel(&core, bot_id) else {
             return;
         };
