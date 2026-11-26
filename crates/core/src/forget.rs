@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx, ToolOutput};
 use crate::{Core, CoreEvent, now_ms, thread};
 
+mod skills;
+
 /// Threads the forget agent may search: never its own `forget` threads.
 /// ?1 = bot id (NULL = all): the bot's own thread and the threads of its tasks.
 const THREAD_SCOPE: &str = "t.kind != 'forget' AND (?1 IS NULL OR t.bot_id = ?1)";
@@ -40,6 +42,8 @@ const READ_TOOLS: &[&str] = &[
     "search_reports",
     "search_forms",
     "search_memories",
+    "search_skills",
+    "read_skill_file",
 ];
 const PROPOSE_TOOLS: &[&str] = &[
     "delete_event",
@@ -47,17 +51,35 @@ const PROPOSE_TOOLS: &[&str] = &[
     "delete_report",
     "delete_form",
     "delete_tool_output_file",
+    "delete_skill",
+    "delete_skill_file",
     "rewrite_event",
     "rewrite_hook_field",
     "rewrite_memory",
+    "rewrite_skill_file",
+    "rewrite_skill_line",
     "rewrite_task_field",
 ];
 const VERIFY_TOOLS: &[&str] = &["report_residual"];
+const RESIDUAL_KINDS: &[&str] = &[
+    "memory",
+    "event",
+    "task",
+    "hook",
+    "report",
+    "form",
+    "tool_output",
+    "skill",
+    "skill_file",
+    "skill_events",
+    "skill_feedback",
+];
 
 const SEARCH_PROMPT: &str = "You are the forget agent. The user wants something permanently erased from an assistant's \
 memories and history. Find every place the target appears or is implied: memories, conversation events, \
-sub-agent task titles and notes, project hooks (name and command), the report queue (task reports with their decisions), answer forms (questions put to the user and the answers), and tool \
-output files referenced by events. search_memories and search_events take SQLite FTS5 \
+sub-agent task titles and notes, project hooks (name and command), the report queue (task reports with their decisions), answer forms (questions put to the user and the answers), tool \
+output files referenced by events, and skills: automatic and stashed skills, saved old versions of skills, and the \
+skill history and feedback lines (search_skills). search_memories and search_events take SQLite FTS5 \
 queries; try names, synonyms, related terms and prefixes (word*). Read candidates before proposing. Delete items that \
 are entirely about the target; rewrite items that mix the target with other useful information so the target is gone \
 and the rest survives. Deleting a tool call or tool result event also deletes its pair. Rewriting an event replaces \
@@ -67,7 +89,8 @@ one-line summary that does not repeat the forgotten content.";
 
 const VERIFY_PROMPT: &str = "You verify that a forget operation succeeded. Search thoroughly for anything that still \
 contains or implies the target: memories, conversation events, task titles and notes, project hooks, the report \
-queue, answer forms, and referenced tool output files. \
+queue, answer forms, referenced tool output files, and skills (search_skills: automatic and stashed skills, saved \
+old versions, history and feedback lines). \
 search_memories and search_events take SQLite FTS5 queries; try names, synonyms, related terms and prefixes (word*). \
 Call report_residual once for every remaining item. Never repeat the forgotten content. When done, reply DONE.";
 
@@ -89,7 +112,7 @@ pub struct Job {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Residual {
-    /// memory|event|task|hook|report|form|tool_output
+    /// memory|event|task|hook|report|form|tool_output|skill|skill_file|skill_events|skill_feedback
     pub kind: String,
     #[serde(default)]
     pub id: Option<i64>,
@@ -103,7 +126,8 @@ pub struct Audit {
     pub deleted_memories: i64,
     pub deleted_events: i64,
     pub rewritten_events: i64,
-    /// Rewritten memories, task and hook fields, deleted reports, forms and tool output files.
+    /// Rewritten memories, task and hook fields, deleted reports, forms and tool output files, and the skill items
+    /// (deleted skills, changed skill files and lines).
     pub rewritten_other: i64,
     pub residual_hits: i64,
 }
@@ -112,11 +136,11 @@ pub struct Audit {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreviewItem {
     pub op: String,
-    /// memory|event|task|hook|report|form|tool_output
+    /// memory|event|task|hook|report|form|tool_output|skill|skill_file|skill_events|skill_feedback
     pub kind: String,
     pub id: Option<i64>,
     pub path: Option<String>,
-    /// Column for rewrite_task_field and rewrite_hook_field.
+    /// Column for rewrite_task_field, rewrite_hook_field and rewrite_skill_line.
     pub field: Option<String>,
     pub reason: String,
     pub before: String,
@@ -308,6 +332,51 @@ pub fn preview(core: &Core, job_id: i64) -> anyhow::Result<Vec<PreviewItem>> {
                     form_text(c, *id)?,
                     None,
                 )),
+                PlanItem::DeleteSkill { id, reason } => out.push(it(
+                    "delete_skill",
+                    "skill",
+                    *id,
+                    reason,
+                    crate::skills::get(c, *id)?
+                        .map(|s| skills::skill_text(&data_dir, &s))
+                        .unwrap_or_else(|| "(skill missing)".into()),
+                    None,
+                )),
+                PlanItem::RewriteSkillFile { path, reason, .. }
+                | PlanItem::DeleteSkillFile { path, reason } => {
+                    let (op, after) = match item {
+                        PlanItem::RewriteSkillFile { text, .. } => {
+                            ("rewrite_skill_file", Some(text.clone()))
+                        }
+                        _ => ("delete_skill_file", None),
+                    };
+                    out.push(PreviewItem {
+                        op: op.into(),
+                        kind: "skill_file".into(),
+                        id: None,
+                        path: Some(path.clone()),
+                        field: None,
+                        reason: reason.clone(),
+                        before: skills::file_text(&data_dir.join(path)),
+                        after,
+                    });
+                }
+                PlanItem::RewriteSkillLine {
+                    table,
+                    id,
+                    text,
+                    reason,
+                } => out.push(PreviewItem {
+                    field: Some(skills::line_column(table)?.into()),
+                    ..it(
+                        "rewrite_skill_line",
+                        table,
+                        *id,
+                        reason,
+                        skills::line_text(c, None, table, *id).unwrap_or_default(),
+                        Some(text),
+                    )
+                }),
                 PlanItem::DeleteEvent { .. }
                 | PlanItem::RewriteEvent { .. }
                 | PlanItem::DeleteToolOutputFile { .. } => {}
@@ -364,7 +433,10 @@ pub async fn apply(core: Arc<Core>, job_id: i64) -> anyhow::Result<()> {
     if !transition(&core, job_id, "ready", "applying")? {
         bail!("forget job {job_id} is not ready");
     }
-    let applied = match core.db.with(|c| apply_tx(c, job_id, job.bot_id)) {
+    let applied = match core
+        .db
+        .with(|c| apply_tx(c, &core.data_dir, job_id, job.bot_id))
+    {
         Ok(a) => a,
         Err(e) => {
             transition(&core, job_id, "applying", "ready")?;
@@ -391,6 +463,7 @@ pub async fn apply(core: Arc<Core>, job_id: i64) -> anyhow::Result<()> {
             tracing::warn!(job_id, "forget: failed to delete a tool output file");
         }
     }
+    skills::apply_files(&core, job_id, &applied.skill_files);
     scrub(&core)?;
 
     let r = run_pass(
@@ -541,6 +614,28 @@ enum PlanItem {
         id: i64,
         reason: String,
     },
+    /// An automatic or stashed skill with all it keeps: directory, stash, saved versions and its rows.
+    DeleteSkill {
+        id: i64,
+        reason: String,
+    },
+    /// A file under skills-managed/, skills-stash/ or skill-versions/ (path from the data directory).
+    RewriteSkillFile {
+        path: String,
+        text: String,
+        reason: String,
+    },
+    DeleteSkillFile {
+        path: String,
+        reason: String,
+    },
+    /// skill_events.summary or skill_feedback.note (`id` is the rowid).
+    RewriteSkillLine {
+        table: String,
+        id: i64,
+        text: String,
+        reason: String,
+    },
 }
 
 impl PlanItem {
@@ -556,6 +651,11 @@ impl PlanItem {
             Self::DeleteReport { id, .. } => format!("report:{id}"),
             Self::DeleteForm { id, .. } => format!("form:{id}"),
             Self::DeleteToolOutputFile { path, .. } => format!("file:{path}"),
+            Self::DeleteSkill { id, .. } => format!("skill:{id}"),
+            Self::RewriteSkillFile { path, .. } | Self::DeleteSkillFile { path, .. } => {
+                format!("skill_file:{path}")
+            }
+            Self::RewriteSkillLine { table, id, .. } => format!("{table}:{id}"),
         }
     }
 }
@@ -915,11 +1015,17 @@ struct Applied {
     audit_id: i64,
     threads: BTreeSet<i64>,
     files: BTreeSet<String>,
+    skill_files: skills::FileChanges,
     /// (memory id, changed|removed) for `memory` triggers, fired after the commit.
     memory_events: Vec<(i64, &'static str)>,
 }
 
-fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Result<Applied> {
+fn apply_tx(
+    c: &mut Connection,
+    data_dir: &Path,
+    job_id: i64,
+    bot_id: Option<i64>,
+) -> anyhow::Result<Applied> {
     let tx = c.transaction()?;
     let plan = load_plan(&tx, job_id)?;
     let r = resolve(&tx, &plan)?;
@@ -1018,9 +1124,16 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
             }
             PlanItem::DeleteEvent { .. }
             | PlanItem::RewriteEvent { .. }
-            | PlanItem::DeleteToolOutputFile { .. } => {}
+            | PlanItem::DeleteToolOutputFile { .. }
+            | PlanItem::DeleteSkill { .. }
+            | PlanItem::RewriteSkillFile { .. }
+            | PlanItem::DeleteSkillFile { .. }
+            | PlanItem::RewriteSkillLine { .. } => {}
         }
     }
+    let (skill_changes, skill_files) =
+        skills::apply_items(&tx, data_dir, &plan.items, &mut threads)?;
+    rewritten_other += skill_changes;
 
     // The events_ad trigger drops the events_fts row.
     for (id, d) in &r.deleted {
@@ -1061,6 +1174,7 @@ fn apply_tx(c: &mut Connection, job_id: i64, bot_id: Option<i64>) -> anyhow::Res
         audit_id,
         threads,
         files: r.files.into_keys().collect(),
+        skill_files,
         memory_events,
     })
 }
@@ -1398,18 +1512,17 @@ impl Sx {
             "read_tool_output" => {
                 let path = safe_rel(arg_str(&args, "path")?)?;
                 self.check_file(c, path)?;
-                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-                let bytes = std::fs::read(self.core.data_dir.join(TOOL_OUTPUTS).join(path))?;
-                let text = String::from_utf8_lossy(&bytes);
-                let chunk: String = text.chars().skip(offset).take(16_000).collect();
-                let total = text.chars().count();
-                let end = offset + chunk.chars().count();
-                Ok(if end < total { format!("{chunk}\n[chars {offset}..{end} of {total}; pass offset={end} for more]") } else { chunk })
+                read_chunk(&self.core.data_dir.join(TOOL_OUTPUTS).join(path), &args)
+            }
+            "search_skills" => skills::search(c, &self.core.data_dir, b, arg_str(&args, "query")?),
+            "read_skill_file" => {
+                let path = skills::check_file(c, &self.core.data_dir, b, arg_str(&args, "path")?)?;
+                read_chunk(&path, &args)
             }
             "report_residual" => {
                 let res: Residual = serde_json::from_value(args)?;
-                if !["memory", "event", "task", "hook", "report", "form", "tool_output"].contains(&res.kind.as_str()) {
-                    bail!("kind must be memory, event, task, hook, report, form or tool_output");
+                if !RESIDUAL_KINDS.contains(&res.kind.as_str()) {
+                    bail!("kind must be one of {}", RESIDUAL_KINDS.join(", "));
                 }
                 update_plan(c, self.job_id, "verifying", |p| {
                     if !p.residuals.contains(&res) {
@@ -1455,6 +1568,20 @@ impl Sx {
                     PlanItem::DeleteToolOutputFile { path, .. } => {
                         self.check_file(c, safe_rel(path)?)?;
                     }
+                    PlanItem::DeleteSkill { id, .. } => {
+                        skills::deletable(c, &self.core.data_dir, b, *id)?;
+                    }
+                    PlanItem::RewriteSkillFile { path, text, .. } => {
+                        skills::check_file(c, &self.core.data_dir, b, path)?;
+                        skills::check_rewrite(c, &self.core.data_dir, path, text)?;
+                    }
+                    PlanItem::DeleteSkillFile { path, .. } => {
+                        skills::check_file(c, &self.core.data_dir, b, path)?;
+                        skills::check_delete_file(c, &self.core.data_dir, path)?;
+                    }
+                    PlanItem::RewriteSkillLine { table, id, .. } => {
+                        skills::line_text(c, b, table, *id)?;
+                    }
                 }
                 let key = item.key();
                 update_plan(c, self.job_id, "searching", |p| {
@@ -1486,6 +1613,21 @@ impl Sx {
         .optional()?
         .ok_or_else(|| anyhow!("tool output {path} is not referenced by any event in scope"))
     }
+}
+
+/// 16000 chars of a file from `args.offset`, with a note on how to read on.
+fn read_chunk(path: &Path, args: &Value) -> anyhow::Result<String> {
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let bytes = std::fs::read(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let chunk: String = text.chars().skip(offset).take(16_000).collect();
+    let total = text.chars().count();
+    let end = offset + chunk.chars().count();
+    Ok(if end < total {
+        format!("{chunk}\n[chars {offset}..{end} of {total}; pass offset={end} for more]")
+    } else {
+        chunk
+    })
 }
 
 fn lines(rows: impl Iterator<Item = rusqlite::Result<String>>) -> anyhow::Result<String> {
@@ -1553,6 +1695,7 @@ fn tool_def(name: &str) -> ToolDef {
     let query = json!({ "type": "string" });
     let limit = json!({ "type": "integer", "description": "Max results (default 20)" });
     let path = json!({ "type": "string", "description": "Path relative to tool-outputs/, as shown by search_events" });
+    let skill_path = json!({ "type": "string", "description": "Path as shown by search_skills (from the data directory)" });
     let (description, properties, required): (&str, Value, &[&str]) = match name {
         "search_memories" => (
             "Full-text search (SQLite FTS5 query) over memories in scope (text, title and invalidate note).",
@@ -1593,6 +1736,36 @@ fn tool_def(name: &str) -> ToolDef {
             "Read a tool output file referenced by an event in scope (16000 chars per call).",
             json!({ "path": path, "offset": { "type": "integer", "description": "Char offset" } }),
             &["path"],
+        ),
+        "search_skills" => (
+            "Case-insensitive substring search over skills: automatic and stashed skills (name and description), the skill history and feedback lines, and every file of automatic skills (skills-managed/, archived ones included), stashed skills (skills-stash/) and saved old versions of any skill (skill-versions/). The user's own live skills are not searched and cannot be changed.",
+            json!({ "query": query }),
+            &["query"],
+        ),
+        "read_skill_file" => (
+            "Read a skill file found by search_skills (16000 chars per call).",
+            json!({ "path": skill_path, "offset": { "type": "integer", "description": "Char offset" } }),
+            &["path"],
+        ),
+        "delete_skill" => (
+            "Propose deleting a whole automatic or stashed skill: its files, its saved versions, its history and feedback.",
+            json!({ "id": id("Skill"), "reason": reason }),
+            &["id", "reason"],
+        ),
+        "rewrite_skill_file" => (
+            "Propose replacing the whole text of a skill file. A skill's own SKILL.md must keep its frontmatter with the same name and a description; the list shows the new description.",
+            json!({ "path": skill_path, "text": { "type": "string" }, "reason": reason }),
+            &["path", "text", "reason"],
+        ),
+        "delete_skill_file" => (
+            "Propose deleting a skill file: a saved old version, or a supporting file. A skill's own SKILL.md goes only with delete_skill.",
+            json!({ "path": skill_path, "reason": reason }),
+            &["path", "reason"],
+        ),
+        "rewrite_skill_line" => (
+            "Propose replacing one skill history line (skill_events summary) or feedback note (skill_feedback note).",
+            json!({ "table": { "type": "string", "enum": ["skill_events", "skill_feedback"] }, "id": id("Line"), "text": { "type": "string" }, "reason": reason }),
+            &["table", "id", "text", "reason"],
         ),
         "delete_memory" => (
             "Propose deleting a memory.",
@@ -1640,9 +1813,9 @@ fn tool_def(name: &str) -> ToolDef {
             &["path", "reason"],
         ),
         "report_residual" => (
-            "Report one item that still contains or implies the target. Give id (memory, event, task, hook, report, form) or path (tool_output).",
+            "Report one item that still contains or implies the target. Give id (memory, event, task, hook, report, form, skill, skill_events, skill_feedback) or path (tool_output, skill_file).",
             json!({
-                "kind": { "type": "string", "enum": ["memory", "event", "task", "hook", "report", "form", "tool_output"] },
+                "kind": { "type": "string", "enum": RESIDUAL_KINDS },
                 "id": { "type": "integer" },
                 "path": { "type": "string" }
             }),
@@ -2540,7 +2713,9 @@ mod tests {
             )
         };
         assert_eq!(hits("zebra"), 1, "title and note are indexed");
-        core.db.with(|c| apply_tx(c, job, Some(1))).unwrap();
+        core.db
+            .with(|c| apply_tx(c, &core.data_dir, job, Some(1)))
+            .unwrap();
         let (title, note): (String, String) = core
             .db
             .with(|c| {
@@ -2554,5 +2729,263 @@ mod tests {
         assert_eq!((title.as_str(), note.as_str()), ("", ""));
         assert_eq!(hits("zebra"), 0);
         assert_eq!(hits("animal"), 1);
+    }
+
+    fn skill_md(dir: &std::path::Path, name: &str, description: &str, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    /// SK-F1: automatic, stashed and saved skill text, and the history and feedback lines.
+    #[tokio::test]
+    async fn forget_covers_skills() {
+        let script = |calls: Vec<(&str, Value)>| {
+            let mut turns: Vec<Vec<Content>> = calls
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, args))| ScriptedLlm::tool_call(&format!("s{i}"), name, args))
+                .collect();
+            turns.push(ScriptedLlm::text("proposed"));
+            turns.push(ScriptedLlm::text("DONE"));
+            turns
+        };
+        // Ids follow the scan order: shared `notes` 1, bot 1's managed `tea-notes` 2 and `zebra-care` 3, bot 2's
+        // managed `zebra-two` 4; the stashed `old-zebra` is inserted as 5.
+        let skill_line = "skills-managed/bot-1/tea-notes/SKILL.md";
+        let version = "skill-versions/1/1/SKILL.md";
+        let core = core(script(vec![
+            ("search_skills", json!({ "query": "zebra" })),
+            (
+                "delete_skill",
+                json!({ "id": 3, "reason": "about the target" }),
+            ),
+            (
+                "delete_skill",
+                json!({ "id": 5, "reason": "about the target" }),
+            ),
+            (
+                "rewrite_skill_file",
+                json!({ "path": skill_line, "text": "---\nname: tea-notes\ndescription: Brewing tea\n---\nSteep 3 minutes.\n", "reason": "mixed" }),
+            ),
+            (
+                "delete_skill_file",
+                json!({ "path": version, "reason": "old text" }),
+            ),
+            (
+                "rewrite_skill_line",
+                json!({ "table": "skill_events", "id": 1, "text": "patched notes", "reason": "mixed" }),
+            ),
+            (
+                "rewrite_skill_line",
+                json!({ "table": "skill_feedback", "id": 1, "text": "", "reason": "about the target" }),
+            ),
+            // Refused: the user's live skill, another bot's skill, the skill's own SKILL.md as a file, a SKILL.md
+            // without its frontmatter, a path outside the skill directories.
+            ("delete_skill", json!({ "id": 1, "reason": "user skill" })),
+            ("delete_skill", json!({ "id": 4, "reason": "out of scope" })),
+            (
+                "delete_skill_file",
+                json!({ "path": skill_line, "reason": "use delete_skill" }),
+            ),
+            (
+                "rewrite_skill_file",
+                json!({ "path": skill_line, "text": "no frontmatter", "reason": "broken" }),
+            ),
+            (
+                "delete_skill_file",
+                json!({ "path": "skills/notes/SKILL.md", "reason": "user skill" }),
+            ),
+        ]));
+        let d = core.data_dir.clone();
+        let thread = core
+            .db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
+                     INSERT INTO threads(kind, bot_id, created_at) VALUES ('bot', 1, 0);",
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap();
+        skill_md(&d.join("skills/notes"), "notes", "Notes", "tea");
+        skill_md(
+            &d.join("skills-managed/bot-1/tea-notes"),
+            "tea-notes",
+            "Brewing tea for the zebra keeper",
+            "Steep 3 minutes. The zebra likes it cold.",
+        );
+        let zebra = d.join("skills-managed/bot-1/zebra-care");
+        skill_md(
+            &zebra,
+            "zebra-care",
+            "Caring for Stripes the zebra",
+            "Feed hay.",
+        );
+        std::fs::create_dir_all(zebra.join("references")).unwrap();
+        std::fs::write(zebra.join("references/diet.md"), "zebra diet").unwrap();
+        skill_md(
+            &d.join("skills-managed/bot-2/zebra-two"),
+            "zebra-two",
+            "Another zebra",
+            "",
+        );
+        crate::skills::sync(&core).unwrap();
+        let stash = d.join("skills-stash/5/old-zebra");
+        skill_md(&stash, "old-zebra", "Zebra stash", "");
+        std::fs::create_dir_all(d.join("skill-versions/3/2")).unwrap();
+        std::fs::write(d.join("skill-versions/3/2/SKILL.md"), "zebra v0").unwrap();
+        std::fs::create_dir_all(d.join("skill-versions/1/1")).unwrap();
+        std::fs::write(d.join(version), "notes about the zebra").unwrap();
+        core.db
+            .with(|c| {
+                c.execute_batch(&format!(
+                    "INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, description, missing_at, created_at)
+                       VALUES (5, 'shared', 'all', NULL, 'old-zebra', '{}', 'Zebra stash', 1, 0);
+                     INSERT INTO skill_events(id, ts, skill_id, name, action, actor, summary)
+                       VALUES (1, 0, 1, 'notes', 'patched', 'bot', 'added the zebra keeper'),
+                              (2, 0, 3, 'zebra-care', 'patched', 'bot', 'zebra');
+                     INSERT INTO skill_versions(event_id, skill_id, rel_path, existed, stored_path)
+                       VALUES (1, 1, 'SKILL.md', 1, '{}');
+                     CREATE TABLE IF NOT EXISTS skill_feedback(
+                       id INTEGER PRIMARY KEY, ts INTEGER, skill_id INTEGER REFERENCES skills(id) ON DELETE CASCADE,
+                       task_id INTEGER, verdict TEXT, note TEXT NOT NULL DEFAULT '');
+                     INSERT INTO skill_feedback(ts, skill_id, verdict, note) VALUES (0, 1, 'wrong', 'zebra again'),
+                       (0, 3, 'helped', 'zebra');",
+                    d.join("skills/old-zebra").display(),
+                    d.join(version).display()
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        let ids = |sql: &str| -> Vec<i64> {
+            core.db
+                .with(|c| {
+                    Ok(c.prepare(sql)?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<Result<_, _>>()?)
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            ids("SELECT id FROM skills ORDER BY id"),
+            vec![1, 2, 3, 4, 5]
+        );
+
+        // Search sees bot 1's and the global skills, not bot 2's.
+        let sx = Sx {
+            core: core.clone(),
+            job_id: 0,
+            bot_id: Some(1),
+        };
+        let found = sx
+            .handle("search_skills", json!({ "query": "ZEBRA" }))
+            .unwrap();
+        for want in [
+            "skill 3 (managed)",
+            "skill 5 (shared, stashed)",
+            "skill_events 1 (skill 1 notes): added the zebra keeper",
+            "skill_feedback 1 (skill 1 notes): zebra again",
+            "skill file skills-managed/bot-1/tea-notes/SKILL.md",
+            "skill file skills-managed/bot-1/zebra-care/references/diet.md",
+            "skill file skills-stash/5/old-zebra/SKILL.md",
+            "skill file skill-versions/1/1/SKILL.md",
+        ] {
+            assert!(found.contains(want), "{want} in {found}");
+        }
+        assert!(
+            !found.contains("zebra-two") && !found.contains("skills/notes"),
+            "{found}"
+        );
+        assert!(
+            sx.handle(
+                "read_skill_file",
+                json!({ "path": "skills-managed/bot-2/zebra-two/SKILL.md" })
+            )
+            .is_err()
+        );
+        assert!(
+            sx.handle(
+                "read_skill_file",
+                json!({ "path": "skills-managed/../skills/notes/SKILL.md" })
+            )
+            .is_err()
+        );
+
+        let mut rx = core.events.subscribe();
+        let job = start(core.clone(), Some(1), "zebra".into()).unwrap();
+        assert_eq!(
+            wait_state(&mut rx, job, &["ready", "failed"]).await,
+            "ready"
+        );
+        let items = preview(&core, job).unwrap();
+        let ops: Vec<_> = items
+            .iter()
+            .map(|i| (i.op.as_str(), i.kind.as_str(), i.id, i.path.as_deref()))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                ("delete_skill", "skill", Some(3), None),
+                ("delete_skill", "skill", Some(5), None),
+                ("rewrite_skill_file", "skill_file", None, Some(skill_line)),
+                ("delete_skill_file", "skill_file", None, Some(version)),
+                ("rewrite_skill_line", "skill_events", Some(1), None),
+                ("rewrite_skill_line", "skill_feedback", Some(1), None),
+            ]
+        );
+        assert!(
+            items[0].before.contains("skills-managed/bot-1/zebra-care/")
+                && items[0].before.contains("skill-versions/3/"),
+            "{}",
+            items[0].before
+        );
+        assert_eq!(items[4].before, "added the zebra keeper");
+        assert_eq!(items[4].field.as_deref(), Some("summary"));
+
+        apply(core.clone(), job).await.unwrap();
+        assert_eq!(get(&core, job).unwrap().state, "done");
+        assert!(!zebra.exists() && !d.join("skill-versions/3").exists());
+        assert!(!d.join("skills-stash/5").exists());
+        assert!(!d.join(version).exists());
+        assert_eq!(ids("SELECT id FROM skills ORDER BY id"), vec![1, 2, 4]);
+        assert_eq!(
+            ids("SELECT id FROM skill_events WHERE summary LIKE '%zebra%'"),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            ids("SELECT id FROM skill_feedback WHERE note LIKE '%zebra%'"),
+            Vec::<i64>::new()
+        );
+        let tea = std::fs::read_to_string(d.join(skill_line)).unwrap();
+        assert!(!tea.contains("zebra"));
+        let (description, hash): (String, String) = core
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT description, hash FROM skills WHERE id = 2",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(description, "Brewing tea");
+        assert_eq!(hash, crate::skills::sha256_hex(tea.as_bytes()));
+        // Untouched: the user's live skill and bot 2's skill.
+        assert!(d.join("skills/notes/SKILL.md").exists());
+        assert!(d.join("skills-managed/bot-2/zebra-two/SKILL.md").exists());
+        // The bot's prompt listed the deleted and changed skills.
+        assert_eq!(
+            count(
+                &core,
+                &format!("SELECT epoch FROM threads WHERE id = {thread}")
+            ),
+            1
+        );
+        let a = get(&core, job).unwrap().audit.unwrap();
+        assert_eq!(a.rewritten_other, 6);
     }
 }
