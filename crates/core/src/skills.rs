@@ -98,7 +98,7 @@ impl Scope {
         }
     }
 
-    fn from_columns(kind: &str, id: Option<i64>) -> Self {
+    pub(crate) fn from_columns(kind: &str, id: Option<i64>) -> Self {
         match (kind, id) {
             ("project", Some(id)) => Scope::Project(id),
             ("bot", Some(id)) => Scope::Bot(id),

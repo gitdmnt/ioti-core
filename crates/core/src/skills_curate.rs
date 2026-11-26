@@ -1,9 +1,10 @@
-//! OWNER: Skills. Curation, the part without an LLM (design-skills 8.1, 8.2 and 8.4, SK-C1): counts for every
-//! skill the "days it could have been used" (local days on which a task ran in its scope) since it was last read,
-//! marks it stale at 20 such days and puts it away at 40. Managed skills go to `skills-managed/.archive/`, the
-//! user's global and per-bot skills to `skills-stash/<skill id>/`, and both come back from `origin_dir`.
+//! OWNER: Skills. Curation (design-skills 8, SK-C1 and SK-C2). The part without an LLM (8.2, 8.4) counts for
+//! every skill the "days it could have been used" (local days on which a task ran in its scope) since it was last
+//! read, marks it stale at 20 such days and puts it away at 40. Managed skills go to `skills-managed/.archive/`,
+//! the user's global and per-bot skills to `skills-stash/<skill id>/`, and both come back from `origin_dir`.
 //! External (N5) and repository (N4) skills are only marked stale ("soon put away", "unused"), never moved.
-//! Nothing is ever deleted here (K9). Merging (8.3, SK-C2) is not here yet.
+//! Merging (8.3, `merge`) follows a pass: pairs alike by numbers, one request to a model only when there are
+//! some, the merged skills put away with `merged_into`. Nothing is ever deleted here (K9).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,8 @@ pub struct Change {
     pub skill_id: i64,
     pub name: String,
     pub kind: Kind,
-    /// stale | archived
+    /// stale | archived | merged (put away into `into`) | rewritten (a skill others were merged into, or one made
+    /// shorter) | created (a new skill others were merged into)
     pub action: String,
     /// Opportunity days since the skill was last read (or found, or restored).
     pub days: i64,
@@ -43,6 +45,9 @@ pub struct Change {
     pub reason: Option<String>,
     /// archived: where the directory went (dry: would go).
     pub to: Option<String>,
+    /// merged: the name of the skill it was merged into.
+    #[serde(default)]
+    pub into: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +65,12 @@ pub struct Report {
     pub group_id: String,
     pub changes: Vec<Change>,
     pub failed: Vec<Failed>,
+    /// Skills alike enough to ask a model whether they are one (8.3); a dry run stops at these.
+    #[serde(default)]
+    pub candidates: Vec<merge::Candidate>,
+    /// Why the candidates were not merged (no bot to ask with, the request failed).
+    #[serde(default)]
+    pub merge_error: Option<String>,
 }
 
 /// Kept in `STATUS_KEY`.
@@ -232,9 +243,21 @@ fn live_projects(c: &Connection) -> rusqlite::Result<Vec<i64>> {
         .collect()
 }
 
-/// A pass now (the button). `dry_run` only says what would happen.
-pub fn run(core: &Core, dry_run: bool) -> anyhow::Result<Report> {
-    run_at(core, now_ms(), dry_run)
+/// A pass now (the button): the part without a model, then merging. `dry_run` only says what would happen, and
+/// asks no model.
+pub async fn run(core: &Core, dry_run: bool) -> anyhow::Result<Report> {
+    let mut report = run_at(core, now_ms(), dry_run)?;
+    merge::after(core, None, &mut report).await;
+    Ok(report)
+}
+
+/// The idle pass in `bot`'s serial slot (`bots.rs`), then merging with that bot's model.
+pub async fn idle(core: &Core, bot: i64, now: i64) -> anyhow::Result<Option<Report>> {
+    let Some(mut report) = idle_pass(core, now)? else {
+        return Ok(None);
+    };
+    merge::after(core, Some(bot), &mut report).await;
+    Ok(Some(report))
 }
 
 /// Whether an idle pass is due: never ran, or the last one was `INTERVAL_MS` ago.
@@ -242,7 +265,7 @@ pub fn due(core: &Core, now: i64) -> anyhow::Result<bool> {
     Ok(status(core)?.last_at.is_none_or(|l| now - l >= INTERVAL_MS))
 }
 
-/// The idle pass (`bots.rs`, in a bot's serial slot). The very first one only starts the clock (8.1).
+/// The idle pass without merging. The very first one only starts the clock (8.1).
 pub fn idle_pass(core: &Core, now: i64) -> anyhow::Result<Option<Report>> {
     let st = status(core)?;
     if st.first_at.is_none() {
@@ -294,10 +317,25 @@ pub fn run_at(core: &Core, now: i64, dry_run: bool) -> anyhow::Result<Report> {
             days: n,
             reason: reason.map(Into::into),
             to,
+            into: None,
         };
         if !reason.is_empty() && movable(s) {
             let to = stash_target(&core.data_dir, s, now)?;
-            if !dry_run && let Err(e) = archive(core, s, reason, n, &to, &report.group_id) {
+            let summary = match reason {
+                "project_removed" => format!("its project was removed; moved to {}", to.display()),
+                _ => format!(
+                    "not read for {n} days with tasks; moved to {}",
+                    to.display()
+                ),
+            };
+            let put = PutAway {
+                reason,
+                summary: &summary,
+                to: &to,
+                group: &report.group_id,
+                into: None,
+            };
+            if !dry_run && let Err(e) = archive(core, s, &put) {
                 report.failed.push(Failed {
                     skill_id: s.id,
                     name: s.name.clone(),
@@ -366,19 +404,24 @@ fn mark_stale(
     })
 }
 
+/// How a skill is put away: why (`archive_reason`), the history line, where to, the pass's group, and the skill it
+/// was merged into (the line is then `merged`, 8.3).
+struct PutAway<'a> {
+    reason: &'a str,
+    summary: &'a str,
+    to: &'a Path,
+    group: &'a str,
+    into: Option<&'a Skill>,
+}
+
 /// Moves the directory as it is to `to` (8.4): the row first, then the rename, and the row goes back if the
-/// rename fails. The row's `dir` follows the directory; `origin_dir` keeps where it was.
+/// rename fails. The row's `dir` follows the directory; `origin_dir` keeps where it was. A merged skill hands
+/// its name (as an old name, 7.8) and its read count to the skill it was merged into.
 // ponytail: rename only. The stash shares the data directory's volume with every skill moved here (links are
 // not moved), so the copy-and-verify path for another volume is not written.
-fn archive(
-    core: &Core,
-    s: &Skill,
-    reason: &str,
-    days: i64,
-    to: &Path,
-    group: &str,
-) -> anyhow::Result<()> {
+fn archive(core: &Core, s: &Skill, put: &PutAway) -> anyhow::Result<()> {
     let from = PathBuf::from(&s.dir);
+    let to = put.to;
     ensure!(
         !is_link(&from),
         "`{}` is a link; links are not moved",
@@ -386,22 +429,33 @@ fn archive(
     );
     ensure!(from.is_dir(), "{} is not there", from.display());
     std::fs::create_dir_all(to.parent().expect("a stash path has a parent"))?;
-    let summary = match reason {
-        "project_removed" => format!("its project was removed; moved to {}", to.display()),
-        _ => format!(
-            "not read for {days} days with tasks; moved to {}",
-            to.display()
-        ),
-    };
     core.db.with(|c| {
         let tx = c.transaction()?;
         tx.execute(
             "UPDATE skills SET state = 'archived', archived_at = ?2, archive_reason = ?3, origin_dir = dir,
-               stash_dir = ?4, dir = ?4
+               stash_dir = ?4, dir = ?4, merged_into = ?5
              WHERE id = ?1 AND state != 'archived'",
-            params![s.id, now_ms(), reason, to.to_string_lossy()],
+            params![
+                s.id,
+                now_ms(),
+                put.reason,
+                to.to_string_lossy(),
+                put.into.map(|i| i.id)
+            ],
         )?;
-        insert_event(&tx, s, "archived", "curator", Some(group), &summary)?;
+        let action = if let Some(into) = put.into {
+            tx.execute(
+                "UPDATE skills SET read_count = read_count + ?2,
+                   last_read_at = NULLIF(MAX(COALESCE(last_read_at, 0), COALESCE(?3, 0)), 0)
+                 WHERE id = ?1",
+                params![into.id, s.read_count, s.last_read_at],
+            )?;
+            skills::alias_merged(&tx, into, &s.name)?;
+            "merged"
+        } else {
+            "archived"
+        };
+        insert_event(&tx, s, action, "curator", Some(put.group), put.summary)?;
         std::fs::rename(&from, to)?;
         if let Err(e) = tx.commit() {
             let _ = std::fs::rename(to, &from);
@@ -447,9 +501,20 @@ fn restore_with(core: &Core, skill_id: i64, group: Option<&str>) -> anyhow::Resu
     let summary = format!("put back to {}", origin.display());
     core.db.with(|c| {
         let tx = c.transaction()?;
+        // A merged skill takes back what it handed over: its name and its reads (8.3).
+        if let Some(into) = s.merged_into {
+            tx.execute(
+                "DELETE FROM skill_aliases WHERE skill_id = ?1 AND alias = ?2 AND reason = 'merged'",
+                params![into, s.name],
+            )?;
+            tx.execute(
+                "UPDATE skills SET read_count = MAX(read_count - ?2, 0) WHERE id = ?1",
+                params![into, s.read_count],
+            )?;
+        }
         tx.execute(
             "UPDATE skills SET state = 'active', archived_at = NULL, archive_reason = NULL, origin_dir = NULL,
-               stash_dir = NULL, dir = ?2, missing_at = NULL
+               stash_dir = NULL, dir = ?2, missing_at = NULL, merged_into = NULL
              WHERE id = ?1",
             params![s.id, origin.to_string_lossy()],
         )?;
@@ -479,7 +544,7 @@ pub fn restore_group(core: &Core, group_id: &str) -> anyhow::Result<Vec<Failed>>
     let ids: Vec<i64> = core.db.with(|c| {
         Ok(c.prepare(
             "SELECT DISTINCT e.skill_id FROM skill_events e JOIN skills s ON s.id = e.skill_id
-             WHERE e.group_id = ?1 AND e.action = 'archived' AND s.state = 'archived'",
+             WHERE e.group_id = ?1 AND e.action IN ('archived', 'merged') AND s.state = 'archived'",
         )?
         .query_map([group_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
@@ -512,6 +577,8 @@ pub fn archived_line(c: &Connection, event_id: i64) -> anyhow::Result<Option<i64
     )
     .optional()?)
 }
+
+pub mod merge;
 
 #[cfg(test)]
 mod tests;

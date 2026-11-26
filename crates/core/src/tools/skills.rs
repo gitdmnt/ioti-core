@@ -182,6 +182,7 @@ impl Manage {
             Actor::Bot(bot) => (bot, None),
             Actor::Review { bot, project, .. } => (bot, project),
             Actor::User => anyhow::bail!("the user writes skills in Settings > Skills"),
+            Actor::Curator { .. } => anyhow::bail!("curation writes skills without this tool"),
         };
         let view = View {
             bot: Some(bot),

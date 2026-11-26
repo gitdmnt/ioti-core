@@ -92,6 +92,21 @@ pub(super) fn alias_swap(conn: &Connection, skill: &Skill, now: &str) -> anyhow:
     Ok(())
 }
 
+/// `alias`, the name of a skill merged into `into` (8.3), leads to `into` from now on.
+pub fn alias_merged(conn: &Connection, into: &Skill, alias: &str) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO skill_aliases (skill_id, alias, scope_kind, scope_id, reason, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'merged', ?5)",
+        params![into.id, alias, into.scope_kind, into.scope_id, now_ms()],
+    )?;
+    conn.execute(
+        "DELETE FROM skill_aliases WHERE skill_id = ?1 AND id NOT IN
+           (SELECT id FROM skill_aliases WHERE skill_id = ?1 ORDER BY id DESC LIMIT ?2)",
+        params![into.id, ALIASES_MAX as i64],
+    )?;
+    Ok(())
+}
+
 fn name_char(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
 }
@@ -125,7 +140,19 @@ pub fn replace_name(text: &str, old: &str, new: &str) -> Option<String> {
 /// `text` (a `SKILL.md`) with the `name` of its frontmatter set to `new`; the line endings and every other line
 /// stay. A frontmatter without a `name` (the directory named the skill) gets one as its first line.
 fn with_name(text: &str, new: &str) -> anyhow::Result<String> {
-    let mut out = String::with_capacity(text.len() + new.len());
+    let out = with_field(text, "name", &format!("name: {new}"))?;
+    let name = parse_frontmatter(&out).and_then(|(fm, _)| fm.name);
+    ensure!(
+        name.as_deref().map(str::trim) == Some(new),
+        "the frontmatter of {SKILL_FILE} could not be given the new name"
+    );
+    Ok(out)
+}
+
+/// `text` (a `SKILL.md`, or its frontmatter block) with the top-level `key` of the frontmatter replaced by
+/// `line` (`key: value`, no line end), or given it as the first line when there is none.
+pub(super) fn with_field(text: &str, key: &str, line: &str) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(text.len() + line.len());
     let mut lines = text.split_inclusive('\n');
     let first = lines
         .next()
@@ -153,9 +180,9 @@ fn with_name(text: &str, new: &str) -> anyhow::Result<String> {
     ensure!(closed, "{SKILL_FILE} has no frontmatter");
     let is_name = |l: &str| {
         l.split_once(':')
-            .is_some_and(|(k, _)| k.trim_matches(['"', '\'']) == "name")
+            .is_some_and(|(k, _)| k.trim_matches(['"', '\'']) == key)
     };
-    let line = format!("name: {new}{eol}");
+    let line = format!("{line}{eol}");
     match block.iter().position(|l| is_name(l)) {
         Some(at) => {
             // The value may run on over indented lines after it.
@@ -173,11 +200,6 @@ fn with_name(text: &str, new: &str) -> anyhow::Result<String> {
         }
     }
     out.push_str(&tail);
-    let name = parse_frontmatter(&out).and_then(|(fm, _)| fm.name);
-    ensure!(
-        name.as_deref().map(str::trim) == Some(new),
-        "the frontmatter of {SKILL_FILE} could not be given the new name"
-    );
     Ok(out)
 }
 

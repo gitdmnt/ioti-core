@@ -92,7 +92,7 @@ impl Origin {
         Self {
             actor: actor.as_str(),
             task_id: actor.task(),
-            group_id: None,
+            group_id: actor.group(),
             moved_from: None,
         }
     }

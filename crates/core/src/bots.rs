@@ -728,7 +728,7 @@ async fn queue(
                         let _ = reply.send(compact_between_turns(&core, &h, bot_id, focus).await);
                     }
                     Input::Consolidate(reply) => consolidations.push(reply),
-                    Input::Curate => curate_between_turns(&core, &h).await,
+                    Input::Curate => curate_between_turns(&core, &h, bot_id).await,
                     _ => {}
                 }
             }
@@ -798,11 +798,12 @@ async fn consolidate_between_turns(
     })
 }
 
-/// The idle skill curation pass, between turns and under `h.maint` like the memory work (8.1). It writes no
-/// prompt section and asks no model, so the prefix stays as it is.
-async fn curate_between_turns(core: &Arc<Core>, h: &Handle) {
+/// The idle skill curation pass, between turns and under `h.maint` like the memory work (8.1). Merging asks this
+/// bot's model once, and only when skills are alike (8.3). It writes no prompt section: skills that went or
+/// changed are told at the next turn (`skills::notice`), so the prefix stays as it is.
+async fn curate_between_turns(core: &Arc<Core>, h: &Handle, bot_id: i64) {
     let _serial = h.maint.lock().await;
-    match crate::skills_curate::idle_pass(core, now_ms()) {
+    match crate::skills_curate::idle(core, bot_id, now_ms()).await {
         Ok(Some(r)) if !r.changes.is_empty() || !r.failed.is_empty() => tracing::info!(
             "skill curation: {} changes, {} failed",
             r.changes.len(),

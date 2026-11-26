@@ -37,6 +37,9 @@ pub enum Actor {
         task: i64,
         project: Option<i64>,
     },
+    /// The curation pass that began at `round` (ms), merging skills (8.3, `skills_curate`): it writes every
+    /// unlocked skill, and its history lines share the pass's group so the pass is undone at once.
+    Curator { round: i64 },
 }
 
 impl Actor {
@@ -45,6 +48,7 @@ impl Actor {
             Actor::User => "user",
             Actor::Bot(_) => "bot",
             Actor::Review { .. } => "review",
+            Actor::Curator { .. } => "curator",
         }
     }
 
@@ -55,10 +59,18 @@ impl Actor {
         }
     }
 
+    /// The group a curation pass's history lines share (`skills_curate::Report::group_id`).
+    pub fn group(self) -> Option<String> {
+        match self {
+            Actor::Curator { round } => Some(format!("curation-{round}")),
+            _ => None,
+        }
+    }
+
     /// The skills the actor may write: the ones it sees. None for the user (every skill).
     fn view(self) -> Option<View> {
         match self {
-            Actor::User => None,
+            Actor::User | Actor::Curator { .. } => None,
             Actor::Bot(bot) => Some(View {
                 bot: Some(bot),
                 project: None,
@@ -108,11 +120,13 @@ fn target_dir(core: &Core, target: Target) -> anyhow::Result<PathBuf> {
     })
 }
 
-/// Who writes where: the review makes managed skills only, the user and a bot never do (6.6).
+/// Who writes where: the review and the curator make managed skills, the user and a bot never do (6.6).
 fn check_target(target: Target, actor: Actor) -> anyhow::Result<()> {
     match (target, actor) {
-        (Target::Managed(_), Actor::Review { .. }) => Ok(()),
-        (Target::Managed(_), _) => bail!("managed skills are made by the review after a task only"),
+        (Target::Managed(_), Actor::Review { .. } | Actor::Curator { .. }) => Ok(()),
+        (Target::Managed(_), _) => {
+            bail!("managed skills are made by the review after a task and by curation only")
+        }
         (_, Actor::Review { .. }) => {
             bail!("the review makes managed skills; the user's skills are changed, not added to")
         }
@@ -498,7 +512,7 @@ fn target_view(target: Target, actor: Actor) -> View {
 
 /// The words of a name and description, for the 6.7 overlap: ASCII words, and pairs of characters for the
 /// runs of other letters (Japanese has no spaces between words).
-fn words(text: &str) -> HashSet<String> {
+pub(crate) fn words(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     let lower = text.to_lowercase();
     let mut run = String::new();
@@ -533,7 +547,7 @@ fn words(text: &str) -> HashSet<String> {
     out
 }
 
-fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+pub(crate) fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     let union = a.union(b).count();
     if union == 0 {
         return 0.0;
@@ -769,6 +783,65 @@ fn patched(
         );
     }
     Ok(next)
+}
+
+/// Replaces the body of `SKILL.md` (and its `description`, when given) and keeps the rest of the frontmatter as
+/// it is: how curation writes the skill others are merged into (8.3). The checks are those of every write.
+pub fn rewrite(
+    core: &Core,
+    actor: Actor,
+    skill: &Skill,
+    description: Option<&str>,
+    body: &str,
+    summary: &str,
+) -> anyhow::Result<Skill> {
+    let dir = check_writable(skill, actor)?;
+    ensure!(!body.trim().is_empty(), "the body is empty");
+    check_no_secret(body)?;
+    let description = description
+        .map(sanitize_description)
+        .filter(|d| !d.is_empty());
+    if let Some(d) = &description {
+        check_no_secret(d)?;
+        let max = if skill.kind == Kind::Managed {
+            MANAGED_DESCRIPTION_MAX_CHARS
+        } else {
+            DESCRIPTION_MAX_CHARS
+        };
+        ensure!(
+            d.chars().count() <= max,
+            "the description is over {max} characters"
+        );
+    }
+    let path = dir.join(SKILL_FILE);
+    again(|| {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+        let (_, old_body) = parse_frontmatter(&text)
+            .ok_or_else(|| anyhow!("{SKILL_FILE} of `{}` has no frontmatter", skill.name))?;
+        let head = &text[..text.len() - old_body.len()];
+        let head = match &description {
+            Some(d) => rename::with_field(
+                head,
+                "description",
+                &format!("description: {}", serde_json::to_string(d)?),
+            )?,
+            None => head.to_string(),
+        };
+        let next = format!("{head}\n{}\n", body.trim_matches(['\r', '\n']));
+        check_skill_text(skill, &next, text.len())?;
+        history::apply(
+            core,
+            skill,
+            &Origin::by(actor),
+            "patched",
+            SKILL_FILE,
+            &path,
+            Some(&next),
+            summary,
+        )
+    })?;
+    changed(core, Path::new(&skill.dir))
 }
 
 /// Adds or rewrites `references/<name>.md`.
