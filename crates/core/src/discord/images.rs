@@ -272,7 +272,15 @@ pub fn prepare(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> 
                 continue;
             }
             let path = m.get(2).or(m.get(3)).unwrap().as_str();
-            let Some(i) = c.roots.resolve(path).and_then(|real| c.add(&real)) else {
+            let real = if path.starts_with("file://") {
+                c.roots.resolve(path)
+            } else {
+                urlencoding::decode(path)
+                    .ok()
+                    .and_then(|p| c.roots.resolve(&p))
+                    .or_else(|| c.roots.resolve(path))
+            };
+            let Some(i) = real.and_then(|real| c.add(&real)) else {
                 continue;
             };
             written.push((path.to_string(), i));
@@ -457,6 +465,30 @@ mod tests {
         assert_eq!(marks(&r.text), [0, 1, 0]);
         assert!(!r.text.contains(&dir.path().display().to_string()));
         assert_eq!(r.images[0].data, png(4, 4, 1));
+    }
+
+    #[test]
+    fn encoded_markdown_paths_attach_images_and_keep_root_restrictions() {
+        let (dir, roots) = setup();
+        let spaced = roots.cwd.join("Application Support");
+        std::fs::create_dir_all(&spaced).unwrap();
+        std::fs::write(spaced.join("a#b%c.png"), png(4, 4, 4)).unwrap();
+        let path = spaced.join("a#b%c.png").display().to_string();
+        let encoded = path
+            .replace(' ', "%20")
+            .replace('#', "%23")
+            .replace('%', "%25");
+        let encoded = encoded.replace("%2520", "%20").replace("%2523", "%23");
+        let secret = dir.path().join("secret.png").display().to_string();
+        let text = format!(
+            "2枚できたよ\n\n![1枚目]({encoded})\n\n![2枚目](file://{encoded})\n![秘密]({secret})"
+        );
+        let r = prepare(&text, &[], &roots, Lang::En);
+        assert_eq!(r.images.len(), 1);
+        assert_eq!(r.images[0].data, png(4, 4, 4));
+        assert_eq!(marks(&r.text), [0, 0]);
+        assert_eq!(parts(&r.text, split::LIMIT)[0].images, [0]);
+        assert!(unmark(&r.text).contains(&format!("![秘密]({secret})")));
     }
 
     #[test]
