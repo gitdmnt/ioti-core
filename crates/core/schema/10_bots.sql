@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   pr_number INTEGER,
   pr_url TEXT,
   github_issue INTEGER,                 -- GitHub issue number linked to the task
-  hold INTEGER NOT NULL DEFAULT 0       -- 1 = does not start until `task_start`
+  hold INTEGER NOT NULL DEFAULT 0,      -- 1 = does not start until `task_start`
+  scope TEXT                            -- JSON scope.rs Scope (globs the branch may change or delete); NULL = from before scopes, not checked
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, id);
 

@@ -112,6 +112,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "pr_url", "TEXT"),
     ("tasks", "github_issue", "INTEGER"),
     ("tasks", "hold", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "scope", "TEXT"),
     ("user_forms", "answered_via", "TEXT"),
     ("bots", "avatar_subject", "TEXT NOT NULL DEFAULT ''"),
     ("bots", "unread", "INTEGER NOT NULL DEFAULT 0"),

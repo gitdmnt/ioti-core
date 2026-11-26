@@ -15,7 +15,9 @@
 //! A task with a project works in its own git worktree (`worktree.rs`): made when its first turn starts,
 //! and after the report step the harness rebases its branch and fast-forwards the default branch to it
 //! (`integrate_turn`), before the handover. A rebase conflict sends the task back into another turn, at most
-//! `MERGE_RETRIES` times. The line about the integration is added to the handover.
+//! `MERGE_RETRIES` times. A branch that changes files outside the task's scope (`scope.rs`) is not merged:
+//! the turn's report becomes a report card that asks the user (`reports::hold_for_scope`). The line about
+//! the integration is added to the handover.
 //! `worktree: false` (`isolation = none`) runs it in the project's main checkout instead. `move_to`
 //! (`task_move`) moves a task to another project or out of one; `merge` (`task_merge`) integrates a finished
 //! task's branch again.
@@ -32,6 +34,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
+use crate::scope::{Change, Scope};
 use crate::slots::{Slots, TurnSlot};
 use crate::{
     Core, CoreEvent, bots, compaction, now_ms, prefix, projects, reports, roles, thread, tools,
@@ -100,7 +103,14 @@ pub struct Task {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskInput {
     pub title: String,
-    pub instruction: String,
+    /// What the work is for and what it is.
+    pub goal: String,
+    /// What the task may change and what must stay as it is.
+    pub scope: Scope,
+    /// The observable results that make the work done.
+    pub acceptance: String,
+    /// How open the problem is: the fix or design is given, or which choices are left to the sub-agent.
+    pub solution_space: String,
     #[serde(default)]
     pub model: Option<String>,
     /// Model role (`roles.rs`): sets model and effort. An explicit `model` overrides the role's model.
@@ -114,6 +124,84 @@ pub struct TaskInput {
     /// Skills the sub-agent is told to read before it starts (design-skills 5.3): names it sees.
     #[serde(default)]
     pub skills: Vec<String>,
+}
+
+impl TaskInput {
+    /// Err: one of the four parts of the instruction is empty, or a scope glob cannot be used. `worktree`:
+    /// the task's commits are merged, so the scope must name the files it may change.
+    fn validate(&self, worktree: bool) -> anyhow::Result<()> {
+        for (name, text) in [
+            ("goal", &self.goal),
+            ("scope.invariants", &self.scope.invariants),
+            ("acceptance", &self.acceptance),
+            ("solution_space", &self.solution_space),
+        ] {
+            anyhow::ensure!(!text.trim().is_empty(), "`{name}` is empty");
+        }
+        anyhow::ensure!(
+            !worktree || !self.scope.paths.is_empty(),
+            "`scope.paths` is empty: name the files the task may change as globs (the harness checks the \
+             task's branch against them before it merges)"
+        );
+        self.scope.validate()
+    }
+
+    /// The instruction as the sub-agent gets it: the four parts under their headings.
+    pub fn instruction(&self) -> String {
+        let scope = &self.scope;
+        let list = |globs: &[String]| {
+            globs
+                .iter()
+                .map(|g| format!("- `{}`\n", g.trim()))
+                .collect::<String>()
+        };
+        let mut s = format!("# Goal\n{}\n\n# Scope and invariants\n", self.goal.trim());
+        if !scope.paths.is_empty() || !scope.may_delete.is_empty() {
+            s.push_str(&format!(
+                "You may add or change only files that match these globs (relative to the repository root):\n{}",
+                list(&scope.paths)
+            ));
+            if scope.may_delete.is_empty() {
+                s.push_str("You may delete no file.\n");
+            } else {
+                s.push_str(&format!(
+                    "You may delete only files that match:\n{}",
+                    list(&scope.may_delete)
+                ));
+            }
+            s.push_str(
+                "The harness checks your branch against these globs before it merges: a change outside them \
+                 holds the merge until the user decides. When the work needs a file outside them, leave the \
+                 file alone and report it as a decision.\n\n",
+            );
+        }
+        s.push_str(&format!(
+            "Invariants:\n{}\n\n# Acceptance\n{}\n\n# Solution space\n{}",
+            scope.invariants.trim(),
+            self.acceptance.trim(),
+            self.solution_space.trim()
+        ));
+        s
+    }
+}
+
+#[cfg(test)]
+impl TaskInput {
+    /// A complete instruction whose scope allows every change (no deletion).
+    pub(crate) fn brief(title: &str, goal: &str) -> TaskInput {
+        TaskInput {
+            title: title.into(),
+            goal: goal.into(),
+            scope: Scope {
+                paths: vec!["**".into()],
+                may_delete: Vec::new(),
+                invariants: "none".into(),
+            },
+            acceptance: "done".into(),
+            solution_space: "one fix".into(),
+            ..Default::default()
+        }
+    }
 }
 
 const SELECT: &str = "SELECT id, bot_id, thread_id, project_id, title, model, status, note, percent, created_at, updated_at, finished_at, role, effort, isolation, worktree, branch, base_sha, merge_state, integrate, base_ref, merged_sha, pr_number, pr_url FROM tasks";
@@ -217,10 +305,7 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
     let bot = bots::get(core, bot_id)?;
     let title = input.title.trim();
     anyhow::ensure!(!title.is_empty(), "task title is empty");
-    anyhow::ensure!(
-        !input.instruction.trim().is_empty(),
-        "task instruction is empty"
-    );
+    input.validate(input.project_id.is_some() && input.worktree != Some(false))?;
     let role = input
         .role
         .as_deref()
@@ -250,7 +335,7 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
             project: input.project_id,
         },
         &input.skills,
-        input.instruction.trim(),
+        &input.instruction(),
     )?;
     let isolation = if input.worktree == Some(false) {
         "none"
@@ -266,8 +351,8 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         )?;
         let thread_id = tx.last_insert_rowid();
         tx.execute(
-            "INSERT INTO tasks(bot_id, thread_id, project_id, isolation, title, model, role, effort, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-            params![bot_id, thread_id, input.project_id, isolation, title, model, role, effort, now],
+            "INSERT INTO tasks(bot_id, thread_id, project_id, isolation, title, model, role, effort, scope, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            params![bot_id, thread_id, input.project_id, isolation, title, model, role, effort, serde_json::to_string(&input.scope)?, now],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -383,6 +468,11 @@ pub(crate) fn send_as(core: &Arc<Core>, id: i64, text: String, human: bool) -> a
 /// `task_report`: keeps the structured report of the running turn until the turn ends (`report`).
 pub(crate) fn file_report(core: &Core, id: i64, body: reports::Body) -> anyhow::Result<()> {
     let h = lookup(core, id).ok_or_else(|| anyhow::anyhow!("task {id} is not running"))?;
+    // Only the harness says what is out of scope.
+    let body = reports::Body {
+        out_of_scope: Vec::new(),
+        ..body
+    };
     *h.filed.lock().unwrap() = Some(body);
     Ok(())
 }
@@ -598,6 +688,10 @@ pub(crate) async fn merge(
             Merge::Done(Some(line)) => line,
             Merge::Done(None) => {
                 format!("Nothing to merge: the branch of task #{id} has no new commits.")
+            }
+            Merge::OutOfScope(line, files) => {
+                reports::ask_scope(core, id, files)?;
+                line
             }
             Merge::Back(_) => unreachable!("describe never sends a task_merge back"),
         },
@@ -935,6 +1029,7 @@ async fn run_turn(
         Err(e) => Err(e.context("the turn did not start: the task's worktree could not be made")),
     };
     let mut merge = None;
+    let mut out_of_scope = None;
     // The difficulty judgement of a turn that ends done (design-skills 6.2, 6.3) and whether its integration
     // stumbled; both go into `task_turns` at the end.
     let mut judged = None;
@@ -976,6 +1071,11 @@ async fn run_turn(
                     match integrated {
                         Merge::Done(line) => {
                             merge = line;
+                            break r;
+                        }
+                        Merge::OutOfScope(line, files) => {
+                            merge = Some(line);
+                            out_of_scope = Some(files);
                             break r;
                         }
                         Merge::Back(text) => {
@@ -1044,6 +1144,7 @@ async fn run_turn(
             h.human.load(Ordering::SeqCst),
             filed,
             merge,
+            out_of_scope,
         )?;
     }
     if let Err(e) = worktree::settle(core, id).and_then(|_| worktree::sweep_stale(core)) {
@@ -1317,6 +1418,9 @@ enum Merge {
     Done(Option<String>),
     /// The task gets this as system input and another turn.
     Back(String),
+    /// Not merged: the branch changes these files outside the task's scope, which the user decides on a
+    /// report card. The line goes into the handover.
+    OutOfScope(String, Vec<Change>),
 }
 
 /// Integrates the turn's commits (`worktree::integrate`) and words the result. `sent_back` = how often this
@@ -1349,8 +1453,22 @@ fn describe(core: &Core, id: i64, r: worktree::Integration, sent_back: Option<us
             tracing::warn!("task {id} merge state: {e:#}");
         }
     };
+    let out_of_scope = match &r.outcome {
+        Outcome::OutOfScope { files } => Some(files.clone()),
+        _ => None,
+    };
     let mut line = match r.outcome {
         Outcome::None => String::new(),
+        Outcome::OutOfScope { files } => format!(
+            "Not merged: branch `{branch}` changes files outside the task's scope ({}). The user decides on \
+             the task's report card whether they are merged or the task takes them back; branch `{branch}` \
+             has the commits.",
+            files
+                .iter()
+                .map(|c| format!("{:?} {}", c.kind, c.path).to_lowercase())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Outcome::Held => format!(
             "Not merged: the sub-agent held the merge (`hold_merge`). Branch `{branch}` has the commits."
         ),
@@ -1404,14 +1522,18 @@ fn describe(core: &Core, id: i64, r: worktree::Integration, sent_back: Option<us
             "Uncommitted changes are left in the task's worktree (only commits are merged).",
         );
     }
-    Merge::Done((!line.is_empty()).then_some(line))
+    match out_of_scope {
+        Some(files) => Merge::OutOfScope(line, files),
+        None => Merge::Done((!line.is_empty()).then_some(line)),
+    }
 }
 
 /// Passes the ended turn on. A filed report with decisions goes into the report queue, which shows it to the
 /// user as a report card in the owner bot's chat: the bot gets a harness note and no turn starts. Otherwise the owner bot gets `Task #id "title" status` plus the structured report
 /// (or, when none was filed, the truncated final message) as system input. `merge` is the harness's line about
 /// the integration of the turn's commits. `status` is what the turn ended with: a message may have queued the
-/// task again since.
+/// task again since. `out_of_scope`: the files that kept the turn's commits from being merged; the report
+/// then always becomes a card, with the decision about them (`reports::hold_for_scope`).
 fn report(
     core: &Arc<Core>,
     id: i64,
@@ -1419,8 +1541,24 @@ fn report(
     human: bool,
     filed: Option<reports::Body>,
     merge: Option<String>,
+    out_of_scope: Option<Vec<Change>>,
 ) -> anyhow::Result<()> {
     let t = get(core, id)?;
+    let filed = match out_of_scope {
+        Some(files) => {
+            let mut body = filed.unwrap_or_else(|| reports::Body {
+                outcome: t
+                    .result
+                    .iter()
+                    .flat_map(|r| r.chars().take(REPORT_CHARS))
+                    .collect(),
+                ..Default::default()
+            });
+            reports::hold_for_scope(core, &mut body, files);
+            Some(body)
+        }
+        None => filed,
+    };
     let mut text = format!("Task #{} \"{}\" {status}", t.id, t.title);
     if human {
         text.push_str(" (this turn followed a direct instruction from the human)");
@@ -1491,11 +1629,7 @@ mod tests {
     }
 
     fn new_task(core: &Arc<Core>, bot: &Bot, title: &str) -> Task {
-        let input = TaskInput {
-            title: title.into(),
-            instruction: format!("instruction for {title}"),
-            ..Default::default()
-        };
+        let input = TaskInput::brief(title, &format!("instruction for {title}"));
         create(core, bot.id, &input).unwrap()
     }
 
@@ -1529,11 +1663,9 @@ mod tests {
         let bot = new_bot(&core);
         let make = |role: Option<&str>, model: Option<&str>| {
             let input = TaskInput {
-                title: "t".into(),
-                instruction: "i".into(),
                 role: role.map(Into::into),
                 model: model.map(Into::into),
-                ..Default::default()
+                ..TaskInput::brief("t", "i")
             };
             create(&core, bot.id, &input)
         };
@@ -1748,10 +1880,8 @@ mod tests {
         .unwrap();
         crate::skills::sync(&core).unwrap();
         let input = |skills: &[&str]| TaskInput {
-            title: "Greet".into(),
-            instruction: "Greet the user.".into(),
             skills: skills.iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
+            ..TaskInput::brief("Greet", "Greet the user.")
         };
         assert!(create(&core, bot.id, &input(&["nope-xyz"])).is_err());
         let t = create(&core, bot.id, &input(&["greet", "greet"])).unwrap();
@@ -1762,9 +1892,11 @@ mod tests {
             .find(|m| matches!(m, Message::User { .. }))
             .map(thread::visible_text)
             .unwrap();
-        assert_eq!(
-            first,
-            "Before you start, read these skills with `skill`: `greet`.\n\nGreet the user."
+        assert!(
+            first.starts_with(
+                "Before you start, read these skills with `skill`: `greet`.\n\n# Goal\nGreet the user.\n"
+            ),
+            "{first}"
         );
     }
 
@@ -1959,7 +2091,10 @@ mod tests {
         let bot = new_bot(&core);
         let mut events = core.events.subscribe();
         let t = new_task(&core, &bot, "Write");
-        assert_eq!(t.instruction, "instruction for Write");
+        assert!(
+            t.instruction
+                .starts_with("# Goal\ninstruction for Write\n\n# Scope and invariants\n")
+        );
         eventually(|| status_is(&core, t.id, "done")).await;
 
         let t = get(&core, t.id).unwrap();
@@ -2047,10 +2182,8 @@ mod tests {
             .map(thread::visible_text)
             .collect();
         // Then the report step: its input, the `task_report` call, the tool result and the closing text.
-        assert_eq!(
-            texts[..3],
-            ["instruction for Fix", "second", "second answer"]
-        );
+        assert!(texts[0].starts_with("# Goal\ninstruction for Fix\n"));
+        assert_eq!(texts[1..3], ["second", "second answer"]);
         assert!(texts[3].starts_with(REPORT_STEP), "{}", texts[3]);
         assert_eq!((texts.len(), texts[6].as_str()), (7, "Reported."));
         eventually(|| llm.seen.lock().unwrap().len() == 5).await;
@@ -2309,10 +2442,8 @@ mod tests {
             .unwrap()
             .project;
         let input = TaskInput {
-            title: "Edit".into(),
-            instruction: "edit the readme".into(),
             project_id: Some(project.id),
-            ..Default::default()
+            ..TaskInput::brief("Edit", "edit the readme")
         };
         (repo, create(core, bot.id, &input).unwrap())
     }
@@ -2586,10 +2717,8 @@ mod tests {
             .unwrap()
             .project;
         let input = TaskInput {
-            title: "Edit".into(),
-            instruction: "edit".into(),
             project_id: Some(project.id),
-            ..Default::default()
+            ..TaskInput::brief("Edit", "edit")
         };
         let t = create(&core, bot.id, &input).unwrap();
         assert_eq!(t.id, next);
@@ -2633,10 +2762,8 @@ mod tests {
             .unwrap()
             .project;
         let input = TaskInput {
-            title: "Try".into(),
-            instruction: "try it".into(),
             project_id: Some(project.id),
-            ..Default::default()
+            ..TaskInput::brief("Try", "try it")
         };
         let t = create(&core, bot.id, &input).unwrap();
         eventually(|| bot_inputs(&core, &bot).len() == 1).await;
@@ -2697,11 +2824,9 @@ mod tests {
             .unwrap()
             .project;
         let input = TaskInput {
-            title: "Read".into(),
-            instruction: "read it".into(),
             project_id: Some(project.id),
             worktree: Some(false),
-            ..Default::default()
+            ..TaskInput::brief("Read", "read it")
         };
         let t = create(&core, bot.id, &input).unwrap();
         assert_eq!(t.isolation, "none");
@@ -2775,7 +2900,7 @@ mod tests {
             &core,
             &bot,
             "task_create",
-            json!({"title": "Edit", "instruction": "edit it", "project": "Alpha"}),
+            json!({"title": "Edit", "goal": "edit it", "scope": {"paths": ["**"], "invariants": "none"}, "acceptance": "done", "solution_space": "one fix", "project": "Alpha"}),
         )
         .await;
         assert!(
@@ -2787,7 +2912,7 @@ mod tests {
             &core,
             &bot,
             "task_create",
-            json!({"title": "Read", "instruction": "read it", "project": p.id, "worktree": false}),
+            json!({"title": "Read", "goal": "read it", "scope": {"paths": ["**"], "invariants": "none"}, "acceptance": "done", "solution_space": "one fix", "project": p.id, "worktree": false}),
         )
         .await;
         assert!(
@@ -2798,7 +2923,7 @@ mod tests {
             &core,
             &bot,
             "task_create",
-            json!({"title": "X", "instruction": "x", "project": "nope"}),
+            json!({"title": "X", "goal": "x", "scope": {"paths": ["**"], "invariants": "none"}, "acceptance": "done", "solution_space": "one fix", "project": "nope"}),
         )
         .await;
         assert!(
@@ -2809,7 +2934,7 @@ mod tests {
             &core,
             &bot,
             "task_create",
-            json!({"title": "X", "instruction": "x", "worktree": false}),
+            json!({"title": "X", "goal": "x", "scope": {"paths": ["**"], "invariants": "none"}, "acceptance": "done", "solution_space": "one fix", "worktree": false}),
         )
         .await;
         assert!(
@@ -2874,7 +2999,7 @@ mod tests {
             &core,
             &bot,
             "task_create",
-            json!({"title": "Try", "instruction": "try it", "project": alpha.id}),
+            json!({"title": "Try", "goal": "try it", "scope": {"paths": ["**"], "invariants": "none"}, "acceptance": "done", "solution_space": "one fix", "project": alpha.id}),
         )
         .await;
         assert!(!err, "{out}");
@@ -3066,5 +3191,274 @@ mod tests {
         .await;
         assert!(!err && out.contains("moved to your workspace"), "{out}");
         assert_eq!(get(&core, t.id).unwrap().project_id, None);
+    }
+
+    #[test]
+    fn the_instruction_has_its_four_parts_under_headings() {
+        let mut input = TaskInput {
+            title: "T".into(),
+            goal: " Stop the crash on empty input. ".into(),
+            scope: Scope {
+                paths: vec!["src/parse.rs".into(), "tests/**".into()],
+                may_delete: Vec::new(),
+                invariants: "The public API stays.".into(),
+            },
+            acceptance: "cargo test passes; a test covers the empty input.".into(),
+            solution_space: "one fix: guard in parse()".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            input.instruction(),
+            "# Goal\n\
+             Stop the crash on empty input.\n\n\
+             # Scope and invariants\n\
+             You may add or change only files that match these globs (relative to the repository root):\n\
+             - `src/parse.rs`\n\
+             - `tests/**`\n\
+             You may delete no file.\n\
+             The harness checks your branch against these globs before it merges: a change outside them \
+             holds the merge until the user decides. When the work needs a file outside them, leave the \
+             file alone and report it as a decision.\n\n\
+             Invariants:\n\
+             The public API stays.\n\n\
+             # Acceptance\n\
+             cargo test passes; a test covers the empty input.\n\n\
+             # Solution space\n\
+             one fix: guard in parse()"
+        );
+        input.scope.may_delete = vec!["src/old.rs".into()];
+        assert!(
+            input
+                .instruction()
+                .contains("You may delete only files that match:\n- `src/old.rs`\n")
+        );
+        // Without globs (a task outside a project) only the invariants are left of the scope.
+        input.scope.paths.clear();
+        input.scope.may_delete.clear();
+        assert!(input.instruction().contains(
+            "# Scope and invariants\nInvariants:\nThe public API stays.\n\n# Acceptance\n"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_create_refuses_an_instruction_with_an_empty_or_missing_part() {
+        let (core, _llm, _dir) = testutil::core(noops(20), 200_000);
+        let bot = new_bot(&core);
+        let (_repo, _p) = named_project(&core, "alpha");
+        let full = json!({
+            "title": "T", "goal": "g", "acceptance": "a", "solution_space": "s", "project": "alpha",
+            "scope": {"paths": ["src/**"], "invariants": "inv"},
+        });
+        let refused = |args: serde_json::Value, what: String| {
+            let (core, bot) = (core.clone(), bot.clone());
+            async move {
+                let (out, err) = call_tool(&core, &bot, "task_create", args).await;
+                assert!(err, "{what}: {out}");
+                out
+            }
+        };
+        for part in ["goal", "scope", "acceptance", "solution_space"] {
+            let mut args = full.clone();
+            args.as_object_mut().unwrap().remove(part);
+            refused(args, format!("without {part}")).await;
+            if part != "scope" {
+                let mut args = full.clone();
+                args[part] = json!("  ");
+                let out = refused(args, format!("empty {part}")).await;
+                assert!(out.contains(&format!("`{part}` is empty")), "{out}");
+            }
+        }
+        let mut args = full.clone();
+        args["scope"] = json!({"paths": ["src/**"], "invariants": ""});
+        let out = refused(args, "empty invariants".into()).await;
+        assert!(out.contains("`scope.invariants` is empty"), "{out}");
+        let mut args = full.clone();
+        args["scope"] = json!({"invariants": "inv"});
+        let out = refused(args, "no paths in a project".into()).await;
+        assert!(out.contains("`scope.paths` is empty"), "{out}");
+        let mut args = full.clone();
+        args["scope"]["paths"] = json!(["../other"]);
+        let out = refused(args, "a glob outside the repository".into()).await;
+        assert!(out.contains("relative to the repository root"), "{out}");
+        assert!(list(&core, Some(bot.id), true).unwrap().is_empty());
+
+        // Outside a project nothing is merged, so the globs may be left out.
+        let mut args = full.clone();
+        args.as_object_mut().unwrap().remove("project");
+        args["scope"] = json!({"invariants": "inv"});
+        let (out, err) = call_tool(&core, &bot, "task_create", args).await;
+        assert!(!err, "{out}");
+    }
+
+    /// A task in a temp repository that may change `src/**` only, and its first turn: one commit that adds
+    /// `src/a.txt` (in scope), adds `extra.txt` and deletes `README.md` (both out of scope).
+    async fn out_of_scope_turn(core: &Arc<Core>, bot: &Bot) -> (tempfile::TempDir, Task) {
+        core.db.set_setting(crate::i18n::LANG_KEY, &"ja").unwrap();
+        let repo = crate::worktree::tests::temp_repo();
+        let project = projects::create(core, repo.path().to_str().unwrap(), None, None)
+            .unwrap()
+            .project;
+        let mut input = TaskInput {
+            project_id: Some(project.id),
+            ..TaskInput::brief("Edit", "add src/a.txt")
+        };
+        input.scope.paths = vec!["src/**".into()];
+        let t = create(core, bot.id, &input).unwrap();
+        eventually(|| !reports::list(core, Some(bot.id), 0).unwrap().is_empty()).await;
+        eventually(|| status_is(core, t.id, "done")).await;
+        (repo, t)
+    }
+
+    const OUT_OF_SCOPE_WORK: &str = "mkdir src && echo a > src/a.txt && echo n > extra.txt && git rm -q README.md && git add -A && git commit -qm work";
+
+    /// The task's turn went to the bot as system input (a merged turn without decisions).
+    fn handed_over(core: &Core, bot: &Bot) -> bool {
+        bot_inputs(core, bot)
+            .iter()
+            .any(|i| i.contains("Task #1 \"Edit\" done"))
+    }
+
+    fn answer_scope(core: &Arc<Core>, bot: &Bot, option: usize) -> reports::Entry {
+        let e = reports::list(core, Some(bot.id), 0).unwrap().remove(0);
+        let f = crate::forms::get(core, e.form_id.unwrap()).unwrap();
+        let q = f
+            .questions
+            .iter()
+            .find(|q| q.id == reports::SCOPE_ID)
+            .unwrap();
+        let answer = crate::forms::Answer {
+            id: q.id.clone(),
+            selected: vec![q.options[option].clone()],
+            other: String::new(),
+        };
+        crate::forms::answer(core, f.id, &[answer]).unwrap();
+        e
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_outside_the_scope_hold_the_merge_until_the_user_accepts_them() {
+        let (core, _llm, _dir) = testutil::core(
+            vec![
+                bash("c1", OUT_OF_SCOPE_WORK),
+                ScriptedLlm::text("Edited"),
+                filed("added src/a.txt"),
+                ScriptedLlm::text("Reported."),
+                // Reopened by the user's 「取り込む」: nothing to change.
+                ScriptedLlm::text("Nothing to change"),
+                filed("accepted as it is"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let (repo, t) = out_of_scope_turn(&core, &bot).await;
+        let main = repo.path();
+
+        // Not merged; the turn's report became a card with the harness's decision, and no bot turn started.
+        assert_eq!(get(&core, t.id).unwrap().merge_state, "held");
+        assert_eq!(git(main, &["log", "--format=%s"]), "init");
+        let inputs = bot_inputs(&core, &bot);
+        assert!(
+            inputs.len() == 1 && inputs[0].starts_with("<harness-note kind=\"report\""),
+            "{inputs:?}"
+        );
+        let e = &reports::list(&core, Some(bot.id), 0).unwrap()[0];
+        assert_eq!(e.task_id, Some(t.id));
+        assert!(
+            e.body.explanation.contains("取り込みを止めています")
+                && e.body
+                    .explanation
+                    .contains("- 削除: `README.md`\n- 追加: `extra.txt`")
+                && !e.body.explanation.contains("src/a.txt"),
+            "{}",
+            e.body.explanation
+        );
+        assert!(
+            e.body.outcome.contains("(harness) Not merged: branch"),
+            "{}",
+            e.body.outcome
+        );
+        let d = &e.body.decisions[0];
+        assert_eq!(
+            (
+                d.id.as_str(),
+                d.options.as_slice(),
+                d.recommended.as_deref()
+            ),
+            (
+                reports::SCOPE_ID,
+                &[
+                    "取り込む".to_owned(),
+                    "取り込まずにタスクへ戻して直させる".to_owned()
+                ][..],
+                Some("取り込まずにタスクへ戻して直させる")
+            )
+        );
+
+        answer_scope(&core, &bot, 0);
+        eventually(|| handed_over(&core, &bot)).await;
+        assert_eq!(get(&core, t.id).unwrap().merge_state, "merged");
+        assert_eq!(git(main, &["log", "--format=%s"]), "work\ninit");
+        assert!(main.join("extra.txt").exists() && !main.join("README.md").exists());
+        let scope = crate::scope::of_task(&core, t.id).unwrap().unwrap();
+        assert_eq!(
+            (scope.paths, scope.may_delete),
+            (
+                vec!["src/**".to_owned(), "extra.txt".to_owned()],
+                vec!["README.md".to_owned()]
+            )
+        );
+        assert!(reports::list(&core, Some(bot.id), 0).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_outside_the_scope_go_back_to_the_task_when_the_user_refuses_them() {
+        let (core, _llm, _dir) = testutil::core(
+            vec![
+                bash("c1", OUT_OF_SCOPE_WORK),
+                ScriptedLlm::text("Edited"),
+                filed("added src/a.txt"),
+                ScriptedLlm::text("Reported."),
+                // Sent back by the user: takes the out-of-scope changes back.
+                bash(
+                    "c2",
+                    "git rm -q extra.txt && git checkout -q main -- README.md && git commit -qm undo",
+                ),
+                ScriptedLlm::text("Took them back"),
+                filed("undid the changes outside the scope"),
+                ScriptedLlm::text("Reported."),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let (repo, t) = out_of_scope_turn(&core, &bot).await;
+        let main = repo.path();
+        assert_eq!(get(&core, t.id).unwrap().merge_state, "held");
+
+        // task_merge does not get around the scope, and the open card is not posted again.
+        let (out, err) = call_tool(&core, &bot, "task_merge", json!({"id": t.id})).await;
+        assert!(!err && out.contains("outside the task's scope"), "{out}");
+        assert_eq!(git(main, &["log", "--format=%s"]), "init");
+        assert_eq!(reports::list(&core, Some(bot.id), 0).unwrap().len(), 1);
+
+        answer_scope(&core, &bot, 1);
+        eventually(|| handed_over(&core, &bot)).await;
+        let told = thread::load_live(&core, t.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .map(thread::visible_text)
+            .any(|m| m.contains("[out_of_scope] The changes outside your scope are not merged"));
+        assert!(told);
+        assert_eq!(get(&core, t.id).unwrap().merge_state, "merged");
+        assert_eq!(git(main, &["log", "--format=%s"]), "undo\nwork\ninit");
+        assert!(!main.join("extra.txt").exists() && main.join("README.md").exists());
+        // The scope is as the instruction set it.
+        let scope = crate::scope::of_task(&core, t.id).unwrap().unwrap();
+        assert_eq!(scope.paths, ["src/**"]);
     }
 }

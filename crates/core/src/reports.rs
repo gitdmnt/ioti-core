@@ -19,6 +19,11 @@
 //! `queued` (open) → `resolved` (answered, superseded, or settled by the bot) | `dismissed` (closed without an
 //! answer). The answer to a task's card goes to the task as a message (a finished task reopens) and a note in
 //! the bot's thread records it: no bot turn. The answer to a bot's own card reaches the bot as system input.
+//!
+//! The harness adds one decision of its own (`hold_for_scope`, id `SCOPE_ID`): the task's branch changes
+//! files outside its scope and was not merged. 「取り込む」 widens the scope by those files, so the turn the
+//! answer reopens ends in the merge; any other answer leaves the branch held and tells the task to take the
+//! changes back.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,6 +32,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Msg};
+use crate::scope::{self, Change};
 use crate::{
     Core, CoreEvent, Notification, NotificationKind, bots, forms, notify, now_ms, tasks, thread,
 };
@@ -82,8 +88,14 @@ pub struct Body {
     /// `task_report` only: how each skill the task read served it (design-skills 6.3, `skill_feedback`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_feedback: Vec<SkillFeedback>,
+    /// Set by the harness only (`hold_for_scope`): the files outside the task's scope that the decision
+    /// `SCOPE_ID` asks about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_of_scope: Vec<Change>,
 }
 
+/// Id of the harness's decision about a branch that left its task's scope.
+pub const SCOPE_ID: &str = "out_of_scope";
 /// How many `learned` lines a report keeps.
 pub const LEARNED_MAX: usize = 3;
 /// A `skill_feedback` note is cut to this many characters.
@@ -255,7 +267,79 @@ pub fn validate(b: &Body) -> anyhow::Result<Body> {
         hold_merge: b.hold_merge,
         learned,
         skill_feedback,
+        out_of_scope: b.out_of_scope.clone(),
     })
+}
+
+/// The task's branch changes `files` outside its scope and was not merged: adds the decision about them
+/// (`SCOPE_ID`, first option = merge them) and what happened to the explanation, in the user's language.
+pub fn hold_for_scope(core: &Core, body: &mut Body, files: Vec<Change>) {
+    let lang = i18n::lang(core);
+    let list: String = files
+        .iter()
+        .map(|c| format!("- {}: `{}`\n", Msg::ScopeKind(c.kind).text(lang), c.path))
+        .collect();
+    let held = Msg::ScopeHeld { list: &list }.text(lang);
+    body.explanation = match body.explanation.trim() {
+        "" => held,
+        text => format!("{text}\n\n{held}"),
+    };
+    let send_back = Msg::ScopeSendBack.text(lang);
+    body.decisions.retain(|d| d.id != SCOPE_ID);
+    body.decisions.push(Decision {
+        id: SCOPE_ID.into(),
+        question: Msg::ScopeQuestion.text(lang),
+        options: vec![Msg::ScopeAccept.text(lang), send_back.clone()],
+        recommended: Some(send_back),
+        reason: Msg::ScopeReason.text(lang),
+        ..Default::default()
+    });
+    body.out_of_scope = files;
+}
+
+/// `task_merge` ran into the scope: asks the user on the task's report card, unless its open card asks
+/// about the same files already.
+pub fn ask_scope(core: &Arc<Core>, task_id: i64, files: Vec<Change>) -> anyhow::Result<()> {
+    let asked = list(core, None, 0)?
+        .iter()
+        .any(|e| e.task_id == Some(task_id) && e.body.out_of_scope == files);
+    if asked {
+        return Ok(());
+    }
+    let mut body = Body::default();
+    hold_for_scope(core, &mut body, files);
+    submit(core, Author::Task(task_id), "ask", &body, "")?;
+    Ok(())
+}
+
+/// The user's answer to the decision `SCOPE_ID` of a task's card, as the lines the task gets after the
+/// answers. The first option (merge them) widens the task's scope by the files the card showed.
+fn scope_answer(core: &Core, e: &Entry, f: &forms::Form) -> anyhow::Result<Option<String>> {
+    let (Some(task_id), Some(q)) = (e.task_id, f.questions.iter().find(|q| q.id == SCOPE_ID))
+    else {
+        return Ok(None);
+    };
+    if e.body.out_of_scope.is_empty() {
+        return Ok(None);
+    }
+    let accepted = f
+        .answers
+        .iter()
+        .find(|a| a.id == SCOPE_ID)
+        .is_some_and(|a| a.selected.len() == 1 && q.options.first() == a.selected.first());
+    Ok(Some(if accepted {
+        scope::widen_task(core, task_id, &e.body.out_of_scope)?;
+        format!(
+            "(harness) [{SCOPE_ID}] The user allows these changes, so your scope now includes those files and \
+             the end of this turn merges your branch. Change nothing for this decision."
+        )
+    } else {
+        format!(
+            "(harness) [{SCOPE_ID}] The changes outside your scope are not merged. Unless the user's answer \
+             says otherwise, take them back in a new commit (restore the deleted files, undo the edits and \
+             additions outside the scope), then end your turn: the harness checks the branch again."
+        )
+    }))
 }
 
 /// The body as plain `key: value` text for the bot. Empty fields are left out.
@@ -527,10 +611,21 @@ pub fn submit(
                 .unwrap_or_default(),
             o => o.to_owned(),
         };
+        // The decision about the scope stays with its files.
+        let out_of_scope = match body.out_of_scope.is_empty() {
+            true if decisions.iter().any(|d| d.id == SCOPE_ID) => prev
+                .iter()
+                .rev()
+                .map(|p| p.body.out_of_scope.clone())
+                .find(|f| !f.is_empty())
+                .unwrap_or_default(),
+            _ => std::mem::take(&mut body.out_of_scope),
+        };
         body = Body {
             explanation: explanation.join("\n\n"),
             outcome,
             decisions,
+            out_of_scope,
             ..body
         };
     }
@@ -681,6 +776,9 @@ pub(crate) fn answered(core: &Arc<Core>, entry_id: i64, f: &forms::Form) -> anyh
                 text.push_str(&format!(
                     "\n(Your owner bot added {added} to your report; it gets these answers too.)"
                 ));
+            }
+            if let Some(note) = scope_answer(core, &e, f)? {
+                text.push_str(&format!("\n{note}"));
             }
             tasks::send(core, t, text).map_err(|err| (Some(t), err))
         }
@@ -1056,11 +1154,7 @@ mod tests {
         };
         let (bot, other) = (new_bot("Ann"), new_bot("Bob"));
         let new_task = |title: &str| {
-            let input = TaskInput {
-                title: title.into(),
-                instruction: "go".into(),
-                ..Default::default()
-            };
+            let input = TaskInput::brief(title, "go");
             tasks::create(&core, bot.id, &input).unwrap()
         };
         let (a, b) = (new_task("A"), new_task("B"));

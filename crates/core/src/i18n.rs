@@ -177,6 +177,17 @@ pub enum Msg<'a> {
     ReportDecisions {
         n: usize,
     },
+    /// Added to a report card's explanation: the task's branch was not merged. `list` = one Markdown list
+    /// line per file outside the task's scope.
+    ScopeHeld {
+        list: &'a str,
+    },
+    ScopeKind(crate::scope::Kind),
+    ScopeQuestion,
+    /// The first option: `reports::scope_answer` reads it as the go-ahead.
+    ScopeAccept,
+    ScopeSendBack,
+    ScopeReason,
     // forms.rs
     /// The user's 「質問を送る」 on a report card, as their message to the bot: the heading. `task` = the
     /// report's task (id, title), None for the bot's own report.
@@ -351,6 +362,42 @@ impl Msg<'_> {
                     "{n} decision{} waiting in the report queue.",
                     if n == 1 { "" } else { "s" }
                 ),
+            },
+            ScopeHeld { list } => match lang {
+                Ja => format!(
+                    "このタスクのブランチは、指示で決めた「変えてよい範囲」の外のファイルを変えているため、取り込みを止めています。\n\n{list}"
+                ),
+                En => format!(
+                    "This task's branch changes files outside the scope its instruction set, so it was not merged.\n\n{list}"
+                ),
+            },
+            ScopeKind(kind) => {
+                use crate::scope::Kind::*;
+                match (lang, kind) {
+                    (Ja, Added) => "追加",
+                    (Ja, Modified) => "変更",
+                    (Ja, Deleted) => "削除",
+                    (En, Added) => "added",
+                    (En, Modified) => "changed",
+                    (En, Deleted) => "deleted",
+                }
+                .into()
+            }
+            ScopeQuestion => match lang {
+                Ja => "範囲の外の変更を取り込みますか。".into(),
+                En => "Merge the changes outside the scope?".into(),
+            },
+            ScopeAccept => match lang {
+                Ja => "取り込む".into(),
+                En => "Merge them".into(),
+            },
+            ScopeSendBack => match lang {
+                Ja => "取り込まずにタスクへ戻して直させる".into(),
+                En => "Do not merge; send the task back to undo them".into(),
+            },
+            ScopeReason => match lang {
+                Ja => "指示した範囲に入っていない変更です。取り込むと、上のファイルの変更がそのまま既定のブランチに入ります。戻すと、タスクが範囲の外の変更を取り消してから、もう一度取り込みを試します。".into(),
+                En => "These changes are not in the scope the instruction set. Merging puts them into the default branch as they are. Sending the task back makes it undo them and try the merge again.".into(),
             },
             FormAskHead {
                 report,
@@ -553,6 +600,12 @@ mod tests {
             BotFallbackName { id: 4 },
             ReportQueue,
             ReportDecisions { n: 2 },
+            ScopeHeld { list: "- x\n" },
+            ScopeKind(crate::scope::Kind::Deleted),
+            ScopeQuestion,
+            ScopeAccept,
+            ScopeSendBack,
+            ScopeReason,
             FormAskHead {
                 report: 3,
                 task: Some((5, "t")),

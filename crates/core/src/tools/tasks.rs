@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use crate::projects::{self, Project};
+use crate::scope::Scope;
 use crate::tasks::{self, Task, TaskInput};
 use crate::{Core, bots, roles, worktree};
 
@@ -43,7 +44,10 @@ struct IdArgs {
 #[derive(Deserialize)]
 struct CreateArgs {
     title: String,
-    instruction: String,
+    goal: String,
+    scope: Scope,
+    acceptance: String,
+    solution_space: String,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -103,14 +107,26 @@ impl Orchestrate {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "Short title shown to the user." },
-                    "instruction": { "type": "string", "description": "Self-contained instruction: goal, context, constraints, what to report back." },
+                    "goal": { "type": "string", "description": "What the work is for and what it is, self-contained: the sub-agent starts blank, so give the context it needs." },
+                    "scope": {
+                        "type": "object",
+                        "description": "What the task may change and what must stay as it is. For a task in a project the harness checks the task's branch against `paths` and `may_delete` before it merges: a file added or changed outside `paths`, or a file deleted outside `may_delete`, holds the merge and the user decides on a report card.",
+                        "properties": {
+                            "paths": { "type": "array", "items": { "type": "string" }, "description": "Globs of the files the task may add or change, relative to the repository root: `*` and `?` stay inside one directory, `**` crosses directories, a trailing `/` means everything under that directory. E.g. `[\"crates/core/src/tasks.rs\", \"crates/core/src/tools/**\", \"src/views/*.tsx\", \"docs/\"]`. Name the tests and docs the work touches too. Required for a task in a project (not with `worktree: false`); without a project it is not checked." },
+                            "may_delete": { "type": "array", "items": { "type": "string" }, "description": "Globs (same syntax) of the files the task may delete or rename away. Default: none, so every deletion holds the merge, also inside `paths`." },
+                            "invariants": { "type": "string", "description": "What must not change: behaviour, looks, interfaces, areas other work is touching, features not to add." }
+                        },
+                        "required": ["invariants"]
+                    },
+                    "acceptance": { "type": "string", "description": "The observable results that make the work done: behaviour, tests, checks to run." },
+                    "solution_space": { "type": "string", "description": "How open the problem is: the fix or design is given, or which causes or designs are left to the sub-agent. E.g. `one fix: rename, names given`; `several retry API shapes; error classes to choose`; `deadlock cause open, no repro`." },
                     "role": { "type": "string", "description": "Model role (see the tool description); sets model and reasoning effort. Default: `default`." },
                     "model": { "type": "string", "description": "`provider/id`; overrides the role's model. Rarely needed." },
-                    "project": { "type": ["integer", "string"], "description": format!("Work in this project's repository. {PROJECT} The task gets its own git worktree and branch, and the harness merges its commits into the default branch when a turn ends. Do not write the repository's path into the instruction. Default: your workspace.") },
+                    "project": { "type": ["integer", "string"], "description": format!("Work in this project's repository. {PROJECT} The task gets its own git worktree and branch, and the harness merges its commits into the default branch when a turn ends. Do not write the repository's path into the other fields. Default: your workspace.") },
                     "worktree": { "type": "boolean", "description": "With `project`: false runs the task in the project's main checkout, without a worktree or branch, for reading and research only (it must not change files there). Default true." },
-                    "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of skills (your Skills list, or the project's) the sub-agent must read before it starts; it is told so in front of the instruction. Do not copy a skill's text into the instruction." }
+                    "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of skills (your Skills list, or the project's) the sub-agent must read before it starts; it is told so in front of the instruction. Do not copy a skill's text into the other fields." }
                 },
-                "required": ["title", "instruction"]
+                "required": ["title", "goal", "scope", "acceptance", "solution_space"]
             }),
             "task_list" => json!({
                 "type": "object",
@@ -153,7 +169,10 @@ impl Orchestrate {
                 "Start a sub-agent task that does the work (code, files, shell, research). Returns its id; \
                  when a turn finishes, its structured report arrives as <system-input>, or, when it carries \
                  decisions for the user, is shown to the user as a report card (`report`). For work in a repository pass \
-                 `project` (find its id or name with `project_list`)."
+                 `project` (find its id or name with `project_list`). The instruction has four parts, all \
+                 required and none empty: `goal`, `scope` (the files it may change, as globs the harness \
+                 enforces at the merge, and the invariants), `acceptance` and `solution_space`. The sub-agent \
+                 gets them under one heading each."
             }
             "task_list" => {
                 "List your tasks: `#id [status] title`, project and merge state, progress note and percent."
@@ -180,7 +199,9 @@ impl Orchestrate {
                 "Merge a finished task's branch into its project's default branch again: after the sub-agent \
                  held it (`hold_merge`), it ended in conflict or with a failed pre_merge hook, the main checkout \
                  blocked it, or a turn failed with commits. A conflict is not resolved here: send the task a \
-                 task_message to resolve it, and the end of its turn merges again."
+                 task_message to resolve it, and the end of its turn merges again. A branch that changes files \
+                 outside the task's `scope` is not merged here either: the user decides on the task's report \
+                 card."
             }
             _ => "Cancel a queued or running task.",
         }
@@ -207,7 +228,10 @@ impl Orchestrate {
                 };
                 let input = TaskInput {
                     title: a.title,
-                    instruction: a.instruction,
+                    goal: a.goal,
+                    scope: a.scope,
+                    acceptance: a.acceptance,
+                    solution_space: a.solution_space,
                     model: a.model,
                     role: a.role,
                     project_id: project.as_ref().map(|(p, _)| p.id),

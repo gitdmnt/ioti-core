@@ -189,11 +189,13 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
     }
     s.push_str(
         " with `task_create`, giving a clear title and a \
-         self-contained instruction (goal, context, constraints, what to report). For work in a repository, \
+         self-contained instruction in its four required parts: `goal`, `scope` (globs of the files the task \
+         may change or delete, and the invariants), `acceptance`, `solution_space`. For work in a repository, \
          pass it as `project` (an id or name: registered projects are not listed here, so look them up with \
          `project_list`; or the repository's absolute path) instead of writing the path into the instruction: \
          the task then works in its own git worktree and branch, and the harness merges its commits into the \
-         default branch when a turn ends. Use `worktree: false` for reading or research in the main checkout. \
+         default branch when a turn ends, unless they change files outside `scope`: then it holds the merge \
+         and asks the user on a report card (merge them, or send the task back). Use `worktree: false` for reading or research in the main checkout. \
          Move a task created in the wrong place with `task_move`; merge a held or blocked branch with \
          `task_merge`. Track tasks with `task_list`/`task_get`, steer them with `task_message`, stop them \
          with `task_cancel`. \
@@ -326,7 +328,9 @@ fn project_rules(core: &Core, task: &Task, p: &Project) -> String {
          - Do not touch the main checkout {main}: other tasks and the user work there. Use relative paths; \
          `bash` refuses commands that name it.\n\
          - When your turn ends, the harness rebases this branch onto `{default}` and {how}. To keep a turn's \
-         commits from being integrated, set `hold_merge` to true in `task_report` and say why in the outcome."
+         commits from being integrated, set `hold_merge` to true in `task_report` and say why in the outcome.\n\
+         - Before it integrates, the harness checks the files your branch changes against the scope of your \
+         instruction. A change or deletion outside it holds the merge until the user decides."
     );
     let hooks = worktree::pre_merge_hooks(core, p.id);
     if !hooks.is_empty() {

@@ -17,6 +17,7 @@ use anyhow::{Context, bail};
 use rusqlite::{OptionalExtension, params};
 
 use crate::projects::{self, Project};
+use crate::scope::{self, Change};
 use crate::{Core, CoreEvent, now_ms};
 
 /// Setting: where worktrees live. Unset = `default_root`.
@@ -268,6 +269,23 @@ fn ahead(dir: &Path, base: &str, branch: &str) -> anyhow::Result<u64> {
     Ok(git(dir, &["rev-list", "--count", &format!("{base}..{branch}")])?.parse()?)
 }
 
+/// The files `branch` changes against `base` (which it sits on after the rebase).
+fn changes(dir: &Path, base: &str, branch: &str) -> anyhow::Result<Vec<Change>> {
+    let out = git_raw(
+        dir,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            base,
+            branch,
+        ],
+    )?;
+    Ok(scope::parse_name_status(&out))
+}
+
 /// Relative paths cloned into a new worktree: the project's `carry`, or `target` and `node_modules` when they
 /// exist at the top of the repository and git ignores them.
 pub fn carry_paths(project: &Project) -> Vec<String> {
@@ -512,6 +530,9 @@ pub enum Outcome {
     None,
     /// The sub-agent asked to hold the merge.
     Held,
+    /// The branch changes these files outside the task's scope (`scope.rs`). The state is `held`: the user
+    /// decides on a report card.
+    OutOfScope { files: Vec<Change> },
     /// The default branch was fast-forwarded: `<old>..<new>` (short hashes), plus what `post_merge` printed
     /// when it failed.
     Merged { range: String, note: Option<String> },
@@ -605,6 +626,15 @@ async fn run(core: &Arc<Core>, row: &Row, tree: &Path, hold: bool) -> anyhow::Re
     }
     if blocking(count).await? == 0 {
         return nothing(core);
+    }
+    if let Some(scope) = scope::of_task(core, row.task_id)? {
+        let (r, tree) = (row.clone(), tree.to_path_buf());
+        let changed = blocking(move || changes(&tree, r.base(), &r.branch())).await?;
+        let files = scope.outside(&changed)?;
+        if !files.is_empty() {
+            set_state(core, row, "held")?;
+            return Ok(Outcome::OutOfScope { files });
+        }
     }
     if let Err((name, output)) = pre_merge(core, row, tree).await {
         return Ok(Outcome::HookFailed { name, output });
