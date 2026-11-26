@@ -86,6 +86,8 @@ pub async fn compact(
     });
     let opts = StreamOptions {
         max_tokens: Some(8_000),
+        // The summary prompt must be the last thing the model reads.
+        tail_reminder: None,
         ..opts.clone()
     };
     let attribution = Attribution {

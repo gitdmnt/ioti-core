@@ -22,7 +22,7 @@ use crate::i18n::Msg;
 use crate::memory;
 use crate::{
     Core, CoreEvent, Notification, NotificationKind, compaction, consolidate, forms, now_ms,
-    prefix, roles, thread, tools,
+    persona, prefix, roles, thread, tools,
 };
 
 const MAX_STEPS: usize = 100;
@@ -473,7 +473,8 @@ pub async fn prewarm(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<()> {
     let opts = StreamOptions {
         max_tokens: Some(1),
         reasoning: None,
-        ..turn_opts(&bot)
+        tail_reminder: None,
+        ..turn_opts(core, &bot)
     };
     let attribution = Attribution {
         thread_kind: "bot".into(),
@@ -560,12 +561,16 @@ async fn consolidate_between_turns(
     })
 }
 
-fn turn_opts(bot: &Bot) -> StreamOptions {
+fn turn_opts(core: &Core, bot: &Bot) -> StreamOptions {
     StreamOptions {
         session_id: Some(format!("thread-{}", bot.thread_id)),
         message_cache: Some(router::CacheTtl::Short),
         // The bot's own turns run as its `default` role: `bot.model` plus the role's effort.
         reasoning: roles::default_effort(bot),
+        // SOUL.md again at the end of every request: see `persona::render_soul_reminder`.
+        tail_reminder: Some(persona::render_soul_reminder(&persona::read_soul(
+            core, bot.id,
+        ))),
         ..Default::default()
     }
 }
@@ -736,7 +741,7 @@ async fn run_turn(
         llm: core.llm.clone(),
         model: model.clone(),
         tools,
-        opts: turn_opts(&bot),
+        opts: turn_opts(core, &bot),
         max_steps: MAX_STEPS,
         tool_cx: ToolCx {
             thread_id: bot.thread_id,
@@ -1048,8 +1053,8 @@ mod tests {
         // The default role's model is the bot's model, stored once.
         assert_eq!(bot.model, "test/other");
         assert_eq!(bot.model_roles[roles::DEFAULT].model, None);
-        assert_eq!(turn_opts(&bot).reasoning, Some(router::Effort::High));
-        assert_eq!(turn_opts(&plain).reasoning, None);
+        assert_eq!(turn_opts(&core, &bot).reasoning, Some(router::Effort::High));
+        assert_eq!(turn_opts(&core, &plain).reasoning, None);
         assert_eq!(roles::for_bot(&bot, roles::SMOL).unwrap().model, "test/m");
         assert_eq!(
             roles::for_bot(&bot, "scribe").unwrap(),

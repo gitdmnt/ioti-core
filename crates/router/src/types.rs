@@ -248,6 +248,10 @@ pub struct StreamOptions {
     pub session_id: Option<String>,
     /// TTL for the trailing breakpoint on the last message (Anthropic). None = no message breakpoint.
     pub message_cache: Option<CacheTtl>,
+    /// Text sent as one extra user message at the very end of every request and never stored in the
+    /// history (omp's per-call context). It stays close to the newest turn however long the thread grows,
+    /// and sits after the message cache breakpoint, so it never breaks the cached prefix.
+    pub tail_reminder: Option<String>,
     pub cancel: Option<CancellationToken>,
 }
 

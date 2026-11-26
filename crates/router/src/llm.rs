@@ -98,6 +98,7 @@ where
                 Some(Err(e)) => return run.fail(Vec::new(), StopReason::Error, format!("{e:#}")),
                 Some(Ok(a)) => a,
             };
+            let ctx = with_tail_reminder(ctx, &opts);
             if run.model.api == "google-gemini-cli" {
                 let mut inner = crate::gemini_cli::stream(&run.model, &compat, &ctx, &opts, auth);
                 while let Some(ev) = inner.next().await {
@@ -114,6 +115,18 @@ where
             wire::stream(&mut run, &compat, &ctx, &opts, &auth).await;
         })
     }
+}
+
+/// Appends `opts.tail_reminder` as a last user message of the request's own copy of the context.
+/// The Anthropic wire puts its message cache breakpoint on the message before it.
+fn with_tail_reminder(mut ctx: Context, opts: &StreamOptions) -> Context {
+    if let Some(text) = opts.tail_reminder.as_ref().filter(|t| !t.trim().is_empty()) {
+        ctx.messages.push(crate::Message::User {
+            content: vec![Content::Text { text: text.clone() }],
+            timestamp: 0,
+        });
+    }
+    ctx
 }
 
 /// Applies credential-specific shaping (Claude OAuth system prefix and tool-name prefix) to a copy of the context.

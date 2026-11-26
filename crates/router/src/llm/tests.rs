@@ -829,6 +829,34 @@ async fn anthropic_messages_text_and_tool_call() {
     assert_eq!(req.body["max_tokens"], 32_000);
 }
 
+#[tokio::test]
+async fn anthropic_tail_reminder_follows_the_cache_breakpoint() {
+    let (base, seen) = serve(vec![(200, vec![], anthropic_sse())]).await;
+    let m = model(
+        "anthropic",
+        "claude-sonnet-4-5",
+        "anthropic-messages",
+        &base,
+    );
+    let opts = StreamOptions {
+        message_cache: Some(CacheTtl::Short),
+        tail_reminder: Some("Keep to SOUL.md.".into()),
+        ..Default::default()
+    };
+    collect(run_stream(&m, &weather_ctx(), &opts, key("sk-ant"))).await;
+
+    let req = &seen.lock().unwrap()[0];
+    let messages = req.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    let anchored = messages[0]["content"].as_array().unwrap().last().unwrap();
+    assert_eq!(anchored["text"], "Weather in Paris?");
+    assert_eq!(anchored["cache_control"]["type"], "ephemeral");
+    let reminder = messages[1]["content"].as_array().unwrap().last().unwrap();
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(reminder["text"], "Keep to SOUL.md.");
+    assert!(reminder.get("cache_control").is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn openai_completions_text_and_tool_call() {
     let chunk = |delta: Value, finish: Value| json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});

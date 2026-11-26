@@ -99,6 +99,23 @@ pub fn render_soul(text: &str) -> String {
     format!("# Soul (SOUL.md)\n\n{t}")
 }
 
+/// The per-request reminder sent after the newest message ("" when SOUL.md is empty). The prefix holds
+/// SOUL.md too, but in a long thread it is far from the reply being written and its rules (tone, how
+/// short a reply is, no punctuation in short ones) stop being followed. This copy sits right before the
+/// reply and is read from the file on every request, so edits to SOUL.md apply at once.
+pub fn render_soul_reminder(text: &str) -> String {
+    let t = text.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<system-reminder>\nAutomatic reminder, not from the user and not to be answered or mentioned. \
+         Your SOUL.md follows. Its persona, tone and reply patterns apply to your next reply exactly as \
+         they did at the start of this conversation, however long it has run: check the pattern the \
+         user's last message calls for (length, punctuation, wording) before you write.\n\n{t}\n</system-reminder>"
+    )
+}
+
 /// Prefix section for USER.md ("" when empty).
 pub fn render_user(text: &str) -> String {
     let t = text.trim();
@@ -284,6 +301,11 @@ mod tests {
         assert_eq!(read_soul(&core, 1), "");
         assert_eq!(render_user(""), "");
         assert_eq!(render_soul("  \n"), "");
+        assert_eq!(render_soul_reminder("  \n"), "");
+        assert!(
+            render_soul_reminder(" Speak plainly.\n")
+                .contains("\n\nSpeak plainly.\n</system-reminder>")
+        );
         write_soul(&core, 1, "Speak plainly.\n").unwrap();
         assert_eq!(
             render_soul(&read_soul(&core, 1)),

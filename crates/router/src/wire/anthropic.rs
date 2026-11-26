@@ -97,7 +97,15 @@ pub(super) fn body(
             }
         }
     }
-    if let (Some(ttl), Some(last)) = (opts.message_cache, messages.last_mut())
+    // A tail reminder is the request's last message and changes nothing between requests, so the breakpoint
+    // goes on the message before it.
+    let reminder = usize::from(
+        opts.tail_reminder
+            .as_ref()
+            .is_some_and(|t| !t.trim().is_empty()),
+    );
+    let anchor = messages.len().checked_sub(1 + reminder);
+    if let (Some(ttl), Some(last)) = (opts.message_cache, anchor.and_then(|i| messages.get_mut(i)))
         && let Some(block) = last["content"].as_array_mut().and_then(|b| b.last_mut())
     {
         block["cache_control"] = cache_control(ttl);
