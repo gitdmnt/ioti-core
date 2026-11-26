@@ -1361,10 +1361,10 @@ fn undoing_a_creation_archives_it_and_it_comes_back_or_goes_for_good() {
     // Archived again, then something else takes its place: it is not brought back over that.
     let out = stash(&e.core, &back, "unused", "archived", &Origin::user(), "x").unwrap();
     write_skill(&shared_dir(&e.data), "g", &skill_text("g", "by hand"));
-    let err = restore(&e.core, out.id, &Origin::user())
+    let err = crate::skills_curate::restore(&e.core, out.id)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("taken by something else"), "{err}");
+    assert!(err.contains("already exists"), "{err}");
 
     // Deleted for good: the kept files, the versions and the row.
     purge(&e.core, out.id).unwrap();
