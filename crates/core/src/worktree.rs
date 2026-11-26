@@ -69,17 +69,21 @@ pub fn branch_name(task_id: i64) -> String {
     format!("harness/task-{task_id}")
 }
 
-/// `~/Library/Caches/<app>/wt` when the data dir is `~/Library/Application Support/<app>` (no spaces in the
-/// path, outside Spotlight and backups); elsewhere (tests) `<data dir>/wt`.
-fn default_root(data_dir: &Path) -> PathBuf {
+/// `~/Library/Caches/<app>` when the data dir is `~/Library/Application Support/<app>` (no spaces in the
+/// path, outside Spotlight and backups); elsewhere (tests) the data dir.
+pub(crate) fn cache_dir(data_dir: &Path) -> PathBuf {
     let support = data_dir.parent();
     let library = support.and_then(Path::parent);
     match (data_dir.file_name(), support, library) {
         (Some(app), Some(s), Some(l)) if s.ends_with("Library/Application Support") => {
-            l.join("Caches").join(app).join("wt")
+            l.join("Caches").join(app)
         }
-        _ => data_dir.join("wt"),
+        _ => data_dir.to_owned(),
     }
+}
+
+fn default_root(data_dir: &Path) -> PathBuf {
+    cache_dir(data_dir).join("wt")
 }
 
 pub fn root(core: &Core) -> PathBuf {

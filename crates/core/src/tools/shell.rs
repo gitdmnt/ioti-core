@@ -55,8 +55,11 @@ impl Tool for Bash {
                 .timeout
                 .unwrap_or(DEFAULT_TIMEOUT_S)
                 .clamp(1, MAX_TIMEOUT_S);
+            // Held until the command is gone, whichever way this future ends.
+            let build = crate::build_env::enter();
             let mut cmd = tokio::process::Command::new("bash");
-            cmd.arg("-c")
+            cmd.envs(build.vars.iter().map(|(k, v)| (k, v)))
+                .arg("-c")
                 .arg(&a.command)
                 .current_dir(&cx.cwd)
                 .stdin(Stdio::null())

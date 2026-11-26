@@ -28,6 +28,7 @@ pub mod unread;
 pub mod web;
 
 // CoreProjects
+pub mod build_env;
 pub mod project_backfill;
 pub mod projects;
 pub mod worktree;
