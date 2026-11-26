@@ -1317,6 +1317,7 @@ fn changes_mid_epoch_are_told_once() {
             .unwrap()
             .contains("- gone (no longer available): late")
     );
+}
 
 // ----- SK-U2: the history screen, undoing moves and groups, archiving and deleting for good -----
 
