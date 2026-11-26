@@ -6,6 +6,7 @@ pub mod relocate;
 
 // CoreBots
 pub mod agent;
+pub mod bot_icon;
 pub mod bots;
 pub mod compaction;
 pub mod consolidate;

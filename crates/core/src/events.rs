@@ -35,6 +35,10 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
+    /// A bot's row changed outside the editor (its generated icon arrived); read it again.
+    BotChanged {
+        bot_id: i64,
+    },
     /// A task was created or its status/note/percent/activity changed.
     TaskChanged {
         task_id: i64,

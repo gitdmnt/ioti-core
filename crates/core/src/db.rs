@@ -111,6 +111,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("tasks", "github_issue", "INTEGER"),
     ("tasks", "hold", "INTEGER NOT NULL DEFAULT 0"),
     ("user_forms", "answered_via", "TEXT"),
+    ("bots", "avatar_subject", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.

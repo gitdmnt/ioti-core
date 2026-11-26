@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS bots (
   name TEXT NOT NULL,
   title TEXT NOT NULL DEFAULT '',
   avatar TEXT NOT NULL DEFAULT '',
+  avatar_subject TEXT NOT NULL DEFAULT '', -- creature of the generated icon (bot_icon.rs); '' = never drawn
   role_prompt TEXT NOT NULL DEFAULT '',
   model TEXT NOT NULL,                -- provider/id
   tools TEXT NOT NULL DEFAULT '[]',   -- JSON coding tool names; [] = all of tools::names()

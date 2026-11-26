@@ -39,6 +39,8 @@ pub struct Bot {
     pub name: String,
     pub title: String,
     pub avatar: String,
+    /// The creature its generated icon shows (`bot_icon.rs`); empty = never drawn.
+    pub avatar_subject: String,
     pub role_prompt: String,
     /// provider/id
     pub model: String,
@@ -76,7 +78,7 @@ pub struct BotInput {
     pub model_roles: roles::Roles,
 }
 
-const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only, b.model_roles
+const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only, b.model_roles, b.avatar_subject
      FROM bots b JOIN threads t ON t.bot_id = b.id AND t.kind = 'bot'";
 
 fn row(r: &Row) -> rusqlite::Result<Bot> {
@@ -88,6 +90,7 @@ fn row(r: &Row) -> rusqlite::Result<Bot> {
         name: r.get(1)?,
         title: r.get(2)?,
         avatar: r.get(3)?,
+        avatar_subject: r.get(12)?,
         role_prompt: r.get(4)?,
         model: r.get(5)?,
         tools: tools.into_iter().filter(|t| known.contains(t)).collect(),

@@ -152,24 +152,8 @@ impl ImageGenerate {
         Ok(ToolOutput::text(text))
     }
 
-    /// One stats row per call: provider, model, tokens, cost and errors (never the prompt). A call from a
-    /// task counts for the task's project. The row has no thread, so it never becomes the previous
-    /// request that the thread's next one is compared with for cache breaks.
     fn record(&self, model: &router::Model, result: &anyhow::Result<ImageResult>, thread_id: i64) {
-        let (usage, metrics, stop_reason) = match result {
-            Ok(out) => (out.usage, out.metrics.clone(), StopReason::Stop),
-            Err(_) => (Default::default(), Default::default(), StopReason::Error),
-        };
-        let message = Message::Assistant {
-            content: Vec::new(),
-            provider: model.provider.clone(),
-            model: model.id.clone(),
-            api: model.api.clone(),
-            usage,
-            stop_reason,
-            error: None,
-            timestamp: crate::now_ms(),
-        };
+        // A call from a task counts for the task's project.
         let project_id = self
             .core
             .db
@@ -183,26 +167,53 @@ impl ImageGenerate {
                 .flatten())
             })
             .unwrap_or_default();
-        let attribution = Attribution {
-            thread_kind: "image".into(),
-            bot_id: Some(self.bot_id),
-            project_id,
-        };
-        let r = stats::record_request(
-            &self.core,
-            &stats::RequestRecord {
-                thread_id: None,
-                attribution: &attribution,
-                model,
-                message: &message,
-                metrics: &metrics,
-                sections: &Default::default(),
-                prefix_hashes: &Default::default(),
-            },
-        );
-        if let Err(e) = r {
-            tracing::warn!("record image request: {e:#}");
-        }
+        record(&self.core, self.bot_id, project_id, model, result);
+    }
+}
+
+/// One stats row per image request: provider, model, tokens, cost and errors (never the prompt). The row
+/// has no thread, so it never becomes the previous request that a thread's next one is compared with for
+/// cache breaks.
+pub(crate) fn record(
+    core: &Core,
+    bot_id: i64,
+    project_id: Option<i64>,
+    model: &router::Model,
+    result: &anyhow::Result<ImageResult>,
+) {
+    let (usage, metrics, stop_reason) = match result {
+        Ok(out) => (out.usage, out.metrics.clone(), StopReason::Stop),
+        Err(_) => (Default::default(), Default::default(), StopReason::Error),
+    };
+    let message = Message::Assistant {
+        content: Vec::new(),
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        api: model.api.clone(),
+        usage,
+        stop_reason,
+        error: None,
+        timestamp: crate::now_ms(),
+    };
+    let attribution = Attribution {
+        thread_kind: "image".into(),
+        bot_id: Some(bot_id),
+        project_id,
+    };
+    let r = stats::record_request(
+        core,
+        &stats::RequestRecord {
+            thread_id: None,
+            attribution: &attribution,
+            model,
+            message: &message,
+            metrics: &metrics,
+            sections: &Default::default(),
+            prefix_hashes: &Default::default(),
+        },
+    );
+    if let Err(e) = r {
+        tracing::warn!("record image request: {e:#}");
     }
 }
 

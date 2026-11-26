@@ -22,6 +22,10 @@ pub struct ScriptedLlm {
     pub seen_opts: Mutex<Vec<StreamOptions>>,
     /// Prompts of `generate_image` calls.
     pub image_prompts: Mutex<Vec<String>>,
+    /// Bytes `generate_image` returns instead of `SCRIPTED_IMAGE` (None = that).
+    pub image_data: Mutex<Option<Vec<u8>>>,
+    /// Makes `generate_image` fail.
+    pub image_fails: std::sync::atomic::AtomicBool,
 }
 
 impl ScriptedLlm {
@@ -31,6 +35,7 @@ impl ScriptedLlm {
             seen: Mutex::default(),
             seen_opts: Mutex::default(),
             image_prompts: Mutex::default(),
+            ..Default::default()
         }
     }
 
@@ -90,9 +95,13 @@ impl Llm for ScriptedLlm {
         req: &'a ImageRequest,
     ) -> BoxFuture<'a, anyhow::Result<ImageResult>> {
         self.image_prompts.lock().unwrap().push(req.prompt.clone());
+        if self.image_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            return Box::pin(async { Err(anyhow::anyhow!("scripted image failure")) });
+        }
+        let data = self.image_data.lock().unwrap().clone();
         let image = GeneratedImage {
             mime_type: "image/png".into(),
-            data: SCRIPTED_IMAGE.to_vec(),
+            data: data.unwrap_or_else(|| SCRIPTED_IMAGE.to_vec()),
         };
         let out = ImageResult {
             images: vec![image; req.count.max(1) as usize],
