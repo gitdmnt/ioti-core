@@ -2501,6 +2501,15 @@ fn the_review_fixes_a_repository_skill_in_the_tasks_worktree_only() {
         "{text}"
     );
 
+    // The task's own `skill` reads its worktree too (4.2); another conversation reads the main checkout.
+    let own = read(&e.core, project_view, Some(task), "r", None).unwrap();
+    assert!(own.contains("Body of the branch."), "{own}");
+    let other = read(&e.core, project_view, Some(a.thread_id), "r", None).unwrap();
+    assert!(
+        other.contains("Body.") && !other.contains("of the branch"),
+        "{other}"
+    );
+
     // No review is running before the integration: refused.
     let err = patch(&e.core, actor, &r, None, "of the branch", "fixed").unwrap_err();
     assert!(
