@@ -3,6 +3,7 @@
 mod fs;
 mod hashline;
 pub mod image;
+pub mod letters;
 mod memory;
 mod projects;
 mod reports;
@@ -104,6 +105,20 @@ pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     }));
     all.extend(project_tools(core, bot_id));
     all
+}
+
+/// bot_list and bot_message: letters to the user's other bots (a bot's own thread only).
+pub fn letter_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(letters::BotList {
+            core: core.clone(),
+            bot_id,
+        }),
+        Arc::new(letters::BotMessage {
+            core: core.clone(),
+            bot_id,
+        }),
+    ]
 }
 
 /// project_list, project_create, project_update (orchestrator; sub-agents get none).

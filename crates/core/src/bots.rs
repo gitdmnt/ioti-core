@@ -1,14 +1,14 @@
 //! OWNER: CoreBots. Bot roster CRUD and the per-bot turn runtime.
 //!
 //! Each bot has one eternal `bot` thread and one queue task. User messages cancel the running turn and run
-//! next; other inputs (routines, task reports) wait and are batched into one turn.
+//! next; other inputs (routines, task reports, letters from other bots) wait and are batched into one turn.
 //!
 //! Status: `thinking` while a request streams, `working` while tools run, `waiting` while input is queued
 //! behind an interrupt or the current turn, `blocked` on error, else `idle`. A reply that ended off screen is
 //! marked unread (`unread.rs`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -258,9 +258,12 @@ enum Input {
         content: Vec<Content>,
         origin: &'static str,
     },
+    /// `chain`: how many letters between bots led here without the user in between (0 = not a letter,
+    /// `tools::letters`).
     System {
         text: String,
         reply: Option<oneshot::Sender<String>>,
+        chain: u32,
     },
     /// Continue a turn interrupted by an app restart.
     Resume,
@@ -287,6 +290,8 @@ struct Handle {
     maint: tokio::sync::Mutex<()>,
     /// When this process last started a consolidation pass (failed passes leave no log memory).
     last_consolidation: Mutex<Option<i64>>,
+    /// `chain` of the letters that started the current (or last) turn; 0 when a user message or no letter did.
+    chain: AtomicU32,
 }
 
 impl Handle {
@@ -360,6 +365,7 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
                 status: Mutex::new(status),
                 maint: tokio::sync::Mutex::new(()),
                 last_consolidation: Mutex::new(None),
+                chain: AtomicU32::new(0),
             });
             tokio::spawn(queue(Arc::downgrade(core), bot_id, h.clone(), rx));
             h
@@ -455,7 +461,31 @@ pub(crate) fn enqueue(
     reply: Option<oneshot::Sender<String>>,
 ) -> anyhow::Result<()> {
     get(core, bot_id)?;
-    handle(core, bot_id).send(Input::System { text, reply })
+    handle(core, bot_id).send(Input::System {
+        text,
+        reply,
+        chain: 0,
+    })
+}
+
+/// Queues a letter from another bot (`tools::letters`) as system input; `chain` counts it.
+pub(crate) fn enqueue_letter(
+    core: &Arc<Core>,
+    bot_id: i64,
+    text: String,
+    chain: u32,
+) -> anyhow::Result<()> {
+    get(core, bot_id)?;
+    handle(core, bot_id).send(Input::System {
+        text,
+        reply: None,
+        chain,
+    })
+}
+
+/// The `chain` of the letters that started the bot's current (or last) turn (see `Handle::chain`).
+pub(crate) fn turn_chain(core: &Arc<Core>, bot_id: i64) -> u32 {
+    handle(core, bot_id).chain.load(Ordering::SeqCst)
 }
 
 /// Stops the running turn (UI stop button).
@@ -671,6 +701,7 @@ fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
     all.push(tools::skill_manage_tool(core, bot.id));
     all.extend(tools::task_tools(core, bot.id));
     all.extend(tools::routine_tools(core, bot.id));
+    all.extend(tools::letter_tools(core, bot.id));
     all
 }
 
@@ -771,23 +802,33 @@ async fn run_turn(
     // Where the user wrote before this batch: a Discord message after that moves the conversation there.
     let before = thread::last_user_input(core, bot.thread_id)?.map(|(o, _)| o);
     let mut from_discord = false;
+    // A user message ends the chain of letters; otherwise the turn continues the longest one in the batch.
+    let (mut by_user, mut chain) = (false, 0);
     for input in batch {
         match input {
             Input::User { content, origin } => {
                 from_discord |= origin == "discord";
+                by_user = true;
                 let msg = Message::User {
                     content,
                     timestamp: now_ms(),
                 };
                 thread::append_input(core, bot.thread_id, &msg, origin)?;
             }
-            Input::System { text, reply } => {
+            Input::System {
+                text,
+                reply,
+                chain: c,
+            } => {
                 system.push(format!("<system-input>\n{}\n</system-input>", text.trim()));
                 replies.extend(reply);
+                chain = chain.max(c);
             }
             Input::Resume | Input::Consolidate(_) | Input::Compact { .. } => {}
         }
     }
+    h.chain
+        .store(if by_user { 0 } else { chain }, Ordering::SeqCst);
     // Discord has no answer form: when the conversation moves there, the bot is told which forms are
     // unanswered; it fetches them with `ask_user` list when it needs them.
     if from_discord
@@ -1195,8 +1236,10 @@ mod tests {
             .collect()
     }
 
-    const ORCHESTRATION: [&str; 22] = [
+    const ORCHESTRATION: [&str; 24] = [
         "ask_user",
+        "bot_list",
+        "bot_message",
         "memory_get",
         "memory_search",
         "memory_write",

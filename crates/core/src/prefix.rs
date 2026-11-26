@@ -155,7 +155,10 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          long-term memories are kept: pinned ones are shown below in full, indexed ones as an index of titles \
          (read one with `memory_get`), and all of them are searchable with `memory_search`. \
          Your replies stream directly to the user's chat.\n\
-         Messages wrapped in <system-input> come from routines or your tasks, not from the user.\n",
+         Messages wrapped in <system-input> come from routines, your tasks or other bots, not from the user.\n\
+         The user has other bots too: `bot_list` shows them, `bot_message` sends one a letter. A letter to you \
+         arrives as <system-input> starting with `Letter from bot #id`; answer it with `bot_message` when it \
+         needs an answer.\n",
     );
     s.push_str(&format!(
         "Your persona, tone and conduct are in SOUL.md in your working directory; what is known about the user \
