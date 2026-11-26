@@ -173,8 +173,65 @@ pub fn skill_tool(core: &Arc<Core>, bot_id: i64, project: Option<i64>) -> Arc<dy
 pub fn skill_manage_tool(core: &Arc<Core>, bot_id: i64) -> Arc<dyn Tool> {
     Arc::new(skills::Manage {
         core: core.clone(),
-        bot_id,
+        actor: crate::skills::Actor::Bot(bot_id),
     })
+}
+
+/// `skill_manage` of the review after `task` (design-skills 6.4): makes managed skills for the task's project
+/// (else its bot) and changes the managed ones the task sees.
+pub fn review_manage_tool(
+    core: &Arc<Core>,
+    bot: i64,
+    task: i64,
+    project: Option<i64>,
+) -> Arc<dyn Tool> {
+    Arc::new(skills::Manage {
+        core: core.clone(),
+        actor: crate::skills::Actor::Review { bot, task, project },
+    })
+}
+
+/// What the review after `task` may run (design-skills 6.4): `skill`, `skill_manage`, `memory_search` and
+/// `memory_get`, with the definitions the task's own list has.
+pub fn review_tools(
+    core: &Arc<Core>,
+    bot: i64,
+    task: i64,
+    project: Option<i64>,
+) -> Vec<Arc<dyn Tool>> {
+    vec![
+        skill_tool(core, bot, project),
+        review_manage_tool(core, bot, task, project),
+        Arc::new(memory::Search {
+            core: core.clone(),
+            bot_id: bot,
+        }),
+        Arc::new(memory::Get {
+            core: core.clone(),
+            bot_id: bot,
+        }),
+    ]
+}
+
+/// A tool that stays in a thread's list, because the list is part of the prompt cache key, but is not run there:
+/// the definition is `inner`'s, a call is answered with `why` (design-skills 6.4).
+pub struct Refused {
+    pub inner: Arc<dyn Tool>,
+    pub why: &'static str,
+}
+
+impl Tool for Refused {
+    fn def(&self) -> router::ToolDef {
+        self.inner.def()
+    }
+
+    fn call<'a>(
+        &'a self,
+        _args: Value,
+        _cx: &'a ToolCx,
+    ) -> futures::future::BoxFuture<'a, ToolOutput> {
+        Box::pin(async move { ToolOutput::error(self.why) })
+    }
 }
 
 /// memory_search, memory_get over the owner bot's memories, task_progress, report and task_report for its task (sub-agents).

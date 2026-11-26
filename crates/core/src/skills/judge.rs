@@ -3,7 +3,7 @@
 //! the 6.2 signals, writes the report's `skill_feedback` into the table of that name, and applies the 6.3
 //! conditions to the report's `learned` and verdicts. `record_turn` keeps, per ended turn, what no other table
 //! does (the turn itself, a failure, trouble while integrating) and what the judgement said. The review itself is
-//! SK-R2's.
+//! `skills_review`.
 
 use serde::{Deserialize, Serialize};
 
@@ -194,11 +194,11 @@ pub fn judge(core: &Core, task: &Task, report: Option<&Body>) -> anyhow::Result<
         let bad = record_feedback(c, task, feedback)?;
         let hard = signals.hits(&t);
         let mut review = wants_review(!hard.is_empty(), learned, bad, signals.skills_read > 0);
-        // Once per task (6.2): a task sent to review before goes again only after enough new work.
-        // ponytail: "sent to review" is `review = 1`, also when SK-R2's cost gate later stops the review.
+        // Once per task (6.2): a task reviewed before goes again only after enough new work. `skill_reviews`
+        // holds the reviews that got past the cost gate, so one the gate stopped does not count.
         let last: Option<i64> = c
             .query_row(
-                "SELECT tool_calls FROM task_turns WHERE task_id = ?1 AND review = 1 ORDER BY id DESC LIMIT 1",
+                "SELECT tool_calls FROM skill_reviews WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
                 [task.id],
                 |r| r.get(0),
             )

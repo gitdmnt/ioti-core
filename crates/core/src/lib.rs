@@ -42,6 +42,7 @@ pub mod forget;
 // Skills
 pub mod skills;
 pub mod skills_curate;
+pub mod skills_review;
 pub mod slash;
 
 // StatsNotify
@@ -73,6 +74,8 @@ pub struct Core {
     pub home: Option<PathBuf>,
     /// Which bot conversation is on screen (`unread.rs`).
     pub(crate) screen: Mutex<unread::Screen>,
+    /// One skill review runs at a time (`skills_review.rs`, design-skills 6.5).
+    pub(crate) skill_review: Arc<tokio::sync::Semaphore>,
 }
 
 impl Core {
@@ -129,6 +132,7 @@ impl Core {
             data_dir,
             home: None,
             screen: Mutex::default(),
+            skill_review: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
 

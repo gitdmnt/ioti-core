@@ -545,7 +545,7 @@ pub fn search(
 }
 
 /// `"a" OR "b"` from the query's words; empty when there are none.
-fn fts_query(q: &str) -> String {
+pub(crate) fn fts_query(q: &str) -> String {
     let words: Vec<String> = q
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())

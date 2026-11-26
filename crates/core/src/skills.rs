@@ -953,7 +953,7 @@ impl Resolved<'_> {
     }
 }
 
-fn in_view(s: &Skill, view: View) -> bool {
+pub(crate) fn in_view(s: &Skill, view: View) -> bool {
     match s.scope() {
         Scope::All => true,
         Scope::Project(id) => view.project == Some(id),

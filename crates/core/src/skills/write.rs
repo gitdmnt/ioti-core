@@ -191,6 +191,12 @@ fn check_writable(skill: &Skill, actor: Actor) -> anyhow::Result<()> {
         skill.name,
         skill.kind.as_str()
     );
+    // The review changes the skills it made; the user's own (global, a bot's) are opened to it by SK-P1.
+    ensure!(
+        !matches!(actor, Actor::Review { .. }) || skill.kind == Kind::Managed,
+        "`{}` is the user's skill; the review changes managed skills only for now",
+        skill.name
+    );
     if let Some(view) = actor.view() {
         ensure!(
             in_view(skill, view),

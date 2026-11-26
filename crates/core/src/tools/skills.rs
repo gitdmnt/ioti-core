@@ -69,10 +69,11 @@ impl Tool for Read {
     }
 }
 
-/// Creates and edits the bot's own skills and the global ones, on the user's request.
+/// Writes skills. For a main bot (`Actor::Bot`): its own skills and the global ones, on the user's request. For
+/// the review after a task (`Actor::Review`, design-skills 6.4): the managed skills that task sees.
 pub struct Manage {
     pub core: Arc<Core>,
-    pub bot_id: i64,
+    pub actor: Actor,
 }
 
 #[derive(Deserialize)]
@@ -89,8 +90,9 @@ struct ManageArgs {
     distinct_from: Option<String>,
 }
 
-fn manage_schema() -> Value {
-    json!({
+/// `review`: the review's tool has no `scope` (the harness decides where a managed skill goes, 6.6).
+fn manage_schema(review: bool) -> Value {
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "action": { "type": "string", "enum": ["create", "patch", "write_file", "remove_file"],
@@ -107,11 +109,37 @@ fn manage_schema() -> Value {
             "distinct_from": { "type": "string", "description": "create only, when it was refused as like another skill: which skill, and how this one is for different work." }
         },
         "required": ["action", "name"]
-    })
+    });
+    if review {
+        schema["properties"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("scope");
+    }
+    schema
+}
+
+/// The tool as a task's list carries it: the list is part of the prompt cache key, so it holds `skill_manage`
+/// from the start, and the review that follows the task is the one that runs it.
+const REVIEW_DESCRIPTION: &str = "Not for your task: this tool is refused while the task runs. It is run by the skill \
+    review that the harness may start after the task has ended and reported. There it creates a skill (a document \
+    on how to do one kind of work, for later tasks) or changes one made that way (read it with `skill` first).";
+
+impl Manage {
+    fn review(&self) -> bool {
+        matches!(self.actor, Actor::Review { .. })
+    }
 }
 
 impl Tool for Manage {
     fn def(&self) -> ToolDef {
+        if self.review() {
+            return ToolDef {
+                name: MANAGE.into(),
+                description: REVIEW_DESCRIPTION.into(),
+                parameters: manage_schema(true),
+            };
+        }
         ToolDef {
             name: MANAGE.into(),
             description: "Write skills when the user asks you to keep a way of working: create one (for yourself or \
@@ -120,13 +148,13 @@ impl Tool for Manage {
                 Settings > Skills. A new skill is readable with `skill` at once, and joins the Skills list of your \
                 prompt from the next compaction."
                 .into(),
-            parameters: manage_schema(),
+            parameters: manage_schema(false),
         }
     }
 
     fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let a: ManageArgs = match parse(MANAGE, args, &manage_schema()) {
+            let a: ManageArgs = match parse(MANAGE, args, &manage_schema(self.review())) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
@@ -144,16 +172,22 @@ impl Manage {
             v.clone()
                 .ok_or_else(|| anyhow::anyhow!("`{what}` is needed for {}", a.action))
         };
-        let actor = Actor::Bot(self.bot_id);
+        let actor = self.actor;
+        let (bot, project) = match actor {
+            Actor::Bot(bot) => (bot, None),
+            Actor::Review { bot, project, .. } => (bot, project),
+            Actor::User => anyhow::bail!("the user writes skills in Settings > Skills"),
+        };
         let view = View {
-            bot: Some(self.bot_id),
-            project: None,
+            bot: Some(bot),
+            project,
         };
         if a.action == "create" {
-            let target = match a.scope.as_deref().unwrap_or("bot") {
-                "bot" => Target::Bot(self.bot_id),
-                "global" => Target::Shared,
-                other => anyhow::bail!("`scope` is `bot` or `global`, not `{other}`"),
+            let target = match (actor, a.scope.as_deref().unwrap_or("bot")) {
+                (Actor::Review { .. }, _) => Target::managed_for(bot, project),
+                (_, "bot") => Target::Bot(bot),
+                (_, "global") => Target::Shared,
+                (_, other) => anyhow::bail!("`scope` is `bot` or `global`, not `{other}`"),
             };
             let s = skills::create(
                 &self.core,
@@ -166,10 +200,10 @@ impl Manage {
             )?;
             return Ok(format!(
                 "Created the {} skill `{}` in {}. Read it with `skill`; it is in the Skills list from the next compaction.",
-                if target == Target::Shared {
-                    "global"
-                } else {
-                    "bot"
+                match target {
+                    Target::Shared => "global",
+                    Target::Bot(_) => "bot",
+                    Target::Managed(_) => "managed",
                 },
                 s.name,
                 s.dir

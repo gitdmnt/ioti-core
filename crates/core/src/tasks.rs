@@ -705,6 +705,9 @@ pub(crate) async fn merge(
 
 /// App start: resumes tasks interrupted by the last shutdown; active tasks with nothing to resume fail.
 pub fn start(core: Arc<Core>) {
+    if let Err(e) = crate::skills_review::sweep(&core) {
+        tracing::warn!("skill review sweep: {e:#}");
+    }
     let swept = core.clone();
     tokio::task::spawn_blocking(move || {
         if let Err(e) = worktree::sweep(&swept) {
@@ -1054,13 +1057,33 @@ async fn run_turn(
                         break r;
                     }
                     let filed = h.filed.lock().unwrap().clone();
-                    // Once per turn, on its first report: after the report, before the integration (7.7).
-                    // SK-R2 runs the skill review here when `review` is set.
+                    // Once per turn, on its first report: after the report, before the integration (7.7) and
+                    // so before the compaction at the turn's end, which would take the conversation away.
                     if sent_back == 0 {
                         judged = crate::skills::judge(core, &task, filed.as_ref())
                             .inspect_err(|e| tracing::warn!("task {id} skill judgement: {e:#}"))
                             .ok()
                             .flatten();
+                        if let Some(j) = judged.as_ref().filter(|j| j.review) {
+                            let _ = set_turn_status(
+                                core,
+                                h,
+                                &cancel,
+                                "working",
+                                Some("skill review".into()),
+                            );
+                            let turn = crate::skills_review::Turn {
+                                task: &task,
+                                ctx: &ctx,
+                                params: &params,
+                                report: filed.as_ref(),
+                                judgement: j,
+                            };
+                            crate::skills_review::after_turn(core, turn).await;
+                            if cancel.is_cancelled() {
+                                break r;
+                            }
+                        }
                     }
                     let hold = filed.as_ref().is_some_and(|b| b.hold_merge);
                     let integrated = integrate_turn(core, id, hold, sent_back).await;
@@ -1254,7 +1277,8 @@ fn prepare(
     Ok((ctx, params, needs_model))
 }
 
-/// Coding tools (filtered by `bot.tools` when non-empty), `memory_search`, `memory_get`, `skill` and `task_progress`.
+/// Coding tools (filtered by `bot.tools` when non-empty), `memory_search`, `memory_get`, `skill`, `task_progress`
+/// and `skill_manage` (listed, not run).
 fn task_tools(
     core: &Arc<Core>,
     bot: &bots::Bot,
@@ -1264,6 +1288,13 @@ fn task_tools(
     let mut all = tools::configured(core, bot.id, &bot.tools);
     all.extend(tools::sub_agent_tools(core, bot.id, task_id));
     all.push(tools::skill_tool(core, bot.id, project_id));
+    // In the list from the start, because the list is part of the prompt cache key and the review after the
+    // task sends the same one (design-skills 6.4). Only that review runs it.
+    all.push(Arc::new(tools::Refused {
+        inner: tools::review_manage_tool(core, bot.id, task_id, project_id),
+        why: "`skill_manage` is not for a task: the skill review after the task runs it. Put what a later task \
+              should know into `learned` of your `task_report`.",
+    }));
     all
 }
 

@@ -105,3 +105,16 @@ CREATE TABLE IF NOT EXISTS task_turns (
   review INTEGER                         -- 1 = the 6.3 conditions send the task to review; NULL = not judged
 );
 CREATE INDEX IF NOT EXISTS task_turns_task ON task_turns(task_id, id);
+
+-- One row per skill review that got past the cost gate (design-skills 6.5): it ran, or waits for the one review
+-- slot. A review the gate stopped leaves no row, so "once per task, again after 40 more tool calls" (6.2) counts
+-- from the reviews that were really run. Numbers only.
+CREATE TABLE IF NOT EXISTS skill_reviews (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  tool_calls INTEGER NOT NULL DEFAULT 0, -- the task's tool calls when it was sent to the review
+  method TEXT NOT NULL CHECK (method IN ('fork','summary')),
+  result TEXT CHECK (result IN ('done','failed')) -- NULL = waiting or running
+);
+CREATE INDEX IF NOT EXISTS skill_reviews_task ON skill_reviews(task_id, id);
