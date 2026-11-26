@@ -526,14 +526,16 @@ pub(crate) fn send_as(core: &Arc<Core>, id: i64, text: String, human: bool) -> a
     Ok(())
 }
 
-/// `task_report`: keeps the structured report of the running turn until the turn ends (`report`).
+/// `task_report`: keeps the structured report of the running turn until the turn ends (`report`). The local
+/// images it shows are copied into the app's data folder now, while they still exist (`report_images`).
 pub(crate) fn file_report(core: &Core, id: i64, body: reports::Body) -> anyhow::Result<()> {
     let h = lookup(core, id).ok_or_else(|| anyhow::anyhow!("task {id} is not running"))?;
     // Only the harness says what is out of scope.
-    let body = reports::Body {
+    let mut body = reports::Body {
         out_of_scope: Vec::new(),
         ..body
     };
+    crate::report_images::localize(core, get(core, id)?.thread_id, &mut body)?;
     *h.filed.lock().unwrap() = Some(body);
     Ok(())
 }
@@ -2298,6 +2300,60 @@ mod tests {
             "{report}"
         );
         eventually(|| llm.seen.lock().unwrap().len() == 10).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_report_copies_its_images_and_refuses_missing_ones() {
+        let shots = tempfile::tempdir().unwrap();
+        let (shot, gone) = (shots.path().join("a.png"), shots.path().join("gone.png"));
+        let png = b"\x89PNG\r\n\x1a\nimage".to_vec();
+        std::fs::write(&shot, &png).unwrap();
+        let call = |id: &str, path: &std::path::Path| {
+            ScriptedLlm::tool_call(
+                id,
+                "task_report",
+                json!({"explanation": format!("Look ![shot]({})", path.display()), "outcome": "o",
+                       "decisions": [{"id": "q", "question": "Ok?", "options": ["yes"]}]}),
+            )
+        };
+        let (core, _llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text("Done"),
+                call("r1", &gone),
+                call("r2", &shot),
+                ScriptedLlm::text("Reported."),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let t = new_task(&core, &bot, "Shots");
+        eventually(|| !reports::list(&core, Some(bot.id), 0).unwrap().is_empty()).await;
+        let refused: Vec<String> = thread::load_live(&core, t.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .filter(|m| matches!(m, Message::ToolResult { is_error: true, .. }))
+            .map(thread::visible_text)
+            .collect();
+        assert!(
+            refused.len() == 1 && refused[0].contains(&gone.display().to_string()),
+            "{refused:?}"
+        );
+        let e = &reports::list(&core, Some(bot.id), 0).unwrap()[0];
+        let prefix = "Look ![shot](file://";
+        assert!(
+            e.body.explanation.starts_with(prefix),
+            "{}",
+            e.body.explanation
+        );
+        let copy =
+            urlencoding::decode(&e.body.explanation[prefix.len()..e.body.explanation.len() - 1])
+                .unwrap()
+                .into_owned();
+        let outputs = agent::spill_dir(&core, t.thread_id);
+        assert!(copy.starts_with(&outputs.display().to_string()), "{copy}");
+        std::fs::remove_file(&shot).unwrap();
+        assert_eq!(crate::tools::image::read_output(&core, &copy).unwrap(), png);
     }
 
     #[tokio::test(flavor = "multi_thread")]

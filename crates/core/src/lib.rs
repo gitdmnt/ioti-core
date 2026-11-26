@@ -18,6 +18,7 @@ pub mod memory;
 pub mod persona;
 pub mod prefix;
 pub mod recall;
+pub mod report_images;
 pub mod reports;
 pub mod roles;
 pub mod routines;

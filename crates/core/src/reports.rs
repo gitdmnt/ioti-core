@@ -569,6 +569,16 @@ pub fn submit(
         }
     }
     let replaces = matches!(author, Author::Task(_)) && kind == "report";
+    // A task's end-of-turn report was localized when `task_report` filed it (`tasks::file_report`); its
+    // fallback body is the final message, not something the task can fix any more.
+    if !replaces {
+        let thread_id = match author {
+            Author::Task(t) => tasks::get(core, t)?.thread_id,
+            Author::Bot { bot_id, .. } => bots::get(core, bot_id)?.thread_id,
+        };
+        crate::report_images::localize(core, thread_id, &mut body)?;
+    }
+
     if replaces {
         // The task lists its own open decisions; the ones the bot added stay unless the task answers them
         // by id.
@@ -1137,6 +1147,119 @@ mod tests {
                 json!({"skill_feedback": [{"name": "x", "verdict": "great"}]})
             )
             .is_err()
+        );
+    }
+
+    /// The path a localized link names (`file://`, percent-encoded), as the transcript reads it.
+    fn linked(text: &str) -> String {
+        let i = text.rfind("](file://").unwrap() + 9;
+        let end = i + text[i..].find(')').unwrap();
+        urlencoding::decode(&text[i..end]).unwrap().into_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_copy_the_local_images_they_show_into_the_data_folder() {
+        let (core, _llm, _dir) =
+            testutil::core((0..10).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let input = BotInput {
+            name: "Ann".into(),
+            model: "test/m".into(),
+            ..Default::default()
+        };
+        let bot = bots::create(&core, &input).unwrap();
+        let task = tasks::create(&core, bot.id, &TaskInput::brief("A", "go")).unwrap();
+        eventually(|| tasks::get(&core, task.id).unwrap().status == "done").await;
+        let main = tools::task_tools(&core, bot.id);
+        let sub = tools::sub_agent_tools(&core, bot.id, task.id);
+
+        // Outside the data folder, a name with a space as a screenshot folder may have.
+        let shots = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\nimage".to_vec();
+        let (shot, text) = (
+            shots.path().join("a shot.png"),
+            shots.path().join("notes.png"),
+        );
+        std::fs::write(&shot, &png).unwrap();
+        std::fs::write(&text, "not an image").unwrap();
+        let url = format!("file://{}/a%20shot.png", shots.path().display());
+        let explanation = format!(
+            "Before ![shot](<{}>) and `![code](/missing.png)`, [the file]({}) ![notes](/x/notes.txt) after.",
+            shot.display(),
+            text.display()
+        );
+        let args = json!({
+            "explanation": explanation,
+            "decisions": [{"id": "q", "question": format!("Like ![s]({url})?"), "options": ["a"]}],
+        });
+        let (out, err) = call(&main, "report", args).await;
+        assert!(!err, "{out}");
+        let e = get(&core, 1).unwrap();
+        let copy = linked(&e.body.explanation);
+        let outputs = crate::agent::spill_dir(&core, bot.thread_id);
+        assert!(copy.starts_with(&outputs.display().to_string()), "{copy}");
+        assert_eq!(linked(&e.body.decisions[0].question), copy);
+        // Only the link changed.
+        let i = e.body.explanation.find("](").unwrap() + 2;
+        let end = i + e.body.explanation[i..].find(')').unwrap();
+        assert_eq!(
+            format!("{}{}", &e.body.explanation[..i], &e.body.explanation[end..]),
+            explanation.replacen(&format!("<{}>", shot.display()), "", 1)
+        );
+        // The copy stays readable after the original is gone.
+        std::fs::remove_file(&shot).unwrap();
+        assert_eq!(crate::tools::image::read_output(&core, &copy).unwrap(), png);
+
+        // Missing images and files that are not images refuse the report, copying nothing.
+        let before = std::fs::read_dir(&outputs).unwrap().count();
+        let (out, err) = call(&main, "report", report(&explanation, &["r"])).await;
+        assert!(
+            err && out.contains(&shot.display().to_string()) && out.contains("Take them again"),
+            "{out}"
+        );
+        let not_image = format!("![n]({})", text.display());
+        let (out, err) = call(&sub, "report", report(&not_image, &["r"])).await;
+        assert!(err && out.contains("notes.png"), "{out}");
+        assert_eq!(std::fs::read_dir(&outputs).unwrap().count(), before);
+        assert_eq!(list(&core, None, 0).unwrap().len(), 1);
+
+        // An image already in the data folder stays where it is.
+        let inside = format!(
+            "![copy]({copy}) ![again](file://{})",
+            copy.replace(' ', "%20")
+        );
+        let (out, err) = call(&sub, "report", report(&inside, &["r"])).await;
+        assert!(!err, "{out}");
+        let e = list(&core, Some(bot.id), 0)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.task_id.is_some())
+            .unwrap();
+        assert_eq!(e.body.explanation, inside);
+        assert_eq!(std::fs::read_dir(&outputs).unwrap().count(), before);
+
+        // A task's own report copies into the task's thread folder.
+        let other = shots.path().join("b.png");
+        std::fs::write(&other, &png).unwrap();
+        let (out, err) = call(
+            &sub,
+            "report",
+            report(&format!("![b]({})", other.display()), &["s"]),
+        )
+        .await;
+        assert!(!err, "{out}");
+        let e = list(&core, Some(bot.id), 0)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.task_id.is_some())
+            .unwrap();
+        let task_copy = linked(&e.body.explanation);
+        assert!(
+            task_copy.starts_with(
+                &crate::agent::spill_dir(&core, task.thread_id)
+                    .display()
+                    .to_string()
+            ),
+            "{task_copy}"
         );
     }
 

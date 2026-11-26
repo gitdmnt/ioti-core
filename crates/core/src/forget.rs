@@ -743,6 +743,19 @@ fn resolve(c: &Connection, plan: &Plan) -> anyhow::Result<Resolved> {
             PlanItem::DeleteToolOutputFile { path, reason } => {
                 r.files.insert(path.clone(), reason.clone());
             }
+            // The copies of the images it shows (`report_images`).
+            PlanItem::DeleteReport { id, .. } => {
+                let body: Option<String> = c
+                    .query_row("SELECT body FROM task_reports WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                for path in tool_output_refs(&body.unwrap_or_default()) {
+                    r.files
+                        .entry(path)
+                        .or_insert_with(|| "referenced by a deleted report".into());
+                }
+            }
             _ => {}
         }
     }
@@ -2722,6 +2735,65 @@ mod tests {
                 && seen.contains("note: zebra too"),
             "{seen}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_report_deletes_the_copies_of_its_images() {
+        let core = core(vec![
+            ScriptedLlm::tool_call(
+                "r1",
+                "delete_report",
+                json!({ "id": 1, "reason": "about the target" }),
+            ),
+            ScriptedLlm::text("proposed"),
+            ScriptedLlm::text("DONE"),
+        ]);
+        // As `report_images::localize` writes them: under the author's thread, linked by `file://` URL.
+        let dir = core.data_dir.join("tool-outputs/1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (shown, other) = (dir.join("report-5-1.png"), dir.join("c1.txt"));
+        std::fs::write(&shown, b"\x89PNG").unwrap();
+        std::fs::write(&other, "kept").unwrap();
+        let body = json!({
+            "explanation": format!("![shot](file://{})", shown.display()),
+            "outcome": "zebra",
+        });
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0);
+                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0);",
+                )?;
+                c.execute(
+                    "INSERT INTO task_reports(id, bot_id, body, raw, note, created_at, updated_at)
+                       VALUES (1, 1, ?1, '', '', 0, 0)",
+                    [body.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut rx = core.events.subscribe();
+        let job = start(core.clone(), Some(1), "zebra".into()).unwrap();
+        assert_eq!(
+            wait_state(&mut rx, job, &["ready", "failed"]).await,
+            "ready"
+        );
+        let items = preview(&core, job).unwrap();
+        let ops: Vec<(&str, Option<&str>)> = items
+            .iter()
+            .map(|i| (i.op.as_str(), i.path.as_deref()))
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                ("delete_report", None),
+                ("delete_tool_output_file", Some("1/report-5-1.png"))
+            ]
+        );
+        apply(core.clone(), job).await.unwrap();
+        assert_eq!(count(&core, "SELECT count(*) FROM task_reports"), 0);
+        assert!(!shown.exists());
+        assert!(other.exists());
     }
 
     #[test]
