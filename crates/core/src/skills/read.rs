@@ -1,6 +1,7 @@
 //! Using skills: the list the prompt carries (design-skills 5.1) and the `skill` tool's lookup and read (5.3), which
 //! counts the reads.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use rusqlite::params;
@@ -24,6 +25,23 @@ fn cut(text: &str, chars: usize) -> String {
     let mut s: String = text.chars().take(chars.saturating_sub(1)).collect();
     s.push('…');
     s
+}
+
+/// What `view`'s list holds: each listed skill's name and its description as one list line shows it (before the
+/// budget cuts). The prompt's section and the mid-epoch notice (`notice`) are both made from this.
+pub type Listing = BTreeMap<String, String>;
+
+pub fn listing(skills: &[Skill], view: View) -> Listing {
+    resolve(skills, view)
+        .into_iter()
+        .filter(Resolved::listed)
+        .map(|r| {
+            (
+                r.skill.name.clone(),
+                cut(&r.skill.description, LIST_DESCRIPTION_CHARS),
+            )
+        })
+        .collect()
 }
 
 /// The prompt section for `view` (empty without a listed skill, so the section is skipped). Names come in order;
@@ -82,18 +100,22 @@ pub fn list_section(skills: &[Skill], view: View) -> String {
     out
 }
 
-/// The prompt section for `view`, after a scan so a file the user just put down is in it.
-pub fn render_section(core: &Core, view: View) -> String {
+/// Every row, after a scan so a file the user just put down is in them (None: the table could not be read).
+pub(super) fn scanned(core: &Core) -> Option<Vec<Skill>> {
     if let Err(e) = sync(core) {
         tracing::warn!("skills: scan failed: {e:#}");
     }
-    match core.db.with(|c| list(c)) {
-        Ok(all) => list_section(&all, view),
-        Err(e) => {
-            tracing::warn!("skills: cannot list: {e:#}");
-            String::new()
-        }
-    }
+    core.db
+        .with(|c| list(c))
+        .inspect_err(|e| tracing::warn!("skills: cannot list: {e:#}"))
+        .ok()
+}
+
+/// The prompt section for `view`, after a scan, and the listing it was made from (kept with the frozen prefix so
+/// later changes can be told, `notice`).
+pub fn render_section(core: &Core, view: View) -> (String, Listing) {
+    let all = scanned(core).unwrap_or_default();
+    (list_section(&all, view), listing(&all, view))
 }
 
 /// The skill `view` gets under `name`: the strongest of that name (4.2), disabled or not. Scans once more before

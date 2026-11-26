@@ -3,7 +3,8 @@
 //! (carrying a lock over when a skill directory moves, 7.4) and resolves name collisions for one bot or task.
 //! Discovery itself is read-only towards skill directories; `read` (the prompt list and the `skill` tool) and
 //! `write` (global and per-bot skills only) are the submodules that use and change them; `judge` decides from
-//! numbers whether a finished task turn goes to the skill review (6.2, 6.3).
+//! numbers whether a finished task turn goes to the skill review (6.2, 6.3); `notice` tells a running
+//! conversation what changed in its frozen list.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -927,11 +928,13 @@ pub fn resolve(skills: &[Skill], view: View) -> Vec<Resolved<'_>> {
 
 mod history;
 mod judge;
+mod notice;
 mod read;
 mod write;
 
 pub use history::*;
 pub use judge::*;
+pub use notice::*;
 pub use read::*;
 pub use write::*;
 

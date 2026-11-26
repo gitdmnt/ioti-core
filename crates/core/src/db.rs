@@ -118,6 +118,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("task_reports", "card_event", "INTEGER"),
     ("skills", "origin_dir", "TEXT"),
     ("skills", "stash_dir", "TEXT"),
+    ("prefix_snapshots", "skills", "TEXT"),
 ];
 
 /// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.

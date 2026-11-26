@@ -1064,7 +1064,7 @@ fn prepare(
         }
     };
     let prefix = prefix::for_task(core, &bot, task, &cwd)?;
-    let (_, messages) = thread::load_live(core, task.thread_id)?;
+    let (_, mut messages) = thread::load_live(core, task.thread_id)?;
     let mut tools = task_tools(core, &bot, task.id, task.project_id);
     if let (Some(p), Some(_)) = (&project, &task.worktree) {
         // The task's `bash` refuses commands that name the main checkout (design 5.3).
@@ -1078,6 +1078,9 @@ fn prepare(
         }
     }
     let needs_model = bots::needs_model(&messages);
+    if needs_model {
+        bots::tell_skills(core, task.thread_id, skill_view(task), &mut messages);
+    }
     let ctx = Context {
         system: prefix.blocks,
         messages,

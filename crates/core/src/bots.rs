@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::memory;
 use crate::{
-    Core, CoreEvent, compaction, consolidate, forms, now_ms, persona, prefix, roles, thread, tools,
+    Core, CoreEvent, compaction, consolidate, forms, now_ms, persona, prefix, roles, skills,
+    thread, tools,
 };
 
 const MAX_STEPS: usize = 100;
@@ -767,6 +768,33 @@ pub(crate) fn needs_model(messages: &[Message]) -> bool {
     }
 }
 
+/// Ends a new turn's input with the skills notice (`skills::notice`) when the skills changed since the frozen list.
+/// A resumed turn (history ending in tool results) gets it at its next head instead. Never fails the turn.
+pub(crate) fn tell_skills(
+    core: &Core,
+    thread_id: i64,
+    view: skills::View,
+    messages: &mut Vec<Message>,
+) {
+    if !matches!(
+        messages.iter().rev().find(|m| !thread::is_note(m)),
+        Some(Message::User { .. })
+    ) {
+        return;
+    }
+    let told = skills::notice(core, thread_id, view).and_then(|text| {
+        let Some(text) = text else { return Ok(None) };
+        let msg = user(text);
+        thread::append_input(core, thread_id, &msg, "system")?;
+        Ok(Some(msg))
+    });
+    match told {
+        Ok(Some(msg)) => messages.push(msg),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("skills notice for thread {thread_id}: {e:#}"),
+    }
+}
+
 /// Mirrors the turn's stream into the status: `thinking` per request, `working` while tools run.
 /// Updates stop once the turn is cancelled (an interrupt has already set `waiting`).
 fn watch_status(
@@ -879,6 +907,15 @@ async fn run_turn(
     if !needs_model(&ctx.messages) {
         return Ok(());
     }
+    tell_skills(
+        core,
+        bot.thread_id,
+        skills::View {
+            bot: Some(bot.id),
+            project: None,
+        },
+        &mut ctx.messages,
+    );
     // The turn = the trailing user inputs plus everything the loop appends.
     let turn_start = ctx
         .messages
@@ -1472,6 +1509,45 @@ mod tests {
             2,
             "prewarm must not write to the thread"
         );
+    }
+
+    /// A skill put down mid-epoch is told once at the next turn's head; the frozen prefix stays as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_added_mid_epoch_is_told_once_without_touching_the_prefix() {
+        let (core, llm, _dir) =
+            testutil::core((0..6).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let bot = new_bot(&core);
+        let put = |name: &str| {
+            let d = skills::shared_dir(&core.data_dir).join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join(skills::SKILL_FILE),
+                format!("---\nname: {name}\ndescription: How to {name}\n---\nBody\n"),
+            )
+            .unwrap();
+        };
+        put("first");
+        let turn = |text: &str, n: usize| {
+            send_user_message(&core, bot.id, text.into()).unwrap();
+            let llm = llm.clone();
+            async move { eventually(|| llm.seen.lock().unwrap().len() == n).await }
+        };
+        turn("one", 2).await;
+        put("second");
+        turn("two", 4).await;
+        turn("three", 6).await;
+        let seen = llm.seen.lock().unwrap();
+        let (a, b, c) = (&seen[0], &seen[2], &seen[4]);
+        assert_eq!(a.system, b.system);
+        assert!(!a.system.iter().any(|s| s.text.contains("How to second")));
+        let last = |ctx: &Context| thread::visible_text(ctx.messages.last().unwrap());
+        assert_eq!(
+            last(b),
+            "<system-input>\n[skills] The skills changed since the list in your prompt was written; that list \
+             stays as it is until the next compaction. Use this list instead where they differ:\n\
+             - new: second: How to second\n</system-input>"
+        );
+        assert_eq!(last(c), "three");
     }
 
     #[tokio::test(flavor = "multi_thread")]

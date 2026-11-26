@@ -583,7 +583,7 @@ fn view(bot: i64) -> View {
 }
 
 fn section(e: &Env, bot: i64) -> String {
-    render_section(&e.core, view(bot))
+    render_section(&e.core, view(bot)).0
 }
 
 #[test]
@@ -1253,5 +1253,67 @@ fn moving_to_the_global_directory_is_in_the_history() {
     assert!(
         revert(&e.core, ev[0].id, true).is_err(),
         "a move is not a file write to undo"
+    );
+}
+
+/// Mid-epoch changes (5.4): told once each, against the frozen list and then against what was told; a new epoch's
+/// list has them, and a snapshot from before the listing was stored takes the current one silently.
+#[test]
+fn changes_mid_epoch_are_told_once() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    let shared = shared_dir(&e.data);
+    write_skill(&shared, "keep", &skill_text("keep", "Kept"));
+    write_skill(&shared, "edit", &skill_text("edit", "Old words"));
+    write_skill(&shared, "drop", &skill_text("drop", "Dropped"));
+    let tell = || notice(&e.core, a.thread_id, view(a.id)).unwrap();
+    assert_eq!(tell(), None, "no snapshot yet: the next prompt lists all");
+    let p = crate::prefix::for_bot(&e.core, &a).unwrap();
+    assert_eq!(tell(), None);
+
+    write_skill(&shared, "edit", &skill_text("edit", "New words"));
+    std::fs::remove_dir_all(shared.join("drop")).unwrap();
+    write_skill(&shared, "add", &skill_text("add", "Added"));
+    let text = tell().unwrap();
+    assert!(
+        text.ends_with(
+            "\n- new: add: Added\n- new description: edit: New words\n- gone (no longer available): drop\n</system-input>"
+        ),
+        "{text}"
+    );
+    assert_eq!(tell(), None, "told once");
+    // A skill switched off leaves the list like a removed one.
+    let id = e.row("keep", Kind::Shared).id;
+    e.core
+        .db
+        .with(|c| Ok(c.execute("UPDATE skills SET disabled = 1 WHERE id = ?1", [id])?))
+        .unwrap();
+    assert!(
+        tell()
+            .unwrap()
+            .contains("\n- gone (no longer available): keep\n")
+    );
+    assert_eq!(
+        crate::prefix::for_bot(&e.core, &a).unwrap(),
+        p,
+        "prefix untouched"
+    );
+
+    crate::thread::bump_epoch(&e.core, a.thread_id).unwrap();
+    let p = crate::prefix::for_bot(&e.core, &a).unwrap();
+    assert!(p.blocks.iter().any(|b| b.text.contains("- add: Added")));
+    assert_eq!(tell(), None);
+
+    e.core
+        .db
+        .with(|c| Ok(c.execute("UPDATE prefix_snapshots SET skills = NULL", [])?))
+        .unwrap();
+    write_skill(&shared, "late", &skill_text("late", "Late"));
+    assert_eq!(tell(), None, "no stored listing: taken as it is now");
+    std::fs::remove_dir_all(shared.join("late")).unwrap();
+    assert!(
+        tell()
+            .unwrap()
+            .contains("- gone (no longer available): late")
     );
 }

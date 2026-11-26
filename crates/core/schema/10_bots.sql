@@ -132,7 +132,8 @@ CREATE TABLE IF NOT EXISTS prefix_snapshots (
   thread_id INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
   epoch INTEGER NOT NULL,
   blocks TEXT NOT NULL,
-  hashes TEXT NOT NULL
+  hashes TEXT NOT NULL,
+  skills TEXT  -- JSON {name: description}: the skill list of `blocks`, then of each change told since (skills::notice)
 );
 
 -- visibility: pinned (full text in the prompt) | indexed (title + id in the prompt, body via search/get) | search (not in the prompt)

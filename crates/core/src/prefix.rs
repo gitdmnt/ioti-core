@@ -40,17 +40,19 @@ pub fn tools_hash(tools: &[ToolDef]) -> String {
 }
 
 /// The frozen prefix for the thread's current epoch. On the first request of an epoch `render` produces
-/// (section, text) pairs; empty sections are skipped and the last block gets a Long cache breakpoint.
+/// (section, text) pairs and the skill listing the `skills` section was made from (stored with the snapshot for
+/// `skills::notice`); empty sections are skipped and the last block gets a Long cache breakpoint.
 pub fn frozen(
     core: &Core,
     thread_id: i64,
-    render: impl FnOnce() -> anyhow::Result<Vec<(String, String)>>,
+    render: impl FnOnce() -> anyhow::Result<(Vec<(String, String)>, skills::Listing)>,
 ) -> anyhow::Result<Prefix> {
     let epoch = thread::epoch(core, thread_id)?;
     if let Some(p) = load(core, thread_id, Some(epoch))? {
         return Ok(p);
     }
-    let sections: Vec<(String, String)> = render()?
+    let (sections, listed) = render()?;
+    let sections: Vec<(String, String)> = sections
         .into_iter()
         .filter(|(_, t)| !t.trim().is_empty())
         .collect();
@@ -68,15 +70,17 @@ pub fn frozen(
         .iter()
         .map(|(name, t)| (name.clone(), hash(t)))
         .collect();
-    let (b, h) = (
+    let (b, h, l) = (
         serde_json::to_string(&blocks)?,
         serde_json::to_string(&hashes)?,
+        serde_json::to_string(&listed)?,
     );
     core.db.with(|c| {
         c.execute(
-            "INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(thread_id) DO UPDATE SET epoch = excluded.epoch, blocks = excluded.blocks, hashes = excluded.hashes",
-            params![thread_id, epoch, b, h],
+            "INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes, skills) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(thread_id) DO UPDATE SET epoch = excluded.epoch, blocks = excluded.blocks,
+               hashes = excluded.hashes, skills = excluded.skills",
+            params![thread_id, epoch, b, h, l],
         )?;
         Ok(())
     })?;
@@ -114,7 +118,14 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
             .find(|m| matches!(m, router::Message::User { .. }) && !thread::is_note(m))
             .map(thread::visible_text)
             .unwrap_or_default();
-        Ok(vec![
+        let (skill_list, listed) = skills::render_section(
+            core,
+            skills::View {
+                bot: Some(bot.id),
+                project: None,
+            },
+        );
+        let sections = vec![
             ("system".into(), role_prompt(core, bot)),
             (
                 "soul".into(),
@@ -124,16 +135,7 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
                 "user".into(),
                 persona::render_user(&persona::read_user(core)),
             ),
-            (
-                "skills".into(),
-                skills::render_section(
-                    core,
-                    skills::View {
-                        bot: Some(bot.id),
-                        project: None,
-                    },
-                ),
-            ),
+            ("skills".into(), skill_list),
             ("memory".into(), render_bot_memory(core, bot.id, &query)?),
             (
                 "history".into(),
@@ -141,7 +143,8 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
                     .map(|s| format!("# Summary of the conversation so far\n\n{s}"))
                     .unwrap_or_default(),
             ),
-        ])
+        ];
+        Ok((sections, listed))
     })
 }
 
@@ -262,29 +265,28 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
             s.push_str(&format!("\n\n# {name}'s role (context)\n\n"));
             s.push_str(bot.role_prompt.trim());
         }
-        Ok(vec![
+        let (skill_list, listed) = skills::render_section(
+            core,
+            skills::View {
+                bot: Some(bot.id),
+                project: task.project_id,
+            },
+        );
+        let sections = vec![
             ("system".into(), s),
             (
                 "user".into(),
                 persona::render_user(&persona::read_user(core)),
             ),
-            (
-                "skills".into(),
-                skills::render_section(
-                    core,
-                    skills::View {
-                        bot: Some(bot.id),
-                        project: task.project_id,
-                    },
-                ),
-            ),
+            ("skills".into(), skill_list),
             (
                 "history".into(),
                 summary
                     .map(|s| format!("# Summary of the work so far\n\n{s}"))
                     .unwrap_or_default(),
             ),
-        ])
+        ];
+        Ok((sections, listed))
     })
 }
 
