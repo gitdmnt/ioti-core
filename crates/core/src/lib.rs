@@ -17,6 +17,7 @@ pub mod judge;
 pub mod limits;
 pub mod memory;
 pub mod mcp;
+pub mod mcp_config;
 pub mod persona;
 pub mod prefix;
 pub mod recall;

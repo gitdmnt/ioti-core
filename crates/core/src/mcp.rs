@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-const VERSION: &str = "2025-03-26";
+const VERSION: &str = "2025-06-18";
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -188,7 +188,7 @@ impl State {
             .and_then(Value::as_str)
             .context("MCP initialize missing protocolVersion")?;
         ensure!(
-            matches!(version, "2025-03-26" | "2024-11-05"),
+            matches!(version, "2025-06-18" | "2025-03-26" | "2024-11-05"),
             "unsupported MCP protocol version {version}"
         );
         self.version = Some(version.to_owned());

@@ -1112,6 +1112,14 @@ async fn run_turn(
     let mut merge_trouble = false;
     let (result, ran) = match prepared {
         Ok((mut ctx, mut params, needs_model)) => {
+            if needs_model {
+                let extra = tokio::select! {
+                    _ = cancel.cancelled() => Vec::new(),
+                    extra = crate::mcp_config::configured(core, task.bot_id, task.project_id) => extra,
+                };
+                ctx.tools.extend(agent::tool_defs(&extra));
+                params.tools.extend(extra);
+            }
             params.slot = Some(slot.clone());
             // ponytail: a turn that had already ended when the app restarted (`!needs_model`) is not
             // integrated (its `hold_merge` is gone with the filed report); the next turn's end does it.

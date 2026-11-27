@@ -1198,10 +1198,16 @@ async fn run_turn(
         .get(&bot.model)
         .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
 
-    let (mut ctx, tools) = build_context(core, &bot)?;
+    let (mut ctx, mut tools) = build_context(core, &bot)?;
     if !needs_model(&ctx.messages) {
         return Ok(());
     }
+    let extra = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        extra = crate::mcp_config::configured(core, bot.id, None) => extra,
+    };
+    ctx.tools.extend(agent::tool_defs(&extra));
+    tools.extend(extra);
     // Only a batch with a message from the user gets a recall, after its inputs (before the skills notice; `recall.rs`).
     if by_user {
         recall::attach(core, &bot, &said.join("\n"), &mut ctx.messages);
