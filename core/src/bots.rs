@@ -1,11 +1,14 @@
-//! OWNER: CoreBots. Bot roster CRUD and the per-bot turn runtime.
+//! OWNER: CoreBots. Bot roster CRUD and the turn runtime.
 //!
-//! Each bot has one eternal `bot` thread and one queue task. User messages cancel the running turn and run
-//! next; other inputs (routines, task reports, letters from other bots) wait and are batched into one turn.
+//! Each bot has one eternal `bot` thread, its main conversation. Every thread of a bot that runs turns has a queue
+//! task of its own (`Handle`, keyed by thread id; `handle` gives the main one). User messages cancel the running
+//! turn and run next; other inputs (routines, task reports, letters from other bots) wait and are batched into
+//! one turn. The memory work after turns (update pass, compaction, consolidation) runs one at a time per bot
+//! (`Lane`), whichever thread it comes from, since it writes the same memory.
 //!
-//! Status: `thinking` while a request streams, `working` while tools run, `waiting` while input is queued
-//! behind an interrupt or the current turn, `blocked` on error, else `idle`. A reply that ended off screen is
-//! marked unread (`unread.rs`).
+//! Status (of the main conversation, `bots.status`): `thinking` while a request streams, `working` while tools
+//! run, `waiting` while input is queued behind an interrupt or the current turn, `blocked` on error, else
+//! `idle`. A reply that ended off screen is marked unread (`unread.rs`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -206,13 +209,15 @@ pub fn update(core: &Core, id: i64, input: &BotInput) -> anyhow::Result<Bot> {
 /// Deletes the bot with its thread, tasks, memories and routines, and its spilled tool outputs.
 pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
     get(core, id)?;
-    if let Some(h) = runtimes()
-        .lock()
-        .unwrap()
-        .get_mut(&core_key(core))
-        .and_then(|r| r.bots.remove(&id))
-    {
-        h.turn.lock().unwrap().cancel();
+    if let Some(rt) = runtimes().lock().unwrap().get_mut(&core_key(core)) {
+        rt.threads.retain(|_, h| {
+            if h.bot_id == id {
+                h.turn.lock().unwrap().cancel();
+            }
+            h.bot_id != id
+        });
+        rt.main.remove(&id);
+        rt.lanes.remove(&id);
     }
     crate::tasks::abort_bot(core, id);
     crate::discord::forget_bot(core, id);
@@ -284,7 +289,14 @@ enum Input {
     },
 }
 
+/// The queue of one conversation: a thread of the bot and the task that runs its turns one at a time.
 struct Handle {
+    bot_id: i64,
+    thread_id: i64,
+    /// The bot's main conversation (`Bot.thread_id`): only its status goes to `bots.status`.
+    main: bool,
+    /// Shared by all the bot's threads.
+    lane: Arc<Lane>,
     tx: mpsc::UnboundedSender<Input>,
     /// Inputs sent but not yet taken into a turn.
     pending: AtomicUsize,
@@ -294,15 +306,43 @@ struct Handle {
     last_request: Mutex<Option<Instant>>,
     /// Last status written; the lock orders concurrent updates.
     status: Mutex<String>,
-    /// Held by the update pass, compaction and consolidation so they never overlap.
-    maint: tokio::sync::Mutex<()>,
-    /// When this process last started a consolidation pass (failed passes leave no log memory).
-    last_consolidation: Mutex<Option<i64>>,
     /// `chain` of the letters that started the current (or last) turn; 0 when a user message or no letter did.
     chain: AtomicU32,
 }
 
+/// What the bot's conversations share: their memory work writes the same memory.
+#[derive(Default)]
+struct Lane {
+    /// Held by the update pass, compaction and consolidation so they never overlap, whichever thread runs them.
+    maint: tokio::sync::Mutex<()>,
+    /// When this process last started a consolidation pass (failed passes leave no log memory).
+    last_consolidation: Mutex<Option<i64>>,
+}
+
 impl Handle {
+    fn new(
+        bot_id: i64,
+        thread_id: i64,
+        main: bool,
+        lane: Arc<Lane>,
+        tx: mpsc::UnboundedSender<Input>,
+        status: String,
+    ) -> Self {
+        Handle {
+            bot_id,
+            thread_id,
+            main,
+            lane,
+            tx,
+            pending: AtomicUsize::new(0),
+            turn: Mutex::new(CancellationToken::new()),
+            busy: AtomicBool::new(false),
+            last_request: Mutex::new(None),
+            status: Mutex::new(status),
+            chain: AtomicU32::new(0),
+        }
+    }
+
     fn send(&self, input: Input) -> anyhow::Result<()> {
         if !matches!(input, Input::Queued) {
             self.pending.fetch_add(1, Ordering::SeqCst);
@@ -312,29 +352,39 @@ impl Handle {
             .map_err(|_| anyhow::anyhow!("bot runtime stopped"))
     }
 
-    /// Writes `status` when it differs from the current one and `when(current)` holds.
-    fn set_status_if(
-        &self,
-        core: &Core,
-        bot_id: i64,
-        status: &str,
-        when: impl FnOnce(&str) -> bool,
-    ) {
+    /// The bot as this conversation sees it: `thread_id` is the queue's thread.
+    fn bot(&self, core: &Core) -> anyhow::Result<Bot> {
+        Ok(Bot {
+            thread_id: self.thread_id,
+            ..get(core, self.bot_id)?
+        })
+    }
+
+    /// Writes `status` when it differs from the current one and `when(current)` holds. Only the main
+    /// conversation's status is stored and told (`bots.status`, `CoreEvent::BotStatus`).
+    fn set_status_if(&self, core: &Core, status: &str, when: impl FnOnce(&str) -> bool) {
         let mut cur = self.status.lock().unwrap();
         if *cur != status && when(&cur) {
             *cur = status.to_string();
-            set_status(core, bot_id, status);
+            if self.main {
+                set_status(core, self.bot_id, status);
+            }
         }
     }
 
-    fn set_status(&self, core: &Core, bot_id: i64, status: &str) {
-        self.set_status_if(core, bot_id, status, |_| true);
+    fn set_status(&self, core: &Core, status: &str) {
+        self.set_status_if(core, status, |_| true);
     }
 }
 
 struct Runtime {
     core: Weak<Core>,
-    bots: HashMap<i64, Arc<Handle>>,
+    /// Keyed by thread id.
+    threads: HashMap<i64, Arc<Handle>>,
+    /// Each bot's main thread (`Bot.thread_id`, fixed at creation), so `handle` asks the database once.
+    main: HashMap<i64, i64>,
+    /// Keyed by bot id.
+    lanes: HashMap<i64, Arc<Lane>>,
 }
 
 /// Keyed by Core address so several Cores (tests) never share queues.
@@ -348,39 +398,69 @@ fn core_key(core: &Core) -> usize {
     core as *const Core as usize
 }
 
-fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
-    let mut all = runtimes().lock().unwrap();
-    let rt = all.entry(core_key(core)).or_insert_with(|| Runtime {
+/// The Core's runtime, new when the Core is new or a dropped Core's address was reused.
+fn runtime<'a>(all: &'a mut HashMap<usize, Runtime>, core: &Arc<Core>) -> &'a mut Runtime {
+    let fresh = || Runtime {
         core: Arc::downgrade(core),
-        bots: HashMap::new(),
-    });
+        threads: HashMap::new(),
+        main: HashMap::new(),
+        lanes: HashMap::new(),
+    };
+    let rt = all.entry(core_key(core)).or_insert_with(fresh);
     if rt.core.upgrade().is_none() {
-        // A dropped Core's address was reused.
-        *rt = Runtime {
-            core: Arc::downgrade(core),
-            bots: HashMap::new(),
-        };
+        *rt = fresh();
     }
-    rt.bots
-        .entry(bot_id)
-        .or_insert_with(|| {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let status = get(core, bot_id).map_or_else(|_| "idle".to_string(), |b| b.status);
-            let h = Arc::new(Handle {
+    rt
+}
+
+/// The bot's main thread; None for an unknown bot.
+fn main_thread(core: &Arc<Core>, bot_id: i64) -> Option<i64> {
+    let mut all = runtimes().lock().unwrap();
+    let rt = runtime(&mut all, core);
+    if let Some(t) = rt.main.get(&bot_id) {
+        return Some(*t);
+    }
+    let t = get(core, bot_id).ok()?.thread_id;
+    rt.main.insert(bot_id, t);
+    Some(t)
+}
+
+/// The queue of the bot's main conversation. An unknown bot gets a queue that is not kept and takes no input.
+fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
+    match main_thread(core, bot_id) {
+        Some(thread_id) => thread_handle(core, bot_id, thread_id),
+        None => {
+            let (tx, _) = mpsc::unbounded_channel();
+            Arc::new(Handle::new(
+                bot_id,
+                0,
+                false,
+                Arc::default(),
                 tx,
-                pending: AtomicUsize::new(0),
-                turn: Mutex::new(CancellationToken::new()),
-                busy: AtomicBool::new(false),
-                last_request: Mutex::new(None),
-                status: Mutex::new(status),
-                maint: tokio::sync::Mutex::new(()),
-                last_consolidation: Mutex::new(None),
-                chain: AtomicU32::new(0),
-            });
-            core.spawn(queue(Arc::downgrade(core), bot_id, h.clone(), rx));
-            h
-        })
-        .clone()
+                "idle".into(),
+            ))
+        }
+    }
+}
+
+/// The queue of `thread_id`, a thread of the bot, started on first use.
+fn thread_handle(core: &Arc<Core>, bot_id: i64, thread_id: i64) -> Arc<Handle> {
+    let main = main_thread(core, bot_id) == Some(thread_id);
+    let mut all = runtimes().lock().unwrap();
+    let rt = runtime(&mut all, core);
+    if let Some(h) = rt.threads.get(&thread_id) {
+        return h.clone();
+    }
+    let status = match main {
+        true => get(core, bot_id).map_or_else(|_| "idle".to_string(), |b| b.status),
+        false => "idle".to_string(),
+    };
+    let lane = rt.lanes.entry(bot_id).or_default().clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let h = Arc::new(Handle::new(bot_id, thread_id, main, lane, tx, status));
+    rt.threads.insert(thread_id, h.clone());
+    core.spawn(queue(Arc::downgrade(core), h.clone(), rx));
+    h
 }
 
 /// Resets stale statuses, demotes expired memories, gives open report queue entries from before report cards
@@ -463,7 +543,7 @@ pub fn send_user_input(
     let h = handle(core, bot_id);
     h.turn.lock().unwrap().cancel();
     if h.busy.load(Ordering::SeqCst) {
-        h.set_status(core, bot_id, "waiting");
+        h.set_status(core, "waiting");
     }
     h.send(Input::User {
         content,
@@ -652,7 +732,7 @@ pub async fn prewarm(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<()> {
         }
         *last = Some(Instant::now());
     }
-    let bot = get(core, bot_id)?;
+    let bot = h.bot(core)?;
     let model = core
         .catalog
         .get(&bot.model)
@@ -694,16 +774,13 @@ pub async fn prewarm(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn queue(
-    core: Weak<Core>,
-    bot_id: i64,
-    h: Arc<Handle>,
-    mut rx: mpsc::UnboundedReceiver<Input>,
-) {
+/// The loop of one thread's queue. Messages queued with `queue_user_message` belong to the main conversation.
+async fn queue(core: Weak<Core>, h: Arc<Handle>, mut rx: mpsc::UnboundedReceiver<Input>) {
+    let bot_id = h.bot_id;
     loop {
         // A queued message waits in the table: take it without waiting for input (`Input::Queued` only wakes).
         let waiting = match core.upgrade() {
-            Some(core) => has_queued(&core, bot_id).unwrap_or(false),
+            Some(core) => h.main && has_queued(&core, bot_id).unwrap_or(false),
             None => break,
         };
         let mut batch = Vec::new();
@@ -752,6 +829,7 @@ async fn queue(
         if !batch
             .iter()
             .any(|i| matches!(i, Input::User { .. } | Input::Resume))
+            && h.main
             && let Some(content) = take_queued(&core, bot_id)
         {
             batch.insert(
@@ -772,7 +850,7 @@ async fn queue(
         h.busy.store(true, Ordering::SeqCst);
         if let Err(e) = run_turn(&core, &h, bot_id, batch, cancel).await {
             tracing::error!("bot {bot_id} turn failed: {e:#}");
-            h.set_status(&core, bot_id, "blocked");
+            h.set_status(&core, "blocked");
             crate::discord::turn_ended(&core, bot_id, None, &[]);
         }
         *h.last_request.lock().unwrap() = Some(Instant::now());
@@ -787,29 +865,31 @@ async fn consolidate_between_turns(
     h: &Handle,
     bot_id: i64,
 ) -> Result<consolidate::Report, String> {
-    let _serial = h.maint.lock().await;
-    let result = run_consolidation(core, h, bot_id).await.and_then(|r| {
-        let thread_id = get(core, bot_id)?.thread_id;
-        core.db.with(|c| {
-            c.execute(
-                "DELETE FROM prefix_snapshots WHERE thread_id = ?1",
-                [thread_id],
-            )?;
-            Ok(())
-        })?;
-        Ok(r)
-    });
+    let _serial = h.lane.maint.lock().await;
+    let result = run_consolidation(core, &h.lane, bot_id)
+        .await
+        .and_then(|r| {
+            let thread_id = get(core, bot_id)?.thread_id;
+            core.db.with(|c| {
+                c.execute(
+                    "DELETE FROM prefix_snapshots WHERE thread_id = ?1",
+                    [thread_id],
+                )?;
+                Ok(())
+            })?;
+            Ok(r)
+        });
     result.map_err(|e| {
         tracing::warn!("bot {bot_id} memory consolidation failed: {e:#}");
         format!("{e:#}")
     })
 }
 
-/// The idle skill curation pass, between turns and under `h.maint` like the memory work (8.1). Merging asks this
-/// bot's model once, and only when skills are alike (8.3). It writes no prompt section: skills that went or
+/// The idle skill curation pass, between turns and under `Lane::maint` like the memory work (8.1). Merging asks
+/// this bot's model once, and only when skills are alike (8.3). It writes no prompt section: skills that went or
 /// changed are told at the next turn (`skills::notice`), so the prefix stays as it is.
 async fn curate_between_turns(core: &Arc<Core>, h: &Handle, bot_id: i64) {
-    let _serial = h.maint.lock().await;
+    let _serial = h.lane.maint.lock().await;
     match crate::skills_curate::idle(core, bot_id, now_ms()).await {
         Ok(Some(r)) if !r.changes.is_empty() || !r.failed.is_empty() => tracing::info!(
             "skill curation: {} changes, {} failed",
@@ -834,9 +914,9 @@ async fn compact_between_turns(
     bot_id: i64,
     focus: Option<String>,
 ) -> Result<bool, String> {
-    let _serial = h.maint.lock().await;
+    let _serial = h.lane.maint.lock().await;
     let result: anyhow::Result<bool> = async {
-        let bot = get(core, bot_id)?;
+        let bot = h.bot(core)?;
         let model = core
             .catalog
             .get(&bot.model)
@@ -865,7 +945,7 @@ async fn compact_between_turns(
             focus.as_deref(),
         )
         .await?;
-        if let Err(e) = run_consolidation(core, h, bot_id).await {
+        if let Err(e) = run_consolidation(core, &h.lane, bot_id).await {
             tracing::warn!("bot {bot_id} memory consolidation failed: {e:#}");
         }
         Ok(true)
@@ -973,17 +1053,10 @@ pub(crate) fn tell_skills(
 fn watch_status(
     core: &Arc<Core>,
     h: &Arc<Handle>,
-    bot: &Bot,
     cancel: &CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let mut rx = core.events.subscribe();
-    let (core, h, cancel, bot_id, thread) = (
-        core.clone(),
-        h.clone(),
-        cancel.clone(),
-        bot.id,
-        bot.thread_id,
-    );
+    let (core, h, cancel, thread) = (core.clone(), h.clone(), cancel.clone(), h.thread_id);
     core.clone().spawn(async move {
         loop {
             let event = match rx.recv().await {
@@ -995,7 +1068,7 @@ fn watch_status(
                     } else {
                         "thinking"
                     };
-                    h.set_status_if(&core, bot_id, status, |_| !cancel.is_cancelled());
+                    h.set_status_if(&core, status, |_| !cancel.is_cancelled());
                     continue;
                 }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1013,7 +1086,7 @@ fn watch_status(
                 } => "working",
                 _ => continue,
             };
-            h.set_status_if(&core, bot_id, status, |_| !cancel.is_cancelled());
+            h.set_status_if(&core, status, |_| !cancel.is_cancelled());
         }
     })
 }
@@ -1147,7 +1220,7 @@ async fn run_turn(
     batch: Vec<Input>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let bot = get(core, bot_id)?;
+    let bot = h.bot(core)?;
 
     let mut replies = Vec::new();
     let mut system = Vec::new();
@@ -1238,7 +1311,7 @@ async fn run_turn(
         .iter()
         .rposition(|m| !matches!(m, Message::User { .. }))
         .map_or(0, |i| i + 1);
-    h.set_status(core, bot_id, "thinking");
+    h.set_status(core, "thinking");
 
     let cwd = core.data_dir.join("bots").join(bot_id.to_string());
     std::fs::create_dir_all(&cwd)?;
@@ -1263,7 +1336,7 @@ async fn run_turn(
         attribution: attribution.clone(),
         slot: None,
     };
-    let watcher = watch_status(core, h, &bot, &cancel);
+    let watcher = watch_status(core, h, &cancel);
     let result = async {
         let mut stop = agent::run(core, bot.thread_id, &mut ctx, &params).await?;
         if action_check_needed(
@@ -1304,15 +1377,16 @@ async fn run_turn(
     for r in replies {
         let _ = r.send(answer.clone());
     }
-    let status =
-        if h.pending.load(Ordering::SeqCst) > 0 || has_queued(core, bot_id).unwrap_or(false) {
-            "waiting"
-        } else if stop == StopReason::Error {
-            "blocked"
-        } else {
-            "idle"
-        };
-    h.set_status(core, bot_id, status);
+    let status = if h.pending.load(Ordering::SeqCst) > 0
+        || (h.main && has_queued(core, bot_id).unwrap_or(false))
+    {
+        "waiting"
+    } else if stop == StopReason::Error {
+        "blocked"
+    } else {
+        "idle"
+    };
+    h.set_status(core, status);
     crate::discord::turn_ended(core, bot_id, Some((&answer, stop)), &turn);
     let failed = stop == StopReason::Error;
     if stop != StopReason::Aborted && (failed || !answer.trim().is_empty()) {
@@ -1353,9 +1427,10 @@ struct Compact {
     attribution: Attribution,
 }
 
-/// Post-turn memory work, serialized per bot by `Handle::maint`: the update pass (and the invalidate_note
-/// check), then compaction, then consolidation when the compaction started a new epoch (before that
-/// epoch's prefix is rendered, so the next turn sees the consolidated memory).
+/// Post-turn memory work, serialized per bot by `Lane::maint` whichever of its threads ran the turn: the update
+/// pass (and the invalidate_note check), then compaction of the turn's thread, then consolidation when the
+/// compaction started a new epoch (before that epoch's prefix is rendered, so the next turn sees the
+/// consolidated memory).
 async fn maintain(
     core: Arc<Core>,
     h: Arc<Handle>,
@@ -1364,7 +1439,7 @@ async fn maintain(
     turn: Option<Vec<Message>>,
     compact: Option<Compact>,
 ) {
-    let _serial = h.maint.lock().await;
+    let _serial = h.lane.maint.lock().await;
     if let Some(turn) = turn {
         // Own prompts (no shared cache), so they run on the cheap role (model and effort). Compaction below
         // stays on the turn's model and request options: it reuses the warm conversation cache.
@@ -1395,18 +1470,18 @@ async fn maintain(
     {
         return tracing::warn!("bot {} compaction failed: {e:#}", bot.id);
     }
-    if let Err(e) = run_consolidation(&core, &h, bot.id).await {
+    if let Err(e) = run_consolidation(&core, &h.lane, bot.id).await {
         tracing::warn!("bot {} memory consolidation failed: {e:#}", bot.id);
     }
 }
 
-/// One consolidation pass; the caller holds `h.maint`.
+/// One consolidation pass; the caller holds `Lane::maint`.
 async fn run_consolidation(
     core: &Core,
-    h: &Handle,
+    lane: &Lane,
     bot_id: i64,
 ) -> anyhow::Result<consolidate::Report> {
-    *h.last_consolidation.lock().unwrap() = Some(now_ms());
+    *lane.last_consolidation.lock().unwrap() = Some(now_ms());
     consolidate::run(core, bot_id).await
 }
 
@@ -1451,10 +1526,10 @@ fn queue_idle_consolidations(core: &Arc<Core>) -> anyhow::Result<()> {
             CURATION_QUEUED.store(true, Ordering::SeqCst);
             h.send(Input::Curate)?;
         }
-        let last = *h.last_consolidation.lock().unwrap();
+        let last = *h.lane.last_consolidation.lock().unwrap();
         if consolidate::due(core, bot.id, now, last)? {
             // Set now so the next check does not queue it again while it waits.
-            *h.last_consolidation.lock().unwrap() = Some(now);
+            *h.lane.last_consolidation.lock().unwrap() = Some(now);
             h.send(Input::Consolidate(None))?;
         }
     }
@@ -2526,5 +2601,122 @@ for line in sys.stdin:
         eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
         assert_eq!(get(&core, bot.id).unwrap().unread, 0);
         assert!(notes(&mut events).is_empty());
+    }
+
+    fn system_input(text: &str) -> Input {
+        Input::System {
+            text: text.into(),
+            reply: None,
+            chain: 0,
+        }
+    }
+
+    fn core_with(llm: Arc<dyn router::Llm>) -> (Arc<Core>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(router::Catalog::from_models(vec![testutil::model(200_000)]));
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
+        (core, dir)
+    }
+
+    fn texts(core: &Core, thread_id: i64) -> Vec<String> {
+        let (_, messages) = thread::load_live(core, thread_id).unwrap();
+        messages.iter().map(thread::visible_text).collect()
+    }
+
+    /// Two threads of one bot have queues of their own: the second runs a turn while the main one hangs, and
+    /// neither takes the other's input. They share the bot's lane; only the main one writes `bots.status`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn threads_of_a_bot_run_apart() {
+        let llm = Arc::new(testutil::Hanging {
+            inner: Arc::new(ScriptedLlm::new(vec![
+                ScriptedLlm::text("other reply"),
+                ScriptedLlm::text(NOOP),
+            ])),
+            hang: AtomicUsize::new(1),
+        });
+        let (core, _dir) = core_with(llm.clone());
+        let bot = new_bot(&core);
+        let other = thread::create(&core, "channel", Some(bot.id)).unwrap();
+
+        let main = handle(&core, bot.id);
+        main.send(system_input("to main")).unwrap();
+        eventually(|| llm.hang.load(Ordering::SeqCst) == 0).await;
+
+        let side = thread_handle(&core, bot.id, other);
+        assert!(!Arc::ptr_eq(&main, &side));
+        assert!(Arc::ptr_eq(&main.lane, &side.lane));
+        assert!(Arc::ptr_eq(&main, &handle(&core, bot.id)));
+        assert!(Arc::ptr_eq(&side, &thread_handle(&core, bot.id, other)));
+        side.send(system_input("to other")).unwrap();
+        eventually(|| texts(&core, other).last().map(String::as_str) == Some("other reply")).await;
+
+        assert!(main.busy.load(Ordering::SeqCst));
+        assert_eq!(get(&core, bot.id).unwrap().status, "thinking");
+        let main_texts = texts(&core, bot.thread_id);
+        assert!(main_texts.iter().any(|t| t.contains("to main")));
+        assert!(!main_texts.iter().any(|t| t.contains("to other")));
+        assert!(!texts(&core, other).iter().any(|t| t.contains("to main")));
+
+        cancel(&core, bot.id);
+        eventually(|| !main.busy.load(Ordering::SeqCst)).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+    }
+
+    /// `ScriptedLlm` that holds each update pass request for a while and records how many were in flight at once.
+    struct Gauge {
+        inner: Arc<ScriptedLlm>,
+        now: Arc<AtomicUsize>,
+        max: Arc<AtomicUsize>,
+        done: Arc<AtomicUsize>,
+    }
+
+    impl router::Llm for Gauge {
+        fn stream(
+            &self,
+            model: &router::Model,
+            ctx: &Context,
+            opts: &StreamOptions,
+        ) -> router::EventStream {
+            let events = self.inner.stream(model, ctx, opts);
+            let update = ctx
+                .system
+                .iter()
+                .any(|s| s.text.starts_with("You maintain the long-term memory"));
+            if !update {
+                return events;
+            }
+            let (now, max, done) = (self.now.clone(), self.max.clone(), self.done.clone());
+            Box::pin(futures::StreamExt::flatten(futures::stream::once(
+                async move {
+                    max.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    done.fetch_add(1, Ordering::SeqCst);
+                    events
+                },
+            )))
+        }
+    }
+
+    /// The update passes after turns in two threads of one bot run one after the other (`Lane::maint`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_passes_of_a_bot_never_overlap() {
+        let llm = Arc::new(Gauge {
+            inner: Arc::new(ScriptedLlm::new((0..4).map(|_| ScriptedLlm::text(NOOP)))),
+            now: Arc::default(),
+            max: Arc::default(),
+            done: Arc::default(),
+        });
+        let (core, _dir) = core_with(llm.clone());
+        let bot = new_bot(&core);
+        let other = thread::create(&core, "channel", Some(bot.id)).unwrap();
+
+        handle(&core, bot.id).send(system_input("to main")).unwrap();
+        thread_handle(&core, bot.id, other)
+            .send(system_input("to other"))
+            .unwrap();
+        eventually(|| llm.done.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(llm.max.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.inner.seen.lock().unwrap().len(), 4);
     }
 }

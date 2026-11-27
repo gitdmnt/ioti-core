@@ -647,6 +647,13 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 
 ### P2 実行の列を thread ごとにする
 
+実装済み。
+`core/src/bots.rs` の `Runtime.threads` が thread_id を鍵にした列 (`Handle`) を持ち、`handle(core, bot_id)` はメインの thread の列を返す。
+ほかの thread の列は `thread_handle(core, bot_id, thread_id)` で引く (P3 の `place_handle` はこれを使う)。
+更新パス、無効化の判定、統合、スキルの整理の直列化はボットごとの `Lane` に移した。
+圧縮は列の thread を対象にするが、ターンの後の圧縮は更新パスと統合の間に挟まるので、いまと同じく `Lane` の鍵を持ったまま回す。
+`bots.status` に書くのはメインの列だけで、送信待ち (`queued_inputs`) を取り出すのもメインの列だけである。
+
 - `bots.rs` の `Runtime` の鍵を thread_id にし、メインの列は bot_id から引けるようにする。
 - 更新パスと統合の直列化をボットごとの鍵に移す。
 - 中身を移すだけで、挙動は変えない。
