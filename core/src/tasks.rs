@@ -1921,7 +1921,7 @@ mod tests {
     /// design-skills 6.2 and 6.3: a turn's report feeds `skill_feedback`, and every ended turn is judged.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_report_feeds_the_skill_judgement() {
-        let (core, _llm, dir) = testutil::core(
+        let (core, llm, dir) = testutil::core(
             vec![
                 ScriptedLlm::tool_call("r1", "skill", json!({"name": "greet"})),
                 ScriptedLlm::text("Greeted."),
@@ -1990,16 +1990,10 @@ mod tests {
             feedback,
             vec![("greet".into(), "wrong:says hello".into(), Some(t.id))]
         );
-        // The report wakes the bot, whose relay turn draws on the same script as the task's: let it take its
-        // reply before the next turn starts, or the two race for the scripted turns.
-        eventually(|| {
-            thread::load_live(&core, bot.thread_id)
-                .unwrap()
-                .1
-                .iter()
-                .any(|m| matches!(m, Message::Assistant { .. }))
-        })
-        .await;
+        // The report wakes the bot, whose relay turn and the memory pass after it draw on the same script as
+        // the task's: wait until they have taken theirs (4 task requests, the review, the reply, the memory
+        // pass), or the next turn races them for the scripted turns.
+        eventually(|| llm.seen.lock().unwrap().len() == 7).await;
 
         // A direct message from the user makes the task hard, and it had read a skill; but it went to review
         // one tool call ago, far fewer than `again_after`.
