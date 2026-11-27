@@ -629,6 +629,79 @@ fn accepts(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage) -> bool {
     }
 }
 
+/// A message shown to the `DiscordHook`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HookMessage {
+    pub id: u64,
+    pub channel_id: u64,
+    /// None in a DM.
+    pub guild_id: Option<u64>,
+    pub author_id: u64,
+    pub author_name: String,
+    /// The text as written, the bot's mention included.
+    pub content: String,
+    pub mentions_bot: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HookResult {
+    /// Goes on as usual.
+    Pass,
+    /// The hook dealt with it: the message reaches neither the thread nor any buffer. `Some` is sent to the same
+    /// channel through the normal send path.
+    Handled(Option<String>),
+}
+
+/// Sees each message of a person before the channel's mode and the allow list are looked at (so it works in
+/// any channel, mentioned or not), after the messages of bots and of the bot itself are dropped. Set once
+/// with `set_hook`. Runs on the inbox task: keep it short.
+pub trait DiscordHook: Send + Sync {
+    fn on_message(&self, bot_id: i64, msg: &HookMessage) -> HookResult;
+}
+
+/// Installs the hook (the first call wins). The ioti app installs none.
+pub fn set_hook(core: &Core, hook: Arc<dyn DiscordHook>) {
+    let _ = core.discord_hook.set(hook);
+}
+
+/// Some(reply) when the hook handled `m`.
+fn hooked(
+    core: &Core,
+    bot_id: i64,
+    me: Option<Id<UserMarker>>,
+    m: &DMessage,
+) -> Option<Option<String>> {
+    let hook = core.discord_hook.get()?;
+    if m.author.bot
+        || Some(m.author.id) == me
+        || !matches!(m.kind, MessageType::Regular | MessageType::Reply)
+    {
+        return None;
+    }
+    let msg = HookMessage {
+        id: m.id.get(),
+        channel_id: m.channel_id.get(),
+        guild_id: m.guild_id.map(|g| g.get()),
+        author_id: m.author.id.get(),
+        author_name: m.author.name.clone(),
+        content: m.content.clone(),
+        mentions_bot: me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me)),
+    };
+    match hook.on_message(bot_id, &msg) {
+        HookResult::Pass => None,
+        HookResult::Handled(reply) => Some(reply),
+    }
+}
+
+/// Sends `text` to a channel as the bot, like any reply (split, nobody pinged). For the hook's own replies
+/// and for later messages (a timer, a jail release).
+pub async fn send_to(core: &Core, bot_id: i64, channel_id: u64, text: &str) -> anyhow::Result<()> {
+    let live = live(core, bot_id)
+        .ok_or_else(|| anyhow::anyhow!("bot {bot_id} is not connected to Discord"))?;
+    let channel = Id::new_checked(channel_id).ok_or_else(|| anyhow::anyhow!("bad channel id"))?;
+    send_text(&live, channel, text, i18n::lang(core)).await
+}
+
 /// The text without the bot's own mention.
 fn clean_text(m: &DMessage, me: Option<Id<UserMarker>>) -> String {
     let mut text = m.content.clone();
@@ -689,8 +762,23 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
     let mut content = Vec::new();
     let mut commands = Vec::new();
     let (mut skipped, mut last) = (0, None);
+    let mut handled = 0;
     for m in &batch {
-        if m.id.get() <= seen || !accepts(&cfg, me, m) {
+        if m.id.get() <= seen {
+            continue;
+        }
+        // The hook sees every message of a person, before the channel's mode and the allow list.
+        if let Some(reply) = hooked(core, live.bot_id, me, m) {
+            handled = handled.max(m.id.get());
+            if let Some(text) = reply {
+                let lang = i18n::lang(core);
+                if let Err(e) = send_text(live, m.channel_id, &text, lang).await {
+                    tracing::warn!("discord bot {} hook reply: {e:#}", live.bot_id);
+                }
+            }
+            continue;
+        }
+        if !accepts(&cfg, me, m) {
             continue;
         }
         last = Some(m);
@@ -719,11 +807,17 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
             }
         }
     }
+    if handled > 0 {
+        // Handled messages are not taken again after a reconnect (`catch_up`), but they do not move the reply channel.
+        edit_state(core, live.bot_id, |s| {
+            s.last_message_id = s.last_message_id.max(Some(handled));
+        });
+    }
     let Some(last) = last else { return Ok(()) };
     let channel = last.channel_id;
     edit_state(core, live.bot_id, |s| {
         s.channel_id = Some(channel.get());
-        s.last_message_id = Some(last.id.get());
+        s.last_message_id = s.last_message_id.max(Some(last.id.get()));
     });
     let lang = i18n::lang(core);
     if skipped > 0 {

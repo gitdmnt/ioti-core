@@ -690,7 +690,7 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 - `discord/tests.rs` の既存のテスト (`only_allowed_users_in_dms_or_mentioning_the_bot_in_a_server`、`a_command_mentioning_the_bot_in_a_server_is_still_a_command` など) は、既定の設定で同じ結果になる。
 - 足すテスト：公開のサーバーで、`mention` と `listen` と `off` の振り分け、持ち主の発言が場に入ること、`blocked_users`、新しい項目のない古い設定の読み込み。
 
-### P6b コマンドのフック
+### P6b コマンドのフック (実装済み)
 
 - `DiscordHook` と `Core` の欄、`discord::send_to` (9.3)。
 - 足すテスト：フックが `Handled(Some)` を返した発言で、返事が送られ、ターンが始まらず、thread が増えないこと。フックのない設定で既存のテストがそのまま通ること。
@@ -778,12 +778,12 @@ pub enum HookResult {
 }
 ```
 
-- 置き場所：`Core` にフックの欄を足し、udamanami の実行ファイルが `discord::start` の前に入れる。ioti アプリは入れないので、アプリの挙動は変わらない。
-- 呼ぶ順：6.2 の判定の1番目 (ボットの発言と `blocked_users` を落とす) のあと、チャンネルのモードを見る前に呼ぶ。udamanami のコマンドは、ボットに向けていない発言でも、どのチャンネルでも効くからである。ただし `off` のチャンネルを除くかはフックの側で決められるよう、`HookMessage` に場のモードを入れる。
-- 返事：core の送信 (分割、message reference) を通す。コマンドの発言と返事は thread にも呼ばれていない発言のバッファにも入れない。LLM の会話の文脈に dice の結果が混ざる理由がないからである。
+- 置き場所：`Core` にフックの欄 (`OnceLock`) を足し、udamanami の実行ファイルが `discord::start` の前に `discord::set_hook(core, hook)` で入れる (最初の1回だけ効く)。ioti アプリは入れないので、アプリの挙動は変わらない。
+- 呼ぶ順：実際の経路は `discord::take` である。6.2 の判定の1番目 (ボットの発言と `blocked_users` を落とす) のあと、チャンネルのモードや `allowed_users` を見る前に呼ぶ (実装では、取り込み済みの印 `last_message_id` 以前の発言、ボットと自分の発言、通常の発言と返信以外の種類を落としたあとに `hooked` で呼ぶ。P6 が入るまで `blocked_users` はないので、P6 では `hooked` の手前に `blocked_users` の判定を足す)。udamanami のコマンドは、ボットに向けていない発言でも、どのチャンネルでも効くからである。ただし `off` のチャンネルを除くかはフックの側で決められるよう、P6 の `route` が入ったときに `HookMessage` に場のモードを足す (今の `HookMessage` は `id`、`channel_id`、`guild_id`、`author_id`、`author_name`、`content`、`mentions_bot`)。
+- 返事：core の送信 (`send_text`。分割し、誰にも通知しない。message reference は付けない) を通す。`Handled` にした発言は `last_message_id` だけ進める (再接続後の `catch_up` で二度処理しないため)。返信先のチャンネル (`channel_id`) は動かさない。コマンドの発言と返事は thread にも呼ばれていない発言のバッファにも入れない。LLM の会話の文脈に dice の結果が混ざる理由がないからである。
 - 代筆 (DM の発言を指定のチャンネルに送る) も、このフックで DM を受けて `Handled` を返し、送り先には core の送信の関数を使う。そのために、場を指定して文を送る公開の関数 (`discord::send_to(core, bot_id, channel_id, text)`) を足す。
 - フックの中で時間のかかる処理 (bf の実行など) をするときは、フックが自分でタスクを起こし、すぐに `Handled(None)` を返して、あとで `send_to` で返す。受信の処理を止めないためである。
-- 実装は P6 (振り分け) の直後の P6b とする (8 章)。
+- 実装は P6 (振り分け) の直後の P6b とする (8 章)。コードは P6 より先に入った。`HookMessage` と `HookResult` は `#[derive(Clone, Debug, PartialEq)]` である。
 
 ## 10. 決まったこと
 

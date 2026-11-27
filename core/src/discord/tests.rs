@@ -278,3 +278,101 @@ async fn bot_updated_from_a_thread_outside_the_runtime_does_not_panic() {
     .expect("no panic outside the runtime");
     disconnect(&core, bot.id);
 }
+
+struct Say(&'static str);
+
+impl DiscordHook for Say {
+    fn on_message(&self, _bot_id: i64, msg: &HookMessage) -> HookResult {
+        match msg.content.strip_prefix('!') {
+            Some(_) => HookResult::Handled(Some(self.0.into())),
+            None => HookResult::Pass,
+        }
+    }
+}
+
+/// A one-shot HTTP server standing in for Discord: returns the request bodies it received.
+async fn fake_discord() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !String::from_utf8_lossy(&buf).contains("\"content\"") {
+            let n = sock.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed before the body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = r#"{"id":"1","channel_id":"50","author":{"id":"900","username":"b","discriminator":"0","avatar":null},"content":"","timestamp":"2026-11-26T10:00:00.000000+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        vec![String::from_utf8_lossy(&buf).into_owned()]
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn a_message_the_hook_handled_is_answered_and_never_reaches_the_thread() {
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    let bot = new_bot(&core);
+    edit(&core, CONFIG_KEY, bot.id, |c| *c = Some(cfg(true))).unwrap();
+    set_hook(&core, Arc::new(Say("rolled 4")));
+    let (addr, server) = fake_discord().await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let live = Arc::new(Live {
+        bot_id: bot.id,
+        http: Client::builder()
+            .token("t".into())
+            .proxy(addr, true)
+            .ratelimiter(None)
+            .build(),
+        cancel: CancellationToken::new(),
+        status: Mutex::new(Status::default()),
+        me: Mutex::new(Id::new_checked(ME)),
+        typing: Mutex::new(None),
+        send: tokio::sync::Mutex::new(()),
+        greet: tokio::sync::Mutex::new(()),
+        inbox: tx,
+    });
+    let before = thread::events(&core, bot.thread_id, None, 100)
+        .unwrap()
+        .len();
+    // The owner in a DM would be taken as input; the hook takes it first.
+    let batch = vec![message(10, OWNER, None, "!dice 1d6", &[])];
+    take(&core, &live, batch).await.unwrap();
+    let requests = server.await.unwrap();
+    assert!(requests[0].contains("rolled 4"), "{}", requests[0]);
+    assert_eq!(
+        thread::events(&core, bot.thread_id, None, 100)
+            .unwrap()
+            .len(),
+        before,
+        "no input, no turn, no thread rows"
+    );
+    assert_eq!(state(&core, bot.id).last_message_id, Some(10));
+    assert_eq!(
+        state(&core, bot.id).channel_id,
+        None,
+        "the reply channel does not move"
+    );
+}
+
+#[test]
+fn the_hook_does_not_see_bots_or_the_bot_itself_and_passes_leave_messages_alone() {
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    set_hook(&core, Arc::new(Say("x")));
+    let me = Id::new_checked(ME);
+    assert_eq!(hooked(&core, 1, me, &message(1, ME, None, "!a", &[])), None);
+    assert_eq!(
+        hooked(&core, 1, me, &message(1, OWNER, None, "hi", &[])),
+        None
+    );
+    assert_eq!(
+        hooked(&core, 1, me, &message(1, 7, Some(3), "!a", &[])),
+        Some(Some("x".into()))
+    );
+}
