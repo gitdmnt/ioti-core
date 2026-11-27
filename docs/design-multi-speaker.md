@@ -15,6 +15,8 @@ Discord の接続を core から別 crate (`ioti-discord`) に出し、core に�
 thread、記憶、ツールの権限も、持ち主1人を前提にしている。
 これを、複数の話者と複数の会話の場を扱えるように広げる。
 ioti アプリ (持ち主1人で使う) の挙動は変えない。
+thread の kind と places の表は、`docs/design-thread-unification.md` で整理し直す (8 章の U1)。
+この文書の kind `channel`、`places.id`、`place_id` の記述は、U1 で thread_id と thread の列 (段階と場) に置き換わる。
 
 ## 言葉の使い方
 
@@ -191,6 +193,7 @@ CREATE TABLE IF NOT EXISTS places (
 チャンネルの thread は `thread::create(core, "channel", Some(bot_id))` で作る。
 kind を `bot` にしないのは、`bots.rs` の `SELECT` が `t.kind = 'bot'` で JOIN しているからで、同じボットに `bot` の thread が2本あるとボットが2行に増える。
 ボットを消すと、`threads` と `places` の外部キーで場と thread も消える。
+U1 のあとは、場は places の行でなく thread の列 (`tier`、`platform`、`address`、`label`) になり、kind はなくなる (`docs/design-thread-unification.md` 3 章)。
 
 持ち主を話者の表に入れない理由は、互換のためである。
 アプリの入力は今後も `speaker_id` が NULL のまま記録されるので、既存の行と新しい行を区別する必要がない。
@@ -362,6 +365,7 @@ pub enum Scope {
 
 `Scope` はアプリに `{kind, id}` の形で渡っている (`src/api.ts` の `Scope`)。
 新しい種類は足すだけなので、アプリの既存の画面は影響を受けない。
+U1 のあとは、`Place` は `Thread(thread_id)` になる (`docs/design-thread-unification.md` 5.3)。
 
 ### 4.3 USER.md と話者の人物像
 
@@ -611,7 +615,7 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 アプリ (持ち主1人) の挙動を変えないために、次のことを守る。
 
 - `Bot.thread_id` はメインの会話の thread を指し続ける。bot_id を受け取る公開の関数 (`bots::send_user_message`、`send_user_input`、`queue_user_message`、`enqueue_system_input`、`cancel`、`prewarm`、`consolidate`、`compact`) は、メインの会話について今と同じに動く。
-- 表の変更は、新しい表と NULL を許す列の追加だけにする。既存の行は新しい列が NULL で、NULL は「いまの意味」である (`speaker_id` NULL は持ち主、`place_id` NULL はメイン)。
+- 表の変更は、新しい表と NULL を許す列の追加だけにする。既存の行は新しい列が NULL で、NULL は「いまの意味」である (`speaker_id` NULL は持ち主、`place_id` NULL はメイン)。U1 だけは例外で、threads を作り直して places を消す (`docs/design-thread-unification.md` 4 章)。
 - 設定の JSON の新しい項目は `serde(default)` にし、既定値はいまの挙動にする。
 - アプリが使う core の型と関数 (`thread::events` と `EventRow`、`discord::{start, connect, status, set_token, remove_token, bot_updated, CONFIG_KEY, Status}`、`memory::Scope` の JSON) は足すだけにし、形を変えない。`discord::` の関数は P6d で名前と引数のまま `ioti_discord` に移る (入口の設計書 3.2)。
 - メインの会話の前置き、ツール一覧、入力の本文は1バイトも変えない。キャッシュの鍵が変わらないようにするためである。
@@ -634,6 +638,7 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 - ioti アプリ (`my-harness`)：`cargo test` と `bun run build` (`tsc` の型検査を含む)。
 
 既存のテストの期待値を書き換える変更は、挙動を変えたしるしなので入れない。
+U1 だけは、`thread::create` の kind と `places::ensure` を呼ぶテストの呼び出し方を直す (期待値は変えない。`docs/design-thread-unification.md` 4.4)。
 型を広げる変更は、既存の呼び出しをそのまま通す形 (新しい関数を足す、`Option` の項目を `serde(default)` で足す、4.4 の `turn_speakers` のように引数を増やさない) を選び、既存のテストに手を入れずに済むようにする。
 
 ## 8. 段階的な実装の手順
@@ -718,6 +723,11 @@ Discord につなぐのは P7 なので、それまで場の会話に外から�
 - `DiscordHook` と `Core` の欄、`discord::send_to` (9.3)。
 - 足すテスト：フックが `Handled(Some)` を返した発言で、返事が送られ、ターンが始まらず、thread が増えないこと。フックのない設定で既存のテストがそのまま通ること。
 
+### U1 thread の統合
+
+- `docs/design-thread-unification.md` の実装。P4 と P5 が入ってから、P6c より前に行う (同 5.2)。
+- threads の kind をやめ、places を threads の列にまとめ、`bots.thread_id` で既定の会話を指す。
+
 ### P6c 入口を core に作る
 
 - 入口の設計書 7.2。P4 と P5 が入ってから始める。`core/src/platform.rs` に入口のインターフェース、振り分け、フック (`InputHook`)、返信先を移す。twilight はまだ core にある。
@@ -741,7 +751,7 @@ P7 から P11 の core と `ioti-discord` の分担は、入口の設計書 7.4 
 
 ### P9 ルーティンの宛先
 
-- `routines.place_id` と、場への発火 (7.2)。メインの会話のルーティンの道具に宛先の引数を足す。
+- `routines.place_id` と、場への発火 (7.2)。メインの会話のルーティンの道具に宛先の引数を足す。U1 のあとは `routines.thread_id` にする。
 
 ### P10 アプリの画面 (my-harness の側)
 
