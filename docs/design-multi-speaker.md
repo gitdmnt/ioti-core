@@ -1,0 +1,753 @@
+# 設計: core に話者と場の概念を入れる
+
+task #280 の成果物である。
+コードは変えていない。
+読んだコードは `main` の 5d85044 (ioti-core) と、それを使う ioti アプリ (`my-harness`、Tauri) の呼び出し側、および udamanami の現行実装である。
+`core/` で始まるパスはこのリポジトリのもの、`my-harness/` と `udamanami/` で始まるパスは、それぞれ ioti アプリと udamanami のリポジトリのものである。
+アプリのリポジトリの中を指すときは、`src/api.ts` のように `my-harness/` を省くこともある。
+本文で「事実」として書くことはコードで確かめた。
+確かめていないことは「推測」と書き、確かめ方を添えた。
+
+目的は、Discord の公開ボット udamanami (サーバーの複数人がチャンネルで雑談する) を ioti-core の上に載せ替えられるようにすることである。
+いまの core の Discord は、許可した1人との DM を前提にしている。
+thread、記憶、ツールの権限も、持ち主1人を前提にしている。
+これを、複数の話者と複数の会話の場を扱えるように広げる。
+ioti アプリ (持ち主1人で使う) の挙動は変えない。
+
+## 言葉の使い方
+
+この文書では次の言葉を次の意味で使う。
+
+- **持ち主**：ioti を使う1人の人。USER.md に書かれている人で、いまのコードで "the user" と書かれている人である。
+- **話者**：発言した人。Discord のユーザー1人、またはアプリで入力した持ち主。
+- **場**：会話が行われる所。アプリ、持ち主との DM、サーバーのチャンネル (Discord スレッドを含む)、持ち主以外との DM がある。
+- **会話**：一つの場に対応する ioti の thread 1本と、その thread のターンを順に回す実行の列。
+- **メインの会話**：いまのボットの thread (kind が `bot` のもの)。アプリと持ち主の DM がここに入る。
+- **チャンネルの会話**：この設計で足す、サーバーのチャンネルごとの会話。
+- **段階 (tier)**：会話が使えるツールの範囲。`full` (いまのボットと同じ) と `chat` (公開の場の既定) の二つを置く。
+
+ioti の thread と Discord の「スレッド」機能は別物である。
+この文書で thread と書けば ioti のものを指し、Discord の機能は「Discord スレッド」と書く。
+
+## 1. いまの実装で持ち主1人に依存している箇所
+
+ここでは、持ち主が1人であること、会話が1本であること、入力した人が持ち主であることを前提にしている箇所を、ファイルと関数ごとに挙げる。
+右の列は、この設計でどう扱うかの行き先 (章番号) である。
+
+### 1.1 thread と入力
+
+| ファイル | 関数や型 | 前提にしていること | 行き先 |
+|---|---|---|---|
+| `core/schema/00_core.sql` | `threads` 表 | ボットごとに kind `bot` の thread が1本。`events.origin` は `human`、`discord`、`bot`、`system`、`note` で、誰が書いたかは持たない | 2.2、3.1 |
+| `core/src/bots.rs` | `SELECT` 定数、`row` | `Bot.thread_id` は `threads.kind = 'bot'` の JOIN で1本に決まる | 2.2 |
+| `core/src/thread.rs` | `EventRow`、`append_input` | 利用者の入力は origin だけで記録し、話者を持たない | 3.1 |
+| `core/src/thread.rs` | `last_user_input` | 「利用者が最後にどこで書いたか」を origin `human` か `discord` の最新行で決める。書いたのは常に持ち主とみなす | 6.4 |
+| `core/src/thread.rs` | `infer_origin` | kind `bot` の thread の origin 不明の利用者行は `human` (持ち主) とみなす | 3.1 |
+| `core/src/bots.rs` | `Input::User`、`send_user_input` | 利用者の入力は届いた時点で走っているターンを取り消す (`h.turn.lock().unwrap().cancel()`)。持ち主1人なら「言い直し」として正しい | 3.4 |
+| `core/src/bots.rs` | `queue_user_message`、`queued`、`take_queued` | 送信待ちの入力は `queued_inputs` にボット単位で溜まり、origin は `human` 固定で取り出される | 7.2 |
+
+### 1.2 実行の単位
+
+| ファイル | 関数や型 | 前提にしていること | 行き先 |
+|---|---|---|---|
+| `core/src/bots.rs` | `Runtime`、`handle`、`Handle` | 実行の列はボットごとに1本 (`HashMap<i64, Arc<Handle>>` の鍵が bot_id)。状態 (`thinking` など) もボットに1つ | 2.3 |
+| `core/src/bots.rs` | `queue`、`run_turn` | 1ターンの入力はメインの thread に追記し、文脈は `build_context` が `bot.thread_id` から組む | 2.3 |
+| `core/src/bots.rs` | `run_turn` | `by_user` は「持ち主が書いた」の意味で、記憶の想起 (`recall::attach`) と取りこぼし確認 (`action_check`) の条件になる | 3.4、5.4 |
+| `core/src/bots.rs` | `run_turn` | `from_discord` のとき未回答のフォームを知らせる (`forms::discord_hint`)。返信を終えたら未読と通知 (`unread::reply_ended`) | 6.4 |
+| `core/src/bots.rs` | `maintain`、`Handle::maint` | 更新パスと圧縮と統合の直列化はボット単位の `Handle` に付いている | 2.3 |
+| `core/src/bots.rs` | `turn_opts`、`prewarm` | セッション id とキャッシュ温めは `bot.thread_id` 1本 | 2.3 |
+| `core/src/unread.rs` | `reply_ended`、`set_open` | 未読はボット単位。画面に出ているかもボット単位 | 2.3 |
+
+### 1.3 記憶と人物像
+
+| ファイル | 関数や型 | 前提にしていること | 行き先 |
+|---|---|---|---|
+| `core/src/memory.rs` | `Scope`、`SCOPE` 定数、`list`、`search_scored` | 範囲はボット (`Bot`) と案件 (`Project`) だけ | 4.2 |
+| `core/src/memory.rs` | `update_pass`、`UPDATE_PROMPT` | ターン後の更新パスは、利用者についての事実を `user_add` と `user_rewrite` で USER.md (持ち主の人物像) にだけ書く。話者が誰でも持ち主の事実として書かれる | 4.4 |
+| `core/src/persona.rs` | `read_user`、`write_user`、`apply_user_ops`、`user_path` | USER.md はデータディレクトリに1つで、全ボットが共有する持ち主の人物像 | 4.3 |
+| `core/src/consolidate.rs` | `run` | 統合は USER.md を読み書きし、ボットの記憶と先導する案件の記憶をまとめて扱う | 4.6 |
+| `core/src/recall.rs` | `attach`、`find` | 想起は `bot.thread_id` に note を足し、ボットの範囲から探す | 4.5 |
+| `core/src/prefix.rs` | `for_bot`、`render_bot_memory` | 固定の前置きは、役割、SOUL.md、USER.md、スキル、ボットの記憶、要約の順。USER.md は必ず入る | 4.5 |
+| `core/src/prefix.rs` | `role_prompt` | 「あなたは持ち主の窓口でタスクの管理役」「返信は持ち主のチャットに流れる」「判断は report で聞く」と書いてある | 2.4 |
+| `core/src/compaction.rs` | `SUMMARY_PROMPT` | 要約に残すものを "the user's goals and open requests" と書いている | 2.4 |
+
+### 1.4 ツール
+
+| ファイル | 関数や型 | 前提にしていること | 行き先 |
+|---|---|---|---|
+| `core/src/bots.rs` | `bot_tools` | ボットの thread のツールは、設定したコーディングツール (`tools_tasks_only` でなければ)、記憶、スキル、`skill_manage`、タスク、ルーティン、手紙。誰の発言でも同じものが使える | 5 |
+| `core/src/tools/mod.rs` | `configured`、`coding_tools` | read、write、edit、bash、grep、glob、web_search、web_fetch、image_generate。`Bot.tools` が空なら全部 | 5.2 |
+| `core/src/tools/shell.rs` | `Bash` | `bash -c` を作業ディレクトリで実行する。囲い込み (sandbox) はない | 5.2 |
+| `core/src/tools/mod.rs` | `resolve_in` | ファイルツールは作業ディレクトリに閉じるが、共有の USER.md だけは書ける | 5.2 |
+| `core/src/tools/memory.rs` | `scopes` | 記憶ツールはボットの範囲と先導する案件の範囲を読み書きする | 4.4 |
+| `core/src/tools/mod.rs` | `task_tools`、`project_tools` | タスクを作れば、サブエージェントが設定したコーディングツールで案件のリポジトリを触る | 5.2 |
+| `core/src/tools/mod.rs` | `skill_manage_tool` (`skills::write::Actor::Bot`) | ボットは自分のスキルと全ボット共有のスキルを書ける | 5.2 |
+| `core/src/tools/mod.rs` | `letter_tools` (`tools/letters.rs`) | `bot_list` は「持ち主のボット」を見せ、`bot_message` で手紙を出せる | 5.2 |
+| `core/src/mcp_config.rs` | `configured` | 設定した MCP サーバーのツールがボットの thread に入る | 5.2 |
+| `core/src/agent.rs` | `LoopParams::tools`、`execute_calls` | ツール一覧は thread の一生を通して固定する (キャッシュの鍵)。呼び出しの可否は一覧にあるかだけで決まる | 5.1 |
+| `core/src/slash.rs` | `builtin`、`run` | `/compact` や `/memory sync` は Discord から送っても実行される | 5.3 |
+
+### 1.5 報告、フォーム、ルーティン、タスク
+
+| ファイル | 関数や型 | 前提にしていること | 行き先 |
+|---|---|---|---|
+| `core/src/reports.rs` | `submit` | 報告カードは書き手のボットのメインの thread に note として入る (`Author::Bot` なら `bots::get(..).thread_id`)。読むのは持ち主 | 6.4 |
+| `core/src/forms.rs` | `answer_from_discord` | Discord の返事をフォームの回答として記録してよいのは、メインの thread の最新の利用者入力が Discord からで、フォームより新しいとき。書いたのは持ち主とみなす | 6.4 |
+| `core/src/forms.rs` | `discord_hint`、`render_unanswered` | 「持ち主はいま Discord から書いている」と知らせる | 6.4 |
+| `core/src/routines.rs` | `fire` | ルーティンはボットのメインの会話に入力を積み (`bots::enqueue`)、結果を持ち主に通知する。宛先の場を持たない | 7.2 |
+| `core/src/tasks.rs` | `create`、`task_tools` | タスクはボットに属し、結果はメインの会話へ返る | 5.2 |
+| `core/src/prefix.rs` | `for_task` | サブエージェントの前置きに USER.md が入る (報告は持ち主に向けて書く) | 4.3 |
+
+### 1.6 Discord
+
+| ファイル | 関数や型 | 前提にしていること | 行き先 |
+|---|---|---|---|
+| `core/src/discord/mod.rs` | `BotConfig` | `allowed_users` (話してよいユーザー) と `server_mentions` だけ。許可した人は全員が持ち主と同じ扱いになる | 6.1 |
+| `core/src/discord/mod.rs` | `allow_owner`、`after_ready` | 許可が空なら Discord アプリの持ち主を入れる | 6.1 |
+| `core/src/discord/mod.rs` | `accepts` | 許可した人の DM か、許可した人がサーバーでボットをメンションした発言だけを受ける | 6.2 |
+| `core/src/discord/mod.rs` | `take` | 受けた発言はすべてメインの thread に origin `discord` で入る (`bots::send_user_input`)。組み込みコマンドは誰の発言でも実行する | 6.2 |
+| `core/src/discord/mod.rs` | `BotState` | 返信先 (`channel_id`) と最後に取った発言 (`last_message_id`) がボットに1つ | 6.4 |
+| `core/src/discord/mod.rs` | `reply_channel`、`in_discord`、`turn_ended` | 返信はボットに1つの返信先へ送る | 6.4 |
+| `core/src/discord/mod.rs` | `Live::typing`、`start_typing`、`stop_typing` | 入力中の表示はボットに1つ。止める判断はボットの状態 (`idle` か `blocked`) で行う | 6.4 |
+| `core/src/discord/mod.rs` | `catch_up` | 再接続のときは返信先のチャンネル1つだけを読み直す | 6.4 |
+| `core/src/discord/mod.rs` | `greet` | 最初の許可ユーザーに最初の DM を送る | 6.1 |
+| `core/src/discord/mod.rs` | `watch` | 報告カードとクイックフォームを返信先へ流す | 6.4 |
+| `core/src/discord/mod.rs` | `run` | インテントは DIRECT_MESSAGES、GUILD_MESSAGES、GUILDS。特権の MESSAGE_CONTENT はない。コード中の説明どおり、本文が届くのは DM とメンションした発言だけである | 6.3 |
+| `core/src/discord/images.rs` | `Roots`、`prepare` | 返信の Markdown 画像は、ボットの作業ディレクトリと thread のツール出力にある画像を添付する | 5.3 |
+| `core/src/embed.rs`、`core/src/discord/embeds.rs` | `read`、`expand` | 返信の `![[/絶対パス]]` は、どの絶対パスのファイルでも読み、Discord ではコードブロックか添付で送る (`embed.rs` の冒頭の説明どおり、範囲の制限はない) | 5.3 |
+
+### 1.7 棚卸しから分かること
+
+依存は三つの種類に分かれる。
+一つ目は、会話がボットに1本という前提で、thread、実行の列、返信先、未読がボット単位で持たれている。
+二つ目は、入力した人が持ち主という前提で、USER.md への書き込み、フォームの回答、ツールの許可、組み込みコマンドがこれに頼っている。
+三つ目は、返信を読むのが持ち主という前提で、ファイルの埋め込みや報告カードの投稿がこれに頼っている。
+公開の場では、三つ目の前提が崩れると持ち主の Mac のファイルが他人に見える。
+このため、安全のための変更 (5.3) は、公開の場を Discord につなぐ段階 (8 章の P6) より前に入れる。
+
+## 2. 会話のモデル
+
+### 2.1 場と thread の対応
+
+場と thread の対応には三つの案がある。
+
+- 案A：場ごとに thread を1本持つ。メインの会話はいまの thread のまま残し、サーバーのチャンネルごとに kind `channel` の thread を足す。
+- 案B：場ごとに ioti のボットを1体作る。いまの仕組みをほぼそのまま使える。
+- 案C：ボットの thread 1本にすべての場の発言を混ぜ、発言に場の印を付ける。
+
+案Aを推奨する。
+案Bを選ばない理由は、記憶と SOUL.md がボットに属するため、チャンネルをまたいで同じ人格と同じ全体の記憶を持てないことにある。
+共有の記憶を案件 (`Project`) の範囲で代用する手もあるが、案件はリポジトリのための概念であり、筋が悪い。
+案Cを選ばない理由は二つある。
+一つは、チャンネルの話が混ざることである。
+udamanami は会話のバッファをチャンネルごとに分けて混線を防いでいる (`udamanami/app/src/ai/mod.rs` の `conversations`)。
+もう一つは、1本の実行の列を全チャンネルが取り合うことで、あるチャンネルの長いターンが別のチャンネルの返事を止める。
+
+案Aの変更は大きい。
+ただし、場ごとに thread を持てば、固定の前置き、圧縮、キャッシュ、利用枠の待ちといった既存の仕組みは thread 単位で作られているので、そのまま場ごとに働く。
+`prefix_snapshots`、`journal`、`limit_waits` はどれも thread_id を主キーにしている (`core/schema/00_core.sql`)。
+
+### 2.2 台帳
+
+新しい表を二つ足し、既存の表には NULL を許す列だけを足す。
+
+```sql
+-- 話者: プラットフォーム上の1人。ボットをまたいで1行。
+CREATE TABLE IF NOT EXISTS speakers (
+  id INTEGER PRIMARY KEY,
+  platform TEXT NOT NULL,          -- discord
+  external_id TEXT NOT NULL,       -- Discord のユーザー id
+  name TEXT NOT NULL DEFAULT '',   -- 最後に見た表示名
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  UNIQUE (platform, external_id)
+);
+
+-- 場: ボットの会話が行われる所。1行に thread が1本。
+CREATE TABLE IF NOT EXISTS places (
+  id INTEGER PRIMARY KEY,
+  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL,          -- discord
+  kind TEXT NOT NULL,              -- channel | dm
+  guild_id TEXT,                   -- サーバー。DM なら NULL
+  channel_id TEXT NOT NULL,        -- Discord スレッドならそのスレッドの id
+  name TEXT NOT NULL DEFAULT '',   -- #チャンネル名 (前置きに出す)
+  tier TEXT NOT NULL DEFAULT 'chat', -- chat | full (5章)
+  created_at INTEGER NOT NULL,
+  UNIQUE (bot_id, platform, channel_id)
+);
+```
+
+既存の表に足す列は次のとおりである。
+どれも `core/src/db.rs` の `ADDED_COLUMNS` で足す (既存の DB にもそのまま入る)。
+
+- `events.speaker_id INTEGER`：その利用者行を書いた話者。NULL は持ち主 (アプリ、または持ち主の DM)。
+- `memories.place_id INTEGER`、`memories.speaker_id INTEGER`：記憶の範囲 (4章)。
+- `routines.place_id INTEGER`：ルーティンの宛先の場。NULL はメインの会話 (7.2)。
+
+チャンネルの thread は `thread::create(core, "channel", Some(bot_id))` で作る。
+kind を `bot` にしないのは、`bots.rs` の `SELECT` が `t.kind = 'bot'` で JOIN しているからで、同じボットに `bot` の thread が2本あるとボットが2行に増える。
+ボットを消すと、`threads` と `places` の外部キーで場と thread も消える。
+
+持ち主を話者の表に入れない理由は、互換のためである。
+アプリの入力は今後も `speaker_id` が NULL のまま記録されるので、既存の行と新しい行を区別する必要がない。
+持ち主の Discord アカウントは話者の表に入るが、持ち主かどうかは設定 (6.1) で決め、表には持たない。
+いまの `BotConfig` が「発言のたびに読むので、編集はすぐ効く」作りなので、それに合わせる。
+
+### 2.3 実行の列を thread ごとにする
+
+`bots.rs` の `Runtime.bots` の鍵を bot_id から thread_id に変える。
+メインの会話の列は、いまと同じく bot_id から引ける (`handle(core, bot_id)` はメインの thread の列を返す)。
+場の列は `place_handle(core, place_id)` で引く。
+
+ボット単位のまま残すもの、thread 単位に移すものを分ける。
+
+- **ボット単位に残すもの**：記憶の更新パス、無効化の判定、統合の直列化。どれも同じボットの記憶を書くので、場が増えても1本の鍵で順に回す。いまの `Handle::maint` をボットごとの鍵に移す。
+- **thread 単位に移すもの**：取り消しの token、`busy`、`pending`、`chain`、キャッシュ温めの時刻、圧縮。
+- **ボットの状態 (`bots.status`)**：メインの会話の状態だけを書く。アプリのサイドバーの表示を変えないためである。場の状態はメモリに持ち、新しい `CoreEvent::PlaceStatus` で知らせる (アプリの表示は 8 章の P10)。
+- **未読と通知**：場のターンでは数えない。公開の雑談の返事を持ち主に通知しても役に立たない。
+
+場が増えると、同じボットのターンが並行して走る。
+上限を置かないと、多くのチャンネルで同時に呼ばれたとき API を一度に叩く。
+ボットごとに並行数の上限 (既定 2) を置く。
+タスクの並行数は `slots.rs` の枠 (セマフォ) で管理しているので、同じものをボットごとに一つ持たせる。
+その枠を `LoopParams::slot` に渡せば、利用枠の待ちの間は枠を返す動き (タスクと同じ) もそのまま得られる。
+
+### 2.4 場の前置き
+
+チャンネルの会話は `prefix::for_bot` ではなく、新しい `prefix::for_place` で前置きを組む。
+節は `system`、`soul`、`skills`、`memory`、`history` で、`user` (USER.md) は入れない。
+
+`system` の役割の文は、チャンネル用に書き分ける。
+いまの `role_prompt` は持ち主の窓口とタスク管理の文で、報告やフォームの規則が大半を占めるので、公開の場では使えない。
+チャンネル用の文には次のことを書く。
+
+- ボットの名前と、いる場 (サーバー名と #チャンネル名)。
+- 発言は複数の人から来ること、発言の頭の印 (3.2) の読み方、印は harness だけが付けること。
+- 返事をしないときの書き方 (3.5)。
+- 持ち主の私的な情報、ファイル、ほかの会話の中身を話さないこと。
+
+圧縮の要約の指示 (`compaction::SUMMARY_PROMPT`) も、チャンネル用に「誰が何を話したか、話者ごとの約束」を残す文を足す。
+
+## 3. 話者と入力
+
+### 3.1 話者を記録する
+
+`Input::User` に `speaker: Option<i64>` を足し、`thread::append_input` に話者を渡せる版 (`append_input_as`) を足す。
+`events.speaker_id` に話者を書き、`EventRow` に `speaker` (id と表示名) を足す。
+`speaker` がない行は、いままでどおり `skip_serializing_if` で出さないので、アプリの `src/api.ts` の型と表示 (`Transcript.tsx` の `origin` による分岐) は変わらない。
+
+origin はいまの値のまま使う。
+チャンネルの会話に入る発言の origin は `discord` で、誰が書いたかは `speaker_id` が持つ。
+origin に `member` のような値を足す案もあるが、origin は「どこから来たか」の列であり、「誰か」は別の列に持つほうが筋がよい。
+
+### 3.2 発言の頭の印
+
+モデルには、発言ごとに harness が付けた印で話者を見せる。
+本文は thread に保存したものをそのまま再生する (`thread::load_live`)。
+印を保存時に本文へ書き込んでおけば、再生のたびに組み直さずに済み、キャッシュも崩れない。
+想起の note (`recall.rs`) と同じ考え方である。
+
+印は ioti がすでに使っているタグの形に合わせる。
+
+```text
+<msg from="なおと" speaker="s3" at="2026-05-02 21:03" to="you">
+まなみ、今日の天気わかる?
+</msg>
+<msg from="arx" speaker="s7" at="2026-05-02 21:03">
+雨っぽいよ
+</msg>
+```
+
+- `from` は発言したときの表示名 (サーバーのニックネーム、なければ Discord の表示名、なければユーザー名)。名前が変わっても過去の発言の印は変えない。
+- `speaker` は話者の表の id に `s` を付けたもの。Discord の生のユーザー id はモデルに見せない (udamanami の `remember_profile` もモデルに生の id を渡していない)。記憶のツールや更新パスは、この短い id で話者を指す。
+- `at` は日本時間の分まで。udamanami の会話ログも `[YYYY-MM-DD HH:MM] 名前: 本文` で時刻を見せている。
+- `to="you"` はボットに向けた発言 (メンション、ボットへの返信、呼び名) にだけ付ける。
+
+本文の中の `<msg`、`</msg`、`<system-input`、`</system-input`、`<harness-note`、`</harness-note` は、全角の `＜` に置き換えてから包む。
+話者が印を偽造して別人や harness になりすますのを防ぐためである。
+モデルが印を読み違える可能性は残るので、権限の判断 (5章) は印の文字に頼らず、話者の表と設定だけで行う。
+
+Discord から一度に届いた発言 (後述の待ち合わせで束ねたもの) は、いまの `take` と同じく1つの `Input::User` にまとめ、中に `<msg>` を並べる。
+画像は、その発言の `<msg>` の直後に並べる。
+
+### 3.3 持ち主の発言
+
+メインの会話 (アプリと持ち主の DM) には印を付けない。
+いまの thread の中身とキャッシュをそのまま保つためである。
+チャンネルの会話では、持ち主の発言にもほかの人と同じ印を付ける。
+持ち主であることは印にもモデルにも出さない。
+出すと、モデルが持ち主の発言を特別に扱い、ほかの話者が「持ち主の頼み」を装う余地が生まれる。
+
+### 3.4 同じチャンネルでの並行発言と割り込み
+
+いまは、利用者の入力が届くと走っているターンを取り消し、次のターンに回す (`send_user_input`)。
+持ち主1人なら言い直しとして正しいが、複数人のチャンネルでは誰かが書くたびに返事が消え、雑談が続く間は返事を出せない。
+
+扱いを次のように分ける。
+
+- **メインの会話**：いまのまま。届いたら取り消す。
+- **チャンネルの会話**：取り消さない。ターンの間に届いた発言は列に溜まり、ターンが終わると次のターンにまとめて入る。`bots::queue` は待っている入力を一度に取る作りなので (`rx.try_recv` で束ねる)、取り消しを止めれば束ねる動きはそのまま得られる。
+
+`Input::User` に `interrupt: bool` を足し、メインは `true`、場は `false` で送る。
+
+複数人は続けて書くことが多い。
+話しかけられた直後にターンを始めると、続きの発言を見ずに返事をしてしまう。
+チャンネルでは、ボットに向けた発言のあと短く待ち (既定 3 秒、新しい発言が来るたびに延ばし、最長 15 秒)、その間の発言を束ねてから送る。
+この待ち合わせは Discord の受け口 (`inbox`) で場ごとに行う。
+実行の列は場を知らなくてよいので、列に入れる必要はない。
+
+取り消さないと、ターンの途中で状況が変わっても古い返事が出ることがある。
+これは雑談では許容できると判断する。
+次のターンでモデルは新しい発言を見て続きを話せるからである。
+ツールの呼び出しの合間に新しい発言を差し込む方式 (omp の steering) もあるが、`agent::run` にその仕組みはなく、効果が見えてから足せばよい。
+
+持ち主がアプリの停止ボタンで場のターンを止める手段は残す (`bots::cancel` の場の版)。
+
+### 3.5 返事をしないこと
+
+公開の場では、返事をしないほうがよい場面がある。
+自発の発言の機会 (6.2 の `reply_rate`) に言うことがないときや、呼び名が別の話の中で出ただけのときである。
+udamanami は第1段の `should_reply` で黙る (`udamanami/app/src/ai/plan.rs`)。
+ioti では、チャンネル用の役割の文で「返事が要らないときは `<no-reply/>` とだけ書く」と決め、`discord::turn_ended` が最終の文がこれだけなら何も送らない。
+いまの `turn_ended` は文が空なら送らない作りなので、判定を一つ足すだけで済む。
+印はそのまま thread に残し、次のターンのモデルは自分が黙ったことを知れる。
+
+### 3.6 呼ばれていない発言
+
+後述の `listen` の場 (6.2) では、ボットに向けていない発言も文脈として読む。
+これらを届くたびに thread に足すと、`bots::needs_model` が末尾の利用者行を見て「モデルの番」と判断し、再起動のときに `bots::start` がターンを始めてしまう。
+そこで、呼ばれていない発言は Discord の受け口が場ごとにメモリで持ち (最大 30 件、2 時間まで)、次にターンを始めるときに、ボットに向けた発言より前に並べて同じ入力に入れる。
+再起動で消えた分は、再接続の読み直し (6.4) で取り戻す。
+udamanami も会話のバッファはメモリだけに持っている (`BUFFER_LEN` 10 件)。
+
+## 4. 記憶の範囲と権限
+
+### 4.1 範囲の種類
+
+記憶の範囲を次の四つにする。
+
+- **全体**：ボットのすべての会話で読む。いまの `Scope::Bot`。
+- **場**：そのチャンネルの会話だけで読む。「このチャンネルは夢日記を書く所」「このチャンネルでの内輪の話題」のようなもの。
+- **話者**：その人についての記憶。呼び名、好きな話題、嫌いな話題、その人との約束。
+- **案件**：いまの `Scope::Project`。メインの会話とタスクだけが使う。
+
+udamanami の記憶は、全体、話者、場の三つに当てはめられる。
+`remember` と `recall` の記憶は全体、`remember_profile` のプロフィールは話者に当たる。
+`udamanami/app/src/summarizer.rs` はチャンネルごとの会話を要約して記憶にする (`create_summary_memory` にチャンネル名を渡している)。
+この要約は場についての記憶なので、場の範囲に入れるのが合う。
+
+### 4.2 データの形
+
+記憶の行はどれもボットに属させる (`memories.bot_id` を入れる)。
+ボットを消せば消え、統合もボット単位で回るので、いまの仕組みを崩さない。
+範囲は `place_id` と `speaker_id` の列で区別する。
+
+```rust
+pub enum Scope {
+    Bot(i64),
+    Project(i64),
+    Place(i64),                          // places.id (ボットは places から分かる)
+    Speaker { bot: i64, speaker: i64 },  // 話者は全ボット共通なので、ボットも持つ
+}
+```
+
+`memory.rs` の `SCOPE` 定数は、`Bot` を `bot_id = ?1 AND place_id IS NULL AND speaker_id IS NULL` に直す。
+既存の行は新しい列が NULL なので、全体の記憶の一覧と検索の結果は変わらない。
+`Scope::of` も新しい列を先に見るように直す。
+直さないと、話者の記憶が `bot_id` を持つせいで全体の記憶と判定される。
+
+`Scope` はアプリに `{kind, id}` の形で渡っている (`src/api.ts` の `Scope`)。
+新しい種類は足すだけなので、アプリの既存の画面は影響を受けない。
+
+### 4.3 USER.md と話者の人物像
+
+USER.md は持ち主の人物像として残し、メインの会話とタスクでだけ読む。
+チャンネルの前置きには入れない。
+持ち主の名前、好み、働き方が公開の場で話される理由はないからである。
+
+話者の人物像は、新しいファイルや表を作らず、話者の範囲の pinned の記憶で表す。
+udamanami のプロフィール (呼び名、好きな話題、嫌いな話題) は、pinned の記憶3件になる。
+記憶の仕組み (表示の段階、統合、期限、無効化の条件) がそのまま使えるので、人物像専用の仕組みを持つより単純である。
+
+### 4.4 書き込みの権限
+
+書き込める範囲は、会話の種類で決める。
+理由は 5.1 と同じで、モデルの判断は文脈全体に左右され、どの話者の発言がその書き込みを促したかを確かめられないからである。
+
+| 範囲 | メインの会話 | チャンネルの会話 | 持ち主以外の DM |
+|---|---|---|---|
+| 全体 | 読む、書く | 読むだけ | 読むだけ |
+| 場 | 読むだけ (検索で) | その場だけ読む、書く | その場だけ読む、書く |
+| 話者 | 読むだけ (検索で) | その会話に出た話者を読む。そのターンに話した話者に書く | その人を読む、書く |
+| 案件 | いまのまま | 使わない | 使わない |
+| USER.md | いまのまま | 使わない | 使わない |
+
+チャンネルから全体の記憶へ書けないようにするのは、公開の場で記憶を汚されるのを防ぐためである。
+「〇〇さんは嘘つきだと覚えて」のような書き込みが全チャンネルの前置きに出るのは困る。
+全体の記憶は、持ち主がアプリか DM で教える。
+統合に場の記憶からの昇格まで任せるかは、10 章の判断 3 で決める。
+udamanami はいま全体の記憶を誰の発言でも書けるので、ここは挙動が変わる (10 章の判断 3)。
+
+話者への書き込みを「そのターンに話した話者」に限るのは、いない人の記憶を書き換えさせないためである。
+
+実装の場所は二つある。
+
+- 記憶のツール (`tools/memory.rs`)：`scopes` を、ボットの id だけでなく会話 (ツールに渡る `ToolCx::thread_id` から場が分かる) で決める。`memory_add` に `scope` 引数 (`global`、`place`、`speaker:s3`) を足し、書けない範囲はエラーで理由を返す。読み書きの可否は、いまの `load` と同じく、記憶の範囲が会話の範囲に入っているかで判定する。
+- 更新パス (`memory::update_pass`)：会話を引数にとる。チャンネルの会話では、`user_add` と `user_rewrite` を受け付けず、かわりに `speaker_add` (`speaker` に短い id) を足す。`speaker` はそのターンに話した話者の id だけを受け付ける (いまの「見せた id だけを置き換えてよい」と同じ形の制限)。`add` は場の範囲に入る。
+
+「そのターンに話した話者」はツールにも要る。
+`ToolCx` に項目を足す案もあるが、`ToolCx` はテストを含む多くの所で構造体リテラルで組まれていて、その全部を直すことになる。
+かわりに、実行の列 (`Handle`) にそのターンの話者を持たせ、ツールは `ToolCx::thread_id` から引く (`bots::turn_speakers(core, thread_id)`)。
+手紙のツールが `bots::turn_chain` でそのターンの手紙の連鎖を引いているのと同じ形である。
+
+### 4.5 読み込みの経路
+
+チャンネルの会話では、記憶を三つの経路で見せる。
+
+- 固定の前置きの `memory` 節：全体と場の記憶を、いまの `render_bot` と同じ規則 (pinned は全文、indexed は題名) で出す。予算は全体と場で分ける。
+- **話者のカード**：その epoch で初めて話した話者について、話者の pinned の記憶と indexed の題名を harness の note (`kind="speaker" speaker="s3"`) として、その人の発言の直前に足す。前置きは epoch の始めに固まるので、途中から来た人をそこに入れられないからである。同じ epoch の会話にもうカードがあれば足さない。想起の note が、前の note で出した記憶を二度出さないのと同じ判定で済む (`recall::recalled`)。
+- 想起：いまの `recall::attach` を、会話の範囲 (全体、場、出てきた話者) で探すように直す。
+
+メインの会話の前置きは変えない。
+場と話者の記憶は、メインの会話では `memory_search` で探したときだけ出る。
+持ち主がアプリから「このチャンネルで何を覚えた?」と聞けるようにするためである。
+
+### 4.6 統合
+
+統合 (`consolidate::run`) はボット単位のまま回す。
+まとめてよいのは同じ範囲の記憶どうしだけとする。
+範囲をまたいでまとめると、場の記憶が全体に漏れるからである。
+pinned の予算も範囲ごとに測る。
+
+場の記憶から全体への昇格を統合に任せるかどうかは、10 章の判断 3 に含めた。
+
+### 4.7 忘れること
+
+話者が「自分のことを忘れて」と頼んだときや、持ち主が話者を消したときのために、話者を指定して記憶を消す関数 (`memory::forget_speaker`) を足す。
+いまの忘却の仕組み (`forget.rs`) は thread の履歴を検索して消すもので、話者の範囲の記憶を消すだけならこれを通す必要はない。
+Discord で消された発言の扱いは 10 章の判断 6 に回した。
+
+## 5. ツールの権限
+
+### 5.1 原則
+
+ツールの範囲は場で決め、話者では決めない。
+
+その理由は「持ち主の発言なら強いツールを許してよい」とは言えないことにある。
+モデルがツールを呼ぶかどうかは、そのターンの入力だけでなく、thread に残っているほかの話者の発言全体に左右される。
+前の発言に仕込まれた指示 (プロンプトインジェクション) は、持ち主が話しかけたターンでも効く。
+ツールの呼び出しがどの発言に促されたかを harness は確かめられないので、話者の発言ごとに許可を変えても、安全は保てない。
+
+もう一つの理由はキャッシュである。
+`LoopParams::tools` の説明どおり、ツール一覧は thread の一生を通して固定しており、ターンごとに変えるとキャッシュが崩れる。
+場で決めれば、一覧は thread ごとに一度決まるだけで済む。
+
+場の段階を変えたときは、その thread の epoch を進める (`thread::bump_epoch`)。
+ツールの定義が変わるのでキャッシュはどのみち崩れ、前置きも組み直すのが筋だからである。
+
+### 5.2 段階ごとのツール
+
+`bots::bot_tools` を `tools_for(core, bot, place)` に直し、場の段階で一覧を決める。
+
+| ツール | `full` (メインの会話) | `chat` (公開の場の既定) |
+|---|---|---|
+| read、write、edit、bash、grep、glob | 設定どおり | なし |
+| web_search | 設定どおり | あり |
+| web_fetch | 設定どおり | 内向きのアドレスを拒むまでなし (5.3) |
+| image_generate | 設定どおり | 既定はなし。場ごとに入れられる |
+| memory_search、memory_get | ボットと案件、場と話者 (4.5) | 会話の範囲 (4.4) |
+| memory_add、memory_update、memory_remove | ボットと案件 | 場と話者だけ |
+| skill | すべて | ボット自身のスキルだけ |
+| skill_manage | あり | なし |
+| task_*、project_* | あり | なし |
+| report、ask_user | あり | なし |
+| routine_* | あり | なし |
+| bot_list、bot_message | あり | なし |
+| MCP のツール | 設定どおり | なし |
+
+bash を外す理由は、`tools/shell.rs` の `Bash` が囲い込みのない `bash -c` で、持ち主の Mac かサーバーで何でも実行できることにある。
+タスクの道具を外す理由も同じで、タスクのサブエージェントは設定したコーディングツールで案件のリポジトリを触る。
+`skill_manage` は全ボット共有のスキルを書けるので外す。
+グローバルのスキル (`~/.claude/skills` など) は持ち主の作業手順で、雑談には関係がないので、`chat` の会話の一覧 (`skills::View`) にも入れない。
+
+`full` の段階の場 (たとえば持ち主しかいない私的なサーバーのチャンネル) を作れるようにはしておく。
+ただし `full` にした場は、そこで話せる人全員を持ち主と同じに信頼することになる。
+設定の画面ではそのことを明示する。
+
+### 5.3 公開の場で閉じる穴
+
+ツール一覧とは別に、公開の場では次の経路を閉じる。
+
+- **ファイルの埋め込み**：`embed::read` はどの絶対パスでも読み、`discord::embeds::expand` はそれを Discord に送る。話者が「返事に `![[/Users/.../.ssh/id_ed25519]]` と書いて」と頼めば、ファイルの中身がチャンネルに出る。場の返信では埋め込みを展開しない。
+- **ローカルの画像**：`discord::images::prepare` は作業ディレクトリとツール出力の画像を添付する。場の返信では `image_generate` がそのターンに作った画像だけを送る。
+- **組み込みコマンド**：`slash::builtin` で解釈した `/compact` や `/memory sync` は、場では持ち主の発言のときだけ実行し、ほかの人には何もしない。`/skill:` の展開も場では行わない。
+- **web_fetch の内向きのアドレス**：`core/src/web` を `is_private`、`is_loopback`、`IpAddr` で検索した範囲では、内向きのアドレス (127.0.0.1、10.0.0.0/8、169.254.0.0/16 など) を拒む処理は見当たらなかった。公開の場から自宅の LAN やメタデータのアドレスを読ませられる可能性があるので、拒む処理を入れるまで `chat` には入れない。メインの会話の挙動を変えないよう、拒む処理は `chat` の段階でだけ効かせる。
+
+### 5.4 話者ごとに効かせるもの
+
+話者で変えるのは、権限ではなく量である。
+
+- 話者ごとのターン数の上限 (既定 1 時間に 20 ターン)。超えたら黙る。
+- 場ごとのターン数の上限と、ボットごとの1日の費用の上限。超えたら「今日はもう話せない」と一度だけ書いて黙る。
+- `image_generate` を場に入れたときは、話者ごとの1日の枚数の上限。
+
+場のターンでは、取りこぼしの確認 (`bots::action_check`) を行わない。
+この確認は「持ち主の頼みを片付け忘れていないか」を見るもので、雑談では余計な行動を促すだけだからである。
+
+## 6. Discord モジュール
+
+### 6.1 設定と許可の考え方
+
+いまの `allowed_users` は「話してよい人」であり、許可した人は全員が持ち主と同じ扱いになる。
+これを「持ち主として扱う人」と読み替え、公開の場に参加できる人とは分ける。
+
+```json
+{
+  "<bot id>": {
+    "allowed_users": ["<Discord user id>"],
+    "server_mentions": true,
+    "guilds": ["<guild id>"],
+    "default_mode": "mention",
+    "channels": {
+      "<channel id>": { "mode": "listen", "reply_rate": 30, "tier": "chat", "image": false }
+    },
+    "call_names": ["まなみ", "まなみちゃん"],
+    "member_dms": false,
+    "blocked_users": []
+  }
+}
+```
+
+- `allowed_users`：持ち主として扱う人。Rust の項目名は `owners` にしてよいが、JSON の名前は `#[serde(rename = "allowed_users")]` で今のまま保つ。アプリの設定画面 (`my-harness/src/views/Discord.tsx`) がこの名前で読み書きしているからである。持ち主の DM はメインの会話に入る (いまと同じ)。`allow_owner` と `greet` はこの一覧の先頭を使う (いまと同じ)。
+- `server_mentions`：いまと同じ。公開にしていないサーバーで、持ち主がボットをメンションした発言をメインの会話に入れるか。
+- `guilds`：公開の会話をするサーバー。ここに入れたサーバーでは、誰の発言でも場の会話になる。空なら公開の会話はしない (いまと同じ)。
+- `default_mode`、`channels`：公開のサーバーのチャンネルの反応条件 (6.2)。Discord スレッドは、自分の設定がなければ親のチャンネルの設定を使う。
+- `call_names`：メンションなしで呼んだとみなす呼び名。udamanami の「まなみ(ちゃん)」で始まる発言。
+- `member_dms`：持ち主以外の DM を受けるか。既定は受けない。受けるときは、その人との DM を `dm` の場 (`chat` 段階) にする。
+- `blocked_users`：無視する人。
+
+新しい項目はどれも `serde(default)` で、既定は「公開の会話をしない」である。
+いまの設定を持つボットは、何もしなければいまと同じに動く。
+アプリの設定画面は、保存のときにボットの設定の既存の項目を残したまま上書きする (`saveConfig` が `...all[botId]` を広げている) ので、新しい項目はアプリの画面を直す前から消えずに残る。
+
+持ち主かどうかは発言のたびに設定から決める。
+いまの `config` が発言のたびに設定を読む作りなので、それに合わせる。
+
+### 6.2 反応の条件
+
+いまの `accepts` を、発言の行き先を返す `route` に置き換える。
+
+```rust
+enum Route {
+    Ignore,
+    Main,                                    // メインの会話へ (いまの受け方)
+    Place { place: PlaceKey, addressed: bool }, // 場の会話でターンを始める
+    Ambient(PlaceKey),                       // 場の文脈として持つだけ
+}
+```
+
+判定の順は次のとおりである。
+
+1. ボットの発言、自分の発言、通常の発言と返信以外は `Ignore` (いまと同じ)。`blocked_users` も `Ignore`。
+2. DM：持ち主なら `Main`。持ち主以外は、`member_dms` なら `Place`、でなければ `Ignore`。
+3. `guilds` にあるサーバー：そのチャンネルのモードで決める (持ち主の発言も同じ)。
+   - `off`：`Ignore`。
+   - `mention`：ボットに向けた発言なら `Place { addressed: true }`、ほかは `Ignore`。
+   - `listen`：ボットに向けた発言なら `Place { addressed: true }`。ほかは `Ambient` とし、`reply_rate` の確率で `Place { addressed: false }` にする (udamanami の `resolve_reply_setting` と同じ考え方で、既定は 30%)。
+4. `guilds` にないサーバー：持ち主の発言で、`server_mentions` が有効で、ボットをメンションしていれば `Main`。ほかは `Ignore` (いまの `accepts` と同じ)。
+
+「ボットに向けた発言」は、ボットのメンション、ボットの発言への返信、`call_names` で始まる発言のどれかである。
+
+公開のサーバーで、持ち主の発言もメインではなく場の会話に入れる理由は、返事の文脈と宛先をその場に揃えるためである。
+持ち主の発言だけメインに入れると、同じチャンネルの話の流れが二つの thread に分かれる。
+
+udamanami の `!` で始まるコマンド (dice、calc、jail など) は LLM の会話ではないので、`route` の外で扱う (9.3、10 章の判断 7)。
+
+### 6.3 インテント
+
+`listen` のモードと `call_names` は、ボットに向けていない発言の本文を読む。
+本文が届くのは DM とメンションした発言だけなので (`run` の説明)、特権の MESSAGE_CONTENT インテントが要る。
+`listen` の場か `call_names` があるときだけ、`run` のインテントに MESSAGE_CONTENT を足す。
+Developer Portal でインテントを有効にしていないと、Discord は接続を閉じる。
+いまの `close_reason` は 4014 を「インテントを拒まれた」と表示するので、設定画面の案内にその対処を足す。
+
+ボットの発言への返信で、メンションを外したもの (返信時の「@ オン」を切ったもの) の本文が MESSAGE_CONTENT なしで届くかは確かめていない。
+推測では届かない。
+Discord の開発者ドキュメントの Message Content Intent の例外の一覧で確かめる。
+
+表示名には、サーバーの発言に付く `member` のニックネームを使う。
+twilight の `Message` は `member: Option<PartialMember>` を持つので、GUILD_MEMBERS インテントは要らない (推測。twilight-model の型で確かめる)。
+
+### 6.4 返信の宛先
+
+宛先は会話で決める。
+
+- メインの会話：いまと同じ。最新の利用者入力が Discord からなら、持ち主が最後に書いたチャンネルへ送る (`reply_channel`)。
+- 場の会話：その場のチャンネルへ送る。ターンを始めた発言のあとに別の発言が来ていれば、その発言への返信 (Discord の message reference) にする。誰にも通知を飛ばさない作り (`AllowedMentions` を空にする `create`) は変えない。
+
+これに合わせて、ボット単位で持っているものを場ごとに持たせる。
+
+- `BotState`：いまの `channel_id` と `last_message_id` はメインの会話のものとして残し、`places: { <channel id>: { last_message_id } }` を足す。
+- `Live::typing`：場ごとの token にする。止める判断は、ボットの状態ではなく、その場の列の状態で行う。
+- `catch_up`：メインの返信先に加えて、公開の場を読み直す。12 時間より古い発言と、ボットに向けていない発言はターンを始めず、呼ばれていない発言のバッファ (3.6) に入れるだけにする。
+- `turn_ended`：thread_id を受け取り、メインか場かで宛先を変える。
+
+報告カードとクイックフォームの投稿 (`watch`) は、メインの会話の宛先にだけ送る。
+`reports::submit` はカードをメインの thread に入れ、`forms::answer_from_discord` はメインの thread の最新の入力で回答の可否を決めるので、場の会話からフォームに答える経路はもともとない。
+`forms::discord_hint` も、メインの会話で持ち主が Discord に移ったときだけ出す (いまと同じ)。
+
+## 7. 互換の方針
+
+### 7.1 変えないこと
+
+アプリ (持ち主1人) の挙動を変えないために、次のことを守る。
+
+- `Bot.thread_id` はメインの会話の thread を指し続ける。bot_id を受け取る公開の関数 (`bots::send_user_message`、`send_user_input`、`queue_user_message`、`enqueue_system_input`、`cancel`、`prewarm`、`consolidate`、`compact`) は、メインの会話について今と同じに動く。
+- 表の変更は、新しい表と NULL を許す列の追加だけにする。既存の行は新しい列が NULL で、NULL は「いまの意味」である (`speaker_id` NULL は持ち主、`place_id` NULL はメイン)。
+- 設定の JSON の新しい項目は `serde(default)` にし、既定値はいまの挙動にする。
+- アプリが使う core の型と関数 (`thread::events` と `EventRow`、`discord::{start, connect, status, set_token, remove_token, bot_updated, CONFIG_KEY, Status}`、`memory::Scope` の JSON) は足すだけにし、形を変えない。
+- メインの会話の前置き、ツール一覧、入力の本文は1バイトも変えない。キャッシュの鍵が変わらないようにするためである。
+
+### 7.2 ルーティンと送信待ち
+
+ルーティンには `routines.place_id` を足し、NULL ならいまと同じくメインの会話へ入れる。
+場を宛先にしたルーティン (朝のあいさつなど) は、場の会話に system 入力として入り、返事はその場へ送る。
+結果の通知 (`routines::fire` の `notify::send`) は宛先によらず持ち主に送る。
+ルーティンを作れるのはメインの会話だけで、場の会話にはルーティンの道具がない (5.2)。
+
+送信待ち (`queued_inputs`) はアプリの Cmd+Enter のためのもので、メインの会話でしか使わない。
+場の会話は取り消しをしないので、送信待ちは要らない。
+
+### 7.3 テストの前提
+
+各段階で、次のテストが変更なしで通ることを完了の条件にする。
+
+- ioti-core：`cargo test --workspace`。
+- ioti アプリ (`my-harness`)：`cargo test` と `bun run build` (`tsc` の型検査を含む)。
+
+既存のテストの期待値を書き換える変更は、挙動を変えたしるしなので入れない。
+型を広げる変更は、既存の呼び出しをそのまま通す形 (新しい関数を足す、`Option` の項目を `serde(default)` で足す、4.4 の `turn_speakers` のように引数を増やさない) を選び、既存のテストに手を入れずに済むようにする。
+
+## 8. 段階的な実装の手順
+
+各段階が1つの PR である。
+どの段階でも 7.3 のテストが通り、アプリから見た挙動は変わらない。
+新しい挙動は P6 で Discord の設定に公開のサーバーを入れるまで表に出ない。
+
+### P1 話者の台帳と入力の記録
+
+- `speakers` の表、`events.speaker_id` の列。
+- `Input::User` の `speaker`、`thread::append_input_as`、`EventRow::speaker`。
+- 呼び出し側はまだ話者を渡さない (どこも NULL)。
+- 足すテスト：話者つきの入力が保存され、`thread::events` に出ること。話者のない行の JSON がいまと同じであること。
+
+### P2 実行の列を thread ごとにする
+
+- `bots.rs` の `Runtime` の鍵を thread_id にし、メインの列は bot_id から引けるようにする。
+- 更新パスと統合の直列化をボットごとの鍵に移す。
+- 中身を移すだけで、挙動は変えない。
+- 足すテスト：同じボットの二つの thread の列が別々に回り、更新パスは重ならないこと。
+
+### P3 場と場の会話
+
+- `places` の表と kind `channel` の thread。
+- `bots::send_place_input(core, place_id, content, speaker)` (取り消さない)、`place_handle`、`CoreEvent::PlaceStatus`、ボットごとの並行数の上限。
+- `prefix::for_place`、チャンネル用の役割の文、発言の頭の印と置き換え (3.2)、`<no-reply/>` (3.5)。
+- `tools_for` と `chat` の段階 (5.2)。`run_turn` の場の分岐 (未読、通知、取りこぼしの確認、フォームの知らせをしない)。
+- Discord にはまだつながない。`router::ScriptedLlm` で場の会話を回してテストする。
+- 足すテスト：場の入力が前のターンを取り消さず次のターンに束ねられること。場の前置きに USER.md が入らないこと。`chat` の一覧に bash や task_create がないこと。印の偽造が置き換えられること。
+
+### P4 記憶の範囲
+
+- `memories.place_id` と `memories.speaker_id`、`Scope` の新しい種類、`SCOPE` 定数の修正。
+- 記憶のツールの範囲を会話で決める。`bots::turn_speakers`。
+- `update_pass` を会話ごとにし、場では `speaker_add` を使い USER.md に書かない。
+- 話者のカード、想起の範囲、統合の範囲の分離、`memory::forget_speaker`。
+- 足すテスト：場から全体の記憶に書けないこと。そのターンに話していない話者に書けないこと。場の更新パスが USER.md を変えないこと。既存の記憶のテストがそのまま通ること。
+
+### P5 公開の場の安全装置
+
+- 場の返信で埋め込みとローカル画像を送らない (5.3)。
+- 場での組み込みコマンドとスキルの展開を持ち主に限る。
+- 話者ごと、場ごと、ボットごとの上限 (5.4)。
+- web_fetch の内向きのアドレスを `chat` で拒む。これが入れば `chat` に web_fetch を入れる。
+- 足すテスト：場の返信に `![[/etc/hosts]]` があっても中身が出ないこと。上限を超えた話者のターンが始まらないこと。
+
+### P6 Discord の設定と振り分け
+
+- `BotConfig` の新しい項目 (JSON の `allowed_users` は名前を変えない)、`route` (6.2)。
+- `discord/tests.rs` の既存のテスト (`only_allowed_users_in_dms_or_mentioning_the_bot_in_a_server`、`a_command_mentioning_the_bot_in_a_server_is_still_a_command` など) は、既定の設定で同じ結果になる。
+- 足すテスト：公開のサーバーで、`mention` と `listen` と `off` の振り分け、持ち主の発言が場に入ること、`blocked_users`、新しい項目のない古い設定の読み込み。
+
+### P7 Discord の場ごとの送受信
+
+- 場の会話への入力 (話者の登録と表示名、印の付与)、待ち合わせ (3.4)。
+- `BotState::places`、場ごとの入力中の表示、`turn_ended` の宛先、返信の message reference、場の `catch_up`。
+- 足すテスト：二つのチャンネルの返事がそれぞれのチャンネルに行くこと。待ち合わせで続けて書かれた発言が1つの入力になること。
+
+### P8 listen のモード
+
+- MESSAGE_CONTENT を条件つきで足す、`call_names`、呼ばれていない発言のバッファ (3.6)、`reply_rate`。
+- 足すテスト：呼ばれていない発言がターンを始めず、次のターンの入力に前置きされること。
+
+### P9 ルーティンの宛先
+
+- `routines.place_id` と、場への発火 (7.2)。メインの会話のルーティンの道具に宛先の引数を足す。
+
+### P10 アプリの画面 (my-harness の側)
+
+- Discord の設定画面に、公開のサーバー、チャンネルのモード、呼び名、段階の欄を足す。
+- 場の会話を読むだけの画面 (話者の名前を出す)、場の状態の表示、話者と場の記憶の画面。
+- ioti-core の外の変更なので、この文書の段階とは別に起票する。
+
+### P11 udamanami を載せる
+
+- udamanami を動かす場所 (10 章の判断 2) と、LLM 以外のコマンドの置き場所 (判断 7) が決まってから設計する。
+
+## 9. udamanami の2段構成を ioti で表す
+
+### 9.1 現行の構成
+
+udamanami は1回の返事を2段で作る (`udamanami/app/src/ai/mod.rs` の `generate`)。
+第1段 (planner) は、ツール (記憶、Wikipedia、プロフィール) を使い、返事をするか (`should_reply`) と、言うこと、調子、避けることを JSON (`ResponsePlan`) で出す。
+第2段 (performer) は、ツールなしで、まなみの人物像と直近 4 件の発言と第1段の方針から、まなみの言い回しの文を書く。
+`plan.rs` の説明によれば、事実を持ち込めるのは第1段だけで、第2段は言い換えと感情の表現しか足さない。
+分けた理由は、演者が知識で穴を埋めて知ったかぶりをするのを防ぐことと、段ごとにモデルを変えられることである。
+
+### 9.2 ioti での表し方
+
+二つの案がある。
+
+- 案1 (1段)：ターンは1つにし、人物像は SOUL.md に置く。ioti はリクエストのたびに末尾で SOUL.md を念押ししている (`bots::turn_opts` の `tail_reminder` と `persona::render_soul_reminder`)。`should_reply` は `<no-reply/>` (3.5) で表す。
+- 案2 (声の段を足す)：ターンの最終の文を下書きとみなし、モデルの役割 (`roles.rs`) に `voice` を足して、ツールなしの1回の呼び出し (SOUL.md、直近の発言、下書き) で言い回しを整えてから送る。thread には下書きのあとに実際に送った文を note (`kind="said"`) として残し、次のターンのモデルが自分の実際の発言を読めるようにする。
+
+案1から始めることを推奨する。
+2段に分けた動機のうち、段ごとのモデルの切り替えは ioti の役割で、黙る判断は `<no-reply/>` で、それぞれ得られる。
+残る動機は知ったかぶりの防止で、これが1段で再発するかは、いまのモデルと SOUL.md の念押しで試さないと分からない。
+再発したら案2を足す。
+案2は `turn_ended` の手前に1回の呼び出しを挟むだけで足せるので、あとから入れても前の段階を作り直さずに済む。
+案2で最終の assistant の文そのものを書き換える方式は取らない。
+Anthropic の thinking の署名つきの応答を書き換えることになり、次のリクエストで拒まれるおそれがあるからである (推測。署名つきの thinking ブロックは改変できないという API の制約から考えた)。
+
+### 9.3 udamanami の残りの機能
+
+udamanami には LLM の会話のほかに、`!` で始まるコマンド (dice、calc、var、jail、bf など) と、代筆 (DM の発言を指定のチャンネルに送る) と、ログの保存がある。
+これらは ioti の会話の仕組みとは関係がないので、core に入れない。
+置き場所は二つ考えられる。
+udamanami 側の実行ファイルが core をライブラリとして使い、Discord の接続を core に任せて、`route` の手前でコマンドを受け取るフックを core に足す方法と、udamanami が自分の接続 (serenity) を持ち続け、LLM の会話だけを core の関数で呼ぶ方法である。
+前者は接続が1本で済む。
+後者は core の Discord モジュールを使わないので、6 章の大半が udamanami には効かない。
+10 章の判断 7 で決める。
+
+## 10. ユーザーが判断すべき未決事項
+
+1. **公開ボットを持ち主のボットと分けるか**。推奨は、udamanami を ioti の別のボットとして作ること。全体の記憶はボットに属し、チャンネルから読める (4.4)。持ち主が日ごろ使うボット (メインの会話で仕事の記憶を持つもの) をそのまま公開すると、その記憶が公開の場の前置きに出る。
+2. **udamanami をどこで動かすか**。案は、Mac の ioti アプリの中で動かすか、core を Tauri なしで動かす実行ファイルをサーバー (いまの GCP の VM) で動かすか。推奨はサーバー。公開ボットは常に応答できる必要があり、ioti アプリは Mac が起きている間しか返事ができない (`my-harness/docs/discord.md`)。ただし、資格情報の保存 (`AuthStore` は release ビルドでは Keychain) やデータの置き場所を、サーバー向けに別に設計する必要がある。
+3. **チャンネルから全体の記憶に書けるようにするか**。推奨は、書けない (場と話者まで) とし、全体への昇格は持ち主がアプリか DM で行うこと。いまの udamanami は全体の記憶を誰の発言でも書けるので、ここは挙動が変わる。統合に場の記憶から全体への昇格まで任せる案もある。
+4. **持ち主がチャンネルで話したときに強いツールを許すか**。推奨は、許さない (場の段階で決める、5.1)。許す案は、持ち主の発言だけのターンで `full` のツールを使えるようにするもので、ほかの話者の発言に仕込まれた指示が持ち主のターンで効く危険が残る。
+5. **話者の記憶をどこまで共有するか**。案は、同じボットの全部の場で読む、同じサーバーの場だけで読む、記憶を書いた場だけで読む。推奨は全部の場 (udamanami のプロフィールはチャンネルをまたいで使われている)。複数のサーバーに置くなら、サーバーごとに分ける案のほうが安全である。
+6. **Discord で消された発言をどうするか**。推奨は、thread の該当する発言の本文を「(削除された発言)」に置き換え、記憶や要約に入ったものは追わないこと。置き換えると、その thread のキャッシュは一度崩れる。何もしない案もある。
+7. **udamanami の LLM 以外のコマンドの置き場所** (9.3)。推奨は、udamanami の実行ファイルが core を使い、Discord の接続を core に任せ、core にコマンドのフックを足す方法。接続を1本にでき、返信の分割や再接続を二重に持たずに済む。
+8. **2段構成をどうするか** (9.2)。推奨は、1段で始め、知ったかぶりが再発したら声の段を足すこと。
