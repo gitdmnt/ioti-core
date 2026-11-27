@@ -1,8 +1,8 @@
-# 設計: thread の kind をやめ、場を thread の属性にする
+# 設計: thread の kind をやめ、チャンネルを thread の属性にする
 
-task #294 の成果物である。
+task #294 の成果物で、task #296 でツールの許可と言葉を直した。
 コードは変えていない。
-読んだコードは `main` の b40e550 (話者の設計の P6 まで入った ioti-core) と、ioti アプリ (`my-harness`) の呼び出し側である。
+読んだコードは `main` の 4d86688 (話者の設計の P4、P5、P6 まで入った ioti-core) と、ioti アプリ (`my-harness`) の呼び出し側である。
 本文で「事実」として書くことはコードで確かめた。
 確かめていないことは「推測」と書き、確かめ方を添えた。
 
@@ -10,21 +10,26 @@ task #294 の成果物である。
 Discord の接続を core から切り出す設計 (#293、`docs/design-platform-abstraction.md`、以下「入口の設計」) と並行して書き、先に `main` に入った入口の設計に言葉と順序を合わせた。
 二つの設計の接点は 5.2、5.4、6 章にまとめた。
 
-目的は二つある。
+目的は三つある。
 一つは、thread の kind をやめることである。
-ボットは1体で記憶を共有し、会話ごとの違いは記憶の読み書きの範囲とツールの強さだけ、というユーザーの考えを形にする。
-もう一つは、thread と places の二重構造をなくすことである。
+ボットは1体で記憶を共有し、会話ごとの違いは使えるツールとチャンネルの有無だけ、というユーザーの考えを形にする。
+二つ目は、thread と places の二重構造をなくすことである。
+三つ目は、会話の権限を段階 (`chat` と `full`) の二つの名前でなく、会話ごとに許可するツールの名前の一覧で表すことである (#296)。
 
 ## 言葉の使い方
 
 この文書では次の言葉を次の意味で使う。
-話者の設計と同じ言葉 (持ち主、話者、段階) は同じ意味である。
+話者の設計と同じ言葉 (持ち主、話者、チャンネル) は同じ意味である。
 
 - **会話**：ボットが誰かと話す thread。持ち主の会話 (いまのメインの会話) と、サーバーのチャンネルや持ち主以外との DM の会話がある。
 - **作業の thread**：会話でない thread。タスクのサブエージェント、忘却のエージェント、スキルの振り返りが使う。
-- **場**：会話がつながっている外の所。プラットフォームの名前 (`discord`)、そのプラットフォームでの宛先の id、前置きに出す表示名の三つで表す。話者の設計では表 (`places`) だったが、この設計では thread の属性にする。
-- **場のある会話**、**場のない会話**：場の属性を持つ会話と持たない会話。場のない会話には持ち主だけが書く (5.4 の振り分けによる)。
+- **チャンネル**：会話がつながっている外の所。プラットフォームの名前 (`discord`)、そのプラットフォームでの宛先の id、前置きに出す表示名の三つで表す。Discord では、サーバーのチャンネル、Discord スレッド、DM のどれもチャンネルである。話者の設計では表 (`places`) だったが、この設計では thread の属性にする。
+- **チャンネルを持つ会話**、**チャンネルを持たない会話**：チャンネルの属性を持つ会話と持たない会話。チャンネルを持たない会話には持ち主だけが書く (5.4 の振り分けによる)。持ち主との DM もチャンネルだが、入口の層がその発言を既定の会話へ送るので、既定の会話はチャンネルを持たないままである。
 - **既定の会話**：ボットの行が指す会話 (`bots.thread_id`)。ボットを作ると一緒にでき、bot_id だけを受け取る関数の宛先になる。いまのメインの会話がこれに当たる。
+- **ツールの一覧**：会話ごとに許可するツールの名前の一覧 (`threads.tools`、3.4)。持ち主がコマンドで1つずつ足し引きする。
+
+コードの名前 (`places`、`place_id`、`send_place_input` など) は、U1 で channel の名前に改める (3.6)。
+この文書でいまのコードを指すときは、いまの名前で書く。
 
 ## 1. いまの形
 
@@ -36,7 +41,7 @@ kind を読む所は次のとおりである。
 | ファイル | 関数や定数 | kind で決めていること |
 |---|---|---|
 | `core/src/bots.rs` | `SELECT`、`create` | `t.kind = 'bot'` の JOIN で `Bot.thread_id` を決める。ボットを作るとき `bot` の thread を作る |
-| `core/src/places.rs` | `ensure` | 場を作るとき `channel` の thread を作る |
+| `core/src/places.rs` | `ensure` | チャンネルの会話を作るとき `channel` の thread を作る |
 | `core/src/tasks.rs` | タスクの作成 | `task` の thread を作る |
 | `core/src/forget.rs` | `THREAD_SCOPE`、再起動の後始末 | 忘却のエージェントが探す範囲から `forget` の thread を外す。残った `forget` の thread を消す |
 | `core/src/skills_review.rs` | `sweep` | 再起動のとき `skill` の thread を空にする |
@@ -48,33 +53,35 @@ kind を読む所は次のとおりである。
 値に `compaction`、`memory`、`image` があり、これらは thread の kind ではない。
 この列は「何のための請求か」の札で、threads の kind を写したものではない (7 章)。
 
-実行の列が持ち主の会話と場の会話を分ける所は、kind を読んでいない (事実)。
-`bots.rs` の `thread_handle` は、thread_id がボットの `Bot.thread_id` と同じなら `main`、`places::by_thread` で場の行が引けたら `place` としている。
-つまり、メインか場かの区別は、いまでも「ボットの行が指しているか」と「場の行があるか」で決まっている。
+実行の列が持ち主の会話とチャンネルの会話を分ける所は、kind を読んでいない (事実)。
+`bots.rs` の `thread_handle` は、thread_id がボットの `Bot.thread_id` と同じなら `main`、`places::by_thread` で行が引けたらチャンネルの会話としている。
+つまり、メインかチャンネルかの区別は、いまでも「ボットの行が指しているか」と「places の行があるか」で決まっている。
 kind の `bot` と `channel` が効いているのは、`Bot.thread_id` を JOIN で決める1か所だけである。
 
-### 1.2 thread と places の二重構造
+### 1.2 thread と places の二重構造、段階の二つの名前
 
-places は話者の設計 2.2 で足した表で、場1つに thread 1本を持つ。
-この形には四つの問題がある。
+places は話者の設計 2.2 で足した表で、チャンネル1つに thread 1本を持つ。
+この形には五つの問題がある。
 
 一つ目は、識別子が二つあることである。
-場を指す関数 (`send_place_input`、`cancel_place`、`place_status`、`CoreEvent::PlaceStatus`) は `places.id` を取り、ほかの thread の関数は thread_id を取る。
-これから入る P4 の `Scope::Place` と P9 の `routines.place_id` も `places.id` で計画されている (話者の設計 4.2、7.2)。
+チャンネルの会話を指す関数 (`send_place_input`、`cancel_place`、`place_status`、`CoreEvent::PlaceStatus`) は `places.id` を取り、ほかの thread の関数は thread_id を取る。
 同じ会話を二つの番号で呼ぶので、呼ぶ側はいつも `places::get` か `places::by_thread` で付け替えている。
 
 二つ目は、持ち主の会話に places の行がないことである。
-段階は `places.tier` に書くが、持ち主の会話の段階 `full` はどこにも書かれていない。
-`bots.rs` の `tools_for` は、場の行がないことから `bot_tools` を選んでいる (`_ => bot_tools(core, bot)`)。
+`bots.rs` の `tools_for` は、行がないことから `bot_tools` を選んでいる (`_ => bot_tools(core, bot)`)。
 持ち主の会話だけが「行がない」という形で表されていて、ほかの会話と同じ設定で語れない。
 
 三つ目は、places の列に Discord の言葉が入っていることである。
 `kind` (`channel` か `dm`) は前置きの文 (`prefix.rs` の `place_role_prompt`) で言い回しを変えるのに使うだけで、`guild_id` は core のどこでも読んでいない (事実。`discord` の外で `guild_id` を検索した)。
 
-四つ目は、段階が二か所にあることである。
-P6 は Discord の設定のチャンネルごとの項目 (`ChannelConfig.tier`) に段階を足した。
-`places.tier` にも段階がある。
-どちらを正とするかは、まだ決まっていない。
+四つ目は、ツールの範囲の設定が二か所にあることである。
+P6 は Discord の設定のチャンネルごとの項目に `ChannelConfig.tier` を足し、`places.tier` にも同じ値がある。
+どちらを正とするかは決まっていない。
+
+五つ目は、ツールの範囲を `chat` と `full` の二つの名前 (`places::Tier`) でしか表せないことである。
+`chat` は `bots.rs` の `chat_tools` が決め打ちした組で、`full` は持ち主の会話と同じ組である。
+`chat` に1つだけ足したいときの置き場所がなく、P6 は `image_generate` のために `ChannelConfig.image` という別の項目を足した (事実。使う所はまだない)。
+足したいツールが出るたびに項目が増える形である。
 
 なお、places の行を作るのはいまテストだけである (事実。`places::ensure` の呼び出しはテストにしかなく、P6 の `take` は `Route::Place` を P7 まで捨てる)。
 利用者の DB の places は空である。
@@ -85,113 +92,115 @@ P6 は Discord の設定のチャンネルごとの項目 (`ChannelConfig.tier`)
 
 thread の振る舞いの違いは、次の三つだけで決める。
 
-- **段階**：thread の列 `tier`。ここで話す人をどこまで信頼するかを表す。強いツールと、持ち主のもの (USER.md と案件の記憶) を見せるかがこれで決まる。
-- **場**：thread の列 `platform`、`address`、`label`。ここで話すのが持ち主だけか、ほかの人もかを表す。発言の印、黙り方、話者と場の記憶、入力を取り消さないこと、ターンの枠がこれで決まる。
+- **ツールの一覧**：thread の列 `tools`。この会話で何を許すかを、持ち主がツールの名前で書いたものである。ここで話す人をどこまで信頼するかは、持ち主がこの一覧で表す。
+- **チャンネル**：thread の列 `platform`、`address`、`label`。ここで話すのが持ち主だけか、ほかの人もかを表す。発言の印、黙り方、話者の記憶、入力を取り消さないこと、ターンの枠、USER.md を前置きに入れないこと、更新パスが USER.md に触れないこと、記憶のツールと `web_fetch` の版、公開のチャンネルの守り (3.4.6) がこれで決まる。
 - **既定の会話**：ボットの列 `thread_id`。ボット単位のもの (サイドバーの状態、未読、通知、送信待ち、報告とフォームの置き場所) をどの会話に結びつけるかを表す。
 
-段階と場は別の問いに答えている。
-段階は信頼の度合いで、場は話し手の顔ぶれである。
-持ち主の会話は「段階 `full`、場なし、既定の会話」になる。
-公開のチャンネルの会話は「段階 `chat`、場あり」になる。
-話者の設計 5.2 の `full` の場は「段階 `full`、場あり」である。
+ツールの一覧とチャンネルは別の問いに答えている。
+一覧は持ち主が許したことで、チャンネルは話し手の顔ぶれである。
+持ち主の会話は「一覧 `*` (ボットのツールすべて)、チャンネルなし、既定の会話」になる。
+公開のチャンネルの会話は「チャンネルの初期の一覧、チャンネルあり」で始まり、持ち主がコマンドで一覧を変える (3.4)。
 
 既定の会話を指す列は、kind の言い換えではない。
 kind は thread が自分の種類を持ち、実行の側がそれを見て分岐するものだった。
-`bots.thread_id` は「ボット単位のものをどの会話に付けるか」というボットの側の事実で、ターンの中身 (前置き、ツール、記憶の範囲) はこれを見ない。
+`bots.thread_id` は「ボット単位のものをどの会話に付けるか」というボットの側の事実で、ターンの中身 (前置き、ツール、記憶) はこれを見ない。
 これを見るのは、bot_id を受け取る公開の関数と、ボットに1つしかない表示 (状態、未読) だけである (2.3 の表の 9 から 13)。
 
 ### 2.2 メインの会話の表し方
 
 いまメインの会話だけが持つものは、次のように三つの事実へ割り当てる。
 
-- **強いツール** (ファイル、bash、タスク、報告、フォーム、ルーティン、手紙、`skill_manage`、MCP)：段階 `full`。
-- **案件の記憶**：段階 `full`。
-- **USER.md を前置きに入れること**：段階 `full`。
-- **更新パスが USER.md に書くこと** (`user_add`、`user_rewrite`)：場なし。
+- **強いツール** (ファイル、bash、タスク、報告、フォーム、ルーティン、手紙、`skill_manage`、MCP)：ツールの一覧 `*`。
+- **案件の記憶**：記憶のツールが先導する案件を読み書きする (いまの `memory::scopes` のまま)。記憶のツールを使えるかは、ほかのツールと同じく一覧で決まる (2.4)。
+- **USER.md を前置きに入れること**：チャンネルなし。
+- **更新パスが USER.md に書くこと** (`user_add`、`user_rewrite`)：チャンネルなし。チャンネルの会話の更新パスは USER.md を読まず、全体と話者の記憶にだけ書く (P4 の `memory::update_pass_in`)。
 - **入力が届いたら走っているターンを取り消すこと**：入力を送る関数 (いまと同じ。P3 で決めたとおり、取り消すかは送る関数で決まる)。
 - **報告、フォーム、タスクの結果、宛先のないルーティン、手紙の届く先**：既定の会話。どれも bot_id で宛てられていて、bot_id は既定の会話に解決する。
 - **アプリのサイドバーの状態、未読、通知、送信待ち**：既定の会話。
 
-USER.md を読むことと書くことを別の事実に付けたのには理由がある。
-読むことを段階に付けるのは、`full` ではファイルのツールが USER.md を読めるからである (`tools/mod.rs` の `resolve_in` は共有の USER.md を許している)。
-`full` で前置きから USER.md を外しても、何も守れない。
-書くことを場に付けるのは、更新パスが「この発言は持ち主の事実だ」とみなして書くからである。
-場のある会話では、`full` であっても話しているのは持ち主の友人かもしれない。
-その人の事実が持ち主の人物像に入るのを防ぐため、場のある会話では更新パスは話者の記憶 (`speaker_add`) に書く (話者の設計 4.4)。
+USER.md の読み書きをチャンネルに付けるのは、どちらも「ここで話しているのは持ち主だ」という前提に立つからである。
+前置きの USER.md は持ち主の人物像で、ほかの人がいる所で見せる理由がない。
+メインの会話の更新パスは、発言を持ち主の事実とみなして USER.md に書く。
+チャンネルでは話しているのが持ち主とは限らないので、チャンネルの会話の更新パスは USER.md に触れない。
+これは設定でなく、チャンネルの有無で決まる (P4 で入った)。
+
+持ち主がチャンネルの会話の一覧に `read` を足せば、ファイルのツールで USER.md を読める (`tools/mod.rs` の `resolve_in` は共有の USER.md を許している)。
+これは持ち主が一覧で選んだことで、前置きに USER.md を入れるかとは別である。
 
 ### 2.3 いまの分岐の行き先
 
-いまのコードで「メインか場か」を見て分けている所を、三つの事実のどれで決めるかに置き換える。
+いまのコードで「メインかチャンネルか」を見て分けている所を、三つの事実のどれで決めるかに置き換える。
 
 | | いまの分岐 | いまの条件 | 統合後の条件 | 理由 |
 |---|---|---|---|---|
-| 1 | 前置き (`prefix::for_bot`、`for_place`) | 場の行の有無 | 段階と場から一つの関数で組む | 2.5 |
-| 2 | ツール (`bots::tools_for`) | `place.tier` | 段階 | 話者の設計 5.2 |
-| 3 | MCP のツール (`run_turn`) | 場なしか `full` | 段階 `full` | 同上 |
-| 4 | スキルの見え方 (`place_skill_view` の `own_only`) | `chat` | 段階 `chat` | 同上 |
-| 5 | 要約の指示 (`compaction::is_place`) | 場の行の有無 | 場あり | 話者ごとの約束を残すのは複数人の会話だけでよい |
-| 6 | 黙る印 (`places::is_no_reply`) | 場の行の有無 | 場あり | 黙る書き方を教えるのは場のある会話の前置きだけ |
-| 7 | ターンの枠 (`PLACE_TURNS`) | メイン以外 | 場あり | 枠は多くのチャンネルから同時に呼ばれることへの備えである |
-| 8 | 取りこぼしの確認 (`action_check`) | メイン | 場なし | 持ち主の頼みを確かめるもので、場のある会話では話しているのが持ち主とは限らない |
-| 9 | `bots.status` と `CoreEvent::BotStatus` | メイン | 既定の会話。ほかの会話は `CoreEvent::ThreadStatus` | サイドバーにボット1つの状態を出すため |
+| 1 | 前置き (`prefix::for_bot`、`for_place`) | places の行の有無 | チャンネルの有無と、一覧に `skill` があるかで一つの関数が組む | 2.5 |
+| 2 | ツール (`bots::tools_for`) | `place.tier` | ボットが持つツールのうち、一覧にあるもの | 3.4.2 |
+| 3 | MCP のツール (`run_turn`) | チャンネルなしか `full` | 一覧にある名前 (`サーバー__ツール`) だけ | 3.4.2 |
+| 4 | スキルの見え方 (`place_skill_view` の `own_only`) | `chat` | チャンネルあり | 公開のチャンネルの守り (3.4.6) |
+| 5 | 要約の指示 (`compaction::is_place`) | places の行の有無 | チャンネルあり | 話者ごとの約束を残すのは複数人の会話だけでよい |
+| 6 | 黙る印 (`places::is_no_reply`) | places の行の有無 | チャンネルあり | 黙る書き方を教えるのはチャンネルの会話の前置きだけ |
+| 7 | ターンの枠 (`PLACE_TURNS`) | メイン以外 | チャンネルあり | 枠は多くのチャンネルから同時に呼ばれることへの備えである |
+| 8 | 取りこぼしの確認 (`action_check`) | メイン | チャンネルなし | 持ち主の頼みを確かめるもので、チャンネルでは話しているのが持ち主とは限らない |
+| 9 | `bots.status` と `CoreEvent::BotStatus` | メイン | 既定の会話。ほかの会話は `CoreEvent::ChannelStatus` | サイドバーにボット1つの状態を出すため |
 | 10 | 送信待ち (`queued_inputs`) | メイン | 既定の会話 | アプリの Cmd+Enter はボット単位で溜める |
 | 11 | フォームの知らせ (`forms::discord_hint`) | メイン | 既定の会話 | フォームは既定の会話に置かれる |
 | 12 | 未読と通知 (`unread::reply_ended`) | メイン | 既定の会話 | アプリが見せる会話だけを数える |
-| 13 | 返信の送り先 (`discord::turn_ended`) | メイン | 既定の会話はいまの返信先、場のある会話はその場 | 入口の設計の返信先 (`platform::turn_ended`) が受ける |
-| 14 | 更新パスと想起 (P4) | 会話 | 2.4 | |
-| 15 | `infer_origin` | kind | 作業の thread でタスクのものなら `bot`、場ありならその `platform`、場なしの会話なら `human`、ほかは `system` | 既存の行で結果は変わらない (4.3) |
-| 16 | `consolidate::last_activity` | kind `bot` | ボットの会話すべて (`tier` が NULL でない thread) | 記憶は全部の会話で共有するので、どれかの会話が動いている間は暇ではない |
+| 13 | 返信の送り先 (`discord::turn_ended`) | メイン | 既定の会話はいまの返信先、チャンネルの会話はそのチャンネル | 入口の設計の返信先 (`platform::turn_ended`) が受ける |
+| 14 | 更新パスが USER.md に触れるか (`update_pass_in` の `place`) | places の行の有無 | チャンネルなし | 2.2 |
+| 15 | `infer_origin` | kind | 作業の thread でタスクのものなら `bot`、チャンネルありならその `platform`、チャンネルなしの会話なら `human`、ほかは `system` | 既存の行で結果は変わらない (4.3) |
+| 16 | `consolidate::last_activity` | kind `bot` | ボットの会話すべて (`tools` が NULL でない thread) | 記憶は全部の会話で共有するので、どれかの会話が動いている間は暇ではない |
 | 17 | 忘却の探す範囲 (`forget::THREAD_SCOPE`) | kind が `forget` でない | `forget_jobs.thread_id` に載っていない | 2.6 |
 | 18 | 振り返りの後始末 (`skills_review::sweep`) | kind `skill` | `skill_reviews.thread_id` | 2.6 |
 | 19 | 統計のタスクの分け方 (`stats.rs`) | `th.kind = 'task'` | `tasks` に thread_id がある | タスクの thread はもともと `tasks.thread_id` から指されている |
 
-16 は場のある会話で挙動が変わる。
+16 はチャンネルの会話で挙動が変わる。
 にぎやかなサーバーでは、ボットが1時間暇になる時間 (`consolidate::IDLE_MS`) がなかなか来ず、統合が遅れるおそれがある。
 udamanami を動かしてそうなったら、統合の条件を見直す。
-いまは場の行が本番にないので、変えても誰の挙動も変わらない。
+いまはチャンネルの会話が本番にないので、変えても誰の挙動も変わらない。
 
-### 2.4 記憶の範囲と書き込み
+### 2.4 記憶
 
-記憶の範囲は、段階と場から決まる。
-話者の設計 4.4 の表は、メインの会話を「段階 `full`、場なし」、チャンネルの会話と持ち主以外の DM を「段階 `chat`、場あり」と読み替えれば、この表と同じになる。
+記憶の範囲は、P4 (4d86688) で入った全体 (`Scope::Bot`)、案件 (`Scope::Project`、ioti のメインの会話だけが使う)、話者 (`Scope::Speaker`、`memories.speaker_id`) の三つである。
+会話ごとの範囲は持たない。
+記憶は会話の間で共有するもので、会話の違いはツールの一覧とチャンネルの有無だけ、という 2.1 の考えに合わせる。
+P4 のこの形は U1 で変えない。
 
 | 範囲 | 読む | 書く |
 |---|---|---|
-| 全体 (`Scope::Bot`) | いつも | いつも (話者の設計 10 章の決定 3) |
-| その会話 (`Scope::Thread`。話者の設計の「場」の範囲) | 場あり | 場あり |
-| 話者 | 場あり：その会話に出た話者。段階 `full`：検索ですべて | 場あり：そのターンに話した話者 |
-| ほかの会話 | 段階 `full`：検索で | 書かない |
-| 案件 | 段階 `full` | 段階 `full` |
-| USER.md (前置き) | 段階 `full` | |
-| USER.md (更新パス) | | 場なし |
+| 全体 | 前置き (どの会話でも)。記憶のツール | 記憶のツール。更新パス |
+| 話者 | チャンネルあり：話者のカードと想起 (話者の設計 4.5)。記憶のツール | チャンネルあり：記憶のツール (`memory_add` の `scope` が `speaker:s3`) と更新パス (`speaker_add`) |
+| 案件 | 記憶のツール (先導する案件) | 記憶のツール (先導する案件) |
+| USER.md | 前置き (チャンネルなし) | 更新パス (チャンネルなし) |
 
-場のない会話には、その会話の範囲を設けない。
-場のない会話で話すのは持ち主で、持ち主についてのことは USER.md と全体の記憶に入るからである。
-設けると、既定の会話の記憶のツールに範囲の引数が増え、ツールの定義が変わってキャッシュが崩れる (話者の設計 7.1 の「メインの会話のツール一覧は1バイトも変えない」に反する)。
+「記憶のツール」は `memory_search`、`memory_get`、`memory_add`、`memory_update`、`memory_remove` で、使えるかはほかのツールと同じく一覧で1つずつ決まる。
+ツールの中の範囲 (`memory::scopes`。全体、先導する案件、記憶のある話者) は一覧で変えない。
+チャンネルの会話では、同じ名前のツールがチャンネル用の版 (`tools::place_memory_tools`。USER.md に触れない説明と、`memory_add` の `scope` 引数を持つ) になる。
+版を決めるのはチャンネルの有無で、一覧は名前で入れるかだけを決める (`web_fetch` と同じ、3.4.2)。
 
-記憶の範囲を、段階と別の設定 (読む範囲の列、書く範囲の列) にはしない。
-組み合わせを数えると、独立した設定が意味を持つ所がないからである。
-段階 `full` で記憶だけを狭めても、ファイルのツールと bash が DB のファイルと USER.md を読めるので、守りにならない。
-段階 `chat` で持ち主の記憶を見せたい会話は、いまのところない。
-要る会話が出てきたら、そのとき列を足す (NULL を「段階から決める」とすれば、既存の行はそのままでよい)。
-ユーザーはこの判断を認めた (8 章の D1)。
+案件の範囲を会話によって絞る仕組みは置かない。
+公開ボットの udamanami は、ioti のふだん使いのボットとは別のプロセスで別の DB を使い (話者の設計 10 章の決定 1、2)、案件を持たないので、絞る相手がない。
+ioti のボットのチャンネルに記憶のツールを許せば案件の記憶も読めるが、それは持ち主が一覧で選んだことである。
+
+記憶の範囲を、ツールの一覧と別の設定にはしない (8 章の D1)。
 
 ### 2.5 前置き
 
 前置きは `prefix::for_thread` 一つで組む。
 節は、いまと同じ `system`、`soul`、`user`、`skills`、`memory`、`history` である。
 
-- `system`：基本の文、場の文、段階の文、ボットの役割の文 (`bot.role_prompt`) をこの順につなぐ。場なしの文は「持ち主と話している、返信は持ち主のチャットに流れる」、場ありの文は「どこにいるか (`label` と `platform`)、発言の印の読み方、黙り方」である。段階 `full` の文はタスク、報告、フォームの決まりで、段階 `chat` の文は「ここは私的な場ではない、持ち主のことを話さない」である。
-- `user`：段階 `full` のときだけ USER.md を入れる。
-- `skills`：段階の見え方 (2.3 の 4)。
-- `memory`：2.4 の読む範囲。
+- `system`：基本の文、チャンネルの文、ボットの役割の文 (`bot.role_prompt`) をこの順につなぐ。チャンネルなしの文はいまの `role_prompt` (持ち主と話している、返信は持ち主のチャットに流れる、タスクと報告とフォームの決まり) で、チャンネルありの文はいまの `place_role_prompt` (どこにいるか (`label` と `platform`)、発言の印の読み方、黙り方、ここは私的な所ではない、持ち主のことを話さない) である。
+- `user`：チャンネルなしのときだけ USER.md を入れる。
+- `skills`：一覧に `skill` があるときだけ入れる。見え方は 2.3 の 4。
+- `memory`：全体の記憶。いまの `render_bot_memory` と同じ規則である。
 
 いまの二つの組み合わせは、統合の前と1バイトも違わない前置きを出すこと。
-段階 `full` で場なしの組み合わせは、いまの `for_bot` と同じでなければならない (話者の設計 7.1 のキャッシュの条件)。
-段階 `chat` で場ありの組み合わせは、いまの `for_place` と同じにする。
+一覧 `*` でチャンネルなしの既定の会話は、いまの `for_bot` と同じでなければならない (話者の設計 7.1 のキャッシュの条件)。
+チャンネルの初期の一覧 (3.4.4) でチャンネルありの会話は、いまの `for_place` と同じにする。
 いまの `role_prompt` と `place_role_prompt` を上の部品に分けるとき、この二つが元の文字列に戻るように切る。
-段階 `full` で場ありの組み合わせは、USER.md と段階 `full` の文が入る点でいまの `for_place` と変わる。
-本番にこの組み合わせの会話はないので、変えてよい。
+
+チャンネルの会話の一覧に `report` や `task_create` を足しても、`system` の文は変わらない。
+タスクと報告の決まりはチャンネルなしの文にあり、ツールの説明 (`ToolDef::description`) に使い方が書いてあるからである。
+前置きが一覧に頼るのは `skills` の節だけで、一覧を変えたときの扱いは 3.4.3 に書いた。
 
 ### 2.6 作業の thread
 
@@ -201,8 +210,8 @@ udamanami を動かしてそうなったら、統合の条件を見直す。
 - 忘却：`forget_jobs.thread_id` を足し、走っている間の thread を指す。探す段と確かめる段は順に走るので、1列で足りる。終わったら thread を消し、列を NULL に戻す。再起動のときは、この列が指す thread を消す。
 - スキルの振り返り：`skill_reviews.thread_id` を足す。いまと同じく thread の行は残して中身だけ消す (`requests` と `tool_calls` が thread_id を持ち続けるため)。
 
-会話かどうかは `tier` が NULL でないことで分かる。
-`tier` が NULL の thread は、そのツールを走らせる側 (タスク、忘却、振り返り) が決める、という意味である。
+会話かどうかは `tools` が NULL でないことで分かる。
+`tools` が NULL の thread は、そのツールを走らせる側 (タスク、忘却、振り返り) が決める、という意味である。
 「会話かどうか」を聞く所は、2.3 の 15 と 16、再起動のときに途中のターンを続ける所 (`bots::start`)、ボットの会話の一覧の四つだけである。
 
 ## 3. places と threads のまとめ方
@@ -211,7 +220,7 @@ udamanami を動かしてそうなったら、統合の条件を見直す。
 
 次の三つを比べた。
 
-- **形A (1行にまとめる)**：threads に `tier`、`platform`、`address`、`label` の列を足し、places をなくす。
+- **形A (1行にまとめる)**：threads に `tools`、`platform`、`address`、`label` の列を足し、places をなくす。
 - **形B (いまの places を残す)**：places は自分の id を持ったまま残す。kind だけを消し、持ち主の会話にも places の行を作る。
 - **形C (会話の設定の表にする)**：places を、thread_id を主キーにした設定の表に作り直す。自分の id は持たない。持ち主の会話にも行を作る。
 
@@ -220,15 +229,15 @@ udamanami を動かしてそうなったら、統合の条件を見直す。
 | | 形A | 形B | 形C |
 |---|---|---|---|
 | 会話の識別子 | thread_id だけ | thread_id と places.id | thread_id だけ |
-| 持ち主の会話の段階 | `threads.tier` | 足した places の行 | 足した設定の行 |
-| 会話かどうかの見分け | `tier` が NULL でない | places に行がある | 設定の表に行がある |
-| 同じボットの同じ宛先を1本にする制約 | 部分一意索引 `(bot_id, platform, address) WHERE address IS NOT NULL` | いまの `UNIQUE (bot_id, platform, channel_id)`。場なしの行は宛先が NULL になる | bot_id が threads にしかないので、bot_id を写すかコードで守る |
+| 持ち主の会話のツールの一覧 | `threads.tools` | 足した places の行 | 足した設定の行 |
+| 会話かどうかの見分け | `tools` が NULL でない | places に行がある | 設定の表に行がある |
+| 同じボットの同じ宛先を1本にする制約 | 部分一意索引 `(bot_id, platform, address) WHERE address IS NOT NULL` | いまの `UNIQUE (bot_id, platform, channel_id)`。チャンネルなしの行は宛先が NULL になる | bot_id が threads にしかないので、bot_id を写すかコードで守る |
 | 作業の thread への影響 | NULL の列が4つ付く | ない | ない |
 | 移行 | threads を作り直し、places を消す | places に行を足す | places を作り直す |
 
 形Bは採らない。
 二重構造の中心である二つの識別子が残るからである。
-もし形Bにすれば、P4 の `Scope::Place` も P9 の `routines.place_id` も places.id のまま増え続け、付け替えの関数がなくならない。
+もし形Bにすれば、P9 の `routines` の宛先も places.id で増え、付け替えの関数がなくならない。
 
 形Cは識別子が一つになり、作業の thread も汚さない。
 しかし、一意の制約に bot_id が要るので、bot_id を threads と設定の表の二か所に持つことになる。
@@ -240,7 +249,7 @@ udamanami を動かしてそうなったら、統合の条件を見直す。
 
 形Aを推奨する。
 会話は「設定を持った thread」になり、thread は thread のまま1行で済む。
-作業の thread に付く NULL の列は、「段階を持たない (ツールは走らせる側が決める)」「場を持たない」をそのまま表しているので、意味のない列ではない。
+作業の thread に付く NULL の列は、「ツールの一覧を持たない (ツールは走らせる側が決める)」「チャンネルを持たない」をそのまま表しているので、意味のない列ではない。
 
 ```sql
 -- threads (作り直したあと)
@@ -248,15 +257,15 @@ CREATE TABLE IF NOT EXISTS threads (
   id INTEGER PRIMARY KEY,
   bot_id INTEGER REFERENCES bots(id) ON DELETE CASCADE,
   epoch INTEGER NOT NULL DEFAULT 0,
-  tier TEXT CHECK (tier IN ('full', 'chat')), -- NULL = 作業の thread (ツールは走らせる側が決める)
-  platform TEXT,                              -- 場のプラットフォーム。NULL = 場なし
-  address TEXT,                               -- そのプラットフォームでの宛先の id。core は中身を読まない
-  label TEXT NOT NULL DEFAULT '',             -- 前置きに出す場の名前 (#general など)
+  tools TEXT,                     -- 許可するツールの名前の JSON 配列。["*"] = ボットのツールすべて。NULL = 作業の thread
+  platform TEXT,                  -- チャンネルのプラットフォーム。NULL = チャンネルなし
+  address TEXT,                   -- そのプラットフォームでの宛先の id。core は中身を読まない
+  label TEXT NOT NULL DEFAULT '', -- 前置きに出すチャンネルの名前 (#general など)
   created_at INTEGER NOT NULL,
   CHECK ((platform IS NULL) = (address IS NULL)),
-  CHECK (address IS NULL OR tier IS NOT NULL)
+  CHECK (address IS NULL OR tools IS NOT NULL)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS threads_place
+CREATE UNIQUE INDEX IF NOT EXISTS threads_channel
   ON threads(bot_id, platform, address) WHERE address IS NOT NULL;
 
 -- bots に足す列
@@ -267,8 +276,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS threads_place
 ```
 
 places の `kind` と `guild_id` は core から消す。
-DM かチャンネルかの言い回しは、場の名前 (`label`) を作る側 (入口の設計の入口の層、5.4) が決める。
-たとえばチャンネルなら `#general`、DM なら `a direct message` を渡す。
+DM かチャンネルかの言い回しは、チャンネルの名前 (`label`) を作る側 (入口の設計の入口の層、5.4) が決める。
+たとえばサーバーのチャンネルなら `#general`、DM なら `a direct message` を渡す。
 前置きは `label` を手を加えずに出す。
 いまの `place_role_prompt` は `#` を自分で足しているので、`label` に `#` を含めて渡せば出る文字列は変わらない。
 
@@ -277,51 +286,181 @@ DM かチャンネルかの言い回しは、場の名前 (`label`) を作る側
 NOT NULL にするには、ボットと thread が互いを指すので、外部キーを遅延 (`DEFERRABLE INITIALLY DEFERRED`) にしなければならず、bots の表の作り直しも要る。
 得られるのは DB の側での保証だけで、コードの側の不変条件 (作るときに必ず埋まる) で足りる。
 
-### 3.4 段階の出どころ
+### 3.4 ツールの一覧
 
-core の中で段階を持つのは `threads.tier` だけにする。
-場のある会話では、段階の設定の置き場所は P6 の Discord の設定 (`ChannelConfig.tier`。入口の設計では `ChannelRule::tier`) のままとする。
-入口の層は、発言を会話へ入れるときに規則の段階を `thread::ensure_place` に渡す。
-`ensure_place` は、会話がなければその段階で作り、あって段階が違えば `set_tier` と同じく書き換えて epoch を進める。
-これで流れは設定から DB への一方向になり、どちらが正かという問題 (1.2 の四つ目) はなくなる。
+#### 3.4.1 持ち場所
 
-udamanami は udasaba で画面なしに動くので、段階を決める場所は設定のほうが合う。
-アプリの設定画面 (話者の設計 P10) も、段階の欄を Discord の設定画面に置く計画である。
-場のない会話 (既定の会話) の段階は、core の `thread::set_tier` で変える。
-ボットを作るときの既定は `full` である。
+一覧は `threads.tools` に持つ。
+Discord の設定 (`BotConfig.channels`) には持たない。
+理由は四つある。
 
-`ChannelConfig.image` (場ごとに `image_generate` を入れる) も、実装するときは同じ道を通す。
-このとき thread の列を足す。
-いまは実装がないので、列は足さない。
+- 既定の会話にも一覧が要るが、既定の会話は Discord の設定にない。
+- 一覧を変えるのは持ち主のコマンド (3.4.5) で、コマンドを実行するのは core である。core が DB に書けば、書く所と読む所が一つになる。
+- Discord の設定と DB の両方に持つと、どちらが正かという問題 (1.2 の四つ目) がまた起きる。
+- ボットを消せば thread と一緒に消え、外部キーで後始末が済む。
+
+これで `ChannelConfig.tier` と `ChannelConfig.image` は要らなくなり、U1 で消す (5.2)。
+Discord の設定に残るのは、発言をどの会話へ送るかの規則 (モード、`reply_rate` など) だけである。
+
+#### 3.4.2 値の意味
+
+値はツールの名前の JSON 配列で、名前の順に並べ、重ねない。
+`*` は「ボットが持つツールすべて」を表し、既定の会話の初期値にだけ使う (3.4.4)。
+
+会話で使えるツールは、ボットが持つツールのうち一覧に名前があるものである。
+ボットが持つツールは、いまと同じくボットの設定で決まる。
+コーディングのツールは `Bot.tools` と `tools_tasks_only`、MCP のツールは MCP の設定でそのボットに割り当てたサーバー (`mcp_config.rs` の `server.bot_ids`) のもの、記憶とスキルとタスクとルーティンと手紙のツールは core が持つ。
+一覧はこれを絞るだけで、ボットが持たないツールを足すことはない。
+
+MCP のツールも同じ名前の一覧で扱う。
+名前はサーバーの名前とツールの名前を `__` でつないだもの (`mcp.rs` の `tools` が `{namespace}__{name}` で作る、事実) で、一覧にはその名前を書く。
+MCP のツールはターンのたびにサーバーから取るので、サーバーが落ちている間は一覧に名前があっても出ない。
+一覧の名前はそのまま残り、サーバーが戻れば出る。
+
+`web_fetch` は、チャンネルを持つ会話では内向きのアドレスを拒む版 (`tools::public_web_fetch`) になる。
+記憶のツールも、チャンネルを持つ会話ではチャンネル用の版 (`tools::place_memory_tools`、2.4) になる。
+一覧の名前は同じで、版を決めるのはチャンネルの有無である (3.4.6)。
+
+#### 3.4.3 変えたとき
+
+話者の設計 5.1 は、ツールの一覧を thread の一生を通して固定するとしていた。
+理由はキャッシュで、ツールの定義はリクエストの先頭に出るので、変えればキャッシュがすべて崩れる。
+一方、いまのコードは一覧をターンのたびに組んでいて (`bots::build_context` が毎回 `tools_for` を呼ぶ、事実)、前置きの控え (`prefix_snapshots`) にも一覧は入っていない (事実。控えが持つのは前置きの節と節ごとの hash とスキルの一覧で、`prefix::tools_hash` は統計の hash にだけ使う)。
+MCP のツールもターンのたびに取り直している。
+固定は正しさの条件ではなく、キャッシュのための約束である。
+
+そこで、一覧を変えたら次のように扱う。
+
+- 新しい一覧は次のターンから効く。走っているターンは、始めたときの一覧のまま終わる。
+- epoch を進める (`thread::bump_epoch`。いまの `places::set_tier` と同じ)。epoch を進めると前置きの控えが組み直され、一覧に頼る `skills` の節 (2.5) も新しい一覧に合う。会話の履歴は消えない。モデルに見せる履歴は最後の要約より後の発言で (`thread::load_live`、事実)、`bump_epoch` は要約を足さずに epoch だけを進めるからである。どのみちツールの定義が変わってキャッシュは崩れるので、組み直しの費用は増えない。
+- 消した名前のツールの呼び出しは、履歴にそのまま残る。モデルがもう一度呼べば、いまの `agent.rs` が `Unknown tool` と使えるツールの名前を返す (事実)。
+
+「一覧は thread の一生で固定」は、「一覧は epoch の間で固定」と読み替える。
+一覧が変わるのは持ち主がコマンドを打ったときだけなので、キャッシュが崩れるのもそのときだけである。
+
+一覧にないツールの呼び出しを履歴に持つリクエストを、各社の API がそのまま受けるかは確かめていない。
+推測では受ける (Anthropic の API が拒むのは、ツールの定義が一つもないのに履歴にツールの呼び出しがある場合だと理解している)。
+U1 の確かめで、`read` を外したあとの会話を Anthropic と OpenAI のモデルで1ターンずつ回して確かめる。
+拒まれたら、消した名前の呼び出しを含むときだけ要約を作ってから epoch を進める (`/compact` と同じ道) ことにする。
+
+#### 3.4.4 初期値
+
+初期値は core の定数二つで、どちらも DB には名前を残さない。
+`chat` や `full` という名前はこの二つの定数の由来として説明に出るだけで、core の概念にはしない。
+
+- **既定の会話**：`["*"]`。ボットを作るときに入れる。いまのメインの会話と同じツールになる。
+- **チャンネルの会話**：`tools::CHANNEL_DEFAULT`。`thread::ensure_channel` が会話を作るときに入れる。中身はいまの `chat_tools` と同じで、`memory_add`、`memory_get`、`memory_remove`、`memory_search`、`memory_update`、`skill`、`web_fetch`、`web_search` である。
+
+初期値をボットごとに変える設定は置かない。
+いま要るのは udamanami の公開のチャンネルで、その既定はいまの `chat_tools` のままでよい。
+チャンネルごとに違うものは、持ち主がコマンドで足し引きする。
+ボットごとの初期値が要るようになったら、そのとき入口の設定 (`Audience`) に足す。
+
+#### 3.4.5 コマンド
+
+一覧は組み込みコマンド `/channel tool` で変える。
+
+```text
+/channel tool                    いまの一覧と、そのうちボットが持っているものを出す
+/channel tool +web_fetch         足す
+/channel tool -bash              外す
+/channel tool +image_generate -memory_add   一度に複数
+```
+
+- 打った会話の一覧を変える。チャンネルの会話ならそのチャンネルの、アプリや持ち主の DM なら既定の会話の一覧である。
+- `+` で足せるのは、ボットがいま持っているツールの名前だけである (MCP のツールは、そのとき取れた名前)。知らない名前は、持っている名前の一覧を添えて断る。打ち間違いで効かない名前が残るのを防ぐためである。`-` はどの名前でも受ける。
+- `*` から `-` で外すときは、`*` をそのときボットが持っているツールの名前に展開してから外す。外す一覧 (deny の一覧) は持たない。
+- 答えは打った会話のチャンネルに返す (いまの組み込みコマンドと同じ)。答えにはモデルを呼ばず、thread にも入れない。
+
+持ち主だけが実行できる。
+チャンネルの会話では、いまの `slash::run_in_place` と同じく、入口の層が発言の書き手を持ち主の一覧 (入口の設計の `Audience::owners`) と照らし、持ち主のときだけ実行する。
+ほかの人の `/channel tool` は、ふつうの発言として会話に入る (話者の設計 5.3)。
+アプリと持ち主の DM は既定の会話に入り、書くのは持ち主だけなので、いまの `slash::run` の組み込みコマンドと同じ道を通る。
+
+置き場所は core の組み込みコマンド (`slash.rs` の `Builtin`) にすることを推奨する。
+一覧は core の DB にあり、持ち主の判定も組み込みコマンドの実行も、入口の設計で core の入口の層 (`platform::receive` の手順 4) にある。
+Discord のアプリのスラッシュコマンド (interaction) として `ioti-discord` に置くと、名前の補完と、打った人にだけ見える答え (ephemeral) が得られる。
+しかし、interaction の受け口と持ち主の判定を `ioti-discord` にもう一つ作り、アプリの既定の会話には別の道が要る。
+答えが周りに見えることは、モデルに聞けば使えるツールを答えるので、隠しても守りにならない。
+この置き場所はユーザーの判断に回した (8 章の D5)。
+
+#### 3.4.6 強いツールを足したときの警告と、公開のチャンネルの守り
+
+チャンネルの会話で、`tools::CHANNEL_DEFAULT` にない名前を `+` で足したときは、答えに次の一文を添える。
+
+> このチャンネルで話せる人は全員、`<名前>` を使えるようになりました。
+
+警告は答えに添えるだけで、確かめの手順 (もう一度打たせるなど) は置かない。
+持ち主が名前を1つずつ打って足すので、それ自体が確かめになっている。
+どのツールが危ないかを core が細かく分けることもしない。
+初期の一覧の外はどれも、持ち主の機械か、持ち主の権限で触る外のサービスに届くからである。
+既定の会話 (チャンネルなし) では警告しない。
+
+一覧とは別に、チャンネルを持つ会話ではいつも次の守りがかかる (話者の設計 5.3、P5 で入った)。
+一覧に何を足しても外れない、別の層である。
+
+- 返信の埋め込み (`![[パス]]`) を展開しない。添付するのはそのターンに `image_generate` が作った画像だけである。
+- 組み込みコマンドとスキルの展開は持ち主の発言のときだけ行う。
+- `web_fetch` は内向きのアドレスを拒む版になる。
+- スキルは自分のスキルだけを見る (`skills::View::own_only`)。
+- 話者、チャンネル、ボットの量の上限 (話者の設計 5.4)。`image_generate` を一覧に足したときは、話者ごとの画像の枚数の上限も効く。
 
 ### 3.5 関数の対応
 
 | いま | 統合後 |
 |---|---|
 | `thread::create(core, kind, bot_id)` | 作業の thread は `thread::create(core, bot_id)`。会話は下の二つで作る |
-| `bots::create` の中の kind `bot` の thread | 段階 `full` の場のない会話を作り、`bots.thread_id` に入れる |
-| `places::ensure(core, bot_id, &NewPlace)` | `thread::ensure_place(core, bot_id, &Place { platform, address, label }, tier)`。thread_id を返す |
-| `places::get(core, place_id)`、`places::by_thread` | `thread::conversation(core, thread_id)` (段階と場を返す。作業の thread なら None) |
+| `bots::create` の中の kind `bot` の thread | 一覧 `["*"]` のチャンネルなしの会話を作り、`bots.thread_id` に入れる |
+| `places::ensure(core, bot_id, &NewPlace)` | `thread::ensure_channel(core, bot_id, &Channel { platform, address, label })`。なければ一覧 `CHANNEL_DEFAULT` で作り、thread_id を返す |
+| `places::get(core, place_id)`、`places::by_thread` | `thread::conversation(core, thread_id)` (一覧とチャンネルを返す。作業の thread なら None) |
 | `places::list(core, bot_id)` | `thread::conversations(core, bot_id)` (既定の会話を含む) |
-| `places::set_tier(core, place_id, tier)` | `thread::set_tier(core, thread_id, tier)` (既定の会話にも使える) |
-| `bots::send_place_input(core, place_id, ..)` | `bots::send_thread_input(core, thread_id, ..)` (取り消さない) |
-| `bots::cancel_place`、`bots::place_status` | `bots::cancel_thread`、`bots::thread_status` |
-| `CoreEvent::PlaceStatus { place_id, .. }` | `CoreEvent::ThreadStatus { thread_id, .. }` |
+| `places::set_tier(core, place_id, tier)` | `thread::set_tools(core, thread_id, &[String])` (既定の会話にも使える。3.4.3 のとおり epoch を進める) |
+| `bots::bot_tools`、`chat_tools`、`tools_for(core, bot, Option<&Place>)` | `bots::tools_for(core, bot, &Conversation)` (ボットが持つツールを一覧で絞る) |
+| `run_turn` の MCP の分岐 (`p.tier == Tier::Full`) | MCP のツールも `tools_for` と同じく一覧で絞る |
 | `prefix::for_bot`、`prefix::for_place` | `prefix::for_thread` (2.5) |
-| `bots::tools_for(core, bot, Option<&Place>)` | `bots::tools_for(core, bot, &Conversation)` |
 | `bots::compact_place(core, place_id, ..)` (P5) | `bots::compact_thread(core, thread_id, ..)` (既定の会話の `compact` と一つにする) |
-| `slash::run_in_place(core, place_id, ..)`、`slash::expand_in_place(core, &Place, ..)` (P5) | thread_id と `Conversation` を取る形にする |
-| `bots::place_skill_view(bot_id, &Place)` (P5) | `bots::skill_view_for(bot_id, &Conversation)` (段階 `chat` なら自分のスキルだけ) |
-| `places::over(core, &Place, ..)` (P5) | `Conversation` を取る形にする。数え方は今も場の会話の thread_id で events と requests を数えているので変わらない |
-| `Scope::Place(place_id)` (P4 の計画) | `Scope::Thread(thread_id)` |
-| `routines.place_id` (P9 の計画) | `routines.thread_id` |
+| `bots::place_skill_view(bot_id, &Place)` (P5) | `bots::skill_view_for(bot_id, &Conversation)` (チャンネルありなら自分のスキルだけ) |
+| `places::over(core, &Place, ..)` (P5) | `channel::over(core, &Conversation, ..)`。数え方は今もチャンネルの会話の thread_id で events と requests を数えているので変わらない |
 
-`places::mark`、`NO_REPLY`、`is_no_reply` は場の台帳ではなく話者の発言の整形なので、台帳の関数が `thread.rs` に移ったあとも残す。
-モジュールの名前は実装で決める。
+`places::mark`、`NO_REPLY`、`is_no_reply` は台帳ではなく話者の発言の整形なので、台帳の関数が `thread.rs` に移ったあとも残し、モジュールの名前を `channel.rs` にする (3.6)。
 
 bot_id を受け取るいまの公開の関数 (`bots::send_user_message`、`send_user_input`、`queue_user_message`、`enqueue_system_input`、`cancel`、`prewarm`、`consolidate`、`compact`) は、既定の会話について今と同じに動く (話者の設計 7.1)。
 アプリが使う `Bot.thread_id` の JSON の形も変わらない。
 アプリの `src/api.ts` は `PlaceStatus` も places も使っていないので (事実。`my-harness` を検索した)、名前を変えてもアプリの型は変わらない。
+
+### 3.6 名前の付け替え
+
+places の表を threads に統合するときに、コードの「place」の名前を「channel」の名前に改める。
+説明の言葉 (チャンネル) とコードの名前を揃えるためである。
+U1 の中で行い、別の段階にはしない。
+同じ関数を U1 で書き換えるので、名前だけを別に変えると二度触ることになる。
+
+| いま | U1 のあと |
+|---|---|
+| places の表、`places.platform`、`channel_id`、`name` | threads の列 `platform`、`address`、`label` |
+| `places::Place`、`NewPlace` | `thread::Channel { platform, address, label }` と、一覧とチャンネルを持つ `thread::Conversation` |
+| `places::Tier`、`places.tier` | なくす (`threads.tools`) |
+| `core/src/places.rs` (`mark`、`NO_REPLY`、`is_no_reply`、`LIMITS`、`over`) | `core/src/channel.rs` |
+| `places::ensure` | `thread::ensure_channel` |
+| `places::set_tier` | `thread::set_tools` |
+| `bots::send_place_input(core, place_id, ..)` | `bots::send_channel_input(core, thread_id, ..)` (取り消さない) |
+| `bots::place_handle` | `bots::channel_handle` (thread_id を取る) |
+| `bots::cancel_place`、`bots::place_status` | `bots::cancel_channel`、`bots::channel_status` (thread_id を取る) |
+| `CoreEvent::PlaceStatus { place_id, .. }` | `CoreEvent::ChannelStatus { thread_id, .. }` |
+| `PLACE_TURNS` | `CHANNEL_TURNS` |
+| `prefix::place_role_prompt` | `prefix::channel_role_prompt` (`for_thread` の部品) |
+| `compaction::is_place`、`PLACE_SUMMARY` | `compaction::in_channel`、`CHANNEL_SUMMARY` |
+| `tools::place_memory_tools` (P4) | `tools::channel_memory_tools` |
+| `memory::update_pass_in` の引数 `place` (P4) | `in_channel` |
+| `consolidate::PLACE_PROMPT` (P4) | `consolidate::CHANNEL_PROMPT` |
+| `places::thread_speakers`、`speaker_name`、`speakers_in`、`unmark` (P4) | `channel.rs` の同じ名前 |
+| `slash::run_in_place(core, place_id, ..)`、`slash::expand_in_place(core, &Place, ..)` (P5) | `slash::run_in_channel(core, thread_id, ..)`、`slash::expand_in_channel(core, &Conversation, ..)` |
+| `discord::Route::Place`、`PlaceKey` | `Route::Channel`、`ChannelKey` (P6c で `platform.rs` に移すときの名前。入口の設計 4.2) |
+| `ChannelConfig.tier`、`ChannelConfig.image` | 消す (3.4.1) |
+| `routines.place_id` (P9 の計画) | `routines.thread_id` |
+
+テストの関数の名前 (`a_chat_place_has_no_shell_files_tasks_or_reports` など) も同じ規則で改める。
+`requests.thread_kind` の値 `channel` は保存済みのデータの値で、名前の付け替えの対象にしない (7 章)。
 
 ## 4. 既存データの移行
 
@@ -329,8 +468,7 @@ bot_id を受け取るいまの公開の関数 (`bots::send_user_message`、`sen
 
 利用者の DB には、kind が `bot`、`task`、`forget`、`skill` の thread がある。
 places は空で、kind `channel` の thread もない (1.2 の終わり)。
-P4 が `memories.place_id` を入れていれば、その値もすべて NULL である (場の行がないので)。
-それでも、移行はテストで作った DB (場の行がある) でも正しく動くように書く。
+それでも、移行はテストで作った DB (places の行がある) でも正しく動くように書く。
 
 ### 4.2 手順
 
@@ -340,12 +478,14 @@ P4 が `memories.place_id` を入れていれば、その値もすべて NULL �
 1. **脇へ寄せる** (トランザクションの前、外部キーを切り、`legacy_alter_table` を入れる)：threads に `kind` の列があり、`threads_u1` がまだなければ、`ALTER TABLE threads RENAME TO threads_u1` とする。外部キーを入れたまま名前を変えると、子の表 (events、tasks、prefix_snapshots、journal、limit_waits、places) の `REFERENCES threads` が `threads_u1` に書き換わってしまう。`m16_set_aside` の説明にあるのと同じ理由である。
 2. **新しい表を作る**：スキーマのファイルの threads を 3.3 の形に書き換え、places の `CREATE` を消す。脇へ寄せた DB では新しい threads がここでできる。部分一意索引もスキーマに置いてよい (列は作り直した表に最初からある)。
 3. **列を足す**：`ADDED_COLUMNS` に `bots.thread_id`、`forget_jobs.thread_id`、`skill_reviews.thread_id` を足す。
-4. **写す** (3 の後。`bots.thread_id` を埋めるため。いまの `Db::init` は `m16_copy` を `migrate` の前に呼んでいるので、この手順は `migrate` の終わりに置く)：
+4. **写す** (3 の後。`bots.thread_id` を埋めるため。いまの `Db::init` は `m16_copy` を `migrate` の前に呼んでいるので、この手順は `migrate` の終わりに置く)。`:chat` は `tools::CHANNEL_DEFAULT` の JSON で、コードから渡す：
 
 ```sql
-INSERT INTO threads(id, bot_id, epoch, tier, platform, address, label, created_at)
+INSERT INTO threads(id, bot_id, epoch, tools, platform, address, label, created_at)
   SELECT t.id, t.bot_id, t.epoch,
-         CASE t.kind WHEN 'bot' THEN 'full' WHEN 'channel' THEN COALESCE(p.tier, 'chat') END,
+         CASE WHEN t.kind = 'bot' THEN '["*"]'
+              WHEN t.kind = 'channel' AND p.tier = 'full' THEN '["*"]'
+              WHEN t.kind = 'channel' THEN :chat END,
          p.platform, p.channel_id,
          CASE WHEN p.id IS NULL THEN ''
               WHEN p.kind = 'dm' THEN 'a direct message'
@@ -359,76 +499,86 @@ UPDATE bots SET thread_id =
 ```
 
 5. **作業の thread を片付ける**：kind `skill` の thread は中身 (events、prefix_snapshots、journal、limit_waits) を消す。いまの `skills_review::sweep` が再起動のときにしていることで、古い振り返りには `skill_reviews.thread_id` がないので、移行のときに済ませる。kind `forget` の thread は消す (いまも再起動の後始末で消している)。
-6. **P4 の列を付け替える**：P4 が `memories.place_id` を入れていた場合だけ行う (5.3)。
-7. **捨てる**：`DROP TABLE places`、`DROP TABLE threads_u1`。
+6. **捨てる**：`DROP TABLE places`、`DROP TABLE threads_u1`。
 
 脇へ寄せる手順のあとで落ちても、次の起動で 2 から先が走って終わる。
 `threads_u1` があることを目印にするからで、`m16_finishes_after_a_crash_between_rename_and_copy` のテストと同じ形で確かめる。
-2 から 7 は一つのトランザクションの中にあり、途中で落ちれば元に戻る。
+2 から 6 は一つのトランザクションの中にあり、途中で落ちれば元に戻る。
+
+Discord の設定の JSON にある `tier` と `image` は写さない。
+本番にチャンネルの会話はなく (4.1)、P7 まで Discord の発言はチャンネルの会話に入らないので、この二つの値はどこにも効いていない。
+アプリの設定画面もこの二つを書いていない (事実。`my-harness/src` を `tier` で検索した)。
+`ChannelConfig` から項目を消しても、`BotConfig` は知らない項目を拒まないので (事実。`deny_unknown_fields` がない)、古い JSON はそのまま読める。
 
 ### 4.3 落とし穴
 
-- **places を指す外部キー**：外部キーを入れたまま `DROP TABLE places` を行うと、SQLite は先に places の行を消し、places を指す行に削除の動作 (CASCADE なら連鎖して消える) か外部キー違反が起きる。P4 が `memories.place_id` に `REFERENCES places` を付けていれば、6 を 7 より前に済ませなければならない。
-- **列を消せない場合**：SQLite の `ALTER TABLE DROP COLUMN` は、索引に入っている列と外部キーの列を消せない。`memories.place_id` に索引があれば先に索引を消す。外部キーが付いていれば、memories を作り直すことになる (`memories_v2_prepare` と `memories_v2_copy` の型。全文検索の表と trigger も作り直す)。これを避けるため、P4 には places を指さない形で作ってもらいたい (5.3、8 章の D2)。
+- **places を指す外部キー**：外部キーを入れたまま `DROP TABLE places` を行うと、SQLite は先に places の行を消し、places を指す行に削除の動作 (CASCADE なら連鎖して消える) か外部キー違反が起きる。いまのスキーマに places を指す外部キーはない (事実。`REFERENCES places` を検索した。P4 の `memories.speaker_id` が指すのは `speakers` である)。
 - **互いを指す外部キー**：`bots.thread_id` は threads を、`threads.bot_id` は bots を指す。ボットを消すと、ボットの行が消えたあとに thread が連鎖して消えるので、`bots.thread_id` は削除を止めない (推測。ボットを消すテストで確かめる)。
-- **origin の推し方**：2.3 の 15 の規則は、既存の kind ごとに同じ値を返す。`bot` は場なしの会話で `human`、`task` は `tasks` に載っていて `bot`、`channel` は `platform` の `discord`、`forget` と `skill` は会話でなく `system` である。
-- **場の名前**：4 の `label` は、いまの `place_role_prompt` が組む言い回しをそのまま写したものである。これで、テストで作った場の前置きも移行の前後で変わらない。
+- **origin の推し方**：2.3 の 15 の規則は、既存の kind ごとに同じ値を返す。`bot` はチャンネルなしの会話で `human`、`task` は `tasks` に載っていて `bot`、`channel` は `platform` の `discord`、`forget` と `skill` は会話でなく `system` である。
+- **チャンネルの名前**：4 の `label` は、いまの `place_role_prompt` が組む言い回しをそのまま写したものである。これで、テストで作ったチャンネルの会話の前置きも移行の前後で変わらない。
 
 ### 4.4 テスト
 
-- いまのスキーマで作った DB (どの kind の thread もあり、場の行もある) を移行すると、id、epoch、events がそのまま残ること。`bot` の thread の段階が `full` になり、`bots.thread_id` がそれを指すこと。場の段階、宛先、名前が写ること。
+- いまのスキーマで作った DB (どの kind の thread もあり、places の行もある) を移行すると、id、epoch、events がそのまま残ること。`bot` の thread の一覧が `["*"]` になり、`bots.thread_id` がそれを指すこと。`chat` のチャンネルの一覧が `CHANNEL_DEFAULT` に、`full` のチャンネルの一覧が `["*"]` になり、宛先と名前が写ること。
 - 移行を二度走らせても変わらないこと (`migration_runs_twice` と同じ形)。
 - 脇へ寄せたあとで落ちた DB が、次の起動で移行を終えること。
-- 既定の会話の前置きとツール一覧が、統合の前後で1バイトも変わらないこと (統合の前の文字列を固定してから移す)。
-- ボットを消すと、既定の会話も場のある会話も消えること。
-- 既存のテストは期待値を変えない。ただし、`thread::create(core, "channel", ..)` と `places::ensure` を呼んでいるテストは呼び出し方を直す。話者の設計 7.3 の「既存のテストが変更なしで通る」の例外で、直すのは呼び出しだけである。
+- 既定の会話の前置きとツール一覧が、統合の前後で1バイトも変わらないこと (統合の前の文字列を固定してから移す)。初期の一覧のチャンネルの会話の前置きとツール一覧が、いまの `for_place` と `chat_tools` と同じであること。
+- 一覧から `bash` を外すと次のターンの一覧から消え、epoch が進み、履歴はそのまま見えること。
+- MCP のツールが一覧の名前で絞られること。チャンネルの会話の `web_fetch` が、一覧によらず内向きのアドレスを拒む版であること。
+- ボットを消すと、既定の会話もチャンネルの会話も消えること。
+- 既存のテストは期待値を変えない。ただし、`thread::create(core, "channel", ..)` と `places::ensure` を呼んでいるテストは呼び出し方と名前を直す (3.6)。話者の設計 7.3 の「既存のテストが変更なしで通る」の例外で、直すのは呼び出しと名前だけである。
 - アプリ (`my-harness`) の `cargo test` と `bun run build` が通ること。
 
 ## 5. P4 から P6 との順序
 
 ### 5.1 いまの状態
 
-読んだ時点で、P1、P2、P3、P6、P6b は `main` に入っている (事実。P6 は b40e550)。
-P5 (#291、公開の場の安全装置) は cfc0957 で `main` に入った。
-P5 は places を指す列を足していない (事実。場ごとの上限は、場の会話の thread_id で events と requests をその都度数える)。places.id を取るのは関数の引数だけで、U1 で 3.5 の表のとおり書き換える。
-P4 (#290、記憶の範囲) は作業ツリーで動いていて、読んだ時点ではまだ `main` に入っていない。
+読んだ時点で、P1 から P6 と P6b は `main` に入っている (事実。P6 は b40e550、P5 は cfc0957、P4 は 4d86688)。
+P5 は places を指す列を足していない (事実。チャンネルごとの上限は、チャンネルの会話の thread_id で events と requests をその都度数える)。places.id を取るのは関数の引数だけで、U1 で 3.5 と 3.6 の表のとおり書き換える。
+P4 (#290、記憶の範囲) は 4d86688 で `main` に入った (5.3)。
 #293 の入口の設計は 5bb08c7 で `main` に入った。入口の設計は、P6 と P7 の間に P6c (入口を core の `platform.rs` に作る) と P6d (twilight の部分を `ioti-discord` の crate に移す) を置き、どちらも P4 と P5 を待つ。
 P7 から先は始まっていない。
 
 ### 5.2 順序
 
 1. **この設計書**：文書だけなので、どの段階とも衝突しない。
-2. **P4**：今のまま進める。ただし、会話ごとに新しく持つものの鍵は `places.id` でなく thread_id にしてもらう (5.3)。
-3. **U1 (この設計の実装)**：P4 が `main` に入ってから行う。U1 は `bots.rs`、`prefix.rs`、`thread.rs`、`places.rs`、`db.rs`、`consolidate.rs`、`forget.rs`、`skills_review.rs`、`stats.rs`、`tasks.rs`、`slash.rs` と記憶の範囲の規則 (P4 が書く `memory.rs`、`tools/memory.rs`) を書き換える。P5 は `bots.rs`、`places.rs`、`slash.rs`、`discord/images.rs`、`tools/web_fetch.rs`、`web` に手を入れた (事実。cfc0957)。話者の設計 8 章の項目から推すと、P4 は `memory.rs`、`tools/memory.rs`、`consolidate.rs`、`recall.rs`、`prefix.rs` (話者のカード) に手を入れる (推測。P4 の差分が出たら突き合わせる)。並べて走らせると同じファイルでぶつかる。
-4. **P6c と P6d (入口の設計 7.2、7.3)**：U1 のあとに行う。入口の設計 7.1 は、thread の統合と P6c を同時に走らせず、どちらかを先に入れるとしている。U1 を先にするのは、P6c が作る入口の層と P7 が、最初から thread_id と場 (3.5 の関数) の上に書けるからである。P6c を先にすると、入口の層が `places::ensure` と `places.id` を使って書かれ、U1 でそれを書き直すことになる。U1 と P6c が両方触れるのは `bots.rs` の `run_turn` の返信の周り (2.3 の 9 から 13) だと見ている (推測。P6c を始めるときに U1 の差分と突き合わせる)。
-5. **P7**：入口の層の上で、`thread::ensure_place` を使って場の会話を作る。
-6. **P8 から P11**：P9 のルーティンの宛先は `routines.place_id` でなく `routines.thread_id` にする。
+2. **P4**：入った (4d86688)。U1 は P4 の記憶の形をそのまま使う (5.3)。
+3. **U1 (この設計の実装)**：P4 が `main` に入ったので、次に行う。threads の作り直し、`threads.tools` と `tools_for` の一覧による絞り込み、`places::Tier` と `ChannelConfig.tier` と `ChannelConfig.image` の撤去、名前の付け替え (3.6) を一つの段階にする。U1 は `bots.rs`、`prefix.rs`、`thread.rs`、`places.rs`、`db.rs`、`consolidate.rs`、`forget.rs`、`skills_review.rs`、`stats.rs`、`tasks.rs`、`slash.rs`、`compaction.rs`、`discord/mod.rs` を書き換える。P4 が入ったので、`memory.rs`、`tools/memory.rs`、`recall.rs`、`consolidate.rs` との衝突はもうない。U1 がこれらに触れるのは名前の付け替え (3.6) だけである。
+4. **U2 (一覧のコマンド)**：U1 のあとに、`/channel tool` (3.4.5) と警告 (3.4.6) を足す。`slash.rs` の `Builtin` と、チャンネルの会話での持ち主の判定 (`run_in_channel`) に手を入れる。U1 と分けるのは、U1 が移行と名前の付け替えで大きく、コマンドはその上に小さく載るからである。U1 のあと U2 までの間も、一覧は初期値のまま正しく動く。
+5. **P6c と P6d (入口の設計 7.2、7.3)**：U2 のあとに行う。入口の設計 7.1 は、thread の統合と P6c を同時に走らせず、どちらかを先に入れるとしている。U1 を先にするのは、P6c が作る入口の層と P7 が、最初から thread_id とチャンネル (3.5 の関数と 3.6 の名前) の上に書けるからである。P6c を先にすると、入口の層が `places::ensure` と `places.id` を使って書かれ、U1 でそれを書き直すことになる。U2 を P6c より先にするのは、P6c が組み込みコマンドを `platform.rs` に移すとき、`/channel tool` も一緒に移せるからである。U1 と P6c が両方触れるのは `bots.rs` の `run_turn` の返信の周り (2.3 の 9 から 13) だと見ている (推測。P6c を始めるときに U1 の差分と突き合わせる)。
+6. **P7**：入口の層の上で、`thread::ensure_channel` を使ってチャンネルの会話を作る。
+7. **P8 から P11**：P9 のルーティンの宛先は `routines.thread_id` にする。
 
 U1 は一つの段階 (一つの PR) にする。
-threads の作り直しは一度で済ませたいので、会話の統合と作業の thread の kind の撤去を分けない。
-分けると、前半の段階では kind の列を残したまま新しい列を足すことになり、作り直しが二度になる。
+threads の作り直しは一度で済ませたいので、会話の統合、作業の thread の kind の撤去、ツールの一覧を分けない。
+分けると、前半の段階では kind や tier の列を残したまま新しい列を足すことになり、作り直しが二度になる。
 
-### 5.3 P4 と P5 への申し送り
+### 5.3 P4 の形と U1
 
-P4 には次の二つを頼む。
+P4 (4d86688) は、記憶の範囲を全体、案件、話者の三つにして入った (話者の設計の P4)。
+`memories.place_id` も、それに代わる thread_id の列も、`Scope::Place` も `Scope::Thread` もない (事実)。
+`memories.speaker_id` は `speakers` を指し、places を指す外部キーはない (事実)。
+このため U1 は memories に手を入れず、移行の手順 (4.2) にも記憶の列の付け替えはない。
 
-- 場の範囲の記憶は `memories.thread_id` (場の会話の thread_id) で持ち、`Scope::Thread(thread_id)` とする。places を指す外部キーは付けない。いまのコードでも、場の会話の thread_id は `Place.thread_id` で分かり、記憶のツールは `ToolCx::thread_id` を受け取っているので、places.id を経由する理由がない。
-- 範囲を決めるときに `threads.kind` と `places.kind` を新しく読まない。場かどうかは `places::by_thread`、段階は `place.tier` で決める。U1 でそれぞれ「場あり」と `threads.tier` に置き換わる。
+P4 がチャンネルの有無で分けている所は三つで、どれも places の行で判定している。
+U1 では「チャンネルあり」(`thread::conversation` が返すチャンネル) で判定し、名前を 3.6 のとおり改める。
 
-P5 は申し送りの前に `main` に入ったが、上限は場の会話の thread_id で数えているので、頼むはずだったことは満たされている。
+- 記憶のツールの版 (`tools::place_memory_tools`)。いまの `tools_for` は、`full` のチャンネルでは `bot_tools` の記憶のツールをこの版に差し替え、`chat` のチャンネルでは `chat_tools` に入れている (事実)。U1 では、チャンネルのある会話でいつもこの版を使い、入れるかは一覧の名前で決める。
+- 更新パス (`memory::update_pass_in` の `place` の引数)。チャンネルのある会話では USER.md を読まず書かず、全体と話者の記憶に書く。
+- 統合の話者の記憶の扱い (`consolidate::PLACE_PROMPT`) と、話者のカードと想起 (`recall::speaker_card`、チャンネルで話した話者を探す)。
 
-P4 がすでに `memories.place_id` で入っていたら、U1 の手順 6 で付け替える。
-`memories.thread_id` を足し、`UPDATE memories SET thread_id = (SELECT thread_id FROM places WHERE id = memories.place_id) WHERE place_id IS NOT NULL` で写し、`place_id` を消す (4.3 の条件に注意する)。
-`Scope` の JSON の種類は `place` から `thread` に変わるが、アプリはまだ使っていない (話者の設計 P10)。
-どちらの道でも最後の形は同じで、違いは U1 の手間と落とし穴の数である。
+どれも段階 (`places::Tier`) を読んでいないので、U1 で段階をやめても記憶の振る舞いは変わらない。
+P4 が places.rs に足した話者の印の関数 (`thread_speakers`、`speaker_name`、`speakers_in`、`unmark`) は、`mark` と同じく `channel.rs` に移す。
 
 ### 5.4 入口の設計と P6 との接点
 
-core の threads は場を `platform`、`address`、`label` の三つの文字列として持ち、ターンの側 (前置き、記憶の範囲、ツール) は中身を読まない。
-入口の層 (入口の設計の `platform.rs`、core の中) は、入口から受け取る `PlaceRef` をこの三つに直してから `thread::ensure_place` に渡す。
-`address` は `PlaceRef::channel` (Discord スレッドならそのスレッドの id)、`label` は `PlaceRef` の `group` の有無と `name` から作る (3.3 の `#general` か `a direct message`)。
+core の threads はチャンネルを `platform`、`address`、`label` の三つの文字列として持ち、ターンの側 (前置き、記憶、ツール) は中身を読まない。
+入口の層 (入口の設計の `platform.rs`、core の中) は、入口から受け取る `ChannelRef` をこの三つに直してから `thread::ensure_channel` に渡す。
+`address` は `ChannelRef::id` (Discord スレッドならそのスレッドの id)、`label` は `ChannelRef` の `group` の有無と `name` から作る (3.3 の `#general` か `a direct message`)。
 `group` (サーバー) と `parent` (Discord スレッドの親) は、入口の層が振り分けと設定を引くのに使い、threads には写さない。
-段階は、入口の層が規則 (`ChannelRule::tier`) の値で `ensure_place` に渡す (3.4。入口の設計 4 章の「規則を正とする」と同じ決め方である)。
+ツールの一覧は入口の層から渡さない。
+`ensure_channel` が会話を作るときに初期値 (3.4.4) を入れ、あとは持ち主のコマンドで変わる。
+入口の規則 (`ChannelRule`) から `tier` と `image` を消す (入口の設計 4.2)。
 持ち主の DM と、公開でないサーバーでの持ち主のメンションを既定の会話へ送る判断 (`Route::Main`) は入口の層に残り、bot_id を受け取る関数を呼べばよいので、既定の会話の thread_id を知らなくてよい。
 
 ## 6. フレームワークとホストの線引き
@@ -442,33 +592,38 @@ core はどちらにも属さないライブラリで、両方がこれを使う
 
 | もの | 要るホスト | 置き場所 | 理由 |
 |---|---|---|---|
-| 段階と、段階ごとのツールの組 | 両方 (ioti は既定の会話が `full`、udamanami はチャンネルが `chat`) | core | ツールの一覧は core のターンが組む |
-| 場の三つの列と `ensure_place` | udamanami の公開のチャンネル。どちらも入口を通して使う | core (ターンの側は中身を読まない) | 前置き、記憶の範囲、ターンの枠、黙る印が場の有無で変わる。core の外からは足せない |
+| ツールの一覧、初期値の二つの定数、`/channel tool` | 両方 (ioti は既定の会話が `*`、udamanami はチャンネルが初期の一覧) | core | ツールの一覧は core のターンが組み、コマンドは core の組み込みコマンドである |
+| チャンネルの三つの列と `ensure_channel` | udamanami の公開のチャンネル。どちらも入口を通して使う | core (ターンの側は中身を読まない) | 前置き、更新パス、ターンの枠、黙る印、公開のチャンネルの守りがチャンネルの有無で変わる。core の外からは足せない |
 | 振り分けの言葉 (サーバー、DM かチャンネルか、反応のモード、呼び名、`reply_rate`、無視する人) | 両方 (入口の層を通して) | 入口の設計どおり core の入口の層 (`platform.rs`)。threads の列には持たない。places の `kind` と `guild_id` は U1 で消す | 会話の設定でなく、発言をどの会話へ送るかの規則だからである |
 | 既定の会話 (`bots.thread_id`) | 両方 (ioti のサイドバー、udamanami の持ち主の DM) | core | bot_id を受け取る関数の宛先である |
 | 未読、OS の通知、送信待ち、`bots.status` | ioti だけ | いまは core にある。この設計では既定の会話に結びつけたまま、ほかの会話に広げない | core から出すかは、ホストの入口を整理する段階で扱う |
-| 場のない会話を一つのボットに何本も作る関数 | どちらも要らない | 作らない | |
-| 会話ごとのモデル、会話ごとの役割の文、会話の間で記憶の範囲を分け合う仕組み | どちらも要らない | 作らない | |
+| チャンネルなしの会話を一つのボットに何本も作る関数 | どちらも要らない | 作らない | |
+| 会話ごとのモデル、会話ごとの役割の文、会話ごとの記憶の範囲 | どちらも要らない | 作らない | |
 
 threads の新しい列には Discord の名前を出さない。
-段階は `full` と `chat`、場は `platform` の文字列で、`discord` はデータとして入るだけである。
+一覧はツールの名前、チャンネルは `platform` の文字列で、`discord` はデータとして入るだけである。
 twilight と Discord の JSON の設定は、入口の設計の P6d で `ioti-discord` に移る。
 
 ## 7. 採らなかった案
 
 - **kind を残して値だけ整理する**：`bot` と `channel` を `conversation` にまとめる案である。kind を見て分岐する作りが残り、メインの会話は「places の行がない」という形で表されたままになる。
 - **threads に「メインか」の列を足す**：kind の言い換えで、`bots.thread_id` と同じ事実を二か所に持つことになる。どの会話がボット単位のものを受けるかはボットの側の事実なので、ボットの行に持つ。
-- **記憶の範囲を独立した列にする** (読む範囲と書く範囲)：2.4 のとおり、独立させても意味を持つ組み合わせがない (8 章の D1 でユーザーが認めた)。
-- **報告とタスクの結果を、頼んだ会話へ返す**：段階 `full` の場のある会話でタスクを作ったら、結果はその会話に返すほうが自然に見える。しかし、報告のカードとフォームは既定の会話に置き、アプリで答えるものである。いま段階 `full` の場のある会話を使う人はいないので、要るようになったら `tasks` に頼んだ会話の列を足す。
-- **場と thread の対応を入口の設定 (JSON) に持つ**：ボットを消したときに対応が残り、外部キーで消せない。同じ宛先を1本にする制約も DB で守れない。
+- **段階 (`chat` と `full`) を残す**：二つの名前では、`chat` に1つだけ足すことを表せない。`ChannelConfig.image` のように、足したいツールごとに項目が増える (1.2 の五つ目)。名前の一覧なら、MCP のツールも含めて同じ形で足し引きできる。
+- **一覧を Discord の設定 (`BotConfig.channels`) に持つ**：3.4.1 のとおり。既定の会話の一覧の置き場所がなく、二か所に持つ問題も残る。
+- **外す一覧 (deny の一覧) を持つ**：既定の会話から1つだけ外すために、許す一覧と外す一覧の二つを持つ案である。`*` を展開してから外せば一つの一覧で足りる (3.4.5)。
+- **初期値をボットごとの設定にする**：いま要る所がない (3.4.4)。
+- **強いツールを足すとき確かめを求める**：持ち主が名前を打つこと自体が確かめになっている (3.4.6)。
+- **報告とタスクの結果を、頼んだ会話へ返す**：`task_create` を一覧に足したチャンネルの会話でタスクを作ったら、結果はその会話に返すほうが自然に見える。しかし、報告のカードとフォームは既定の会話に置き、アプリで答えるものである。いまそうしたチャンネルの会話を使う人はいないので、要るようになったら `tasks` に頼んだ会話の列を足す。
+- **チャンネルと thread の対応を入口の設定 (JSON) に持つ**：ボットを消したときに対応が残り、外部キーで消せない。同じ宛先を1本にする制約も DB で守れない。
 - **形B と形C**：3.2 のとおり。
-- **段階を Discord の設定だけに持つ**：既定の会話にも段階が要るが、既定の会話は Discord の設定にない。core が段階を持ち、設定はそれを書く側に回る (3.4)。
 - **`requests.thread_kind` の名前を変える**：値は請求の用途の札で、thread の kind ではない (1.1)。名前は紛らわしいが、変えるとアプリの統計の画面と型 (`src/api.ts` の `thread_kind`、`BreakdownBy`) も変わる。thread の統合とは別の話なので、この設計では扱わない。
 - **`bots.thread_id` を NOT NULL にする**：3.3 のとおり。
-- **場のない会話にも、その会話の範囲の記憶を持たせる**：2.4 のとおり。
-- **`last_activity` を既定の会話だけで測る**：いまの挙動に近いが、共有の記憶を書いている最中の場の会話を無視して統合を走らせることになる。2.3 の 16 の注意つきで、ボットの会話すべてで測る。
+- **`last_activity` を既定の会話だけで測る**：いまの挙動に近いが、共有の記憶を書いている最中のチャンネルの会話を無視して統合を走らせることになる。2.3 の 16 の注意つきで、ボットの会話すべてで測る。
 
 ## 8. ユーザーの判断
 
-- **D1 記憶の範囲を独立した設定にするか**：独立させず、段階と場から決める (2.4)。ユーザーが推奨のとおり決めた。
-- **D2 P4 と P5 に、鍵を thread_id にするよう今伝えるか**：今伝える (5.3)。ユーザーが推奨のとおり決めた。P5 はすでに `main` に入っていて、鍵は thread_id になっているので、伝える先は P4 だけである。P4 が `memories.place_id` で入った場合は、U1 で付け替える (4.2 の手順 6)。
+- **D1 記憶の範囲を独立した設定にするか**：独立させない。ユーザーが推奨のとおり決めた。#296 で、範囲は全体、話者、案件だけになり、ツールの一覧は記憶のツールを許すかだけを決める形に改めた (2.4)。
+- **D2 P4 と P5 に、鍵を thread_id にするよう今伝えるか**：今伝える。ユーザーが推奨のとおり決めた。その後 D4 でチャンネルごとの記憶の範囲そのものをやめ、P4 はその形で入ったので、鍵の話はなくなった (5.3)。
+- **D3 段階をやめ、ツールの名前の一覧にする**：ユーザーの方針 (#296)。`chat` と `full` は初期値の由来にとどめる (3.4.4)。web_fetch の守りや埋め込みの禁止など P5 の守りは、一覧と関係なくチャンネルの会話にいつもかかる別の層とする (3.4.6)。
+- **D4 チャンネルごとの記憶の範囲を作らず、チャンネルのターンでは USER.md に書かない**：ユーザーの方針で、P4 (4d86688) がこの形で入った。範囲は全体、案件、話者の三つである。誰の発言でも全体の記憶に書けることは決定済み (話者の設計 10 章の決定 3) で、記憶のツールもほかのツールと同じく一覧で1つずつ許す。
+- **D5 `/channel tool` の置き場所**：core の組み込みコマンドにすることを推奨し、ユーザーの判断を待っている (3.4.5)。
