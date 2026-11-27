@@ -35,8 +35,9 @@ fn message(id: u64, author: u64, guild: Option<u64>, content: &str, mentions: &[
 
 fn cfg(server_mentions: bool) -> BotConfig {
     BotConfig {
-        allowed_users: vec![OWNER.to_string()],
+        owners: vec![OWNER.to_string()],
         server_mentions,
+        ..Default::default()
     }
 }
 
@@ -44,37 +45,36 @@ fn cfg(server_mentions: bool) -> BotConfig {
 fn only_allowed_users_in_dms_or_mentioning_the_bot_in_a_server() {
     let me = Id::new_checked(ME);
     let on = cfg(true);
-    assert!(accepts(&on, me, &message(1, OWNER, None, "hi", &[])));
+    assert!(main(&on, me, &message(1, OWNER, None, "hi", &[])));
+    assert!(!main(&on, me, &message(1, 7, None, "hi", &[])), "stranger");
+    assert!(!main(&on, me, &message(1, ME, None, "hi", &[])), "itself");
     assert!(
-        !accepts(&on, me, &message(1, 7, None, "hi", &[])),
-        "stranger"
-    );
-    assert!(
-        !accepts(&on, me, &message(1, ME, None, "hi", &[])),
-        "itself"
-    );
-    assert!(
-        !accepts(&on, me, &message(1, OWNER, Some(3), "hi", &[])),
+        !main(&on, me, &message(1, OWNER, Some(3), "hi", &[])),
         "server message without a mention"
     );
-    assert!(accepts(
+    assert!(main(
         &on,
         me,
         &message(1, OWNER, Some(3), "<@900> hi", &[ME])
     ));
-    assert!(!accepts(
+    assert!(!main(
         &cfg(false),
         me,
         &message(1, OWNER, Some(3), "<@900> hi", &[ME])
     ));
     assert!(
-        !accepts(
+        !main(
             &BotConfig::default(),
             me,
             &message(1, OWNER, None, "hi", &[])
         ),
         "nobody allowed"
     );
+}
+
+/// Whether `route` sends `m` to the main conversation (the old `accepts`).
+fn main(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage) -> bool {
+    route(cfg, me, m, 99) == Route::Main
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn config_defaults_and_entries_per_bot() {
     assert!(BotConfig::default().server_mentions);
     let saved = serde_json::json!({"3": {"allowed_users": ["42"]}});
     core.db.set_setting(CONFIG_KEY, &saved).unwrap();
-    assert_eq!(config(&core, 3).allowed_users, ["42"]);
+    assert_eq!(config(&core, 3).owners, ["42"]);
     assert!(
         config(&core, 3).server_mentions,
         "missing field defaults to on"
@@ -366,13 +366,229 @@ fn the_hook_does_not_see_bots_or_the_bot_itself_and_passes_leave_messages_alone(
     let (core, _llm, _dir) = testutil::core(vec![], 200_000);
     set_hook(&core, Arc::new(Say("x")));
     let me = Id::new_checked(ME);
-    assert_eq!(hooked(&core, 1, me, &message(1, ME, None, "!a", &[])), None);
     assert_eq!(
-        hooked(&core, 1, me, &message(1, OWNER, None, "hi", &[])),
+        hooked(
+            &core,
+            &BotConfig::default(),
+            1,
+            me,
+            &message(1, ME, None, "!a", &[])
+        ),
         None
     );
     assert_eq!(
-        hooked(&core, 1, me, &message(1, 7, Some(3), "!a", &[])),
+        hooked(
+            &core,
+            &BotConfig::default(),
+            1,
+            me,
+            &message(1, OWNER, None, "hi", &[])
+        ),
+        None
+    );
+    assert_eq!(
+        hooked(
+            &core,
+            &BotConfig::default(),
+            1,
+            me,
+            &message(1, 7, Some(3), "!a", &[])
+        ),
         Some(Some("x".into()))
     );
+}
+
+fn public(mode: Mode) -> BotConfig {
+    BotConfig {
+        guilds: vec!["3".into()],
+        default_mode: mode,
+        ..cfg(true)
+    }
+}
+
+fn place() -> PlaceKey {
+    PlaceKey {
+        guild_id: Some(3),
+        channel_id: 50,
+    }
+}
+
+#[test]
+fn a_public_server_sorts_messages_by_the_channels_mode() {
+    let me = Id::new_checked(ME);
+    let hi = message(1, 7, Some(3), "hi", &[]);
+    let to_bot = message(1, 7, Some(3), "<@900> hi", &[ME]);
+    let addressed = Route::Place {
+        place: place(),
+        addressed: true,
+    };
+    let m = public(Mode::Mention);
+    assert_eq!(route(&m, me, &hi, 0), Route::Ignore);
+    assert_eq!(route(&m, me, &to_bot, 0), addressed);
+    let l = public(Mode::Listen);
+    assert_eq!(route(&l, me, &to_bot, 99), addressed);
+    assert_eq!(
+        route(&l, me, &hi, 30),
+        Route::Ambient(place()),
+        "default 30%"
+    );
+    assert_eq!(
+        route(&l, me, &hi, 29),
+        Route::Place {
+            place: place(),
+            addressed: false
+        }
+    );
+    let o = public(Mode::Off);
+    assert_eq!(route(&o, me, &to_bot, 0), Route::Ignore);
+    // A channel's own mode and rate beat the defaults.
+    let mut c = public(Mode::Mention);
+    c.channels.insert(
+        "50".into(),
+        ChannelConfig {
+            mode: Some(Mode::Listen),
+            reply_rate: Some(100),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        route(&c, me, &hi, 99),
+        Route::Place {
+            place: place(),
+            addressed: false
+        }
+    );
+    // Another server stays as before.
+    assert_eq!(
+        route(&m, me, &message(1, 7, Some(4), "<@900>", &[ME]), 0),
+        Route::Ignore
+    );
+}
+
+#[test]
+fn the_owner_in_a_public_server_goes_to_the_place_and_calls_count() {
+    let me = Id::new_checked(ME);
+    let mut c = public(Mode::Mention);
+    c.call_names = vec!["まなみ".into()];
+    let addressed = Route::Place {
+        place: place(),
+        addressed: true,
+    };
+    assert_eq!(
+        route(&c, me, &message(1, OWNER, Some(3), "<@900> hi", &[ME]), 0),
+        addressed
+    );
+    assert_eq!(
+        route(
+            &c,
+            me,
+            &message(1, 7, Some(3), "まなみちゃん、おはよう", &[]),
+            0
+        ),
+        addressed
+    );
+    assert_eq!(
+        route(&c, me, &message(1, 7, Some(3), "おはようまなみ", &[]), 0),
+        Route::Ignore
+    );
+    // The owner's DM stays in the main conversation.
+    assert_eq!(
+        route(&c, me, &message(1, OWNER, None, "hi", &[]), 0),
+        Route::Main
+    );
+}
+
+#[test]
+fn others_dms_need_member_dms() {
+    let me = Id::new_checked(ME);
+    let dm = message(1, 7, None, "hi", &[]);
+    assert_eq!(route(&cfg(true), me, &dm, 0), Route::Ignore);
+    let mut c = cfg(true);
+    c.member_dms = true;
+    assert_eq!(
+        route(&c, me, &dm, 0),
+        Route::Place {
+            place: PlaceKey {
+                guild_id: None,
+                channel_id: 50
+            },
+            addressed: true
+        }
+    );
+}
+
+#[test]
+fn blocked_users_are_ignored_even_the_owner_everywhere() {
+    let me = Id::new_checked(ME);
+    let mut c = public(Mode::Listen);
+    c.member_dms = true;
+    c.blocked_users = vec![" 7 ".into(), OWNER.to_string()];
+    for (author, guild) in [(7, Some(3)), (7, None), (OWNER, None), (OWNER, Some(3))] {
+        let m = message(1, author, guild, "<@900> hi", &[ME]);
+        assert_eq!(route(&c, me, &m, 0), Route::Ignore);
+    }
+}
+
+#[tokio::test]
+async fn the_hook_sees_the_mode_but_not_blocked_users() {
+    struct Seen(Mutex<Vec<(u64, Option<Mode>)>>);
+    impl DiscordHook for Arc<Seen> {
+        fn on_message(&self, _bot_id: i64, msg: &HookMessage) -> HookResult {
+            self.0.lock().unwrap().push((msg.author_id, msg.mode));
+            HookResult::Pass
+        }
+    }
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    let bot = new_bot(&core);
+    let mut c = public(Mode::Off);
+    c.blocked_users = vec!["7".into()];
+    edit(&core, CONFIG_KEY, bot.id, |e| *e = Some(c.clone())).unwrap();
+    let seen = Arc::new(Seen(Mutex::default()));
+    set_hook(&core, Arc::new(seen.clone()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let live = Arc::new(Live {
+        bot_id: bot.id,
+        http: Client::new("t".into()),
+        cancel: CancellationToken::new(),
+        status: Mutex::new(Status::default()),
+        me: Mutex::new(Id::new_checked(ME)),
+        typing: Mutex::new(None),
+        send: tokio::sync::Mutex::new(()),
+        greet: tokio::sync::Mutex::new(()),
+        inbox: tx,
+    });
+    let batch = vec![
+        message(10, 7, Some(3), "x", &[]),
+        message(11, 8, Some(3), "x", &[]),
+        message(12, 8, Some(4), "x", &[]),
+    ];
+    take(&core, &live, batch).await.unwrap();
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        [(8, Some(Mode::Off)), (8, None)],
+        "the blocked author never reaches the hook"
+    );
+}
+
+#[test]
+fn an_old_config_without_the_new_fields_reads_as_before() {
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    let saved = serde_json::json!({"3": {"allowed_users": ["42"], "server_mentions": false}});
+    core.db.set_setting(CONFIG_KEY, &saved).unwrap();
+    let c = config(&core, 3);
+    assert_eq!(c.owners, ["42"]);
+    assert!(!c.server_mentions);
+    assert!(c.guilds.is_empty() && c.blocked_users.is_empty() && !c.member_dms);
+    assert_eq!(c.default_mode, Mode::Mention);
+    // It writes back under the old name.
+    let out = serde_json::to_value(&c).unwrap();
+    assert_eq!(out["allowed_users"], serde_json::json!(["42"]));
+    let full: BotConfig = serde_json::from_value(serde_json::json!({
+        "allowed_users": ["1"], "guilds": ["3"], "default_mode": "listen",
+        "channels": {"50": {"mode": "off", "reply_rate": 10, "tier": "full", "image": true}},
+        "call_names": ["a"], "member_dms": true, "blocked_users": ["9"]
+    }))
+    .unwrap();
+    assert_eq!(full.channels["50"].mode, Some(Mode::Off));
+    assert_eq!(full.channels["50"].tier, crate::places::Tier::Full);
 }

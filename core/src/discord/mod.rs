@@ -4,8 +4,10 @@
 //! - Token: in the credential store (`AuthStore`: Keychain in release builds, auth.json in debug) as the
 //!   API key of provider `discord-bot-<bot id>`. Checked with Discord before it is stored.
 //! - `discord_bots` setting (UI): per bot id, `allowed_users` (Discord user ids; the application owner is
-//!   filled in when the token is saved) and `server_mentions` (also answer an @mention in a server channel;
-//!   DMs always work). Read per message, so edits apply at once. Everyone else is ignored.
+//!   filled in when the token is saved), `server_mentions` (also answer an owner's @mention in a server channel;
+//!   DMs always work) and the public-server settings (`guilds`, `default_mode`, `channels`, `call_names`,
+//!   `member_dms`, `blocked_users`; `route` sorts each message, design-multi-speaker 6.2). Read per message, so
+//!   edits apply at once. Only the owner's main-conversation messages are taken so far; places come with P7.
 //! - `discord_state` setting (internal, ids only): per bot, the channel the user last wrote from, the newest
 //!   message taken, whether the first DM was sent and the profile last synced.
 //!
@@ -82,14 +84,57 @@ pub fn token_key(bot_id: i64) -> String {
     format!("discord-bot-{bot_id}")
 }
 
+/// What a public channel does with messages (design-multi-speaker 6.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Ignores everything.
+    Off,
+    /// Answers messages aimed at the bot.
+    #[default]
+    Mention,
+    /// Also reads the others, and answers some of them (`reply_rate`).
+    Listen,
+}
+
+/// Per-channel settings of a public server; what is missing falls back to the bot's defaults.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChannelConfig {
+    #[serde(default)]
+    pub mode: Option<Mode>,
+    /// Percent chance of answering a message not aimed at the bot, in `listen` (default 30).
+    #[serde(default)]
+    pub reply_rate: Option<u8>,
+    #[serde(default)]
+    pub tier: crate::places::Tier,
+    #[serde(default)]
+    pub image: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BotConfig {
-    /// Discord user ids allowed to talk to the bot.
-    #[serde(default)]
-    pub allowed_users: Vec<String>,
-    /// Answer an @mention in a server channel too (DMs always).
+    /// Discord user ids treated as the owner (JSON name `allowed_users`, as the app writes it).
+    #[serde(default, rename = "allowed_users")]
+    pub owners: Vec<String>,
+    /// Answer an owner's @mention in a server that is not public (DMs always).
     #[serde(default = "yes")]
     pub server_mentions: bool,
+    /// Servers where everyone talks in places. Empty: no public conversation.
+    #[serde(default)]
+    pub guilds: Vec<String>,
+    #[serde(default)]
+    pub default_mode: Mode,
+    /// By channel id.
+    #[serde(default)]
+    pub channels: HashMap<String, ChannelConfig>,
+    /// Names that count as calling the bot when a message starts with one.
+    #[serde(default)]
+    pub call_names: Vec<String>,
+    /// Take DMs from people other than the owner.
+    #[serde(default)]
+    pub member_dms: bool,
+    #[serde(default)]
+    pub blocked_users: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -99,8 +144,14 @@ fn yes() -> bool {
 impl Default for BotConfig {
     fn default() -> Self {
         Self {
-            allowed_users: Vec::new(),
+            owners: Vec::new(),
             server_mentions: true,
+            guilds: Vec::new(),
+            default_mode: Mode::default(),
+            channels: HashMap::new(),
+            call_names: Vec::new(),
+            member_dms: false,
+            blocked_users: Vec::new(),
         }
     }
 }
@@ -339,8 +390,8 @@ fn allow_owner(core: &Core, bot_id: i64, app: &Application) -> anyhow::Result<()
     let Some(owner) = owner else { return Ok(()) };
     edit::<BotConfig>(core, CONFIG_KEY, bot_id, |c| {
         let c = c.get_or_insert_default();
-        if c.allowed_users.iter().all(|u| u.trim().is_empty()) {
-            c.allowed_users = vec![owner.to_string()];
+        if c.owners.iter().all(|u| u.trim().is_empty()) {
+            c.owners = vec![owner.to_string()];
         }
     })
 }
@@ -446,7 +497,7 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String) {
 }
 
 async fn after_ready(core: &Arc<Core>, live: &Arc<Live>) {
-    if config(core, live.bot_id).allowed_users.is_empty() {
+    if config(core, live.bot_id).owners.is_empty() {
         match live.http.current_user_application().await {
             Ok(r) => match r.model().await {
                 Ok(app) => {
@@ -521,7 +572,7 @@ async fn greet(core: &Arc<Core>, live: &Live) {
     if state(core, live.bot_id).greeted || live.status.lock().unwrap().guilds == 0 {
         return;
     }
-    let first = config(core, live.bot_id).allowed_users.into_iter().next();
+    let first = config(core, live.bot_id).owners.into_iter().next();
     let Some(user) = first
         .and_then(|u| u.trim().parse().ok())
         .and_then(Id::new_checked)
@@ -609,22 +660,122 @@ async fn inbox(core: Weak<Core>, live: Arc<Live>, mut rx: mpsc::UnboundedReceive
     }
 }
 
-/// Whether the bot answers `m`: an allowed user's own message, in a DM or mentioning the bot in a server.
-fn accepts(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage) -> bool {
-    if m.author.bot || Some(m.author.id) == me {
-        return false;
+/// A place: a server channel, or the DM of a non-owner (design-multi-speaker 2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceKey {
+    pub guild_id: Option<u64>,
+    pub channel_id: u64,
+}
+
+/// Where a message goes (design-multi-speaker 6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Ignore,
+    /// The main conversation.
+    Main,
+    /// Starts a turn in the place's conversation.
+    Place {
+        place: PlaceKey,
+        addressed: bool,
+    },
+    /// Only context of the place.
+    Ambient(PlaceKey),
+}
+
+fn listed(list: &[String], id: u64) -> bool {
+    let id = id.to_string();
+    list.iter().any(|u| u.trim() == id)
+}
+
+fn is_blocked(cfg: &BotConfig, m: &DMessage) -> bool {
+    listed(&cfg.blocked_users, m.author.id.get())
+}
+
+/// The mode of a channel of a public server; None when the server is not public.
+fn channel_mode(cfg: &BotConfig, m: &DMessage) -> Option<Mode> {
+    let guild = m.guild_id?.to_string();
+    if !cfg.guilds.iter().any(|g| g.trim() == guild) {
+        return None;
+    }
+    let channel = cfg.channels.get(&m.channel_id.to_string());
+    Some(channel.and_then(|c| c.mode).unwrap_or(cfg.default_mode))
+}
+
+/// The bot's mention, a reply to the bot, or a message starting with one of its call names.
+fn addressed(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage) -> bool {
+    let Some(me) = me else { return false };
+    m.mentions.iter().any(|u| u.id == me)
+        || m.referenced_message
+            .as_ref()
+            .is_some_and(|r| r.author.id == me)
+        || cfg
+            .call_names
+            .iter()
+            .map(|n| n.trim())
+            .any(|n| !n.is_empty() && m.content.trim_start().starts_with(n))
+}
+
+const DEFAULT_REPLY_RATE: u8 = 30;
+
+/// `roll` is a number in 0..100 drawn for this message (`reply_rate` is compared with it).
+fn route(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage, roll: u8) -> Route {
+    if m.author.bot || Some(m.author.id) == me || is_blocked(cfg, m) {
+        return Route::Ignore;
     }
     if !matches!(m.kind, MessageType::Regular | MessageType::Reply) {
-        return false;
+        return Route::Ignore;
     }
-    let author = m.author.id.to_string();
-    if !cfg.allowed_users.iter().any(|u| u.trim() == author) {
-        return false;
-    }
-    match m.guild_id {
-        None => true,
-        Some(_) => {
-            cfg.server_mentions && me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me))
+    let owner = listed(&cfg.owners, m.author.id.get());
+    let Some(guild) = m.guild_id else {
+        let place = PlaceKey {
+            guild_id: None,
+            channel_id: m.channel_id.get(),
+        };
+        return if owner {
+            Route::Main
+        } else if cfg.member_dms {
+            Route::Place {
+                place,
+                addressed: true,
+            }
+        } else {
+            Route::Ignore
+        };
+    };
+    let Some(mode) = channel_mode(cfg, m) else {
+        let mentioned = me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me));
+        return if owner && cfg.server_mentions && mentioned {
+            Route::Main
+        } else {
+            Route::Ignore
+        };
+    };
+    let place = PlaceKey {
+        guild_id: Some(guild.get()),
+        channel_id: m.channel_id.get(),
+    };
+    let to_bot = addressed(cfg, me, m);
+    match mode {
+        Mode::Off => Route::Ignore,
+        _ if to_bot => Route::Place {
+            place,
+            addressed: true,
+        },
+        Mode::Mention => Route::Ignore,
+        Mode::Listen => {
+            let rate = cfg
+                .channels
+                .get(&m.channel_id.to_string())
+                .and_then(|c| c.reply_rate)
+                .unwrap_or(DEFAULT_REPLY_RATE);
+            if roll < rate {
+                Route::Place {
+                    place,
+                    addressed: false,
+                }
+            } else {
+                Route::Ambient(place)
+            }
         }
     }
 }
@@ -641,6 +792,9 @@ pub struct HookMessage {
     /// The text as written, the bot's mention included.
     pub content: String,
     pub mentions_bot: bool,
+    /// The channel's mode when its server is public (`guilds`); None in a DM or another server. The hook may
+    /// leave `Off` channels alone.
+    pub mode: Option<Mode>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -652,8 +806,9 @@ pub enum HookResult {
     Handled(Option<String>),
 }
 
-/// Sees each message of a person before the channel's mode and the allow list are looked at (so it works in
-/// any channel, mentioned or not), after the messages of bots and of the bot itself are dropped. Set once
+/// Sees each message of a person before the channel's mode and the owner list are looked at (so it works in
+/// any channel, mentioned or not), after the messages of bots, of the bot itself and of `blocked_users` are
+/// dropped. Set once
 /// with `set_hook`. Runs on the inbox task: keep it short.
 pub trait DiscordHook: Send + Sync {
     fn on_message(&self, bot_id: i64, msg: &HookMessage) -> HookResult;
@@ -667,6 +822,7 @@ pub fn set_hook(core: &Core, hook: Arc<dyn DiscordHook>) {
 /// Some(reply) when the hook handled `m`.
 fn hooked(
     core: &Core,
+    cfg: &BotConfig,
     bot_id: i64,
     me: Option<Id<UserMarker>>,
     m: &DMessage,
@@ -686,6 +842,7 @@ fn hooked(
         author_name: m.author.name.clone(),
         content: m.content.clone(),
         mentions_bot: me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me)),
+        mode: channel_mode(cfg, m),
     };
     match hook.on_message(bot_id, &msg) {
         HookResult::Pass => None,
@@ -768,7 +925,10 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
             continue;
         }
         // The hook sees every message of a person, before the channel's mode and the allow list.
-        if let Some(reply) = hooked(core, live.bot_id, me, m) {
+        if is_blocked(&cfg, m) {
+            continue;
+        }
+        if let Some(reply) = hooked(core, &cfg, live.bot_id, me, m) {
             handled = handled.max(m.id.get());
             if let Some(text) = reply {
                 let lang = i18n::lang(core);
@@ -778,7 +938,8 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
             }
             continue;
         }
-        if !accepts(&cfg, me, m) {
+        // Places (`Place`, `Ambient`) are not connected yet (P7, P8).
+        if route(&cfg, me, m, rand::random_range(0..100)) != Route::Main {
             continue;
         }
         last = Some(m);

@@ -701,7 +701,9 @@ Discord につなぐのは P7 なので、それまで場の会話に外から�
 - web_fetch の内向きのアドレスを `chat` で拒む。これが入れば `chat` に web_fetch を入れる。
 - 足すテスト：場の返信に `![[/etc/hosts]]` があっても中身が出ないこと。上限を超えた話者のターンが始まらないこと。
 
-### P6 Discord の設定と振り分け
+### P6 Discord の設定と振り分け (実装済み)
+
+実装は `core/src/discord/mod.rs`。`BotConfig` の Rust の項目名は `owners` (JSON は `allowed_users`)。`route` は乱数 (0 から 99) を引数に取り、`listen` の `reply_rate` と比べる。`take` は `Route::Main` だけを取り込み、`Place` と `Ambient` は P7 と P8 までは捨てる。`HookMessage::mode` は公開のサーバーでだけ `Some` (DM と公開でないサーバーは `None`)。Discord スレッドが親のチャンネルの設定を使う件は、発言から親が分からないので P7 で扱う (今は発言のチャンネル ID だけで引く)。
 
 - `BotConfig` の新しい項目 (JSON の `allowed_users` は名前を変えない)、`route` (6.2)。
 - `discord/tests.rs` の既存のテスト (`only_allowed_users_in_dms_or_mentioning_the_bot_in_a_server`、`a_command_mentioning_the_bot_in_a_server_is_still_a_command` など) は、既定の設定で同じ結果になる。
