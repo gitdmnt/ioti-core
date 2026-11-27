@@ -1,0 +1,633 @@
+# 設計: 場の入口を core の抽象にし、Discord を別 crate にする
+
+task #293 の成果物である。
+コードは変えていない。
+読んだコードは `main` の b40e550 (P6 まで入った ioti-core) と、それを使う ioti アプリ (`my-harness` の 1f3e788) の呼び出し側、および udamanami の棚卸し (`udamanami/docs/migration-inventory.md`、ca448b3) である。
+パスの書き方は `docs/design-multi-speaker.md` (以下「話者の設計書」) と同じにする。
+本文で「事実」として書くことはコードで確かめた。
+確かめていないことは「推測」と書き、確かめ方を添えた。
+
+目的は、core が twilight (Discord の Rust ライブラリ) を知らないようにすることである。
+core には場の入口のインターフェースだけを置き、Discord の接続はワークスペースの別 crate `ioti-discord` に移す。
+ioti アプリ (Mac の Tauri アプリ) と udamanami (udasaba で動く別プロセス、別リポジトリ) の両方が、この crate を使う。
+話者の設計書の段階 P7 以降は、この設計の上に載せる。
+
+## 言葉の使い方
+
+話者の設計書の言葉 (持ち主、話者、場、会話、メインの会話、段階) はそのまま使う。
+この文書では次の言葉を足す。
+
+- **入口**：場を外の世界につなぐもの。いまは Discord だけである。Rust では trait `Platform` で表し、`places.platform` と `speakers.platform` の列の値 (`discord`) がその名前になる。
+- **発言**：入口が受け取った1通。Rust では `Incoming`。
+- **宛先**：入口が文を送る所。Discord ならチャンネル (Discord スレッドを含む) と、返信にするなら元の発言。Rust では `Address`。
+- **フレームワーク**：ioti-core のワークスペースにある crate。`router`、`core` (パッケージ名 `harness-core`、ライブラリ名 `core_lib`)、この設計で足す `ioti-discord` の三つ。
+- **ホスト**：フレームワークを使う実行ファイル。ioti アプリと udamanami の二つ。
+
+## 1. いまの結びつき
+
+### 1.1 core の中の Discord
+
+`core/Cargo.toml` は `twilight-gateway`、`twilight-http`、`twilight-model` に依存している。
+twilight の型を使うのは `core/src/discord/mod.rs` と `core/src/discord/tests.rs` だけである。
+ただし `discord/mod.rs` の中身は、Discord の API に結びついたものと、Discord に関係のない会話の処理が混ざっている。
+
+| 種類 | `core/src/discord/` の中のもの |
+|---|---|
+| Discord の API | `run` (gateway、インテント、`close_reason`)、`Live` と `CONNS`、`set_token`、`allow_owner`、`sync_profile`、`avatar_data`、`greet`、`catch_up`、`create`、`retry`、`transient`、`send_reply`、`send_part`、`images_lost`、`start_typing` の8秒ごとの送信、`clean_text`、`is_image` |
+| Discord の上限 | `split.rs` (2,000 文字)、`images.rs` の `PER_MESSAGE`、`MAX_FILE`、`MAX_MESSAGE`、`fit`、`batches`、`parts`、`MAX_PARTS` (長い返事を1つのファイルにする) |
+| 会話の処理 | `route`、`Mode`、`ChannelConfig` と `BotConfig` の意味、`DiscordHook` と `hooked`、`take` の中の組み込みコマンド (`slash::builtin`)、画像の取り込み (`fetch_image`)、`send_user_input` への受け渡し、`reply_channel`、`in_discord`、`turn_ended`、`watch`、`form_questions`、`report_notice`、`form_notice`、`render_card_notice`、入力中の表示を止める判断 (ボットの状態を見る) |
+| 返事の組み立て | `images.rs` の `prepare`、`generated`、`Roots`、`unmark` と印の仕組み、`embeds.rs` の `expand` |
+
+「会話の処理」と「返事の組み立て」は twilight の型を使っていない (`images.rs` と `embeds.rs` は事実として twilight を import していない)。
+`route` と `hooked` は twilight の `Message` を引数に取るが、見ているのは送り手、サーバー、チャンネル、メンション、返信先、本文だけである。
+
+### 1.2 core の残りから Discord への呼び出し
+
+| ファイル | 関数 | 何をしているか |
+|---|---|---|
+| `core/src/bots.rs` | `delete` | `discord::forget_bot` |
+| `core/src/bots.rs` | `queue`、`run_turn` | `discord::turn_ended` (メインの会話だけ)、`discord::in_discord` (通知を出すか) |
+| `core/src/bots.rs` | `run_turn` | `origin == "discord"` で `forms::discord_hint` を出す |
+| `core/src/bots.rs` | `send_place_input` | origin を `"discord"` に決め打ちしている |
+| `core/src/bot_icon.rs` | `changed` | `discord::bot_updated` |
+| `core/src/tools/reports.rs` | `report`、`ask_user` | `discord::in_discord` で「持ち主は Discord にいる」と添える |
+| `core/src/forms.rs` | `answer_from_discord`、`discord_hint` | 最新の利用者入力の origin が `discord` かを見る |
+| `core/src/thread.rs` | `last_user_input`、`infer_origin` | SQL の `origin IN ('human', 'discord')`、kind `channel` の行を `discord` とみなす |
+| `core/src/lib.rs` | `Core::discord_hook` | フックの欄 |
+| `core/src/events.rs` | `CoreEvent::DiscordChanged` | 接続の状態が変わった知らせ (アプリが受ける) |
+| `core/src/i18n.rs` | `Msg::Discord*` | Discord に送る文言 |
+
+`core/src/notify.rs` の Discord は webhook の URL に POST する通知の出口で、twilight を使わず、場とも関係がない。
+この設計の対象外とする (8 章の案H)。
+
+### 1.3 ホストからの呼び出し
+
+ioti アプリは `core_lib::discord` の `start`、`connect`、`status`、`set_token`、`remove_token`、`bot_updated`、`Status`、`CONFIG_KEY` を使う (`my-harness/src-tauri/src/lib.rs`、`src-tauri/src/commands/discord.rs`、`commands/bots.rs`、`commands/settings.rs`)。
+設定の JSON (`discord_bots`) はアプリの設定画面 (`my-harness/src/views/Discord.tsx`) が読み書きする。
+
+udamanami はまだ ioti-core を使っていない。
+棚卸しによれば、LLM 以外に、`!` で始まるコマンド (dice、calc など)、Discord のスラッシュコマンド (interaction の defer と edit_response)、ボタンと collector を使う対戦 (`cclemon`)、ロールを付け外しする `jail`、発言の編集と削除のログ、起動時のあいさつを持つ (棚卸しの H2、H3、H8、K9、K10)。
+
+## 2. 線引きの原則
+
+置き場所は次の三つの規則で決める。
+
+1. **会話に関わり、入口によらず同じものは core に置く**。場の振り分け、話者の記録、フック、組み込みコマンド、返事に出してよいファイルの判断、返信先、入力中の表示を出す時期がこれに当たる。
+2. **Discord の API が決めるもので、両方のホストが要るものは `ioti-discord` に置く**。接続、トークン、Discord の発言を `Incoming` に訳すこと、文字数とファイルの上限、送信の再試行がこれに当たる。
+3. **一つのホストだけが要るものはホストに置く**。アプリの設定画面、udamanami のコマンドとスラッシュコマンドがこれに当たる。
+
+規則1で core に置いたものは、入口がもう一つ増えても書き直さずに済む。
+ただし、増やすために core に先回りの仕組みを足すことはしない (YAGNI)。
+入口はいまも当面も Discord だけなので、インターフェースは Discord の実装がいま使う形だけにする。
+先回りしない例は 8 章に挙げた。
+
+## 3. crate の分け方
+
+### 3.1 ワークスペース
+
+```text
+ioti-core/
+  router/          router (変えない)
+  core/            harness-core (core_lib)。twilight に依存しない
+  discord/         ioti-discord (ioti_discord)。新しい crate
+```
+
+依存の向きは次のとおりである。
+
+```text
+router  <-  core_lib  <-  ioti_discord
+                ^              ^
+                |              |
+          ioti アプリ、udamanami (どちらも両方に依存する)
+```
+
+`ioti_discord` は `core_lib` に依存し、逆はない。
+core は twilight の crate を依存に持たないので、core に twilight の型を書けばビルドが通らない。
+「core は twilight を知らない」は、注意書きではなく依存の向きで強制される。
+
+crate を別リポジトリにせずワークスペースに置く理由は、`Incoming` や `Platform` の形を変えるときに core と Discord の実装を一つのコミットで直せるからである。
+二つのホストは、どちらも ioti-core のリポジトリを一つ取り込めば両方の crate を得る。
+udamanami の取り込み方 (git 依存か submodule か) は棚卸しの Q8 で決める。
+
+### 3.2 ioti-discord の公開の関数
+
+アプリが使う関数は、名前と引数を今のまま `ioti_discord` に移す。
+
+```rust
+pub const CONFIG_KEY: &str = "discord_bots";
+pub struct Status { /* 今と同じ */ }
+pub fn start(core: Arc<Core>);                       // 入口を core に登録してから接続する
+pub async fn connect(core: &Arc<Core>, bot_id: i64);
+pub fn status(core: &Core, bot_id: i64) -> Status;
+pub async fn set_token(core: &Arc<Core>, bot_id: i64, token: &str) -> anyhow::Result<Status>;
+pub fn remove_token(core: &Core, bot_id: i64) -> anyhow::Result<()>;
+pub fn bot_updated(core: &Arc<Core>, bot_id: i64);
+```
+
+アプリの変更は、`Cargo.toml` に `ioti-discord` を足し、`core_lib::discord` を `ioti_discord` に書き換えるだけで済む。
+接続の表 (`CONNS`) は、いまと同じく Core の番地とボットの id を鍵にした static のまま crate に移す。
+bots の実行の列 (`bots.rs` の `runtimes`) と同じ作りで、テストが複数の Core を立てても混ざらない。
+
+## 4. 入口のインターフェース
+
+インターフェースは新しいモジュール `core/src/platform.rs` に置く。
+受け取るもの (4.1)、振り分けの規則 (4.2)、送る側 (4.3)、core の入口の関数 (4.4) の四つからなる。
+
+### 4.1 受け取るもの
+
+```rust
+/// 入口が受け取った1通の発言。
+pub struct Incoming {
+    /// 入口の発言の id (返信先と、ホストのログのため)。
+    pub id: String,
+    pub at_ms: i64,
+    pub place: PlaceRef,
+    pub author: Author,
+    /// 本文。ボット自身へのメンションは取り除いてある。
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    /// ボットをメンションした。
+    pub mentioned: bool,
+    /// ボットの発言への返信である。
+    pub reply_to_bot: bool,
+}
+
+pub struct PlaceRef {
+    /// サーバー。DM なら None。
+    pub group: Option<String>,
+    /// チャンネル。Discord スレッドならそのスレッド。
+    pub channel: String,
+    /// Discord スレッドの親のチャンネル。設定を親から引くため。
+    pub parent: Option<String>,
+    /// #チャンネル名 (場の前置きに出す)。
+    pub name: String,
+}
+
+pub struct Author {
+    /// 入口のユーザー id (speakers.external_id)。
+    pub id: String,
+    /// 表示名。サーバーのニックネーム、なければ表示名、なければユーザー名 (話者の設計書 3.2)。
+    pub name: String,
+}
+
+pub struct Attachment {
+    pub name: String,
+    pub mime: Option<String>,
+    pub size: u64,
+    /// core が取りに行く URL。
+    pub url: String,
+}
+```
+
+話者、場、本文、添付、メンションかどうか、が受け取るものである。
+場の kind (`channel` か `dm`) は `group` の有無で決まるので、項目にしない。
+「ボットに向けた発言」(話者の設計書 6.2) のうち、メンションと返信は Discord の型を見ないと分からないので入口が判定し、呼び名 (`call_names`) は本文だけで分かるので core が判定する。
+いまの `HookMessage::mentions_bot` と `route` の `mentioned` はメンションだけを見ているので、`mentioned` と `reply_to_bot` を分けて持つ。
+
+入口は、次の発言を core に渡す前に落とす。
+
+- ボットの発言と、ボット自身の発言。
+- 通常の発言と返信以外の種類 (ピン留めの知らせなど)。
+- すでに渡した発言 (Discord なら `last_message_id` 以前のもの)。
+
+どれも Discord の型を見て決まり、いまの `route` と `hooked` が最初に落としているものと同じである。
+渡した発言の印 (`discord_state` の `last_message_id`) は入口が持ち、core に渡した時点で進める。
+いまは「取り込んだ発言」と「フックが処理した発言」だけが印を進めるが、渡した発言を全部進めても違いは出ない。
+読み直し (`catch_up`) は返信先のチャンネルを印より後から読むだけで、無視された発言を読み直してもまた無視されるからである。
+
+### 4.2 振り分けの規則
+
+振り分け (`route`) は core に移す。
+P6 の `route` の判定の順と結果 (`Ignore`、`Main`、`Place`、`Ambient`) はそのまま保ち、引数を twilight の `Message` から `Incoming` に替える。
+規則の中身は次の型で表す。
+
+```rust
+/// ボットがその入口で誰とどこで話すか (話者の設計書 6.1)。
+pub struct Audience {
+    pub owners: Vec<String>,
+    pub blocked: Vec<String>,
+    /// 公開でないサーバーで、持ち主のメンションをメインの会話に入れる。
+    pub owner_mentions: bool,
+    /// 公開のサーバー。
+    pub public_groups: Vec<String>,
+    pub default_mode: Mode,
+    /// チャンネルの id ごと。
+    pub channels: HashMap<String, ChannelRule>,
+    pub call_names: Vec<String>,
+    pub member_dms: bool,
+}
+
+pub enum Mode { Off, Mention, Listen }
+
+pub struct ChannelRule {
+    pub mode: Option<Mode>,
+    pub reply_rate: Option<u8>,
+    pub tier: places::Tier,
+    pub image: bool,
+}
+```
+
+`Audience` は入口が返す (`Platform::audience`、4.3)。
+設定の保存の仕方は入口が決める。
+`ioti-discord` は、いまの `discord_bots` の JSON を今の `BotConfig` (`allowed_users`、`server_mentions`、`guilds` などの名前のまま) で読み、`Audience` に写して返す。
+JSON の名前はアプリの設定画面との約束なので、`ioti-discord` の側に置き、core の型には持ち込まない。
+発言のたびに読むので、設定の編集はすぐ効く (いまと同じ)。
+
+`ChannelRule::tier` と `places.tier` は同じことを二か所に持つ。
+P7 で場を作るとき (`places::ensure`) は規則の値で作り、規則と表の値が違えば `places::set_tier` で規則に合わせる (epoch も進む、話者の設計書 5.1)。
+規則を正とするのは、持ち主が段階を変える画面が設定画面 (P10) だからである。
+
+Discord スレッドの設定は、自分の `channels` の項目がなければ `parent` の項目を使う。
+P6 の実装は親が分からないので発言のチャンネルだけで引いている (話者の設計書の P6 の注記)。
+親は Discord の型からしか分からないので、入口が `PlaceRef::parent` に入れて渡す。
+
+### 4.3 送る側
+
+```rust
+use futures::future::BoxFuture;
+
+/// 場の入口。ホストが `platform::register` で core に登録する。入口ごとに1つで、ボットは引数で指す。
+pub trait Platform: Send + Sync {
+    /// places.platform、speakers.platform、events.origin の値。
+    fn name(&self) -> &'static str;
+    /// ボットの振り分けの規則 (4.2)。発言のたびに呼ぶ。
+    fn audience(&self, bot_id: i64) -> Audience;
+    /// ボットがこの入口につながっている (つなぎかけを含む)。
+    fn online(&self, bot_id: i64) -> bool;
+    /// 文と添付を送る。分割と再試行は入口が行う。
+    fn send<'a>(&'a self, bot_id: i64, to: &'a Address, out: Outgoing)
+        -> BoxFuture<'a, anyhow::Result<()>>;
+    /// 入力中の表示を出す (`true`) か止める (`false`)。出し続ける更新は入口が行う。
+    fn typing(&self, bot_id: i64, at: &Address, on: bool);
+    /// ボットの名前やアイコンが変わった。
+    fn bot_changed(&self, _bot_id: i64) {}
+    /// ボットが消された。接続、トークン、設定を消す。
+    fn bot_removed(&self, _bot_id: i64) {}
+}
+
+pub struct Address {
+    pub channel: String,
+    /// この発言への返信にする (話者の設計書 6.4 の message reference)。
+    pub reply_to: Option<String>,
+}
+
+/// 送る返事。`text` には、添付を見せる位置に印 (`reply::mark`) がある。
+pub struct Outgoing {
+    pub text: String,
+    pub files: Vec<File>,
+}
+
+pub struct File {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+```
+
+送る側は、送信、入力中の表示、添付の三つである (添付は `Outgoing::files`)。
+編集は入れない。
+core に編集を呼ぶ所がないからである (8 章の案D)。
+
+`send` を `async fn` にせず `BoxFuture` を返すのは、`dyn Platform` で呼ぶためである。
+trait の `async fn` は Rust 2024 でも `dyn` にできない。
+`futures` は core の依存にすでにある。
+
+返事の組み立ては core と入口で次のように分ける。
+
+- **core** (`core/src/reply.rs`、いまの `images.rs` の `prepare`、`generated`、`Roots`、印の関数と、`embeds.rs`)：返事に出してよいファイルを決め、埋め込みを展開し、画像を集め、見せる位置に印を置く。P5 の制限 (場の返信では埋め込みを展開せず、そのターンに作った画像だけを送る) もここにある。外に出してよいかは場の信頼の判断で、入口によらないからである。
+- **入口** (`ioti-discord`)：印で文を分け (`split.rs`、`parts`)、添付をまとめ (`batches`)、上限を超える画像を縮め (`fit`)、長すぎる返事を1つのファイルにし、誰にも通知しない設定で送り、失敗を再試行する。どれも Discord の上限で決まるからである。
+
+このため `fit` は `prepare` から外れ、入口が送る直前に呼ぶ。
+縮めると拡張子が変わることがあるので、添付の名前の拡張子は入口が付け直す。
+`images.rs` のテストは、この線で core のテストと `ioti-discord` のテストに分かれる。
+
+### 4.4 core の入口の関数
+
+```rust
+/// 入口を登録する (名前ごとに1つ、あとの登録が勝つ)。
+pub fn register(core: &Core, platform: Arc<dyn Platform>);
+
+/// 入口が受け取った発言を、届いた順に渡す (一度に読み直した分は1回で)。
+pub async fn receive(core: &Arc<Core>, bot_id: i64, platform: &str, batch: Vec<Incoming>);
+
+/// 会話が入口にあるか (いまの discord::in_discord)。
+pub fn away(core: &Core, bot_id: i64) -> bool;
+
+/// ボットとして宛先に文を送る (いまの discord::send_to)。
+pub async fn send_text(core: &Core, bot_id: i64, platform: &str, to: &Address, text: &str)
+    -> anyhow::Result<()>;
+
+/// フックを入れる (5 章)。
+pub fn set_hook(core: &Core, hook: Arc<dyn InputHook>);
+
+/// ターンが終わった。bots.rs が呼ぶ (crate の中だけ)。
+pub(crate) fn turn_ended(core: &Arc<Core>, thread_id: i64, result: Option<(&str, StopReason)>,
+    turn: &[router::Message]);
+```
+
+登録は `Core` の欄 (`Mutex<HashMap<&'static str, Arc<dyn Platform>>>`) に持つ。
+入口のない Core (テストや、Discord を使わないホスト) では、`turn_ended` も `away` も何もしない。
+
+`receive` は1通ずつ次の順に処理する。
+いまの `take` の順と同じである。
+
+1. `blocked` の人の発言を落とす。
+2. フックに見せる (5 章)。`Handled` なら返事を同じ場に送って次の発言へ。
+3. `route` で行き先を決める。
+4. 組み込みコマンド (`slash::builtin`) なら実行して答えを同じ場に送る。
+5. 添付の画像を取りに行く (モデルが画像を受けるとき)。
+6. 行き先へ渡す。`Main` は `bots::send_user_input` (origin は入口の名前)、`Place` は `bots::send_place_input` (P7)、`Ambient` は呼ばれていない発言のバッファ (P8)。
+7. 取れなかった画像やスキルの誤りの知らせを同じ場に送る。
+
+話者の設計書で「Discord の受け口 (`inbox`) で行う」とした待ち合わせ (3.4) と、呼ばれていない発言のバッファ (3.6) も `receive` の側 (core) で持つ。
+どちらも場の会話の振る舞いで、Discord の型を見ないからである。
+入口は届いた順に `receive` を await するだけでよい。
+
+### 4.5 メインの会話の返信先
+
+いまはボットに1つの返信先 (`discord_state` の `channel_id`) を Discord のモジュールが持ち、`reply_channel` が「最新の利用者入力が Discord からか」と合わせて決めている。
+返信先は会話の事実なので core に移す。
+core の設定 `main_reply_to` に、ボットごとに `{ "platform": "discord", "channel": "<id>" }` を持ち、`receive` が `Main` の発言を渡すたびに書く。
+返す先の入口は、最新の利用者入力の origin (入口の名前) で決まる。
+
+移すときは、`ioti-discord` が起動のときに一度だけ、`main_reply_to` が空なら `discord_state` の `channel_id` を写す。
+写さないと、移行の直後に持ち主が Discord で書く前に終わったターンの返事が、どこにも送られない。
+`greet` が最初の DM のチャンネルを返信先に入れる処理 (`s.channel_id.get_or_insert`) は移さない。
+返信先が使われるのは最新の利用者入力が Discord からのときだけで、そのときは必ずその発言が返信先を書いているからである。
+
+報告カードとクイックフォームの投稿 (`watch`) と、その文の組み立て (`form_questions`、`report_notice`、`form_notice`、`render_card_notice`) も core に移し、メインの返信先へ `send` で送る。
+
+### 4.6 入力中の表示
+
+いまは発言を取り込んだときに表示を始め、`turn_ended` で止め、止め忘れに備えて8秒ごとにボットの状態 (`idle` か `blocked`) を見ている。
+core は会話の状態を知っているので、状態を見て止める判断は core に移す。
+
+- 会話に入力を渡したとき：返信先があれば `typing(at, true)`。
+- 会話の状態が `idle` か `blocked` になったとき (`Handle::set_status`)：`typing(at, false)`。
+
+入口は、`true` から `false` までの間、Discord の表示を8秒ごとに出し直し、30 分で打ち切る。
+場ごとの表示 (話者の設計書 6.4) は、宛先ごとに表示を持てばそのまま得られる。
+
+### 4.7 core に残る Discord という名前
+
+次のものは Discord という名前を持ったまま core に残す。
+どれも twilight の型ではなく、文字列か列挙の名前である。
+
+| もの | 残す理由 |
+|---|---|
+| origin の値 `discord`、`places.platform` と `speakers.platform` の値 | 保存済みのデータの値である。入口の名前 (`Platform::name`) と同じ文字列として扱う |
+| 前置きとツールの説明の「Discord」(`prefix.rs`、`tools/reports.rs`) | メインの会話の前置きとツール一覧は1バイトも変えない (話者の設計書 7.1)。キャッシュの鍵が変わるからである |
+| `i18n::Msg::Discord*` | 利用者に見せる文言の表は1つにまとめる。`ioti-discord` も core の `Msg` を使う |
+| `CoreEvent::DiscordChanged` | アプリが受けている。`ioti-discord` が送る |
+| `notify.rs` の Discord の webhook | 場の入口ではない (8 章の案H) |
+
+一方、判断に Discord の名前を使う所は入口の名前で書き直す。
+
+| いま | 書き直し |
+|---|---|
+| `thread::last_user_input` の `origin IN ('human', 'discord')` | `origin NOT IN ('bot', 'system', 'note')` (人が書いた行)。いまの origin の値では同じ結果になる |
+| `thread::infer_origin` の kind `channel` を `discord` とみなす所 | 場の `platform` |
+| `bots::send_place_input` の `origin: "discord"` | 場の `platform` |
+| `bots::run_turn` の `from_discord`、`forms::discord_hint`、`forms::answer_from_discord` | `origin != "human"` で判定し、名前を `from_chat`、`chat_hint`、`answer_from_chat` にする |
+| `discord::in_discord`、`discord::turn_ended`、`discord::forget_bot`、`discord::bot_updated` (core の中からの呼び出し) | `platform::away`、`platform::turn_ended`、`Platform::bot_removed`、`Platform::bot_changed` |
+
+## 5. フックの一般化
+
+P6b の `DiscordHook` を、入口によらないフックにする。
+
+```rust
+/// 入口が受け取った発言を、振り分けと LLM の前に見る。ホストが1つ入れる (最初の1回だけ効く)。
+pub trait InputHook: Send + Sync {
+    /// `mode` は公開のサーバーのチャンネルのモード。DM と公開でないサーバーでは None。
+    fn on_input(&self, bot_id: i64, platform: &str, msg: &Incoming, mode: Option<Mode>) -> HookResult;
+}
+
+pub enum HookResult {
+    Pass,
+    /// 処理した。発言は thread にもバッファにも入らない。Some はその文を同じ場に送る。
+    Handled(Option<String>),
+}
+```
+
+呼ぶ位置は P6b と同じで、ボットの発言、自分の発言、種類の違う発言、`blocked` の人の発言を落としたあと、チャンネルのモードと持ち主の一覧を見る前である (4.4 の手順の2)。
+前の三つは入口が落とし、`blocked` は core が落とす。
+`Handled` の発言は、返信先も動かさない (いまと同じ)。
+フックは受信の処理の中で同期に呼ぶので、時間のかかる処理はフックが自分でタスクを起こし、あとで `platform::send_text` で返す (話者の設計書 9.3 と同じ)。
+
+`HookMessage` の項目は `Incoming` に次のように移る。
+
+| `HookMessage` | `Incoming` と引数 |
+|---|---|
+| `id` | `id` (文字列) |
+| `channel_id`、`guild_id` | `place.channel`、`place.group` (文字列) |
+| `author_id`、`author_name` | `author.id`、`author.name` |
+| `content` (ボットのメンションを含む) | `text` (ボットのメンションを除く) |
+| `mentions_bot` | `mentioned` |
+| `mode` | 引数の `mode` |
+
+`content` からボット自身のメンションを除くのは、`<@id>` の書き方が Discord のものだからである。
+udamanami はいま、生の本文が `!` で始まるかでコマンドを見分けている (`udamanami/app/src/lib.rs` の `msg.content.starts_with('!')`、事実)。
+ボットのメンションを除いた本文で見分けると、「@まなみ !dice」のようにメンションを前に置いた発言もコマンドになる。
+メンションしてコマンドを打つ人にとって自然な方向の違いなので、生の本文は `Incoming` に持たせない。
+ほかの人へのメンション (`!cclemon <相手>` の相手) は本文に残る。
+
+udamanami のコマンドのうち、Discord の機能そのものを使うもの (ボタンと collector の `cclemon`、ロールの `jail`、スラッシュコマンドの interaction、発言の編集と削除のログ) は、core のフックでは表さない。
+これらはホストが `ioti-discord` を直接使って書く。
+そのために `ioti-discord` は、P11 で次の二つを公開する。
+
+- `ioti_discord::http(core, bot_id) -> Option<Arc<twilight_http::Client>>`：そのボットの接続の HTTP クライアント。
+- `ioti_discord::subscribe(core) -> broadcast::Receiver<(i64, Arc<twilight_gateway::Event>)>`：gateway の生のイベント。
+
+ホストは Discord を知っていてよいので、twilight の型をそのまま出す。
+core を通さないので、core のインターフェースに編集やボタンを足さずに済む。
+P11 まで使う所がないので、P11 で足す。
+
+この線引きには udamanami 側の費用がある。
+udamanami のスラッシュコマンドとボタンはいま serenity で書かれていて、接続を `ioti-discord` に一本化すると twilight で書き直すことになる。
+同じトークンで二本の gateway 接続を張るのは避けるので (棚卸しの 1.2)、serenity の接続を残す道はない。
+話者の設計書の決定8 (接続は ioti-core 側が持つ) を選んだ時点でこの費用は決まっていて、この設計で増えるものではない。
+
+## 6. フレームワークとホストの線引き
+
+| 機能 | core | ioti-discord | ホスト |
+|---|---|---|---|
+| gateway の接続、インテント、再接続、閉じた理由 | | ○ | |
+| トークンの確かめと保存 (`discord-bot-<id>`)、アプリの持ち主を持ち主の一覧に入れる | | ○ | アプリはトークンを入れる画面 |
+| 接続の状態 (`Status`、`DiscordChanged`)、招待の URL | | ○ | アプリが表示する |
+| 名前とアイコンを Discord に合わせる、最初の DM | | ○ | |
+| 再接続のあとの読み直し、渡した発言の印 (`discord_state`) | | ○ | |
+| Discord の発言を `Incoming` に訳す (メンション、返信、表示名、Discord スレッドの親) | | ○ | |
+| 設定の JSON (`discord_bots`) を読み、`Audience` に写す | | ○ | アプリは設定画面 |
+| 文の分割、添付のまとめ、画像を縮める、長い返事をファイルにする、通知しない、再試行 | | ○ | |
+| 入力中の表示を出し続ける | | ○ | |
+| 振り分け (`route`)、呼び名、`blocked` | ○ | | |
+| フックを呼ぶ所と順 | ○ | | フックの中身 (udamanami) |
+| 組み込みコマンド、スキルの展開 | ○ | | |
+| 添付の画像を取りに行き、モデル向けに縮める | ○ | | |
+| 話者の登録、発言の頭の印、待ち合わせ、呼ばれていない発言のバッファ (P7、P8) | ○ | | |
+| 返事に出してよいファイル、埋め込みの展開、画像を集める (P5 の制限) | ○ | | |
+| 返信先、入力中の表示を出す時期、`<no-reply/>` なら送らない | ○ | | |
+| 報告カードとフォームを返信先に投稿する | ○ | | |
+| スラッシュコマンド、ボタン、ロール、発言のログ (udamanami) | | 生の口だけ (P11) | ○ |
+| dice、calc、var、代筆などの `!` のコマンド (udamanami) | | | ○ (`InputHook`) |
+| 起動 (`Core::open`、`ioti_discord::start`、フックを入れる) | | | ○ |
+
+ホストに残るものをホストごとにまとめる。
+
+- **ioti アプリ**：起動のときに `ioti_discord::start` を呼ぶ。トークン、状態、再接続の Tauri コマンドは `ioti_discord` の関数を呼ぶ。設定画面が `discord_bots` を読み書きする。フックは入れない。
+- **udamanami**：`Core::open` で core を開き、`ioti_discord::start` の前に `platform::set_hook` で `InputHook` を入れる。`!` のコマンドと代筆はフックで、スラッシュコマンド、ボタン、ロール、発言のログは `ioti_discord` の生の口で書く。計算の変数や発言のログはホストの SQLite に持つ (棚卸しの K3、Q4)。
+
+## 7. 移行の順序
+
+### 7.1 いま走っている作業との関係
+
+P6 (#292、Discord の設定と振り分け、`blocked_users`、`route`) は b40e550 で `main` に入った。
+P4 (#290、記憶の範囲) と P5 (#291、公開の場の安全装置) が走っている。
+
+- P5 は `core/src/discord/images.rs` と `embeds.rs` (場の返信で埋め込みとローカル画像を送らない) と組み込みコマンドの扱いを直す。この設計で移すファイルそのものなので、P5 が入る前に移すと、どちらかを書き直すことになる。
+- P4 は記憶のファイル (`memory.rs`、`tools/memory.rs`、`recall.rs`、`consolidate.rs`) が中心だが、`update_pass` を会話ごとにするために `bots.rs` の `run_turn` にも触れうる。この設計も `run_turn` の `turn_ended` の呼び出しを直す。
+
+このため、移行は P4 と P5 が `main` に入ってから始める。
+話者の設計書の段階の番号に合わせ、P6 と P7 の間に P6c と P6d を入れる。
+P6b (コマンドのフック) はすでに入っているので、その次の文字を使う。
+
+thread の kind をやめる案 (ユーザーの意見として出ている、別の設計) も `bots.rs` と `places.rs` と `thread.rs` に触れる。
+P6c と同時に走らせると衝突するので、どちらかを先に入れてから次を始める。
+
+### 7.2 P6c 入口を core に作る
+
+core の中の整理で、twilight はまだ core にある。
+アプリから見た挙動は変えない。
+
+- `core/src/platform.rs` を足す：`Incoming`、`PlaceRef`、`Author`、`Attachment`、`Address`、`Outgoing`、`File`、`Audience`、`Mode`、`ChannelRule`、`Platform`、`InputHook`、`HookResult`、`register`、`receive`、`away`、`send_text`、`set_hook`、`turn_ended`。
+- `route`、`addressed` の呼び名の判定、`hooked`、組み込みコマンド、画像の取り込み、`watch` とカードの文、返信先、入力中の表示の時期を `discord/mod.rs` から `platform.rs` に移す。
+- `images.rs` の `prepare`、`generated`、`Roots`、印の関数と `embeds.rs` を `core/src/reply.rs` に移す。`split.rs`、`parts`、`batches`、`fit` は `discord/` に残す。
+- `discord/mod.rs` は `Platform` を実装し、Discord の発言を `Incoming` に訳して `receive` に渡す作りにする。`BotConfig` を `Audience` に写す。
+- `Core::discord_hook` を `Core::input_hook` に、`DiscordHook` を `InputHook` に替える。使っているホストはまだないので、別名は残さない。
+- 4.7 の表のとおり、判断に Discord の名前を使う所を直す。
+- `main_reply_to` を足し、`discord_state` の `channel_id` を一度だけ写す (4.5)。
+
+テストは次の形にする。
+
+- 話者の設計書 7.3 のとおり、既存のテストが通ることを完了の条件にする。
+- `route` とフックのテスト (`a_public_server_sorts_messages_by_the_channels_mode` など) は、入力を twilight の `Message` から `Incoming` に替えて `platform.rs` に移す。場合と期待する結果は1対1で変えない。入力の型が変わるのは関数が移るためで、挙動の変更ではない。
+- Discord の発言を `Incoming` に訳すテスト (ボット自身のメンションを除く、返信先がボットか) を `discord/` に足す。
+- 送ったものを記録する偽の入口 (`Platform` の実装) を core のテストに足し、メインの会話の返事が返信先に送られることを twilight なしで確かめる。P7 の「二つのチャンネルの返事がそれぞれのチャンネルに行く」もこの偽の入口で書ける。
+
+### 7.3 P6d Discord を ioti-discord に移す
+
+ファイルを移すだけで、中身は変えない。
+
+- `core/src/discord/` (P6c のあとに残る twilight の部分) を `discord/src/` に移し、ワークスペースの `members` に `discord` を足す。
+- `core/Cargo.toml` から `twilight-gateway`、`twilight-http`、`twilight-model` を消し、`discord/Cargo.toml` に移す。`core/src/lib.rs` の `pub mod discord` を消す。
+- ioti アプリの変更 (`ioti-discord` を依存に足し、`core_lib::discord` を `ioti_discord` に替える) を同じ日に入れる。アプリは path 依存なので、core の変更だけが先に入るとアプリのビルドが通らない。アプリの変更は my-harness の作業として、ioti-core の P6d と対で起票する。
+- 確かめ方：`cargo tree -p harness-core` に twilight が出ないこと。core のテストと `ioti-discord` のテストと、アプリの `cargo test` と `bun run build` が通ること。
+
+P6c と P6d を一つにしないのは、P6c は一つの crate の中で挙動が変わらないことをテストで示せる整理で、P6d は二つのリポジトリにまたがる機械的な移動だからである。
+分けておけば、P6d で壊れたときに原因が移動だけに絞れる。
+
+### 7.4 P7 以降の読み替え
+
+| 段階 | core | ioti-discord |
+|---|---|---|
+| P7 Discord の場ごとの送受信 | `receive` の `Place` (話者の登録と表示名、印、待ち合わせ)、場の返信先と返信の `reply_to`、場ごとの入力中の表示、`<no-reply/>` なら送らない | Discord スレッドの親 (`parent`)、返信の message reference、場のチャンネルの読み直しと場ごとの印 |
+| P8 listen のモード | 呼ばれていない発言のバッファ、`reply_rate` | `listen` の場か呼び名があるときに MESSAGE_CONTENT のインテントを足す |
+| P9 ルーティンの宛先 | 場への発火 | 変更なし |
+| P10 アプリの画面 | 変更なし | 変更なし (アプリが `discord_bots` の新しい項目を書く) |
+| P11 udamanami を載せる | 変更なし | `http` と `subscribe` の生の口 (5 章) |
+
+P7 の大半が core に入るので、P7 のテストは偽の入口で書け、Discord の HTTP を偽装する `fake_discord` は送信の形 (分割と添付) を見るテストだけに残る。
+
+P8 の再接続の読み直しには一つ注意がある。
+4.1 のとおり入口は渡した発言の印を進めるので、再起動で消えた呼ばれていない発言のバッファを読み直しで取り戻すには、印より前の発言を「文脈だけ」として渡す区別が要る。
+いまは使う所がないので、`Incoming` には足さない。
+P8 でバッファを取り戻す方法を決めるときに、その区別を足すか、バッファを取り戻さないかを決める。
+
+### 7.5 この順にする理由
+
+抽象を P7 より先に入れる理由は、P7 が入口の仕組みのいちばん大きな利用者だからである。
+P7 を先にすると、待ち合わせ、話者の登録、場ごとの返信先を `discord/mod.rs` に書いてから core に移すことになり、同じものを二度書く。
+抽象が先なら、P7 は最初から core に入り、偽の入口でテストできる。
+
+P4 と P5 を待つ理由は 7.1 に書いた。
+P4 と P5 が入るまでの間に P6c の作業を始めないのは、どちらも移すファイルに触れていて、並行させると片方の作業が書き直しになるからである。
+
+## 8. 採らなかった案
+
+### 案A 振り分けを入口に置く
+
+入口が `Main`、`Place`、`Ambient` を決めてから core に渡す案である。
+core のインターフェースは、いまの `send_user_input` と `send_place_input` で足りる。
+採らない理由は二つある。
+一つは、フックを振り分けの手前で呼ぶ順を守るには、入口が「フックを呼ぶ、振り分ける、渡す」を正しい順で呼ぶ必要があり、その順を入口ごとに守らせることになる点である。
+`receive` 一つに入れれば、順は core が一か所で守る。
+もう一つは、待ち合わせ、呼ばれていない発言のバッファ、入力中の表示の時期が、どれも会話の振る舞いで入口によらない点である。
+入口に置くと、入口ごとに同じものを書く。
+
+### 案B 設定の JSON を core が読む
+
+core が `discord_bots` の JSON を直接読み、`Platform::audience` を置かない案である。
+core が Discord の設定の名前 (`guilds`、`server_mentions`) とその保存場所を知ることになる。
+設定はアプリの画面と `ioti-discord` の間の約束なので、`ioti-discord` に置き、core には意味だけ (`Audience`) を渡す。
+
+### 案C フックを ioti-discord に置く
+
+いまの `DiscordHook` を `ioti-discord` に移し、twilight の型のままホストに見せる案である。
+dice や calc は本文だけを見るので、Discord の型は要らない。
+フックを呼ぶ位置 (振り分けの手前) は core の `receive` の中にあるので、フックも core に置くのが筋である。
+Discord の機能そのものを使うコマンドは、フックではなく `ioti-discord` の生の口で書く (5 章)。
+
+### 案D 編集、削除、リアクションを trait に入れる
+
+送る側に編集を入れる案である。
+core に編集を呼ぶ所はない。
+返事は最後に一度だけ送り、途中経過を流していないからである。
+udamanami の interaction の edit_response は Discord の機能で、ホストが生の口で書く。
+返事を途中から流す (送ってから編集で伸ばす) ことにしたときに、そのとき足す。
+`send` の戻り値に送った発言の id を返す形にもしない。
+使う所がないからである。
+
+### 案E 入口をボットごとのオブジェクトにする
+
+接続ごと (ボットごと) に `Platform` のオブジェクトを登録する案である。
+ボットの追加と削除のたびに登録を出し入れすることになり、トークンを入れたときの再接続も core の登録を通ることになる。
+入口ごとに1つにして、ボットは引数で指すほうが、core の登録が変わらず単純である。
+
+### 案F 送る側をイベントにする
+
+core が `CoreEvent` で「ターンが終わった、この文を送れ」を出し、入口が購読して送る案である。
+イベントの購読は遅れると `Lagged` で落ちうる (`discord::watch` が `RecvError::Lagged` を読み飛ばしている)。
+返事は落とせないので、直接呼ぶ trait にする。
+
+### 案G core の feature で Discord を切り替える
+
+`core` に `discord` の feature を置き、udamanami とアプリが有効にする案である。
+core のソースに twilight が残り、「core は twilight を知らない」にならない。
+
+### 案H Discord の webhook の通知も入口に通す
+
+`notify.rs` の Discord の通知を、入口の `send` で持ち主の DM に送る案である。
+webhook の通知は場と関係がなく、Discord のボットを持たない人も使っている出口である。
+入口に通す理由が今はないので、変えない。
+
+### 案I core の中の Discord という名前を全部消す
+
+origin の値、前置きの文、`Msg::Discord*`、`CoreEvent::DiscordChanged` を入口によらない名前にする案である。
+前置きの文を変えるとメインの会話のキャッシュが崩れ、origin の値を変えると保存済みの行の書き換えが要り、`DiscordChanged` を変えるとアプリを直すことになる。
+入口は Discord だけで、名前を替えて得るものがないので、判断に使う所だけを直す (4.7)。
+
+### 案J ioti-discord を別のリポジトリにする
+
+core と同じワークスペースに置かず、別のリポジトリにする案である。
+`Incoming` や `Platform` を変えるたびに二つのリポジトリの版を合わせることになる。
+ワークスペースに置けば一つのコミットで済み、ホストの取り込みも一つのリポジトリで済む (3.1)。
+
+## 9. 話者の設計書との関係
+
+話者の設計書は、Discord の接続を core の Discord モジュールが持つ前提で書かれている。
+この設計で次のように読み替える。
+
+- 6 章の「Discord モジュール」のうち、振り分け (6.2)、返信先 (6.4)、待ち合わせ (3.4)、呼ばれていない発言のバッファ (3.6)、`<no-reply/>` で送らない判断 (3.5) は core の `platform.rs` に入る。インテント (6.3) と Discord の型の読み方は `ioti-discord` に入る。
+- 9.3 と決定8 の「core のフック」は、`InputHook` (5 章) である。Discord の接続を持つのは `ioti-discord` である。
+- 8 章の段階は、P6 と P7 の間に P6c と P6d が入り (7.2、7.3)、P7 以降は 7.4 の表のとおりに分かれる。
+
+話者の設計書の側には、この文書への参照と、上の読み替えに当たる箇所の注記だけを足した。

@@ -9,6 +9,8 @@ task #280 の成果物である。
 確かめていないことは「推測」と書き、確かめ方を添えた。
 
 目的は、Discord の公開ボット udamanami (サーバーの複数人がチャンネルで雑談する) を ioti-core の上に載せ替えられるようにすることである。
+Discord の接続を core から別 crate (`ioti-discord`) に出し、core には場の入口の抽象だけを置く設計は `docs/design-platform-abstraction.md` (以下「入口の設計書」) にある。
+この文書で「Discord の受け口」や「Discord モジュール」が持つとした処理のうち、会話の振る舞いは、入口の設計書の後は core の `platform.rs` が持つ (入口の設計書 9 章)。
 いまの core の Discord は、許可した1人との DM を前提にしている。
 thread、記憶、ツールの権限も、持ち主1人を前提にしている。
 これを、複数の話者と複数の会話の場を扱えるように広げる。
@@ -295,7 +297,7 @@ Discord から一度に届いた発言 (後述の待ち合わせで束ねたも�
 複数人は続けて書くことが多い。
 話しかけられた直後にターンを始めると、続きの発言を見ずに返事をしてしまう。
 チャンネルでは、ボットに向けた発言のあと短く待ち (既定 3 秒、新しい発言が来るたびに延ばし、最長 15 秒)、その間の発言を束ねてから送る。
-この待ち合わせは Discord の受け口 (`inbox`) で場ごとに行う。
+この待ち合わせは Discord の受け口 (`inbox`) で場ごとに行う (入口の設計書の後は core の `platform::receive`、入口の設計書 4.4)。
 実行の列は場を知らなくてよいので、列に入れる必要はない。
 
 取り消さないと、ターンの途中で状況が変わっても古い返事が出ることがある。
@@ -310,7 +312,7 @@ Discord から一度に届いた発言 (後述の待ち合わせで束ねたも�
 公開の場では、返事をしないほうがよい場面がある。
 自発の発言の機会 (6.2 の `reply_rate`) に言うことがないときや、呼び名が別の話の中で出ただけのときである。
 udamanami は第1段の `should_reply` で黙る (`udamanami/app/src/ai/plan.rs`)。
-ioti では、チャンネル用の役割の文で「返事が要らないときは `<no-reply/>` とだけ書く」と決め、`discord::turn_ended` が最終の文がこれだけなら何も送らない。
+ioti では、チャンネル用の役割の文で「返事が要らないときは `<no-reply/>` とだけ書く」と決め、`discord::turn_ended` (入口の設計書の後は `platform::turn_ended`) が最終の文がこれだけなら何も送らない。
 いまの `turn_ended` は文が空なら送らない作りなので、判定を一つ足すだけで済む。
 印はそのまま thread に残し、次のターンのモデルは自分が黙ったことを知れる。
 
@@ -318,7 +320,7 @@ ioti では、チャンネル用の役割の文で「返事が要らないとき
 
 後述の `listen` の場 (6.2) では、ボットに向けていない発言も文脈として読む。
 これらを届くたびに thread に足すと、`bots::needs_model` が末尾の利用者行を見て「モデルの番」と判断し、再起動のときに `bots::start` がターンを始めてしまう。
-そこで、呼ばれていない発言は Discord の受け口が場ごとにメモリで持ち (最大 30 件、2 時間まで)、次にターンを始めるときに、ボットに向けた発言より前に並べて同じ入力に入れる。
+そこで、呼ばれていない発言は Discord の受け口 (入口の設計書の後は core の `platform::receive`) が場ごとにメモリで持ち (最大 30 件、2 時間まで)、次にターンを始めるときに、ボットに向けた発言より前に並べて同じ入力に入れる。
 再起動で消えた分は、再接続の読み直し (6.4) で取り戻す。
 udamanami も会話のバッファはメモリだけに持っている (`BUFFER_LEN` 10 件)。
 
@@ -500,6 +502,8 @@ bash を外す理由は、`tools/shell.rs` の `Bash` が囲い込みのない `
 
 ## 6. Discord モジュール
 
+入口の設計書の後は、この章の振り分け (6.2) と返信先 (6.4) は core の `platform.rs` に、インテント (6.3) と Discord の型の読み方は `ioti-discord` に入る (入口の設計書 6 章)。
+
 ### 6.1 設定と許可の考え方
 
 いまの `allowed_users` は「話してよい人」であり、許可した人は全員が持ち主と同じ扱いになる。
@@ -609,7 +613,7 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 - `Bot.thread_id` はメインの会話の thread を指し続ける。bot_id を受け取る公開の関数 (`bots::send_user_message`、`send_user_input`、`queue_user_message`、`enqueue_system_input`、`cancel`、`prewarm`、`consolidate`、`compact`) は、メインの会話について今と同じに動く。
 - 表の変更は、新しい表と NULL を許す列の追加だけにする。既存の行は新しい列が NULL で、NULL は「いまの意味」である (`speaker_id` NULL は持ち主、`place_id` NULL はメイン)。
 - 設定の JSON の新しい項目は `serde(default)` にし、既定値はいまの挙動にする。
-- アプリが使う core の型と関数 (`thread::events` と `EventRow`、`discord::{start, connect, status, set_token, remove_token, bot_updated, CONFIG_KEY, Status}`、`memory::Scope` の JSON) は足すだけにし、形を変えない。
+- アプリが使う core の型と関数 (`thread::events` と `EventRow`、`discord::{start, connect, status, set_token, remove_token, bot_updated, CONFIG_KEY, Status}`、`memory::Scope` の JSON) は足すだけにし、形を変えない。`discord::` の関数は P6d で名前と引数のまま `ioti_discord` に移る (入口の設計書 3.2)。
 - メインの会話の前置き、ツール一覧、入力の本文は1バイトも変えない。キャッシュの鍵が変わらないようにするためである。
 
 ### 7.2 ルーティンと送信待ち
@@ -714,6 +718,16 @@ Discord につなぐのは P7 なので、それまで場の会話に外から�
 - `DiscordHook` と `Core` の欄、`discord::send_to` (9.3)。
 - 足すテスト：フックが `Handled(Some)` を返した発言で、返事が送られ、ターンが始まらず、thread が増えないこと。フックのない設定で既存のテストがそのまま通ること。
 
+### P6c 入口を core に作る
+
+- 入口の設計書 7.2。P4 と P5 が入ってから始める。`core/src/platform.rs` に入口のインターフェース、振り分け、フック (`InputHook`)、返信先を移す。twilight はまだ core にある。
+
+### P6d Discord を ioti-discord に移す
+
+- 入口の設計書 7.3。twilight の部分を `discord/` の crate に移し、core の依存から twilight を消す。アプリの import の変更と対で入れる。
+
+P7 から P11 の core と `ioti-discord` の分担は、入口の設計書 7.4 の表のとおりである。
+
 ### P7 Discord の場ごとの送受信
 
 - 場の会話への入力 (話者の登録と表示名、印の付与)、待ち合わせ (3.4)。
@@ -740,7 +754,7 @@ Discord につなぐのは P7 なので、それまで場の会話に外から�
 - 動かす場所は udasaba (自宅の Debian 13 のサーバー) とする (10 章の決定 2)。
 - core を Tauri なしで動かす実行ファイルを、ボット専用のアカウント `ai` の systemd のユーザーサービスとして常駐させる。
 - 資格情報は、macOS 以外では Keychain を使わず、権限 0600 の資格情報ファイルに入る (`router/src/auth/secrets.rs` の `system`)。サーバー向けに資格情報の保存を作り直す必要はない。
-- LLM 以外のコマンドは、core の Discord モジュールのフック (9.3) で udamanami の実行ファイルが処理する (10 章の決定 8)。
+- LLM 以外のコマンドは、core の入口のフック (`InputHook`、入口の設計書 5 章) で udamanami の実行ファイルが処理する (10 章の決定 8)。
 - ツールを実行する箱 (rootless の podman) との分担が決まってから、構成の細部を設計する。
 
 ## 9. udamanami の2段構成を ioti で表す
@@ -782,6 +796,7 @@ udamanami を ioti に載せ替えるとは、udamanami の実行ファイルが
 案1は接続が1本で済み、返信の分割、再接続、取りこぼしの回収 (`catch_up`) を二重に持たずに済む。
 案2は core に手を入れずに済むが、6 章の大半 (振り分け、返信の宛先、入力中の表示) を udamanami の側で作り直すことになる。
 案1を採る (10 章の決定 8)。
+入口の設計書の後は、接続を持つのは core ではなく、同じワークスペースの `ioti-discord` である。フックは入口によらない `InputHook` になる (入口の設計書 5 章)。
 
 フックの形は次のようにする。
 
@@ -815,6 +830,6 @@ pub enum HookResult {
 5. **話者の記憶は同じボットの全部の場で使う** (4.5)。udamanami のプロフィールがチャンネルをまたいで使われているのと同じである。
 6. **Discord で消された発言には何もしない**。thread と記憶のどちらからも消さない (4.7)。
 7. **2段構成は1段で始める** (9.2)。知ったかぶりが再発したら、口調を整える声の段 (案2) を足す。
-8. **LLM 以外のコマンドは core のフックで扱う** (9.3)。Discord の接続は core が持ち、udamanami の実行ファイルは LLM に渡る前の発言をフックで受け取ってコマンドを処理する。
+8. **LLM 以外のコマンドは core のフックで扱う** (9.3)。Discord の接続は core が持ち、udamanami の実行ファイルは LLM に渡る前の発言をフックで受け取ってコマンドを処理する。入口の設計書の後は、接続は `ioti-discord` が持ち、フックは core の `InputHook` である。
 
 未決事項は残っていない。
