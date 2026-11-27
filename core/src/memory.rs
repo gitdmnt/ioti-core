@@ -243,7 +243,7 @@ fn check_visibility(v: &str) -> anyhow::Result<()> {
 }
 
 /// A structured trigger as written by a caller: `target` is `task:<id>` or `memory:<id>`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TriggerSpec {
     pub target: String,
     pub event: String,

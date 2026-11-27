@@ -99,9 +99,10 @@ pub enum CoreEvent {
     },
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationKind {
+    #[default]
     NeedsInput,
     BudgetExceeded,
     QuotaLow,
@@ -116,7 +117,7 @@ pub enum NotificationKind {
     ProjectRegistered,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Notification {
     pub kind: NotificationKind,
     pub title: String,
