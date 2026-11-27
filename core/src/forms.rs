@@ -977,6 +977,12 @@ mod tests {
             "discord",
         )
         .unwrap();
+        // The runtime writes the input to the thread asynchronously; the check reads the thread.
+        let thread_id = bots::get(&core, bot.id).unwrap().thread_id;
+        eventually(|| {
+            matches!(crate::thread::last_user_input(&core, thread_id), Ok(Some((o, _))) if o == "discord")
+        })
+        .await;
         let rec = json!({"action": "answer", "id": 2, "answers": [{"id": "x", "selected": ["b"]}]});
         let (out, err) = call(&theirs, "ask_user", rec.clone()).await;
         assert!(err && out.contains("not found"), "{out}");
