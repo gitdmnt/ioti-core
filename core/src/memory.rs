@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use router::{Context, Message, Model, SystemBlock};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::agent::{self, Attribution};
 use crate::{Core, now_ms, persona, stats, thread};
@@ -27,29 +28,139 @@ pub const TRIGGER_EVENTS: [(&str, &[&str]); 2] = [
 ];
 pub const TRIGGER_ACTIONS: [&str; 2] = ["expire", "review"];
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// The memory a row belongs to (design-multi-speaker 4.1): the bot's global memory, a project's (the main
+/// conversation of ioti only), or what a bot keeps about one speaker. A speaker's rows also carry the bot
+/// (`memories.bot_id`), so deleting the bot deletes them and consolidation runs per bot.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum Scope {
+    /// The bot's global memory: read in all its conversations, written from any of them.
     Bot(i64),
     Project(i64),
+    /// What a bot keeps about one speaker (`speakers.id`, shared by all bots): read when they speak in a place.
+    Speaker {
+        bot: i64,
+        speaker: i64,
+    },
 }
 
 impl Scope {
-    fn ids(self) -> (Option<i64>, Option<i64>) {
+    /// The WHERE condition on `memories m` (ids are integers, so they are inlined).
+    fn sql(self) -> String {
         match self {
-            Scope::Bot(id) => (Some(id), None),
-            Scope::Project(id) => (None, Some(id)),
+            Scope::Bot(id) => format!("(m.bot_id = {id} AND m.speaker_id IS NULL)"),
+            Scope::Project(id) => format!("(m.project_id = {id})"),
+            Scope::Speaker { bot, speaker } => {
+                format!("(m.bot_id = {bot} AND m.speaker_id = {speaker})")
+            }
         }
     }
 
-    fn bot_id(self) -> Option<i64> {
-        self.ids().0
+    /// The bot the memory belongs to; None for a project.
+    pub fn bot(self) -> Option<i64> {
+        match self {
+            Scope::Bot(id) | Scope::Speaker { bot: id, .. } => Some(id),
+            Scope::Project(_) => None,
+        }
     }
 
     pub fn of(m: &Memory) -> Option<Scope> {
+        if let (Some(bot), Some(speaker)) = (m.bot_id, m.speaker_id) {
+            return Some(Scope::Speaker { bot, speaker });
+        }
         m.bot_id
             .map(Scope::Bot)
             .or(m.project_id.map(Scope::Project))
+    }
+}
+
+/// Every scope of the bot's memory: its own, the projects it leads, then the speakers it keeps memories about.
+/// What the memory tools read and write, in any conversation.
+pub fn scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
+    let mut s = vec![Scope::Bot(bot_id)];
+    s.extend(
+        led_projects(core, bot_id)?
+            .into_iter()
+            .map(|(id, _)| Scope::Project(id)),
+    );
+    s.extend(speaker_scopes(core, bot_id)?);
+    Ok(s)
+}
+
+/// The speakers the bot keeps memories about, as scopes.
+pub(crate) fn speaker_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
+    core.db.with(|c| {
+        let mut st = c.prepare(
+            "SELECT DISTINCT speaker_id FROM memories WHERE bot_id = ?1 AND speaker_id IS NOT NULL ORDER BY speaker_id",
+        )?;
+        let rows = st.query_map([bot_id], |r| r.get::<_, i64>(0))?;
+        Ok(rows
+            .map(|r| {
+                r.map(|speaker| Scope::Speaker {
+                    bot: bot_id,
+                    speaker,
+                })
+            })
+            .collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Deletes every memory any bot keeps about `speaker` (the person asked to be forgotten, or the owner removed
+/// them; design-multi-speaker 4.7), and the speaker cards that showed them. The threads keep the person's
+/// messages. Returns how many memories went.
+pub fn forget_speaker(core: &Core, speaker: i64) -> anyhow::Result<usize> {
+    let ids: Vec<i64> = core.db.with(|c| {
+        let mut st = c.prepare("SELECT id FROM memories WHERE speaker_id = ?1")?;
+        let rows = st.query_map([speaker], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
+    for id in &ids {
+        delete(core, *id)?;
+    }
+    let card = crate::recall::card_start(speaker);
+    let threads = core.db.with(|c| {
+        let tx = c.transaction()?;
+        let found: Vec<(i64, i64, String)> = {
+            let mut st = tx.prepare(
+                "SELECT id, thread_id, body FROM events WHERE origin = 'note' AND kind = 'message'",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut threads = HashSet::new();
+        for (id, thread_id, body) in found {
+            let Ok(msg) = serde_json::from_str::<Message>(&body) else {
+                continue;
+            };
+            if thread::visible_text(&msg).starts_with(&card) {
+                tx.execute("DELETE FROM events WHERE id = ?1", [id])?;
+                threads.insert(thread_id);
+            }
+        }
+        tx.commit()?;
+        Ok(threads)
+    })?;
+    for thread_id in threads {
+        core.emit(crate::CoreEvent::ThreadChanged { thread_id });
+    }
+    Ok(ids.len())
+}
+
+/// The pinned budget of a scope (what consolidation brings it under): the bot's is `pinned`, a project's and a
+/// speaker's the small `project` one.
+pub fn pinned_cap(b: &Budget, scope: Scope) -> usize {
+    match scope {
+        Scope::Bot(_) => b.pinned,
+        Scope::Project(_) | Scope::Speaker { .. } => b.project,
+    }
+}
+
+/// The columns `memories` stores for a scope: (bot_id, project_id, speaker_id).
+fn columns(scope: Scope) -> (Option<i64>, Option<i64>, Option<i64>) {
+    match scope {
+        Scope::Bot(id) => (Some(id), None, None),
+        Scope::Project(id) => (None, Some(id), None),
+        Scope::Speaker { bot, speaker } => (Some(bot), None, Some(speaker)),
     }
 }
 
@@ -74,6 +185,9 @@ pub struct Memory {
     pub invalidate_note: String,
     /// A `review` trigger fired.
     pub stale: bool,
+    /// The speaker it is about (`Scope::Speaker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<i64>,
 }
 
 impl Memory {
@@ -97,10 +211,7 @@ pub fn derive_title(text: &str) -> String {
 }
 
 const COLS: &str = "m.id, m.bot_id, m.project_id, m.visibility, m.title, m.text, m.source, m.created_at, m.updated_at, \
-                    m.expires_at, m.last_used_at, m.hit_count, m.invalidate_note, m.stale";
-/// `?1` = bot_id, `?2` = project_id.
-const SCOPE: &str =
-    "((?1 IS NOT NULL AND m.bot_id = ?1) OR (?2 IS NOT NULL AND m.project_id = ?2))";
+                    m.expires_at, m.last_used_at, m.hit_count, m.invalidate_note, m.stale, m.speaker_id";
 
 fn row(r: &Row) -> rusqlite::Result<Memory> {
     Ok(Memory {
@@ -118,6 +229,7 @@ fn row(r: &Row) -> rusqlite::Result<Memory> {
         hit_count: r.get(11)?,
         invalidate_note: r.get(12)?,
         stale: r.get(13)?,
+        speaker_id: r.get(14)?,
     })
 }
 
@@ -227,13 +339,13 @@ pub fn triggers(core: &Core, memory_id: i64) -> anyhow::Result<Vec<Trigger>> {
 
 /// Every trigger of a scope's memories (the memory view).
 pub fn triggers_in(core: &Core, scope: Scope) -> anyhow::Result<Vec<Trigger>> {
-    let (bot_id, project_id) = scope.ids();
     core.db.with(|c| {
         let mut st = c.prepare(&format!(
             "SELECT t.id, t.memory_id, t.target_kind, t.target_id, t.event, t.action
-             FROM memory_triggers t JOIN memories m ON m.id = t.memory_id WHERE {SCOPE} ORDER BY t.id"
+             FROM memory_triggers t JOIN memories m ON m.id = t.memory_id WHERE {} ORDER BY t.id",
+            scope.sql()
         ))?;
-        let rows = st.query_map(params![bot_id, project_id], |r| {
+        let rows = st.query_map([], |r| {
             Ok(Trigger {
                 id: r.get(0)?,
                 memory_id: r.get(1)?,
@@ -336,7 +448,7 @@ pub fn add(core: &Core, scope: Scope, m: &NewMemory) -> anyhow::Result<i64> {
         "memory text is empty; provide the fact to store"
     );
     let now = now_ms();
-    let (bot_id, project_id) = scope.ids();
+    let (bot_id, project_id, speaker_id) = columns(scope);
     let source = if m.source.is_empty() {
         "self"
     } else {
@@ -345,8 +457,8 @@ pub fn add(core: &Core, scope: Scope, m: &NewMemory) -> anyhow::Result<i64> {
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         tx.execute(
-            "INSERT INTO memories(bot_id, project_id, visibility, title, text, source, created_at, updated_at, expires_at, invalidate_note)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
+            "INSERT INTO memories(bot_id, project_id, visibility, title, text, source, created_at, updated_at, expires_at, invalidate_note, speaker_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10)",
             params![
                 bot_id,
                 project_id,
@@ -356,7 +468,8 @@ pub fn add(core: &Core, scope: Scope, m: &NewMemory) -> anyhow::Result<i64> {
                 source,
                 now,
                 m.expires_at,
-                m.invalidate_note.as_deref().unwrap_or("").trim()
+                m.invalidate_note.as_deref().unwrap_or("").trim(),
+                speaker_id
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -490,12 +603,12 @@ pub fn touch(core: &Core, ids: &[i64]) -> anyhow::Result<()> {
 
 /// Memories of a scope, oldest first.
 pub fn list(core: &Core, scope: Scope, visibility: Option<&str>) -> anyhow::Result<Vec<Memory>> {
-    let (bot_id, project_id) = scope.ids();
     core.db.with(|c| {
         let mut stmt = c.prepare(&format!(
-            "SELECT {COLS} FROM memories m WHERE {SCOPE} AND (?3 IS NULL OR m.visibility = ?3) ORDER BY m.created_at, m.id"
+            "SELECT {COLS} FROM memories m WHERE {} AND (?1 IS NULL OR m.visibility = ?1) ORDER BY m.created_at, m.id",
+            scope.sql()
         ))?;
-        let rows = stmt.query_map(params![bot_id, project_id, visibility], row)?;
+        let rows = stmt.query_map(params![visibility], row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
 }
@@ -523,7 +636,6 @@ pub fn search_scored(
     visibility: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<Vec<(Memory, f64)>> {
-    let (bot_id, project_id) = scope.ids();
     let ft = FullText::new(query);
     let found = if ft.is_empty() {
         Vec::new()
@@ -542,18 +654,18 @@ pub fn search_scored(
             };
             let mut stmt = c.prepare(&format!(
                 "{} SELECT {COLS}, {} FROM memories m {}
-                 WHERE {} AND {SCOPE} AND (?3 IS NULL OR m.visibility = ?3)
-                 ORDER BY {}, m.updated_at DESC, m.id DESC LIMIT ?4",
+                 WHERE {} AND {} AND (?1 IS NULL OR m.visibility = ?1)
+                 ORDER BY {}, m.updated_at DESC, m.id DESC LIMIT ?2",
                 q.with,
                 ft.score_sql(MEMORY_TEXT, rows, &df),
                 q.join,
                 q.filter,
+                scope.sql(),
                 q.order
             ))?;
-            let rows = stmt
-                .query_map(params![bot_id, project_id, visibility, limit as i64], |r| {
-                    Ok((row(r)?, r.get::<_, f64>(COLS.split(',').count())?))
-                })?;
+            let rows = stmt.query_map(params![visibility, limit as i64], |r| {
+                Ok((row(r)?, r.get::<_, f64>(COLS.split(',').count())?))
+            })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?
     };
@@ -562,7 +674,7 @@ pub fn search_scored(
     } else {
         "search_hit"
     };
-    if let Err(e) = stats::record_memory_op(core, scope.bot_id(), op, visibility, 1) {
+    if let Err(e) = stats::record_memory_op(core, scope.bot(), op, visibility, 1) {
         tracing::warn!("record_memory_op failed: {e:#}");
     }
     Ok(found)
@@ -813,26 +925,26 @@ pub fn relevant(
     query: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<Memory>> {
-    let (bot_id, project_id) = scope.ids();
     let ft = FullText::new(query);
+    let sc = scope.sql();
     core.db.with(|c| {
         let mut out: Vec<Memory> = Vec::new();
         if !ft.is_empty() {
             let q = ft.sql("memories_fts", "m.id", MEMORY_TEXT);
             let mut stmt = c.prepare(&format!(
                 "{} SELECT {COLS} FROM memories m {}
-                 WHERE {} AND m.visibility = ?3 AND {SCOPE}
-                 ORDER BY {}, m.created_at DESC, m.id DESC LIMIT ?4",
+                 WHERE {} AND m.visibility = ?1 AND {sc}
+                 ORDER BY {}, m.created_at DESC, m.id DESC LIMIT ?2",
                 q.with, q.join, q.filter, q.order
             ))?;
             out = stmt
-                .query_map(params![bot_id, project_id, visibility, limit as i64], row)?
+                .query_map(params![visibility, limit as i64], row)?
                 .collect::<rusqlite::Result<_>>()?;
         }
         let mut stmt = c.prepare(&format!(
-            "SELECT {COLS} FROM memories m WHERE m.visibility = ?3 AND {SCOPE} ORDER BY m.created_at DESC, m.id DESC LIMIT ?4"
+            "SELECT {COLS} FROM memories m WHERE m.visibility = ?1 AND {sc} ORDER BY m.created_at DESC, m.id DESC LIMIT ?2"
         ))?;
-        for m in stmt.query_map(params![bot_id, project_id, visibility, limit as i64], row)? {
+        for m in stmt.query_map(params![visibility, limit as i64], row)? {
             let m = m?;
             if out.len() < limit && !out.iter().any(|o| o.id == m.id) {
                 out.push(m);
@@ -915,20 +1027,18 @@ pub fn tokens(s: &str) -> usize {
 fn check_budget(core: &Core, scope: Scope) {
     let r = (|| -> anyhow::Result<()> {
         let b = budget(core);
-        let (bot, cap) = match scope {
-            Scope::Bot(id) => (Some(id), b.pinned),
-            Scope::Project(pid) => (
-                core.db.with(|c| {
-                    Ok(
-                        c.query_row("SELECT bot_id FROM projects WHERE id = ?1", [pid], |r| {
-                            r.get::<_, Option<i64>>(0)
-                        })
-                        .optional()?
-                        .flatten(),
-                    )
-                })?,
-                b.project,
-            ),
+        let cap = pinned_cap(&b, scope);
+        let bot = match scope {
+            Scope::Project(pid) => core.db.with(|c| {
+                Ok(
+                    c.query_row("SELECT bot_id FROM projects WHERE id = ?1", [pid], |r| {
+                        r.get::<_, Option<i64>>(0)
+                    })
+                    .optional()?
+                    .flatten(),
+                )
+            })?,
+            _ => scope.bot(),
         };
         let Some(bot) = bot else { return Ok(()) };
         let used: usize = list(core, scope, Some("pinned"))?
@@ -1082,7 +1192,7 @@ pub fn usage(core: &Core, scope: Scope) -> anyhow::Result<Usage> {
     let b = budget(core);
     match scope {
         Scope::Bot(bot_id) => Ok(render_bot_measured(core, bot_id, "", &b)?.1),
-        Scope::Project(_) => {
+        _ => {
             demote_expired(core)?;
             let mut pinned = list(core, scope, Some("pinned"))?;
             let mut indexed = list(core, scope, Some("indexed"))?;
@@ -1316,6 +1426,17 @@ enum Op {
         #[serde(default)]
         expires_in: Option<String>,
     },
+    /// In a place: a memory about `speaker` (`s3`), one of the turn's speakers.
+    SpeakerAdd {
+        speaker: Value,
+        #[serde(default)]
+        visibility: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        text: String,
+        #[serde(default)]
+        expires_in: Option<String>,
+    },
     Replace {
         id: i64,
         text: String,
@@ -1360,9 +1481,28 @@ Items marked [needs review] may be outdated: replace, demote (set visibility) or
 Rules: only replace/set/remove ids listed below; prefer replace over add when a fact changed; \
 skip small talk and anything already stored; reply {\"ops\": []} when nothing is worth remembering.";
 
-/// Post-turn update pass: one LLM call shown USER.md, the pinned memories, the indexed ones relevant to the
-/// turn and the stale ones (with ids) plus the turn. Replace, set and remove ops may only target the ids
-/// that were shown; user_add/user_rewrite ops edit USER.md (`persona::apply_user_ops`, size capped).
+/// The update pass of a place's turn (design-multi-speaker 4.4): no USER.md, three kinds of memory.
+const UPDATE_PLACE_PROMPT: &str = "You maintain the long-term memory of a persistent assistant that talks in a place \
+where several people speak. In the latest turn each message is wrapped in <msg from=\"name\" speaker=\"s3\" ...>: \
+`speaker` is a short id that stays the same for the same person while names change. \
+Read the current memory items and the latest turn, then reply with ONLY a JSON object:\n\
+{\"ops\": [{\"op\": \"add\", \"visibility\": \"pinned|indexed|search\", \"title\": \"...\", \"text\": \"...\"}, \
+{\"op\": \"speaker_add\", \"speaker\": \"s3\", \"visibility\": \"pinned|indexed|search\", \"title\": \"...\", \"text\": \"...\"}, \
+{\"op\": \"replace\", \"id\": 12, \"text\": \"...\"}, {\"op\": \"set\", \"id\": 9, \"visibility\": \"indexed\", \"title\": \"...\"}, \
+{\"op\": \"remove\", \"id\": 7}]}\n\
+Two kinds of memory: add stores what the assistant knows in every conversation; speaker_add stores something about \
+one person, by the speaker id of their messages (what to call them, what they like or dislike, a promise made to \
+them), shown when that person speaks. Name a person in an add by their name, not by the id.\n\
+Memories are permanent. Visibility decides what the assistant sees without searching: \
+pinned = full text always in the prompt (durable knowledge needed in most conversations; the space is small, keep these few and short); \
+indexed = only a one-line title is in the prompt, the body is fetched on demand; \
+search = found only by searching (rarely needed detail). \
+Give indexed memories a short, specific title. Add `\"expires_in\": \"7d\"` only for context that stops mattering soon.\n\
+Items marked [needs review] may be outdated: replace, demote (set visibility) or remove them when the turn shows how.\n\
+Rules: only replace/set/remove ids listed below; prefer replace over add when a fact changed; \
+skip small talk and anything already stored; reply {\"ops\": []} when nothing is worth remembering.";
+
+/// Post-turn update pass of the main conversation: see [`update_pass_in`].
 pub async fn update_pass(
     core: &Core,
     bot_id: i64,
@@ -1370,60 +1510,162 @@ pub async fn update_pass(
     effort: Option<router::Effort>,
     turn: &[Message],
 ) -> anyhow::Result<UpdateReport> {
-    let scope = Scope::Bot(bot_id);
-    let pinned = list(core, scope, Some("pinned"))?;
+    update_pass_in(core, bot_id, false, model, effort, turn).await
+}
+
+/// One memory section the update pass shows: its heading (a place's sections only), its pinned memories and
+/// the indexed ones relevant to the turn.
+struct Section {
+    label: String,
+    pinned: Vec<Memory>,
+    related: Vec<Memory>,
+}
+
+/// The `s3` a place's prompts show for a speaker, with the name last seen.
+pub(crate) fn speaker_label(core: &Core, speaker: i64) -> String {
+    match crate::places::speaker_name(core, speaker) {
+        Some(name) if !name.trim().is_empty() => format!("s{speaker} ({})", name.trim()),
+        _ => format!("s{speaker}"),
+    }
+}
+
+/// `s3` or `3` (a string or a number) -> 3.
+fn parse_speaker(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().trim_start_matches('s').parse().ok(),
+        _ => None,
+    }
+}
+
+/// Post-turn update pass: one LLM call shown the pinned memories, the indexed ones relevant to the turn and the
+/// stale ones (with ids) plus the turn. Replace, set and remove ops may only target the ids that were shown.
+/// In the main conversation it sees the bot's own memory and USER.md, and user_add/user_rewrite ops edit
+/// USER.md (`persona::apply_user_ops`, size capped). After a place's turn (`place`; design-multi-speaker 4.4)
+/// the people talking are not the owner, so it never sees or writes USER.md (user_add/user_rewrite are
+/// rejected); it sees the global memory and what the bot keeps about each speaker of the turn (the marks of
+/// its messages), `add` writes the global memory and `speaker_add` what the bot keeps about a speaker.
+pub async fn update_pass_in(
+    core: &Core,
+    bot_id: i64,
+    place: bool,
+    model: &Model,
+    effort: Option<router::Effort>,
+    turn: &[Message],
+) -> anyhow::Result<UpdateReport> {
+    let scopes: Vec<(Scope, String)> = match place {
+        false => vec![(Scope::Bot(bot_id), String::new())],
+        true => {
+            let mut speakers: Vec<i64> = Vec::new();
+            for m in turn.iter().filter(|m| matches!(m, Message::User { .. })) {
+                for s in crate::places::speakers_in(&thread::visible_text(m)) {
+                    if !speakers.contains(&s) {
+                        speakers.push(s);
+                    }
+                }
+            }
+            let mut s = vec![(
+                Scope::Bot(bot_id),
+                "Global memories (every conversation)".to_string(),
+            )];
+            s.extend(speakers.into_iter().map(|speaker| {
+                (
+                    Scope::Speaker {
+                        bot: bot_id,
+                        speaker,
+                    },
+                    format!("About {}", speaker_label(core, speaker)),
+                )
+            }));
+            s
+        }
+    };
     let query: Vec<String> = turn
         .iter()
         .filter(|m| matches!(m, Message::User { .. }))
         .map(thread::visible_text)
         .collect();
-    let mut related = relevant(core, scope, "indexed", &query.join(" "), RELEVANT_LIMIT)?;
-    related.sort_by_key(|m| (m.created_at, m.id));
-    let stale: Vec<Memory> = list(core, scope, None)?
-        .into_iter()
-        .filter(|m| m.stale && m.visibility != "pinned" && !related.iter().any(|r| r.id == m.id))
-        .collect();
-    let shown: HashSet<i64> = pinned
+    let query = query.join(" ");
+    let mut sections = Vec::new();
+    let mut stale = Vec::new();
+    for (scope, label) in scopes {
+        let pinned = list(core, scope, Some("pinned"))?;
+        let mut related = relevant(core, scope, "indexed", &query, RELEVANT_LIMIT)?;
+        related.sort_by_key(|m| (m.created_at, m.id));
+        stale.extend(list(core, scope, None)?.into_iter().filter(|m| {
+            m.stale && m.visibility != "pinned" && !related.iter().any(|r| r.id == m.id)
+        }));
+        sections.push(Section {
+            label,
+            pinned,
+            related,
+        });
+    }
+    let shown: HashSet<i64> = sections
         .iter()
-        .chain(&related)
+        .flat_map(|s| s.pinned.iter().chain(&s.related))
         .chain(&stale)
         .map(|m| m.id)
         .collect();
-
-    let user_md = persona::read_user(core);
-    let mut prompt = format!(
-        "# USER.md ({} of {} characters)\n\n{}\n\n",
-        persona::chars(&user_md),
-        persona::user_max(core),
-        if user_md.trim().is_empty() {
-            "(empty)"
-        } else {
-            user_md.trim()
-        }
-    );
-    for (title, items) in [
-        ("# Pinned memories", &pinned),
-        ("# Related indexed memories", &related),
-        ("# Memories needing review", &stale),
-    ] {
-        if title.contains("review") && items.is_empty() {
-            continue;
-        }
-        prompt.push_str(title);
-        prompt.push_str("\n\n");
-        prompt.push_str(&if items.is_empty() {
+    let items = |items: &[Memory]| -> String {
+        if items.is_empty() {
             "(empty)\n".into()
         } else {
             render_items(items)
-        });
-        prompt.push('\n');
+        }
+    };
+
+    let in_place = place;
+    let mut prompt = String::new();
+    if in_place {
+        for s in &sections {
+            prompt.push_str(&format!(
+                "# {}\n\n## Pinned\n\n{}\n## Related indexed\n\n{}\n",
+                s.label,
+                items(&s.pinned),
+                items(&s.related)
+            ));
+        }
+        if !stale.is_empty() {
+            prompt.push_str(&format!("# Memories needing review\n\n{}\n", items(&stale)));
+        }
+    } else {
+        let user_md = persona::read_user(core);
+        prompt = format!(
+            "# USER.md ({} of {} characters)\n\n{}\n\n",
+            persona::chars(&user_md),
+            persona::user_max(core),
+            if user_md.trim().is_empty() {
+                "(empty)"
+            } else {
+                user_md.trim()
+            }
+        );
+        for (title, list) in [
+            ("# Pinned memories", &sections[0].pinned),
+            ("# Related indexed memories", &sections[0].related),
+            ("# Memories needing review", &stale),
+        ] {
+            if title.contains("review") && list.is_empty() {
+                continue;
+            }
+            prompt.push_str(title);
+            prompt.push_str("\n\n");
+            prompt.push_str(&items(list));
+            prompt.push('\n');
+        }
     }
     prompt.push_str("# Latest turn\n\n");
     prompt.push_str(&transcript(turn, 20_000));
 
     let ctx = Context {
         system: vec![SystemBlock {
-            text: UPDATE_PROMPT.into(),
+            text: if in_place {
+                UPDATE_PLACE_PROMPT
+            } else {
+                UPDATE_PROMPT
+            }
+            .into(),
             cache: None,
         }],
         messages: vec![Message::User {
@@ -1452,9 +1694,28 @@ pub async fn update_pass(
 
     let mut report = UpdateReport::default();
     let vis_of = |id: i64| get(core, id).ok().map(|m| m.visibility);
+    // Where an add goes: the bot's own memory; a speaker_add (a place's turn only) what it keeps about a speaker.
+    let target = |speaker: Option<&Value>| -> anyhow::Result<Scope> {
+        let Some(v) = speaker else {
+            return Ok(Scope::Bot(bot_id));
+        };
+        anyhow::ensure!(place, "speaker_add is for a place's turn");
+        let speaker = parse_speaker(v)
+            .filter(|&s| crate::places::speaker_name(core, s).is_some())
+            .ok_or_else(|| anyhow::anyhow!("speaker `{v}` is no known speaker id like s3"))?;
+        Ok(Scope::Speaker {
+            bot: bot_id,
+            speaker,
+        })
+    };
     let mut user_ops = Vec::new();
     for op in ops {
         let (name, visibility, result) = match op {
+            Op::UserAdd { .. } | Op::UserRewrite { .. } if in_place => (
+                "rejected",
+                None,
+                Err(anyhow::anyhow!("USER.md is not written from a place")),
+            ),
             Op::UserAdd { text } => {
                 user_ops.push(persona::UserOp::Add(text));
                 continue;
@@ -1468,28 +1729,26 @@ pub async fn update_pass(
                 title,
                 text,
                 expires_in,
-            } => {
-                let r = expires_in
-                    .as_deref()
-                    .map(parse_duration)
-                    .transpose()
-                    .and_then(|ttl| {
-                        add(
-                            core,
-                            scope,
-                            &NewMemory {
-                                text,
-                                visibility: visibility.clone(),
-                                title,
-                                source: "update".into(),
-                                expires_at: ttl.map(|t| now_ms() + t),
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .map(drop);
-                ("add", visibility.or(Some("indexed".into())), r)
-            }
+            } => (
+                "add",
+                visibility.clone().or(Some("indexed".into())),
+                target(None).and_then(|scope| {
+                    add_from_update(core, scope, visibility, title, text, expires_in)
+                }),
+            ),
+            Op::SpeakerAdd {
+                speaker,
+                visibility,
+                title,
+                text,
+                expires_in,
+            } => (
+                "add",
+                visibility.clone().or(Some("indexed".into())),
+                target(Some(&speaker)).and_then(|scope| {
+                    add_from_update(core, scope, visibility, title, text, expires_in)
+                }),
+            ),
             Op::Replace { id, text, title } if shown.contains(&id) => (
                 "replace",
                 vis_of(id),
@@ -1546,6 +1805,9 @@ pub async fn update_pass(
             }
         }
     }
+    if in_place {
+        return Ok(report);
+    }
     let n = user_ops.len();
     let change = persona::apply_user_ops(core, bot_id, model, effort, &user_ops).await?;
     report.rejected += change.rejected;
@@ -1562,6 +1824,31 @@ pub async fn update_pass(
         tracing::warn!("record_memory_op failed: {e:#}");
     }
     Ok(report)
+}
+
+/// An add op of the update pass (`source` update).
+fn add_from_update(
+    core: &Core,
+    scope: Scope,
+    visibility: Option<String>,
+    title: Option<String>,
+    text: String,
+    expires_in: Option<String>,
+) -> anyhow::Result<()> {
+    let ttl = expires_in.as_deref().map(parse_duration).transpose()?;
+    add(
+        core,
+        scope,
+        &NewMemory {
+            text,
+            visibility,
+            title,
+            source: "update".into(),
+            expires_at: ttl.map(|t| now_ms() + t),
+            ..Default::default()
+        },
+    )
+    .map(drop)
 }
 
 fn parse_ops(reply: &str) -> anyhow::Result<Vec<Op>> {
@@ -2198,5 +2485,179 @@ mod tests {
             "- Prefers short Japanese replies\n- Likes z\n"
         );
         assert_eq!(llm.seen.lock().unwrap().len(), 3, "update, update, tidy");
+    }
+
+    /// A place of bot `b` and speakers 7 and 9 (design-multi-speaker 4).
+    fn place_and_speakers(core: &Core, b: i64) -> crate::places::Place {
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at)
+                     VALUES (7, 'discord', '70', 'arx', 0, 0), (9, 'discord', '90', 'mio', 0, 0);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        crate::places::ensure(
+            core,
+            b,
+            &crate::places::NewPlace {
+                platform: "discord".into(),
+                kind: "channel".into(),
+                guild_id: Some("g".into()),
+                channel_id: "c1".into(),
+                name: "general".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// The global memory (`Scope::Bot`) leaves out the speaker memories the bot also owns, so the main
+    /// conversation's prefix and lists stay as they were; each memory knows its scope.
+    #[test]
+    fn speaker_memories_stay_out_of_the_global_memory() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let b = bot(&core);
+        place_and_speakers(&core, b);
+        let global = put(&core, Scope::Bot(b), "pinned", "the kestrel global fact");
+        let about = Scope::Speaker { bot: b, speaker: 7 };
+        let arx = put(&core, about, "pinned", "the kestrel likes arx");
+        assert_eq!(ids(&list(&core, Scope::Bot(b), None).unwrap()), [global]);
+        assert_eq!(
+            ids(&search(&core, Scope::Bot(b), "kestrel", None, 10).unwrap()),
+            [global]
+        );
+        assert_eq!(ids(&list(&core, about, None).unwrap()), [arx]);
+        assert_eq!(Scope::of(&get(&core, arx).unwrap()), Some(about));
+        assert_eq!(get(&core, arx).unwrap().bot_id, Some(b));
+        let prefix = render_bot(&core, b, "", &budget(&core)).unwrap();
+        assert!(prefix.contains("global fact") && !prefix.contains("arx"));
+        // The JSON of a memory without the new column is as before; a scope adds its kind.
+        let json = serde_json::to_value(get(&core, global).unwrap()).unwrap();
+        assert!(json.get("speaker_id").is_none());
+        assert_eq!(
+            serde_json::to_value(about).unwrap(),
+            serde_json::json!({"kind": "speaker", "id": {"bot": b, "speaker": 7}})
+        );
+        // The memory tools reach them all.
+        assert_eq!(scopes(&core, b).unwrap(), [Scope::Bot(b), about]);
+    }
+
+    /// A place's update pass never reads or writes USER.md: user_add and user_rewrite are rejected. It shows the
+    /// global memory and that of the turn's speakers (s7), and writes the global memory and a speaker's; an
+    /// unknown speaker id is rejected.
+    #[tokio::test]
+    async fn a_place_update_pass_leaves_user_md_alone() {
+        let ops = r##"{"ops":[
+            {"op":"user_add","text":"- arx likes tea"},
+            {"op":"user_rewrite","text":"- arx"},
+            {"op":"add","text":"the server meets on Fridays"},
+            {"op":"add","text":"#general is for dream diaries"},
+            {"op":"speaker_add","speaker":"s7","visibility":"pinned","text":"call them arx-chan"},
+            {"op":"speaker_add","speaker":"s9","text":"mio is away"},
+            {"op":"speaker_add","speaker":"s42","text":"nobody"}]}"##;
+        let (core, llm, _dir) = testutil::core(vec![ScriptedLlm::text(ops)], 200_000);
+        let b = bot(&core);
+        place_and_speakers(&core, b);
+        persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
+        let turn = vec![Message::User {
+            content: vec![router::Content::Text {
+                text: crate::places::mark("arx", 7, 0, true, "I like tea, call me arx-chan"),
+            }],
+            timestamp: 0,
+        }];
+        let m = testutil::model(200_000);
+        let report = update_pass_in(&core, b, true, &m, None, &turn)
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.added, report.rejected, report.user_md),
+            (4, 3, false)
+        );
+        assert_eq!(persona::read_user(&core), "- Name: Naoto\n");
+        let request = llm.seen.lock().unwrap()[0].clone();
+        let prompt = thread::visible_text(request.messages.last().unwrap());
+        assert!(
+            !prompt.contains("USER.md") && !prompt.contains("Naoto"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("# About s7 (arx)") && !prompt.contains("s9"),
+            "{prompt}"
+        );
+        assert!(!request.system[0].text.contains("USER.md"));
+        let texts = |scope| -> Vec<String> {
+            list(&core, scope, None)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.text)
+                .collect()
+        };
+        assert_eq!(
+            texts(Scope::Bot(b)),
+            [
+                "the server meets on Fridays",
+                "#general is for dream diaries"
+            ]
+        );
+        assert_eq!(
+            texts(Scope::Speaker { bot: b, speaker: 7 }),
+            ["call them arx-chan"]
+        );
+        assert_eq!(
+            texts(Scope::Speaker { bot: b, speaker: 9 }),
+            ["mio is away"]
+        );
+    }
+
+    /// `forget_speaker` deletes what every bot keeps about the speaker and the cards that showed it, and
+    /// nothing else.
+    #[test]
+    fn forget_speaker_deletes_their_memories_and_cards() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (b, other) = (bot(&core), bot(&core));
+        let p = place_and_speakers(&core, b);
+        put(
+            &core,
+            Scope::Speaker { bot: b, speaker: 7 },
+            "pinned",
+            "call them arx-chan",
+        );
+        put(
+            &core,
+            Scope::Speaker {
+                bot: other,
+                speaker: 7,
+            },
+            "indexed",
+            "arx plays go",
+        );
+        let mio = put(
+            &core,
+            Scope::Speaker { bot: b, speaker: 9 },
+            "pinned",
+            "mio is away",
+        );
+        let global = put(
+            &core,
+            Scope::Bot(b),
+            "pinned",
+            "the server meets on Fridays",
+        );
+        for s in [7, 9] {
+            let card = crate::recall::speaker_card(&core, b, s).unwrap().unwrap();
+            thread::append_input(&core, p.thread_id, &card, "note").unwrap();
+        }
+        assert_eq!(forget_speaker(&core, 7).unwrap(), 2);
+        let all = |sql: &str| -> i64 {
+            core.db
+                .with(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+                .unwrap()
+        };
+        assert_eq!(all("SELECT count(*) FROM memories WHERE speaker_id = 7"), 0);
+        assert!(get(&core, mio).is_ok() && get(&core, global).is_ok());
+        let (_, live) = thread::load_live(&core, p.thread_id).unwrap();
+        assert_eq!(crate::recall::card_speakers(&live), [9].into());
     }
 }

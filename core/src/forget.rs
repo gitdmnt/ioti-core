@@ -31,6 +31,9 @@ const HOOK_SCOPE: &str =
     "(?1 IS NULL OR h.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
 const TASK_SCOPE: &str = "(?1 IS NULL OR k.bot_id = ?1)";
 const REPORT_SCOPE: &str = "(?1 IS NULL OR r.bot_id = ?1)";
+/// Speakers who wrote in the bot's threads or whom it keeps memories about (`speakers` is shared by all bots).
+const SPEAKER_SCOPE: &str = "(?1 IS NULL OR s.id IN (SELECT e.speaker_id FROM events e JOIN threads t ON t.id = e.thread_id \
+     WHERE t.bot_id = ?1) OR s.id IN (SELECT m.speaker_id FROM memories m WHERE m.bot_id = ?1))";
 
 const TOOL_OUTPUTS: &str = "tool-outputs/";
 
@@ -44,6 +47,7 @@ const READ_TOOLS: &[&str] = &[
     "search_forms",
     "search_memories",
     "search_skills",
+    "search_speakers",
     "read_skill_file",
 ];
 const PROPOSE_TOOLS: &[&str] = &[
@@ -59,6 +63,7 @@ const PROPOSE_TOOLS: &[&str] = &[
     "rewrite_memory",
     "rewrite_skill_file",
     "rewrite_skill_line",
+    "rewrite_speaker_name",
     "rewrite_task_field",
 ];
 const VERIFY_TOOLS: &[&str] = &["report_residual"];
@@ -74,13 +79,15 @@ const RESIDUAL_KINDS: &[&str] = &[
     "skill_file",
     "skill_events",
     "skill_feedback",
+    "speaker",
 ];
 
 const SEARCH_PROMPT: &str = "You are the forget agent. The user wants something permanently erased from an assistant's \
 memories and history. Find every place the target appears or is implied: memories, conversation events, \
 sub-agent task titles and notes, project hooks (name and command), the report queue (task reports with their decisions), answer forms (questions put to the user and the answers), tool \
 output files referenced by events, and skills: automatic and stashed skills, saved old versions of skills, and the \
-skill history and feedback lines (search_skills). search_memories and search_events find any of the query's \
+skill history and feedback lines (search_skills), and the names of the people who spoke to the assistant in its \
+places (search_speakers). search_memories and search_events find any of the query's \
 words (Japanese needs no spaces); try names, synonyms and related terms. Read candidates before proposing. Delete items that \
 are entirely about the target; rewrite items that mix the target with other useful information so the target is gone \
 and the rest survives. Deleting a tool call or tool result event also deletes its pair. Rewriting an event replaces \
@@ -91,7 +98,7 @@ one-line summary that does not repeat the forgotten content.";
 const VERIFY_PROMPT: &str = "You verify that a forget operation succeeded. Search thoroughly for anything that still \
 contains or implies the target: memories, conversation events, task titles and notes, project hooks, the report \
 queue, answer forms, referenced tool output files, and skills (search_skills: automatic and stashed skills, saved \
-old versions, history and feedback lines). \
+old versions, history and feedback lines), and speaker names (search_speakers). \
 search_memories and search_events find any of the query's words (Japanese needs no spaces); try names, synonyms and \
 related terms. Call report_residual once for every remaining item. Never repeat the forgotten content. When done, reply DONE.";
 
@@ -113,7 +120,7 @@ pub struct Job {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Residual {
-    /// memory|event|task|hook|report|form|tool_output|skill|skill_file|skill_events|skill_feedback
+    /// memory|event|task|hook|report|form|tool_output|skill|skill_file|skill_events|skill_feedback|speaker
     pub kind: String,
     #[serde(default)]
     pub id: Option<i64>,
@@ -137,7 +144,7 @@ pub struct Audit {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreviewItem {
     pub op: String,
-    /// memory|event|task|hook|report|form|tool_output|skill|skill_file|skill_events|skill_feedback
+    /// memory|event|task|hook|report|form|tool_output|skill|skill_file|skill_events|skill_feedback|speaker
     pub kind: String,
     pub id: Option<i64>,
     pub path: Option<String>,
@@ -311,6 +318,25 @@ pub fn preview(core: &Core, job_id: i64) -> anyhow::Result<Vec<PreviewItem>> {
                         ..it(
                             "rewrite_task_field",
                             "task",
+                            *id,
+                            reason,
+                            before,
+                            Some(text),
+                        )
+                    });
+                }
+                PlanItem::RewriteSpeakerName { id, text, reason } => {
+                    let before = c
+                        .query_row("SELECT name FROM speakers WHERE id = ?1", [id], |r| {
+                            r.get(0)
+                        })
+                        .optional()?
+                        .unwrap_or_default();
+                    out.push(PreviewItem {
+                        field: Some("name".into()),
+                        ..it(
+                            "rewrite_speaker_name",
+                            "speaker",
                             *id,
                             reason,
                             before,
@@ -606,6 +632,12 @@ enum PlanItem {
         text: String,
         reason: String,
     },
+    /// The name a speaker showed last (`speakers.name`); their messages keep the names in their marks.
+    RewriteSpeakerName {
+        id: i64,
+        text: String,
+        reason: String,
+    },
     /// The whole report with its decision items and answers.
     DeleteReport {
         id: i64,
@@ -650,6 +682,7 @@ impl PlanItem {
             Self::DeleteEvent { id, .. } | Self::RewriteEvent { id, .. } => format!("event:{id}"),
             Self::RewriteHookField { id, field, .. } => format!("hook:{id}:{field}"),
             Self::RewriteTaskField { id, field, .. } => format!("task:{id}:{field}"),
+            Self::RewriteSpeakerName { id, .. } => format!("speaker:{id}"),
             Self::DeleteReport { id, .. } => format!("report:{id}"),
             Self::DeleteForm { id, .. } => format!("form:{id}"),
             Self::DeleteToolOutputFile { path, .. } => format!("file:{path}"),
@@ -1128,6 +1161,13 @@ fn apply_tx(
                     .optional()?;
                 threads.extend(thread);
             }
+            PlanItem::RewriteSpeakerName { id, text, .. } => {
+                // A name is in no prefix (speaker cards and marks are events, cleaned separately).
+                rewritten_other += tx.execute(
+                    "UPDATE speakers SET name = ?2 WHERE id = ?1",
+                    params![id, text],
+                )? as i64;
+            }
             PlanItem::DeleteReport { id, .. } => {
                 // Queue entries are not in any prefix, so no thread is reset.
                 rewritten_other +=
@@ -1498,6 +1538,21 @@ impl Sx {
                 })?;
                 lines(rows)
             }
+            "search_speakers" => {
+                let mut st = c.prepare(&format!(
+                    "SELECT s.id, s.platform, s.name FROM speakers s WHERE {SPEAKER_SCOPE} AND \
+                     instr(lower(s.name), lower(?2)) LIMIT 50"
+                ))?;
+                let rows = st.query_map(params![b, arg_str(&args, "query")?], |r| {
+                    Ok(format!(
+                        "speaker {} ({}): {}",
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?
+                    ))
+                })?;
+                lines(rows)
+            }
             "search_reports" => {
                 let mut st = c.prepare(&format!(
                     "SELECT r.id FROM task_reports r WHERE {REPORT_SCOPE} AND \
@@ -1575,6 +1630,10 @@ impl Sx {
                         task_column(field)?;
                         let ok = c.query_row(&format!("SELECT 1 FROM tasks k WHERE k.id = ?2 AND {TASK_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
                         ok.ok_or_else(|| anyhow!("task {id} not found"))?;
+                    }
+                    PlanItem::RewriteSpeakerName { id, .. } => {
+                        let ok = c.query_row(&format!("SELECT 1 FROM speakers s WHERE s.id = ?2 AND {SPEAKER_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
+                        ok.ok_or_else(|| anyhow!("speaker {id} not found"))?;
                     }
                     PlanItem::DeleteReport { id, .. } => {
                         let ok = c.query_row(&format!("SELECT 1 FROM task_reports r WHERE r.id = ?2 AND {REPORT_SCOPE}"), params![b, id], |_| Ok(())).optional()?;
@@ -1741,6 +1800,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "query": query }),
             &["query"],
         ),
+        "search_speakers" => (
+            "Case-insensitive substring search over the names of the people who spoke to the assistant in its places (the name each showed last).",
+            json!({ "query": query }),
+            &["query"],
+        ),
         "search_reports" => (
             "Case-insensitive substring search over the report queue (reports of sub-agent tasks): the structured body (outcome, commits, files, checks, risks, decisions; stored as JSON), the task's final message and the resolve note.",
             json!({ "query": query }),
@@ -1816,6 +1880,11 @@ fn tool_def(name: &str) -> ToolDef {
             json!({ "id": id("Task"), "field": { "type": "string", "enum": ["title", "note"] }, "text": { "type": "string" }, "reason": reason }),
             &["id", "field", "text", "reason"],
         ),
+        "rewrite_speaker_name" => (
+            "Propose replacing the name a speaker showed last. The marks of their past messages are events: rewrite those separately.",
+            json!({ "id": id("Speaker"), "text": { "type": "string" }, "reason": reason }),
+            &["id", "text", "reason"],
+        ),
         "delete_report" => (
             "Propose deleting a report queue entry with its body, final message and note.",
             json!({ "id": id("Report"), "reason": reason }),
@@ -1832,7 +1901,7 @@ fn tool_def(name: &str) -> ToolDef {
             &["path", "reason"],
         ),
         "report_residual" => (
-            "Report one item that still contains or implies the target. Give id (memory, event, task, hook, report, form, skill, skill_events, skill_feedback) or path (tool_output, skill_file).",
+            "Report one item that still contains or implies the target. Give id (memory, event, task, hook, report, form, skill, skill_events, skill_feedback, speaker) or path (tool_output, skill_file).",
             json!({
                 "kind": { "type": "string", "enum": RESIDUAL_KINDS },
                 "id": { "type": "integer" },
@@ -3112,5 +3181,77 @@ mod tests {
         );
         let a = get(&core, job).unwrap().audit.unwrap();
         assert_eq!(a.rewritten_other, 6);
+    }
+
+    /// A speaker's name (`speakers.name`) is in forget's reach: found by search_speakers within the bot's scope
+    /// (who wrote in its threads or whom it keeps memories about) and rewritten by rewrite_speaker_name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forget_speaker_names() {
+        let core = core(vec![
+            ScriptedLlm::tool_call("s1", "search_speakers", json!({ "query": "zebra" })),
+            ScriptedLlm::tool_call(
+                "s2",
+                "rewrite_speaker_name",
+                json!({ "id": 1, "text": "someone", "reason": "named after the target" }),
+            ),
+            // Speaker 2 only wrote to bot 2: out of scope, rejected.
+            ScriptedLlm::tool_call(
+                "s3",
+                "rewrite_speaker_name",
+                json!({ "id": 2, "text": "someone", "reason": "out of scope" }),
+            ),
+            ScriptedLlm::text("proposed"),
+            ScriptedLlm::text("DONE"),
+        ]);
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
+                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'channel', 1, 0), (2, 'channel', 2, 0);
+                     INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at)
+                       VALUES (1, 'discord', '11', 'Zebra fan', 0, 0), (2, 'discord', '22', 'zebra two', 0, 0);
+                     INSERT INTO events(thread_id, epoch, kind, body, created_at, origin, speaker_id)
+                       VALUES (1, 0, 'message', '{}', 0, 'discord', 1), (2, 0, 'message', '{}', 0, 'discord', 2);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let sx = Sx {
+            core: core.clone(),
+            job_id: 0,
+            bot_id: Some(1),
+        };
+        let found = sx
+            .handle("search_speakers", json!({ "query": "ZEBRA" }))
+            .unwrap();
+        assert_eq!(found, "speaker 1 (discord): Zebra fan");
+
+        let mut rx = core.events.subscribe();
+        let job = start(core.clone(), Some(1), "zebra".into()).unwrap();
+        assert_eq!(
+            wait_state(&mut rx, job, &["ready", "failed"]).await,
+            "ready"
+        );
+        let items = preview(&core, job).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (items[0].op.as_str(), items[0].id, items[0].before.as_str()),
+            ("rewrite_speaker_name", Some(1), "Zebra fan")
+        );
+        apply(core.clone(), job).await.unwrap();
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM speakers WHERE id = 1 AND name = 'someone'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &core,
+                "SELECT count(*) FROM speakers WHERE id = 2 AND name = 'zebra two'"
+            ),
+            1
+        );
     }
 }

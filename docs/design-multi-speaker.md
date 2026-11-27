@@ -683,8 +683,7 @@ U1 だけは、`thread::create` の kind と `places::ensure` を呼ぶテスト
 `chat` の段階では MCP のツールも入れず、スキルの一覧と `skill` はボット自身のスキルだけを見る (`skills::View::own_only`)。
 場の要約の指示には、誰が何を話したかと話者ごとの約束を残す文を足した (2.4)。
 再起動のときは、途中で止まった場のターンも `bots::start` が続きから回す。
-記憶のツールの範囲と更新パスは P4 まで今のままである。
-このため、`chat` の場でも記憶のツールは先導する案件の記憶を読み書きでき、場のターンの後の更新パスは USER.md に書きうる。
+場のターンの後の更新パスが USER.md に書きうる点は P4 で塞いだ。
 Discord につなぐのは P7 なので、それまで場の会話に外から入力は届かない。
 
 - `places` の表と kind `channel` の thread。
@@ -694,13 +693,24 @@ Discord につなぐのは P7 なので、それまで場の会話に外から�
 - Discord にはまだつながない。`router::ScriptedLlm` で場の会話を回してテストする。
 - 足すテスト：場の入力が前のターンを取り消さず次のターンに束ねられること。場の前置きに USER.md が入らないこと。`chat` の一覧に bash や task_create がないこと。印の偽造が置き換えられること。
 
-### P4 記憶の範囲
+### P4 記憶の範囲 (実装済み)
 
-- `memories.place_id` と `memories.speaker_id`、`Scope` の新しい種類、`SCOPE` 定数の修正。
-- 記憶のツールの範囲を会話で決める。`bots::turn_speakers`。
-- `update_pass` を会話ごとにし、場では `speaker_add` を使い USER.md に書かない。
-- 話者のカード、想起の範囲、統合の範囲の分離、`memory::forget_speaker`。
-- 足すテスト：場から全体と場の記憶に書けること。そのターンに話していない話者に書けないこと。場の更新パスが USER.md を変えないこと。既存の記憶のテストがそのまま通ること。
+実装済み。
+ユーザーの判断で、計画から次のように絞った。
+場の記憶 (`memories.place_id`、`Scope::Place`) は作らない。
+誰の発言でも全体の記憶に書けて全部の場で読むので分ける目的がなく、場の文脈は thread の履歴と圧縮で保たれるからである。
+書き込みの範囲を会話で絞る仕組み (`bots::turn_speakers`、そのターンに話した話者だけに書ける制限、段階による制限) も作らない。
+公開のボットは別のプロセスと別の DB で動き、案件の記憶を持たないからである。
+このため、4.1 から 4.5 の場の範囲と 4.4 の書き込みの権限の表は、この段階では入っていない。
+記憶の範囲は全体 (`Scope::Bot`)、案件 (`Scope::Project`、ioti のメインの会話だけが使う)、話者 (`Scope::Speaker`) の三つである。
+
+- `memories.speaker_id` (`speakers` への外部キー。places への外部キーはない) と `Scope::Speaker { bot, speaker }`。話者の記憶も `bot_id` を持つ。`SCOPE` 定数は `Scope::sql` に置き換え、`Scope::Bot` は `speaker_id IS NULL` の行だけを指す。既存の行は新しい列が NULL なので、全体の記憶の一覧、検索、前置きは変わらない。`Memory` の JSON は `speaker_id` があるときだけ足す。
+- 記憶のツールは `memory::scopes` (全体、先導する案件、記憶のある話者) を読み書きする。場の会話の一覧には `tools::place_memory_tools` が入り、USER.md に触れない説明と、`memory_add` の `scope` (`global` か `speaker:s3`) を持つ。メインの会話のツールの定義は変えていない。
+- 場のターンの後の更新パスは `memory::update_pass_in(core, bot_id, true, ..)` で回る。USER.md を見せず、`user_add` と `user_rewrite` は捨てる。全体の記憶と、そのターンの発言の印に出た話者の記憶を見せ、`add` は全体に、`speaker_add` は話者の記憶に書く。
+- 話者のカード (`recall::speaker_card`)：場で話者がその epoch で初めて話すと、その発言の直前に `kind="speaker"` の note で話者の pinned の記憶と indexed の題名を出す。記憶がなければ出さない。場の想起は、全体と案件に加えて、その場で話した話者の記憶も探す。
+- 統合は、話者の記憶を USER.md のない別の呼び出しで行う (`consolidate::PLACE_PROMPT`)。範囲をまたぐ統合はできない。
+- `memory::forget_speaker` は、すべてのボットがその話者について持つ記憶と、それを出したカードを消す。忘却のエージェントは `search_speakers` と `rewrite_speaker_name` で `speakers.name` を扱う。
+- 足したテスト：場から全体と話者の記憶に書けること (未知の話者と `place` の範囲は断られる)。場の更新パスが USER.md を読まず変えないこと。話者の記憶が全体の記憶に混ざらないこと。カードが最初の発言の前に一度だけ出ること。統合が話者の記憶を USER.md と分けること。`forget_speaker`、`speakers.name` の忘却。既存の記憶のテストは変えずに通る。
 
 ### P5 公開の場の安全装置 (実装済み)
 

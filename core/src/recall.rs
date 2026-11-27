@@ -8,6 +8,10 @@
 //! and everything after the message stay byte for byte what the provider cached. Left out are pinned memories,
 //! memories the frozen prefix already shows (in full or as an index line) and memories an earlier note of the
 //! live conversation already named. System inputs (routines, task reports, letters) get none.
+//!
+//! In a place the recall also searches what the bot keeps about the people who talked there, and each speaker's
+//! first message of an epoch comes after their card (`speaker_card`, design-multi-speaker 4.5): the pinned
+//! memories about them in full and the indexed ones by title.
 
 use std::collections::HashSet;
 
@@ -54,8 +58,9 @@ pub fn typed(content: &[Content]) -> String {
         .join("\n")
 }
 
-/// Searches the bot's memory for `query` (the user's message) and, when something new turns up, stores the note
-/// in the bot's thread and appends it to `messages` (the turn's live history). Never fails the turn.
+/// Searches the conversation's memory for `query` (the user's message) and, when something new turns up, stores
+/// the note in the conversation's thread (`bot.thread_id`) and appends it to `messages` (the turn's live
+/// history). Never fails the turn.
 pub fn attach(core: &Core, bot: &Bot, query: &str, messages: &mut Vec<Message>) {
     let r = (|| -> anyhow::Result<Option<Message>> {
         let prefix = prefix::load(core, bot.thread_id, None)?;
@@ -65,7 +70,9 @@ pub fn attach(core: &Core, bot: &Bot, query: &str, messages: &mut Vec<Message>) 
             .map(ids)
             .unwrap_or_default();
         skip.extend(recalled(messages));
-        let found = find(core, bot.id, query, &skip)?;
+        skip.extend(carded(messages));
+        let scopes = scopes(core, bot)?;
+        let found = find_in(core, &scopes, query, &skip)?;
         if found.is_empty() {
             return Ok(None);
         }
@@ -86,12 +93,50 @@ pub fn attach(core: &Core, bot: &Bot, query: &str, messages: &mut Vec<Message>) 
     }
 }
 
+/// Where the recall of the conversation of `bot.thread_id` searches (design-multi-speaker 4.5): the bot's own
+/// memory and that of the projects it leads (`main_scopes`), and in a place also what the bot keeps about the
+/// people who talked there.
+fn scopes(core: &Core, bot: &Bot) -> anyhow::Result<Vec<Scope>> {
+    let mut s = main_scopes(core, bot.id)?;
+    if crate::places::by_thread(core, bot.thread_id)?.is_some() {
+        for speaker in crate::places::thread_speakers(core, bot.thread_id)? {
+            s.push(Scope::Speaker {
+                bot: bot.id,
+                speaker,
+            });
+        }
+    }
+    Ok(s)
+}
+
+/// The bot's own scope and those of the projects it leads.
+fn main_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
+    let mut s = vec![Scope::Bot(bot_id)];
+    s.extend(
+        memory::led_projects(core, bot_id)?
+            .into_iter()
+            .map(|(id, _)| Scope::Project(id)),
+    );
+    Ok(s)
+}
+
 /// The memories to name for `query`: those of [`candidates`] with a relevance of `MIN_SCORE` or more, the
 /// closest first, at most `LIMIT` lines within `MAX_CHARS`. A message of under `MIN_CONTENT_CHARS` in content
 /// words is not searched: none.
 pub fn find(
     core: &Core,
     bot_id: i64,
+    query: &str,
+    skip: &HashSet<i64>,
+) -> anyhow::Result<Vec<Memory>> {
+    let scopes = main_scopes(core, bot_id)?;
+    find_in(core, &scopes, query, skip)
+}
+
+/// [`find`] over `scopes`.
+fn find_in(
+    core: &Core,
+    scopes: &[Scope],
     query: &str,
     skip: &HashSet<i64>,
 ) -> anyhow::Result<Vec<Memory>> {
@@ -104,7 +149,7 @@ pub fn find(
     }
     let mut out = Vec::new();
     let mut chars = 0;
-    for (m, score) in candidates(core, bot_id, query, skip)? {
+    for (m, score) in candidates_in(core, scopes, query, skip)? {
         let n = line(&m).chars().count();
         if score < MIN_SCORE || out.len() == LIMIT || chars + n > MAX_CHARS {
             break;
@@ -115,24 +160,31 @@ pub fn find(
     Ok(out)
 }
 
-/// `memory::search_scored` over the bot's scope and the projects it leads (the scopes of `memory_search`):
-/// indexed and search memories not in `skip`, by relevance, the closest first. The log memory of a
-/// consolidation and the memories it merged into another are left out: they repeat what others hold.
+/// [`candidates_in`] the scopes of `memory_search` in the main conversation (the bot's and those of the projects
+/// it leads).
+#[cfg(test)]
 fn candidates(
     core: &Core,
     bot_id: i64,
     query: &str,
     skip: &HashSet<i64>,
 ) -> anyhow::Result<Vec<(Memory, f64)>> {
-    let mut scopes = vec![Scope::Bot(bot_id)];
-    scopes.extend(
-        memory::led_projects(core, bot_id)?
-            .into_iter()
-            .map(|(id, _)| Scope::Project(id)),
-    );
+    let scopes = main_scopes(core, bot_id)?;
+    candidates_in(core, &scopes, query, skip)
+}
+
+/// `memory::search_scored` over `scopes`: indexed and search memories not in `skip`, by relevance, the closest
+/// first. The log memory of a consolidation and the memories it merged into another are left out: they repeat
+/// what others hold.
+fn candidates_in(
+    core: &Core,
+    scopes: &[Scope],
+    query: &str,
+    skip: &HashSet<i64>,
+) -> anyhow::Result<Vec<(Memory, f64)>> {
     let mut out = Vec::new();
     for scope in scopes {
-        for (m, score) in memory::search_scored(core, scope, query, None, CANDIDATES)? {
+        for (m, score) in memory::search_scored(core, *scope, query, None, CANDIDATES)? {
             if m.visibility != "pinned"
                 && m.source != "consolidation"
                 && !m.title.starts_with("merged into #")
@@ -144,6 +196,63 @@ fn candidates(
     }
     out.sort_by(|a, b| b.1.total_cmp(&a.1));
     Ok(out)
+}
+
+// ---------- speaker cards ----------
+
+/// How the card of `speaker` starts: `<harness-note kind="speaker" speaker="s3">`.
+pub(crate) fn card_start(speaker: i64) -> String {
+    format!(
+        "{} kind=\"speaker\" speaker=\"s{speaker}\">",
+        thread::NOTE_TAG
+    )
+}
+
+/// The speakers the cards in `messages` (one epoch's live history) are about.
+pub fn card_speakers(messages: &[Message]) -> HashSet<i64> {
+    let head = format!("{} kind=\"speaker\" speaker=\"s", thread::NOTE_TAG);
+    messages
+        .iter()
+        .filter(|m| thread::is_note(m))
+        .filter_map(|m| {
+            let text = thread::visible_text(m);
+            let rest = text.strip_prefix(&head)?;
+            rest[..rest.find('"')?].parse().ok()
+        })
+        .collect()
+}
+
+/// Ids of the memories the cards in `messages` showed (recall leaves them out, as it does the prefix's).
+fn carded(messages: &[Message]) -> HashSet<i64> {
+    let head = format!("{} kind=\"speaker\"", thread::NOTE_TAG);
+    messages
+        .iter()
+        .filter(|m| thread::is_note(m))
+        .map(thread::visible_text)
+        .filter(|t| t.starts_with(&head))
+        .flat_map(|t| ids(&t))
+        .collect()
+}
+
+/// The card of a speaker (design-multi-speaker 4.5): what the bot keeps about them, the pinned memories in full
+/// and the indexed ones by title, as a harness note to go right before their first message of the epoch (the
+/// frozen prefix cannot take in someone who comes in later). None when it keeps nothing about them.
+pub fn speaker_card(core: &Core, bot_id: i64, speaker: i64) -> anyhow::Result<Option<Message>> {
+    let body = memory::render_for_prompt(
+        core,
+        Scope::Speaker {
+            bot: bot_id,
+            speaker,
+        },
+    )?;
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    let who = memory::speaker_label(core, speaker);
+    Ok(Some(thread::note(
+        &format!("kind=\"speaker\" speaker=\"s{speaker}\""),
+        &format!("What you remember about {who}:\n\n{}", body.trim()),
+    )))
 }
 
 /// `- #id YYYY-MM-DD title` (the memory's creation date).

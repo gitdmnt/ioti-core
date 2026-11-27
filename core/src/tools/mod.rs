@@ -98,6 +98,20 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     ]
 }
 
+/// `memory_tools` as a place's conversation lists them (design-multi-speaker 4.1): described without USER.md,
+/// and memory_add takes a `scope` to write what the bot keeps about a speaker. Whether a call is in a place
+/// comes from its thread.
+pub fn place_memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
+    let c = || core.clone();
+    vec![
+        Arc::new(memory::InPlace(memory::Search { core: c(), bot_id })),
+        Arc::new(memory::InPlace(memory::Get { core: c(), bot_id })),
+        Arc::new(memory::InPlace(memory::Add { core: c(), bot_id })),
+        Arc::new(memory::InPlace(memory::Update { core: c(), bot_id })),
+        Arc::new(memory::InPlace(memory::Remove { core: c(), bot_id })),
+    ]
+}
+
 /// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator),
 /// report (reports for the user: report cards with answer forms), ask_user (quick forms for what must be
 /// asked right away) and the project tools.

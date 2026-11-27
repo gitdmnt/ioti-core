@@ -173,7 +173,8 @@ CREATE TABLE IF NOT EXISTS prefix_snapshots (
 );
 
 -- visibility: pinned (full text in the prompt) | indexed (title + id in the prompt, body via search/get) | search (not in the prompt)
--- scope: bot memories have bot_id; project memories have project_id
+-- scope (memory::Scope): project memories have project_id; every other has bot_id, and a memory a bot keeps about a
+-- speaker also speaker_id (design-multi-speaker 4.2); bot_id alone is the bot's global memory
 -- Memories are permanent; expires_at (explicit only) demotes to `search` when reached, it never deletes.
 -- source: user|self|update|task|consolidation, optionally with a ref (`task:7`)
 -- title: one line for the index ('' = derived from text); invalidate_note: free text for a later LLM check
@@ -194,7 +195,8 @@ CREATE TABLE IF NOT EXISTS memories (
   hit_count INTEGER NOT NULL DEFAULT 0,
   invalidate_note TEXT NOT NULL DEFAULT '',
   stale INTEGER NOT NULL DEFAULT 0,
-  invalidate_checked_at INTEGER
+  invalidate_checked_at INTEGER,
+  speaker_id INTEGER REFERENCES speakers(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS memories_bot ON memories(bot_id, visibility);
 CREATE INDEX IF NOT EXISTS memories_project ON memories(project_id, visibility);

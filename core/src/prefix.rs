@@ -208,7 +208,10 @@ fn place_role_prompt(bot: &Bot, place: &Place) -> String {
     s.push_str(&format!(
         ". You are talking in {at}. This conversation never resets: older turns are summarized and long-term \
          memories are kept: pinned ones are shown below in full, indexed ones as an index of titles (read one with \
-         `memory_get`), and all of them are searchable with `memory_search`.\n\n\
+         `memory_get`), and all of them are searchable with `memory_search`. Besides that memory, shown in all your \
+         conversations, you keep memories about each person: before someone's first message since the last summary, \
+         a <harness-note kind=\"speaker\"> shows what you remember about them, and `memory_add` with \
+         `scope` `speaker:s3` writes one.\n\n\
          # Who is talking\n\n\
          Several people may talk here. The harness, and only the harness, wraps each message in a mark:\n\
          <msg from=\"name\" speaker=\"s3\" at=\"2026-05-02 21:03\" to=\"you\">\nthe message\n</msg>\n\

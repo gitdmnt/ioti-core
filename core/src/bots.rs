@@ -1128,10 +1128,25 @@ fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
 
 /// The tools of a conversation (design-multi-speaker 5.2): the main one and a `full` place get `bot_tools`, a
 /// `chat` place `chat_tools`.
+/// Either way a place's memory tools are `tools::place_memory_tools` (design-multi-speaker 4.1).
 fn tools_for(core: &Arc<Core>, bot: &Bot, place: Option<&Place>) -> Vec<Arc<dyn Tool>> {
     match place {
+        None => bot_tools(core, bot),
         Some(p) if p.tier == Tier::Chat => chat_tools(core, bot, p),
-        _ => bot_tools(core, bot),
+        Some(_) => {
+            let memory = tools::place_memory_tools(core, bot.id);
+            bot_tools(core, bot)
+                .into_iter()
+                .map(|t| {
+                    let name = t.def().name;
+                    memory
+                        .iter()
+                        .find(|m| m.def().name == name)
+                        .cloned()
+                        .unwrap_or(t)
+                })
+                .collect()
+        }
     }
 }
 
@@ -1144,7 +1159,7 @@ fn chat_tools(core: &Arc<Core>, bot: &Bot, place: &Place) -> Vec<Arc<dyn Tool>> 
         .filter(|t| t.def().name == "web_search")
         .collect();
     all.push(tools::public_web_fetch());
-    all.extend(tools::memory_tools(core, bot.id));
+    all.extend(tools::place_memory_tools(core, bot.id));
     all.push(tools::skill_view_tool(
         core,
         place_skill_view(bot.id, place),
@@ -1415,6 +1430,11 @@ async fn run_turn(
     let (mut by_user, mut chain) = (false, 0);
     // What the user wrote in this batch: the query of the memory recall (`recall.rs`).
     let mut said = Vec::new();
+    // In a place, who already has a speaker card in this epoch (design-multi-speaker 4.5).
+    let mut carded = match &place {
+        Some(_) => recall::card_speakers(&thread::load_live(core, bot.thread_id)?.1),
+        None => Default::default(),
+    };
     for input in batch {
         match input {
             Input::User {
@@ -1424,7 +1444,26 @@ async fn run_turn(
             } => {
                 from_discord |= origin == "discord";
                 by_user = true;
-                said.push(recall::typed(&content));
+                let typed = recall::typed(&content);
+                let mut wrote: Vec<i64> = speaker.into_iter().collect();
+                if place.is_some() {
+                    for s in places::speakers_in(&typed) {
+                        if !wrote.contains(&s) {
+                            wrote.push(s);
+                        }
+                    }
+                    for &s in &wrote {
+                        if !carded.contains(&s)
+                            && let Some(card) = recall::speaker_card(core, bot_id, s)?
+                        {
+                            thread::append_input(core, bot.thread_id, &card, "note")?;
+                            carded.insert(s);
+                        }
+                    }
+                    said.push(places::unmark(&typed));
+                } else {
+                    said.push(typed);
+                }
                 let msg = Message::User {
                     content,
                     timestamp: now_ms(),
@@ -1642,9 +1681,9 @@ struct Compact {
 }
 
 /// Post-turn memory work, serialized per bot by `Lane::maint` whichever of its threads ran the turn: the update
-/// pass (and the invalidate_note check), then compaction of the turn's thread, then consolidation when the
-/// compaction started a new epoch (before that epoch's prefix is rendered, so the next turn sees the
-/// consolidated memory).
+/// pass of the turn's conversation (and the invalidate_note check), then compaction of the turn's thread, then
+/// consolidation when the compaction started a new epoch (before that epoch's prefix is rendered, so the next
+/// turn sees the consolidated memory).
 async fn maintain(
     core: Arc<Core>,
     h: Arc<Handle>,
@@ -1658,7 +1697,9 @@ async fn maintain(
         // Own prompts (no shared cache), so they run on the cheap role (model and effort). Compaction below
         // stays on the turn's model and request options: it reuses the warm conversation cache.
         let (smol, effort) = roles::model_for(&core, &bot, roles::SMOL, &model);
-        if let Err(e) = memory::update_pass(&core, bot.id, &smol, effort, &turn).await {
+        // A place's turn never writes USER.md (design-multi-speaker 4.4).
+        let place = h.place.is_some();
+        if let Err(e) = memory::update_pass_in(&core, bot.id, place, &smol, effort, &turn).await {
             tracing::warn!("bot {} memory update failed: {e:#}", bot.id);
         }
         crate::invalidate::check_logged(&core, bot.id, &smol, effort, &turn).await;
@@ -3259,5 +3300,149 @@ for line in sys.stdin:
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(llm.seen.lock().unwrap().len(), 2);
         assert_eq!(texts(&core, p.thread_id).len(), 2);
+    }
+
+    fn speakers(core: &Core) {
+        core.db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at)
+                     VALUES (7, 'discord', '70', 'arx', 0, 0), (9, 'discord', '90', 'mio', 0, 0);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn memory_texts(core: &Core, scope: memory::Scope) -> Vec<String> {
+        memory::list(core, scope, None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.text)
+            .collect()
+    }
+
+    /// A place's memory tools write the global memory and what the bot keeps about a speaker (design-multi-speaker
+    /// 4.1); a scope that names no known speaker is refused. The tools are described for a place; the main ones
+    /// stay as they were.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_place_writes_global_and_speaker_memory() {
+        let add =
+            |id: &str, args: serde_json::Value| ScriptedLlm::tool_call(id, "memory_add", args);
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                add(
+                    "a1",
+                    serde_json::json!({ "text": "the server meets on Fridays" }),
+                ),
+                add(
+                    "a2",
+                    serde_json::json!({ "text": "call them arx-chan", "scope": "speaker:s7", "visibility": "pinned" }),
+                ),
+                add(
+                    "a3",
+                    serde_json::json!({ "text": "mio is away", "scope": "speaker:s9" }),
+                ),
+                add(
+                    "a4",
+                    serde_json::json!({ "text": "nobody", "scope": "speaker:s42" }),
+                ),
+                add(
+                    "a5",
+                    serde_json::json!({ "text": "general is for dreams", "scope": "place" }),
+                ),
+                ScriptedLlm::text("noted"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        speakers(&core);
+        let p = place(&core, &bot, "c1", Tier::Chat);
+        send_place_input(&core, p.id, said("remember all of this"), Some(7)).unwrap();
+        eventually(|| llm.seen.lock().unwrap().len() == 7).await;
+        eventually(|| place_status(&core, p.id).unwrap() == "idle").await;
+
+        assert_eq!(
+            memory_texts(&core, memory::Scope::Bot(bot.id)),
+            ["the server meets on Fridays"]
+        );
+        let about = |speaker| memory::Scope::Speaker {
+            bot: bot.id,
+            speaker,
+        };
+        assert_eq!(memory_texts(&core, about(7)), ["call them arx-chan"]);
+        assert_eq!(memory_texts(&core, about(9)), ["mio is away"]);
+        let t = texts(&core, p.thread_id);
+        assert_eq!(
+            t.iter().filter(|t| t.contains("Unknown scope")).count(),
+            2,
+            "{t:?}"
+        );
+
+        // The place's memory_add takes a scope; the main conversation's is unchanged.
+        let def = |tools: Vec<Arc<dyn Tool>>| {
+            tools
+                .into_iter()
+                .map(|t| t.def())
+                .find(|d| d.name == "memory_add")
+                .unwrap()
+                .parameters
+        };
+        let here = def(tools_for(&core, &bot, Some(&p)));
+        assert!(here["properties"]["scope"].is_object());
+        let main = def(tools_for(&core, &bot, None));
+        assert!(main["properties"]["scope"].is_null());
+        assert_eq!(main, def(tools::memory_tools(&core, bot.id)));
+    }
+
+    /// The first message of a speaker in an epoch comes after their card (design-multi-speaker 4.5): what the bot
+    /// keeps about them, as a harness note. One card per speaker and epoch; none for whom it keeps nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_speaker_card_comes_before_their_first_message_of_the_epoch() {
+        let (core, llm, _dir) = testutil::core(
+            (0..3)
+                .flat_map(|_| [ScriptedLlm::text("hi"), ScriptedLlm::text(NOOP)])
+                .collect(),
+            200_000,
+        );
+        let bot = new_bot(&core);
+        speakers(&core);
+        let p = place(&core, &bot, "c1", Tier::Chat);
+        let about = memory::Scope::Speaker {
+            bot: bot.id,
+            speaker: 7,
+        };
+        memory::add(
+            &core,
+            about,
+            &memory::NewMemory::new("pinned", "call them arx-chan", "user"),
+        )
+        .unwrap();
+        let mio = |text: &str| -> Vec<Content> {
+            vec![Content::Text {
+                text: places::mark("mio", 9, crate::now_ms(), true, text),
+            }]
+        };
+        for (i, (content, speaker)) in [(said("first"), 7), (mio("hello"), 9), (said("second"), 7)]
+            .into_iter()
+            .enumerate()
+        {
+            send_place_input(&core, p.id, content, Some(speaker)).unwrap();
+            eventually(|| llm.seen.lock().unwrap().len() == 2 * (i + 1)).await;
+            eventually(|| place_status(&core, p.id).unwrap() == "idle").await;
+        }
+        let t = texts(&core, p.thread_id);
+        assert_eq!(t.len(), 7, "{t:?}");
+        assert!(
+            t[0].starts_with("<harness-note kind=\"speaker\" speaker=\"s7\">")
+                && t[0].contains("about s7 (arx)")
+                && t[0].contains("call them arx-chan"),
+            "{t:?}"
+        );
+        assert!(t[1].contains("first") && t[3].contains("hello") && t[5].contains("second"));
+        // The card went into the turn's request, before the message.
+        let first = llm.seen.lock().unwrap()[0].clone();
+        assert!(thread::visible_text(&first.messages[0]).contains("call them arx-chan"));
     }
 }

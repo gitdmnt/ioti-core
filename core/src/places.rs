@@ -189,6 +189,64 @@ pub fn set_tier(core: &Core, id: i64, tier: Tier) -> anyhow::Result<Place> {
     get(core, id)
 }
 
+/// The speakers who wrote in the thread (`events.speaker_id`), first seen first.
+pub fn thread_speakers(core: &Core, thread_id: i64) -> anyhow::Result<Vec<i64>> {
+    core.db.with(|c| {
+        let mut st = c.prepare(
+            "SELECT speaker_id FROM events WHERE thread_id = ?1 AND speaker_id IS NOT NULL
+             GROUP BY speaker_id ORDER BY MIN(id)",
+        )?;
+        let rows = st.query_map([thread_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// The name a speaker showed last (`speakers.name`); None for an unknown id.
+pub fn speaker_name(core: &Core, speaker: i64) -> Option<String> {
+    core.db
+        .with(|c| {
+            Ok(
+                c.query_row("SELECT name FROM speakers WHERE id = ?1", [speaker], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+            )
+        })
+        .ok()
+        .flatten()
+}
+
+/// The speakers of the marks (`mark`) in `text`, in order. A speaker's own text cannot hold a mark (its `<msg`
+/// is defused) and a name cannot hold a quote, so every `<msg ... speaker="s3"` is the harness's.
+pub fn speakers_in(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for (i, _) in text.match_indices("<msg ") {
+        let tag = &text[i..];
+        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+        let Some(at) = tag.find(" speaker=\"s") else {
+            continue;
+        };
+        let digits: String = tag[at + 11..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(id) = digits.parse()
+            && !out.contains(&id)
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// `text` without the marks' own lines (`mark`): what the people wrote, e.g. for a memory search.
+pub fn unmark(text: &str) -> String {
+    text.lines()
+        .filter(|l| !(l.starts_with("<msg ") && l.ends_with('>')) && *l != "</msg>")
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What the bot writes, and nothing else, when a message in a place needs no reply (3.5). It stays in the
 /// thread, so the next turn sees that the bot kept quiet; the platform sends nothing for it.
 pub const NO_REPLY: &str = "<no-reply/>";

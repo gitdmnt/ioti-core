@@ -109,6 +109,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER NOT NULL DEFAULT 0",
     ),
     ("memories", "invalidate_checked_at", "INTEGER"),
+    // design-multi-speaker 4.2: what a bot keeps about a speaker.
+    (
+        "memories",
+        "speaker_id",
+        "INTEGER REFERENCES speakers(id) ON DELETE CASCADE",
+    ),
     ("tasks", "role", "TEXT"),
     ("tasks", "effort", "TEXT"),
     ("bots", "model_roles", "TEXT"),

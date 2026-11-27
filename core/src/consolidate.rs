@@ -66,13 +66,9 @@ pub fn model(core: &Core, bot_id: i64) -> anyhow::Result<(Model, Option<router::
     Ok((model, smol.effort))
 }
 
-/// Estimated pinned tokens of a scope and its budget cap (bot: `pinned`, project: `project`).
+/// Estimated pinned tokens of a scope and its budget cap (`memory::pinned_cap`).
 pub fn pinned_usage(core: &Core, scope: Scope) -> anyhow::Result<(usize, usize)> {
-    let b = memory::budget(core);
-    let cap = match scope {
-        Scope::Bot(_) => b.pinned,
-        Scope::Project(_) => b.project,
-    };
+    let cap = memory::pinned_cap(&memory::budget(core), scope);
     // ponytail: mirrors memory::line_full (how a pinned memory renders) to stay out of memory.rs.
     let used = memory::list(core, scope, Some("pinned"))?
         .iter()
@@ -93,8 +89,27 @@ fn scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
     Ok(out)
 }
 
+/// The speakers the bot keeps memories about (design-multi-speaker 4.6), each a section of its own. They are
+/// consolidated in a call of their own, without USER.md (`run`).
+fn place_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
+    let mut out = Vec::new();
+    for scope in memory::speaker_scopes(core, bot_id)? {
+        let label = match scope {
+            Scope::Speaker { speaker, .. } => {
+                format!("Speaker {}", memory::speaker_label(core, speaker))
+            }
+            _ => continue,
+        };
+        out.push((scope, label));
+    }
+    Ok(out)
+}
+
 fn over_budget(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
-    for (scope, _) in scopes(core, bot_id)? {
+    for (scope, _) in scopes(core, bot_id)?
+        .into_iter()
+        .chain(place_scopes(core, bot_id)?)
+    {
         let (used, cap) = pinned_usage(core, scope)?;
         if used as f64 > cap as f64 * OVER_AT {
             return Ok(true);
@@ -181,6 +196,70 @@ An `invalid when` line is the condition under which a memory stops being true: w
 show it has been met, expire the memory (or rewrite it if only part became false). \
 Rules: only use ids listed below; never invent facts; bring pinned usage under 80% of its budget when it is over; \
 reply {\"ops\": []} when the memory is already tidy.";
+
+/// `PROMPT` for the memory of the bot's places and the people there: no USER.md (design-multi-speaker 4.3).
+const PLACE_PROMPT: &str = "You consolidate the long-term memory a persistent assistant keeps about the places it \
+talks in and the people there. Memories are permanent; \
+their visibility decides what the assistant sees without searching: \
+pinned = full text always in the prompt (a small token budget, shown per section; keep only durable, frequently needed facts, short), \
+indexed = a one-line title in the prompt, body fetched on demand, \
+search = found only by searching.\n\
+Reply with ONLY a JSON object:\n\
+{\"ops\": [\
+{\"op\": \"merge\", \"ids\": [3, 8], \"text\": \"...\", \"title\": \"...\", \"visibility\": \"indexed\"}, \
+{\"op\": \"rewrite\", \"id\": 5, \"text\": \"...\", \"title\": \"...\"}, \
+{\"op\": \"set_title\", \"id\": 6, \"title\": \"...\"}, \
+{\"op\": \"demote\", \"id\": 7, \"visibility\": \"indexed\"}, \
+{\"op\": \"promote\", \"id\": 9, \"visibility\": \"indexed\"}, \
+{\"op\": \"expire\", \"id\": 4}]}\n\
+merge: combine duplicates or closely related memories of the same section into the first id; the others stay searchable. \
+rewrite: shorten or correct a memory, keeping every fact that still matters. \
+set_title: give an indexed memory a short, specific title. \
+demote: pinned to indexed (or search), indexed to search, for detail that is rarely needed. \
+promote: only for something clearly needed in most conversations. \
+expire: no longer true or relevant (it becomes search). \
+Items marked [needs review] may be outdated: rewrite, demote or expire them. \
+An `invalid when` line is the condition under which a memory stops being true: when the other memories or the dates \
+show it has been met, expire the memory (or rewrite it if only part became false). \
+Rules: only use ids listed below; never invent facts; bring pinned usage under 80% of its budget when it is over; \
+reply {\"ops\": []} when the memory is already tidy.";
+
+/// Appends the section of `scope` to `prompt` (and its memories to `shown`); a section other than the bot's own
+/// with no pinned or indexed memory is left out.
+fn section(
+    core: &Core,
+    scope: Scope,
+    label: &str,
+    prompt: &mut String,
+    shown: &mut HashMap<i64, Memory>,
+    clipped: &mut HashSet<i64>,
+    titles: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    let all = memory::list(core, scope, None)?;
+    let pinned: Vec<Memory> = all
+        .iter()
+        .filter(|m| m.visibility == "pinned")
+        .cloned()
+        .collect();
+    let indexed: Vec<Memory> = all
+        .iter()
+        .filter(|m| m.visibility == "indexed")
+        .cloned()
+        .collect();
+    let indexed = indexed[indexed.len().saturating_sub(INDEXED_LIMIT)..].to_vec();
+    if !matches!(scope, Scope::Bot(_)) && pinned.is_empty() && indexed.is_empty() {
+        return Ok(());
+    }
+    let (used, cap) = pinned_usage(core, scope)?;
+    prompt.push_str(&format!(
+        "# {label} memories\n\n## Pinned (about {used} of {cap} tokens)\n\n{}\n## Indexed\n\n{}\n",
+        render(&pinned, clipped),
+        render(&indexed, clipped)
+    ));
+    titles.extend(pinned.iter().chain(&indexed).map(Memory::index_title));
+    shown.extend(pinned.into_iter().chain(indexed).map(|m| (m.id, m)));
+    Ok(())
+}
 
 fn date(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
@@ -309,29 +388,15 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     let mut titles = Vec::new();
 
     for (scope, label) in scopes(core, bot_id)? {
-        let all = memory::list(core, scope, None)?;
-        let pinned: Vec<Memory> = all
-            .iter()
-            .filter(|m| m.visibility == "pinned")
-            .cloned()
-            .collect();
-        let indexed: Vec<Memory> = all
-            .iter()
-            .filter(|m| m.visibility == "indexed")
-            .cloned()
-            .collect();
-        let indexed = indexed[indexed.len().saturating_sub(INDEXED_LIMIT)..].to_vec();
-        if matches!(scope, Scope::Project(_)) && pinned.is_empty() && indexed.is_empty() {
-            continue;
-        }
-        let (used, cap) = pinned_usage(core, scope)?;
-        prompt.push_str(&format!(
-            "# {label} memories\n\n## Pinned (about {used} of {cap} tokens)\n\n{}\n## Indexed\n\n{}\n",
-            render(&pinned, &mut clipped),
-            render(&indexed, &mut clipped)
-        ));
-        titles.extend(pinned.iter().chain(&indexed).map(Memory::index_title));
-        shown.extend(pinned.into_iter().chain(indexed).map(|m| (m.id, m)));
+        section(
+            core,
+            scope,
+            &label,
+            &mut prompt,
+            &mut shown,
+            &mut clipped,
+            &mut titles,
+        )?;
     }
 
     // Search memories: stale or recently expired ones first, then those related to the shown titles.
@@ -360,7 +425,7 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     let ops = if shown.is_empty() {
         Vec::new()
     } else {
-        ask(core, bot_id, &model, effort, prompt).await?
+        ask(core, bot_id, &model, effort, PROMPT, prompt).await?
     };
     let mut report = Report::default();
     let mut log = Vec::new();
@@ -375,6 +440,35 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
             Err(e) => {
                 tracing::debug!("consolidation op dropped: {e:#}");
                 report.rejected += 1;
+            }
+        }
+    }
+    // The places' and the speakers' memory: a call of its own that never sees or writes USER.md, so nothing of
+    // theirs reaches the owner's profile; merges stay within a section either way (`apply`).
+    let (mut shown, mut clipped, mut prompt) = (HashMap::new(), HashSet::new(), String::new());
+    for (scope, label) in place_scopes(core, bot_id)? {
+        section(
+            core,
+            scope,
+            &label,
+            &mut prompt,
+            &mut shown,
+            &mut clipped,
+            &mut Vec::new(),
+        )?;
+    }
+    if !shown.is_empty() {
+        for op in ask(core, bot_id, &model, effort, PLACE_PROMPT, prompt).await? {
+            let applied = match op {
+                Op::UserRewrite { .. } => Err(anyhow::anyhow!("USER.md is not in this pass")),
+                op => apply(core, &shown, &clipped, op, &mut report),
+            };
+            match applied {
+                Ok(line) => log.push(line),
+                Err(e) => {
+                    tracing::debug!("consolidation op dropped: {e:#}");
+                    report.rejected += 1;
+                }
             }
         }
     }
@@ -428,11 +522,12 @@ async fn ask(
     bot_id: i64,
     model: &Model,
     effort: Option<router::Effort>,
+    system: &str,
     prompt: String,
 ) -> anyhow::Result<Vec<Op>> {
     let ctx = Context {
         system: vec![SystemBlock {
-            text: PROMPT.into(),
+            text: system.into(),
             cache: None,
         }],
         messages: vec![Message::User {
@@ -947,5 +1042,70 @@ mod tests {
         let next = llm.seen.lock().unwrap()[4].clone();
         assert!(system_text(&next).contains("Likes sencha"));
         assert_eq!(thread::epoch(&core, b.thread_id).unwrap(), epoch);
+    }
+
+    /// What the bot keeps about speakers is consolidated apart (design-multi-speaker 4.6): its own call, without
+    /// USER.md, which it cannot rewrite; the main call sees none of it, and a merge stays within one speaker.
+    #[tokio::test]
+    async fn speaker_memory_is_consolidated_apart_from_user_md() {
+        // Fresh DB: the memories below get ids 1..=3 (asserted), so the reply can be scripted up front.
+        let speaker_ops = serde_json::json!({"ops": [
+            {"op": "merge", "ids": [2, 3], "text": "call them arx-chan; they like tea"},
+            {"op": "merge", "ids": [2, 1], "text": "across sections"},
+            {"op": "user_rewrite", "text": "- arx-chan"},
+        ]});
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text(NOOP),
+                ScriptedLlm::text(&speaker_ops.to_string()),
+            ],
+            200_000,
+        );
+        let b = bot(&core);
+        persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
+        core.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at) VALUES (7, 'discord', '70', 'arx', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let about = Scope::Speaker {
+            bot: b.id,
+            speaker: 7,
+        };
+        let put = |scope, text: &str| {
+            memory::add(&core, scope, &NewMemory::new("pinned", text, "user")).unwrap()
+        };
+        let ids = [
+            put(Scope::Bot(b.id), "Likes green tea"),
+            put(about, "call them arx-chan"),
+            put(about, "arx likes tea"),
+        ];
+        assert_eq!(ids, [1, 2, 3]);
+        let report = run(&core, b.id).await.unwrap();
+        assert_eq!(
+            (report.merged, report.rejected, report.user_md),
+            (1, 2, false)
+        );
+        assert_eq!(persona::read_user(&core), "- Name: Naoto\n");
+        let seen = llm.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        let prompt = |c: &Context| thread::visible_text(c.messages.last().unwrap());
+        assert!(prompt(&seen[0]).contains("Likes green tea") && !prompt(&seen[0]).contains("arx"));
+        assert!(
+            prompt(&seen[1]).contains("# Speaker s7 (arx) memories")
+                && !prompt(&seen[1]).contains("Naoto")
+                && !system_text(&seen[1]).contains("USER.md"),
+            "{}",
+            prompt(&seen[1])
+        );
+        assert_eq!(
+            memory::get(&core, 2).unwrap().text,
+            "call them arx-chan; they like tea"
+        );
+        assert_eq!(memory::get(&core, 1).unwrap().text, "Likes green tea");
     }
 }

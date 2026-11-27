@@ -18,22 +18,16 @@ pub const ADD: &str = "memory_add";
 pub const UPDATE: &str = "memory_update";
 pub const REMOVE: &str = "memory_remove";
 
-/// The bot's own scope plus every project it leads.
-fn scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
-    let mut s = vec![Scope::Bot(bot_id)];
-    s.extend(
-        memory::led_projects(core, bot_id)?
-            .into_iter()
-            .map(|(id, _)| Scope::Project(id)),
-    );
-    Ok(s)
+fn unavailable(e: anyhow::Error) -> ToolOutput {
+    ToolOutput::error(format!("Memory unavailable: {e:#}. Try again later."))
 }
 
 fn line(m: &Memory) -> String {
-    let scope = m
-        .project_id
-        .map(|p| format!(", project {p}"))
-        .unwrap_or_default();
+    let scope = match Scope::of(m) {
+        Some(Scope::Project(p)) => format!(", project {p}"),
+        Some(Scope::Speaker { speaker, .. }) => format!(", about s{speaker}"),
+        _ => String::new(),
+    };
     let stale = if m.stale { ", needs review" } else { "" };
     let title = if m.title.is_empty() {
         String::new()
@@ -46,10 +40,9 @@ fn line(m: &Memory) -> String {
     )
 }
 
-/// Loads memory `id` if it belongs to one of the bot's scopes.
+/// Loads memory `id` if it belongs to one of the bot's scopes (`memory::scopes`).
 fn owned(core: &Core, bot_id: i64, id: i64) -> Result<Memory, ToolOutput> {
-    let scopes = scopes(core, bot_id)
-        .map_err(|e| ToolOutput::error(format!("Memory unavailable: {e:#}. Try again later.")))?;
+    let scopes = memory::scopes(core, bot_id).map_err(unavailable)?;
     let m = memory::get(core, id).map_err(|_| {
         ToolOutput::error(format!(
             "Memory #{id} does not exist. Find ids with `memory_search`."
@@ -61,6 +54,25 @@ fn owned(core: &Core, bot_id: i64, id: i64) -> Result<Memory, ToolOutput> {
         Err(ToolOutput::error(format!(
             "Memory #{id} is not yours. Find your memory ids with `memory_search`."
         )))
+    }
+}
+
+/// A memory tool's definition for the main conversation or (`place`) a place's.
+pub(super) trait Describe {
+    fn describe(&self, place: bool) -> ToolDef;
+}
+
+/// A memory tool as a place's conversation lists it: the same tool, described for a place (`Describe`): no
+/// USER.md, and memory_add takes a `scope`. The call finds the place from `ToolCx::thread_id`.
+pub struct InPlace<T>(pub T);
+
+impl<T: Tool + Describe> Tool for InPlace<T> {
+    fn def(&self) -> ToolDef {
+        self.0.describe(true)
+    }
+
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        self.0.call(args, cx)
     }
 }
 
@@ -94,15 +106,27 @@ fn search_schema() -> Value {
     })
 }
 
-impl Tool for Search {
-    fn def(&self) -> ToolDef {
+impl Describe for Search {
+    fn describe(&self, place: bool) -> ToolDef {
         ToolDef {
             name: SEARCH.into(),
-            description: "Search your long-term memory (every visibility, including `search` memories that are not in \
+            description: if place {
+                "Search your long-term memory (every visibility, including `search` memories that are not in \
+                your prompt), the memory of projects you lead and what you keep about people. Returns \
+                `(#id, visibility[, project 2 | about s3]) [title] text` lines."
+            } else {
+                "Search your long-term memory (every visibility, including `search` memories that are not in \
                 your prompt) and the memory of projects you lead. Returns `(#id, visibility) [title] text` lines."
-                .into(),
+            }
+            .into(),
             parameters: search_schema(),
         }
+    }
+}
+
+impl Tool for Search {
+    fn def(&self) -> ToolDef {
+        self.describe(false)
     }
 
     fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
@@ -113,7 +137,7 @@ impl Tool for Search {
             };
             let limit = a.limit.unwrap_or(10).clamp(1, 50);
             let mut found = Vec::new();
-            let result = scopes(&self.core, self.bot_id).and_then(|scopes| {
+            let result = memory::scopes(&self.core, self.bot_id).and_then(|scopes| {
                 for s in scopes {
                     found.extend(memory::search(
                         &self.core,
@@ -170,8 +194,8 @@ fn when(ms: Option<i64>) -> String {
         .unwrap_or_else(|| "never".into())
 }
 
-impl Tool for Get {
-    fn def(&self) -> ToolDef {
+impl Describe for Get {
+    fn describe(&self, _place: bool) -> ToolDef {
         ToolDef {
             name: GET.into(),
             description: "Read one memory in full by id (body, title, visibility, expiry, triggers), e.g. an entry \
@@ -179,6 +203,12 @@ impl Tool for Get {
                 .into(),
             parameters: get_schema(),
         }
+    }
+}
+
+impl Tool for Get {
+    fn def(&self) -> ToolDef {
+        self.describe(false)
     }
 
     fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
@@ -222,12 +252,19 @@ impl Tool for Get {
 }
 
 /// Shared by memory_add and memory_update: the visibility, title, expiry, trigger and note fields.
-fn change_properties() -> serde_json::Map<String, Value> {
+/// `place`: for a place's conversation, which has no USER.md.
+fn change_properties(place: bool) -> serde_json::Map<String, Value> {
+    let visibility = if place {
+        "pinned = full text always in your prompt (durable knowledge needed in most conversations; small budget, keep few and short); \
+         indexed = only the title is in your prompt, read the body with memory_get (default); \
+         search = found only with memory_search."
+    } else {
+        "pinned = full text always in your prompt (durable working knowledge needed in most conversations; small budget, keep few and short; facts about the user belong in USER.md instead); \
+         indexed = only the title is in your prompt, read the body with memory_get (default); \
+         search = found only with memory_search."
+    };
     let Value::Object(m) = json!({
-        "visibility": { "type": "string", "enum": memory::VISIBILITIES, "description":
-            "pinned = full text always in your prompt (durable working knowledge needed in most conversations; small budget, keep few and short; facts about the user belong in USER.md instead); \
-             indexed = only the title is in your prompt, read the body with memory_get (default); \
-             search = found only with memory_search." },
+        "visibility": { "type": "string", "enum": memory::VISIBILITIES, "description": visibility },
         "title": { "type": "string", "description": "One short line shown in the memory index. Default: the first line of text." },
         "expires_in": { "type": "string", "description": "e.g. 30m, 12h, 7d, 2w; or `never` to clear. On expiry the memory moves to `search` (it is not deleted). Default: permanent." },
         "expires_at": { "type": "string", "description": "Same as expires_in, as YYYY-MM-DD or RFC 3339." },
@@ -302,6 +339,7 @@ struct AddArgs {
     visibility: Option<String>,
     title: Option<String>,
     project_id: Option<i64>,
+    scope: Option<String>,
     expires_in: Option<String>,
     expires_at: Option<String>,
     #[serde(default)]
@@ -309,30 +347,91 @@ struct AddArgs {
     invalidate_note: Option<String>,
 }
 
-fn add_schema() -> Value {
-    let mut p = change_properties();
+fn add_schema(place: bool) -> Value {
+    let mut p = change_properties(place);
     p.insert(
         "text".into(),
         json!({ "type": "string", "description": "One self-contained fact." }),
     );
     p.insert("project_id".into(), json!({ "type": "integer", "description": "Store in a project you lead instead of your own memory." }));
+    if place {
+        p.insert("scope".into(), json!({ "type": "string", "description": "Where to store it: `global` (default; shown in all your conversations) or `speaker:s3` (what you keep about s3, shown when they speak)." }));
+    }
     json!({ "type": "object", "properties": p, "required": ["text"] })
 }
 
-impl Tool for Add {
-    fn def(&self) -> ToolDef {
+/// Whether `thread_id` is a place's conversation (not the main one nor a task's).
+fn in_place(core: &Core, thread_id: i64) -> bool {
+    crate::places::by_thread(core, thread_id)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// Where memory_add writes: the bot's own memory, or `project_id` a project it leads; in a place `scope` may
+/// name a speaker's instead (design-multi-speaker 4.1).
+fn add_scope(core: &Core, bot_id: i64, place: bool, a: &AddArgs) -> Result<Scope, ToolOutput> {
+    let scope = match (place, a.scope.as_deref().map(str::trim)) {
+        (false, _) | (true, None | Some("" | "global")) => {
+            a.project_id.map_or(Scope::Bot(bot_id), Scope::Project)
+        }
+        (true, Some(_)) if a.project_id.is_some() => {
+            return Err(ToolOutput::error("Give `scope` or `project_id`, not both."));
+        }
+        (true, Some(s)) => {
+            let speaker = s
+                .strip_prefix("speaker:")
+                .unwrap_or(s)
+                .trim()
+                .strip_prefix('s')
+                .and_then(|n| n.parse::<i64>().ok())
+                .filter(|&id| crate::places::speaker_name(core, id).is_some());
+            let Some(speaker) = speaker else {
+                return Err(ToolOutput::error(format!(
+                    "Unknown scope `{s}`. Use `global`, or `speaker:s3` with the id of someone's messages."
+                )));
+            };
+            Scope::Speaker {
+                bot: bot_id,
+                speaker,
+            }
+        }
+    };
+    if let Scope::Project(_) = scope {
+        match memory::led_projects(core, bot_id) {
+            Ok(led) if led.iter().any(|(id, _)| Scope::Project(*id) == scope) => {}
+            Ok(_) => {
+                return Err(ToolOutput::error(
+                    "You can only write to projects you lead. Omit `project_id` to store it in your own memory.",
+                ));
+            }
+            Err(e) => return Err(unavailable(e)),
+        }
+    }
+    Ok(scope)
+}
+
+impl Describe for Add {
+    fn describe(&self, place: bool) -> ToolDef {
         ToolDef {
             name: ADD.into(),
             description: format!(
                 "Add one long-term memory. Memories are permanent unless you set an expiry or a trigger. {FROZEN}"
             ),
-            parameters: add_schema(),
+            parameters: add_schema(place),
         }
     }
+}
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+impl Tool for Add {
+    fn def(&self) -> ToolDef {
+        self.describe(false)
+    }
+
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let a: AddArgs = match parse(ADD, args, &add_schema()) {
+            let place = in_place(&self.core, cx.thread_id);
+            let a: AddArgs = match parse(ADD, args, &add_schema(place)) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
@@ -341,20 +440,10 @@ impl Tool for Add {
                 Ok(e) => e,
                 Err(e) => return ToolOutput::error(format!("{e:#}.")),
             };
-            let scope = a.project_id.map_or(Scope::Bot(self.bot_id), Scope::Project);
-            match scopes(core, self.bot_id) {
-                Ok(s) if s.contains(&scope) => {}
-                Ok(_) => {
-                    return ToolOutput::error(
-                        "You can only write to projects you lead. Omit `project_id` to store it in your own memory.",
-                    );
-                }
-                Err(e) => {
-                    return ToolOutput::error(format!(
-                        "Memory unavailable: {e:#}. Try again later."
-                    ));
-                }
-            }
+            let scope = match add_scope(core, self.bot_id, place, &a) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
             let visibility = a.visibility.clone().unwrap_or("indexed".into());
             let m = NewMemory {
                 text: a.text,
@@ -389,27 +478,34 @@ struct UpdateArgs {
     invalidate_note: Option<String>,
 }
 
-fn update_schema() -> Value {
-    let mut p = change_properties();
+fn update_schema(place: bool) -> Value {
+    let mut p = change_properties(place);
     p.insert("id".into(), json!({ "type": "integer", "description": "The memory id (#id). Find ids with memory_search." }));
     p.insert("text".into(), json!({ "type": "string", "description": "The new text: one self-contained fact. Omit to keep it." }));
     json!({ "type": "object", "properties": p, "required": ["id"] })
 }
 
-impl Tool for Update {
-    fn def(&self) -> ToolDef {
+impl Describe for Update {
+    fn describe(&self, place: bool) -> ToolDef {
         ToolDef {
             name: UPDATE.into(),
             description: format!(
                 "Change one long-term memory by id; fields you omit stay as they are. {FROZEN}"
             ),
-            parameters: update_schema(),
+            parameters: update_schema(place),
         }
     }
+}
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+impl Tool for Update {
+    fn def(&self) -> ToolDef {
+        self.describe(false)
+    }
+
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let a: UpdateArgs = match parse(UPDATE, args, &update_schema()) {
+            let place = in_place(&self.core, cx.thread_id);
+            let a: UpdateArgs = match parse(UPDATE, args, &update_schema(place)) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
@@ -456,13 +552,19 @@ fn remove_schema() -> Value {
     })
 }
 
-impl Tool for Remove {
-    fn def(&self) -> ToolDef {
+impl Describe for Remove {
+    fn describe(&self, _place: bool) -> ToolDef {
         ToolDef {
             name: REMOVE.into(),
             description: format!("Delete one long-term memory by id. {FROZEN}"),
             parameters: remove_schema(),
         }
+    }
+}
+
+impl Tool for Remove {
+    fn def(&self) -> ToolDef {
+        self.describe(false)
     }
 
     fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
@@ -571,5 +673,65 @@ mod tests {
         assert!(memory::get(&core, m.id).is_err());
         let out = remove.call(json!({"id": m.id}), &cx).await;
         assert!(out.is_error);
+    }
+
+    /// The main conversation finds what the bot keeps about speakers with memory_search, marked by speaker.
+    #[tokio::test]
+    async fn the_main_conversation_finds_speaker_memory() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "B".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at) VALUES (7, 'discord', '70', 'arx', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let add = |scope, text: &str| {
+            memory::add(&core, scope, &NewMemory::new("indexed", text, "self")).unwrap()
+        };
+        add(Scope::Bot(bot.id), "kestrel in the global memory");
+        add(
+            Scope::Speaker {
+                bot: bot.id,
+                speaker: 7,
+            },
+            "kestrel about arx",
+        );
+        let cx = ToolCx {
+            thread_id: bot.thread_id,
+            cwd: std::env::temp_dir(),
+            cancel: Default::default(),
+            spill_dir: None,
+            web: None,
+        };
+        let search = Search {
+            core: core.clone(),
+            bot_id: bot.id,
+        };
+        let out = search.call(json!({"query": "kestrel"}), &cx).await;
+        let text: String = out
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                router::Content::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(
+            text.contains("(#2, indexed, about s7) kestrel about arx"),
+            "{text}"
+        );
     }
 }
