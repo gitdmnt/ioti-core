@@ -350,7 +350,7 @@ ioti app の利用者の設定は `bot_ids: [3]` を `scopes: [{"kind": "bot", "
 範囲の種類は、起動のときに core とホストのコードが登録する固定の集合である。
 種類名はそれぞれのコードの定数 (`pub const KIND: &str = "project";` など) で持ち、設定、DB、実行時の入力、モデルの出力からは増やさない。
 
-登録するものは次の五つである。
+登録するものは次の六つである。
 
 ```rust
 pub trait ScopeKind: Send + Sync {
@@ -364,6 +364,10 @@ pub trait ScopeKind: Send + Sync {
     fn forget(&self, core: &Core, id: i64) -> anyhow::Result<()> { Ok(()) }
     /// 5. スキルを読み込むディレクトリ。turn が None は発見 (表と揃える) のとき、Some はそのターンで読むとき。
     fn skill_dirs(&self, core: &Core, id: i64, turn: Option<&Turn<'_>>) -> Vec<PathBuf> { vec![] }
+    /// 6. `memory_add` の書き先にしてよい id か。既定は visible(.., Use::Memory) に含まれること。
+    fn writable(&self, core: &Core, turn: &Turn<'_>, id: i64) -> anyhow::Result<bool> {
+        Ok(self.visible(core, turn, Use::Memory)?.iter().any(|v| v.id == id))
+    }
 }
 
 pub enum Use { Memory, Skills, Tools }
@@ -388,8 +392,14 @@ core の `forget(core, kind, id)` は、その範囲の記憶を消し、スキ�
 | `speaker` | ioti-discord | 話者の台帳の id (5.7) | 記憶は、記憶の行がある話者すべて。ツールの一覧は、ターンの入力の話者 (5.7.3) | ○ | × | ○ |
 | `discord_role` | ioti-discord | Discord のロール ID | ターンの入力の話者が持つロールの ID。ツールの一覧では話者ごとに `group` を付ける (5.4.2) | ○ | ○ (いまは使わない) | ○ |
 
-記憶とスキルの「書いてよい範囲」は、見える範囲と同じである。
-`memory_add` が書けるのは、そのターンで記憶に見える範囲 (`visible(.., Use::Memory)`) だけで、書けるかどうかはツールの一覧 (`memory_add` が有効か) と見える ID の関数だけで決まる。
+スキルの「書いてよい範囲」は、見える範囲と同じである。
+記憶の `memory_add` の書き先は、見える範囲 (`visible(.., Use::Memory)`) と同じとは限らない。
+`memory_update` と `memory_remove` は、すでにある記憶の行を相手にするので、見える範囲に限る。
+`memory_add` が書けるのは、ツールの一覧で `memory_add` が有効なターンで、種類の `writable` が通した id だけである。
+`writable` の既定は、見える範囲に含まれることである (`all`、`bot`、`project`、`discord_role` はこれで足りる)。
+`speaker` の種類だけがこれを上書きし、話者の台帳に載っている話者ならだれでも通す。
+見える話者は記憶の行がある話者に限る (5.7.3) ので、まだ記憶のない話者は見えないが、`memory_add` の書き先にはなれる。
+core は台帳を持たないので、書き先の id を確かめるのは種類を登録する側 (ioti-discord) の仕事で、core は `memory_add` の中で `writable` を呼ぶだけである (決定済み。話者の設計書 4.4 と 10 章の決定 9 に合わせる)。
 ほかの宣言は持たない。
 
 ボットを `thread` の種類にまとめず別の種類にする理由は、9 章に書いた。
@@ -403,8 +413,8 @@ core の `forget(core, kind, id)` は、その範囲の記憶を消し、スキ�
 前置きの記憶の節 (`prefix::render_bot_memory`) は、見える範囲を `section()` の順に並べ、見出しをつけて出す。
 
 `memory_add` などの `project_id` の引数は、`scope` の引数 (`{"kind": "project", "id": 3}`) に置き換える。
-`kind` の値は、そのターンで記憶に見える範囲の種類名だけを JSON Schema の `enum` に入れ、説明は登録された種類の見出しから組む。
-`scope` を省いたときの書き先は、そのターンで記憶に見える範囲のうち `section()` の順序がいちばん前のものとする。
+`kind` の値は、そのターンで記憶に見える範囲の種類名と、`writable` を上書きした種類名 (`speaker`) を JSON Schema の `enum` に入れ、説明は登録された種類の見出しから組む。
+`scope` を省いたときの書き先は、そのターンで記憶に見える範囲 (`writable` で広げた分は含めない) のうち `section()` の順序がいちばん前のものとする。
 ioti app のボットの会話では `bot` (いまと同じ、ボットの記憶)、udamanami では `all` になる。
 
 この形の帰結が二つある。
@@ -726,7 +736,8 @@ core にとって話者の番号は、入口が決める不透明な整数にな
 
 `speaker` の種類の `visible` は、記憶とツールの一覧で規則が違う (決定済み)。
 
-- **記憶**：記憶の行がある話者すべて (`memories` の `scope_kind = 'speaker'` の `scope_id` の重複を除いたもの)。いまの `memory::scopes` の `speaker_scopes` (ボットが記憶を持つ話者すべて、事実) と同じで、その場にいない人の記憶も `memory_search` で読み書きできる。
+- **記憶**：記憶の行がある話者すべて (`memories` の `scope_kind = 'speaker'` の `scope_id` の重複を除いたもの)。いまの `memory::scopes` の `speaker_scopes` (ボットが記憶を持つ話者すべて、事実) と同じで、その場にいない人の記憶も `memory_search` で読め、すでに記憶のある話者の記憶は `memory_update` と `memory_remove` で書き換えられる。
+- **書き先** (`memory_add`)：見える話者より広く、話者の台帳に載っている話者ならだれでもよい (まだ記憶のない話者への最初の記憶も含む。いまのコードと同じ)。種類の `writable` が台帳で確かめる (5.3)。その場にいない話者への書き込みも通るので、持ち主がアプリの記憶の画面で見て消すことで対処する (話者の設計書 4.4)。見える範囲もツールの一覧の規則も、これでは変わらない。
 - **ツールの一覧**：そのターンの入力に印 (`mark`) のある話者 (`Turn::speakers`)。理由は 5.4.2。
 
 いまとの違いは、記憶の行がボットごとでなくなることだけである。
@@ -1038,6 +1049,6 @@ ioti app に移すモジュールが使う crate (`cron`、`chrono`、`similar`�
 - **D2 話者の台帳の持ち主**：決定済み。表ごと ioti-discord に移す (5.7.2)。
 - **D3 ロールでツールを与えるか**：決定済み。最初から、一人の話者が持つロールの中は和集合、種類の間と話者の間は積集合にする (5.4.1、5.4.2)。
 - **D4 ロールの種類名**：決定済み。`discord_role` (5.7.4)。
-- **D5 見える話者**：決定済み。記憶はいまのとおり記憶の行がある話者すべて、ツールの一覧はターンの入力に印のある話者 (5.7.3)。
+- **D5 見える話者**：決定済み。記憶に見える話者はいまのとおり記憶の行がある話者すべて、ツールの一覧に見える話者はターンの入力に印のある話者 (5.7.3)。`memory_add` の書き先は見える範囲とは別で、話者の台帳に載っている話者ならだれでもよく、台帳を持つ ioti-discord が種類の `writable` で確かめる (5.3)。
 - **D6 チャンネルでのスキル**：決定済み。`own_only` をやめ、見える範囲のスキルをすべて出す (5.3)。
 - **D7 U1 との順序**：決定済み。U1 は `threads.tools` を作らず、最初から `tool_lists` で作る (5.4.8)。
