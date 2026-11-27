@@ -14,18 +14,18 @@ Source: https://github.com/can1357/oh-my-pi (packages `@oh-my-pi/*`, crate `pi-e
 Material ported or adapted from omp, with the omp version noted in the source
 comments where it matters:
 
-- `crates/core/src/tools/hashline/`: the hashline edit engine (from `crates/pi-edit`),
+- `core/src/tools/hashline/`: the hashline edit engine (from `crates/pi-edit`),
   and the tool descriptions and messages that go with it.
-- `crates/core/src/web/`: `web_search` and `web_fetch` (from `src/web` and
+- `core/src/web/`: `web_search` and `web_fetch` (from `src/web` and
   `src/tools/fetch.ts`), including the scrapers, the document converters
   (`markit`, over `pi-utils`), and `search/system-prompt.md` (from
   `src/prompts/system/web-search.md`).
-- `crates/core/src/tools/search.rs`: the output format of `grep` (from `tools/grep.ts`).
-- `crates/router/`: request and stream behaviour of the wire layer, the thinking
+- `core/src/tools/search.rs`: the output format of `grep` (from `tools/grep.ts`).
+- `router/`: request and stream behaviour of the wire layer, the thinking
   and effort mapping, the cross-provider history transform (from `pi-ai`
   `transform-messages.ts`), quota handling, and the OAuth flows of the
   subscription providers (from `pi-ai`).
-- `crates/router/catalog.json`: generated from the omp bundled model catalog
+- `router/catalog.json`: generated from the omp bundled model catalog
   (`@oh-my-pi/pi-catalog`) by `scripts/dump-catalog.ts`.
 
 ```
@@ -56,7 +56,7 @@ SOFTWARE.
 
 ## OAuth client identifiers
 
-`crates/router/src/auth/` contains the OAuth client IDs of Claude Code, OpenAI
+`router/src/auth/` contains the OAuth client IDs of Claude Code, OpenAI
 Codex, GitHub Copilot, xAI, Gemini CLI and Antigravity, and the installed-app
 client secret of Antigravity (as omp ships it). These are the public values the
 official command-line clients embed; they are not secrets of this project, and
