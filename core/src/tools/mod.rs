@@ -316,6 +316,7 @@ pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<d
 }
 
 /// Selectable tool names (`Bot.tools`), sorted: the coding tools and `image_generate`.
+/// Listed by hand since building the tools takes a `Core`; `configured_filters_coding_tools` keeps them in step.
 pub fn names() -> Vec<String> {
     let mut names: Vec<String> = [
         "read",

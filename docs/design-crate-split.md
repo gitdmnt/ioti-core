@@ -925,7 +925,7 @@ U1 は `bots.rs`、`places.rs`、`thread.rs`、`db.rs` を書き換え、この�
 U1 を先に入れ、そのときに 5.4.8 のとおり `threads.tools` でなく `tool_lists` で作る (決定済み)。これが作り直しの回数がいちばん少ない。
 
 - **S0 名前を変える**：`router` を `ioti-router` (`ioti_router`)、`harness-core` を `ioti-core` (`ioti_core`) に改める。ディレクトリ (`router/`、`core/`) は変えない。ioti app は `Cargo.toml` の依存の名前と、`use core_lib::` と `router::` を書き換える。コードの意味は変えない。
-- **S1 ioti-web を分ける**：`core/src/web/` を `web/` の crate に移し、`WebEnv` の `db` を設定を引く関数にし、`ToolCx::web` を `ToolCx::model` にする。web のツールは core に残る。テストは web の crate に一緒に移る。crate の移動と `WebEnv` の置き換えは済んだ (パッケージ名は S0 の前なので `router` に揃えて `web`)。いまの core の `web.rs` は、`web` の crate を元のパスで公開し直し、`Core` から `WebEnv` を組む newtype の `crate::web::WebEnv` を持つ移行用のもので、`ToolCx::web` と `crate::web::` を使う側を変えずに済ませている。残りは、`ToolCx::web` を `ToolCx::model` にし、web のツールが作るときに `Core` を持ち (`coding_tools`、`read_only_tools`、`public_web_fetch` が `core` を受ける)、`init_x_search` を `lib.rs` から web_search の登録へ移し、`discord/` の `crate::web::` を `web::` にし、移行用の `web.rs` を消すことである。これは `ToolCx` を全項目で書く所 (`bots.rs`、`tasks.rs`、`forget.rs`、`mcp.rs`、`mcp_config.rs`、`reports.rs`、`forms.rs`、`skills/tests.rs`、`skills_review.rs` ほか) と `bots.rs` の `public_web_fetch` の呼び出しに触れるので、U1 の後に行う。
+- **S1 ioti-web を分ける** (済み)：`core/src/web/` を `web/` の crate に移し、`WebEnv` の `db` を設定を引く関数 (`settings`) とキャッシュのディレクトリ (`cache_dir`) にし、`ToolCx::web` を `ToolCx::model` (呼び出した thread のモデル、`agent::run` が `LoopParams::model` から入れる) にした。パッケージ名は S0 の前なので `router` に揃えて `web` にした。テストは web の crate に一緒に移った。web のツールは core に残り、作るときに `Core` を持つ (`coding_tools`、`read_only_tools`、`channel_web_tools` が `core` を受ける)。呼ばれるたびに、持っている `Core` と `ToolCx::model` から `web::WebEnv` を組む (`tools::web_env`)。`init_x_search` は `Core::open` から `WebSearch::new` に移り、プロセスで最初に `web_search` を作るときに X の検索を説明に載せるかを一度だけ決める。`Bot.tools` に選べる名前 (`tools::names`) は `Core` なしで呼ばれるので、名前を並べて持ち、`configured` の名前と一致することをテストで確かめる。移行用の `core/src/web.rs` は消し、`discord/` も `web::` を直接使う。ioti app は `ToolCx` も web のツールを作る関数も使っておらず、変更なしでコンパイルできる。
 - **S2 ツールのレジストリ**：`ToolRegistry`、`MakeTool`、`ToolSource`、`Turn` を足し、`tools/mod.rs` の集める関数をレジストリへの登録に置き換える。タスクと手紙とプロジェクトと報告のツールも、この段では core の中から同じレジストリに登録する (登録する場所が `Core::open` の中にあるだけで、ホストから足す形と同じ)。ボットの会話のツールは、いまの `tools_for` と同じ組になることをテストで確かめる。
 - **S3 フックとイベント**：`TurnHooks`、`Setup`、`CoreEvent::TurnEnded`、`RoutineEnded`、`ThreadStatus`、`Host` を足し、1.2 の呼び出しを置き換える。ioti app に出すモジュールは、まだ core の中から自分を登録する。この段で、core のターンの側のコードから ioti app のモジュールの名前が消える。`cargo test` は一つの crate のまま通る。
 - **S4 範囲の種類のレジストリと列の移し替え**：`ScopeKind` を足し、`all` と `thread` を core が、`bot` と `project` をまだ core の中にある ioti app のモジュールが登録する。`memories`、`skills`、`skill_events`、`memory_triggers`、`routines`、`queued_inputs`、`requests` を 6.3 のとおり移し、記憶のツールの `project_id` を `scope` にする。6.4 の確かめを実の DB の写しで流す。
@@ -936,7 +936,7 @@ U1 を先に入れ、そのときに 5.4.8 のとおり `threads.tools` でな�
 - **S9 片づけ**：`lib.rs` の OWNER の見出しと各ファイルの `OWNER:` を直し、設計書3本の直し (10 章) を別のタスクで行う。
 
 S2 の `tools_for` の置き換えは U1 の `tools_for` の変更と重なるので、S2 は U1 の後にする。
-S1 のうち U1 と並行してよいのは crate の移動までで (`web/` と `tools/` と `agent.rs` しか触れない)、`ToolCx::model` への付け替えは `bots.rs` に触れるので U1 の後にする。
+S1 は、crate の移動を U1 と並行して入れ、`ToolCx::model` への付け替えを U1 の後に入れた。
 
 ## 8. ioti app の付け替え
 
