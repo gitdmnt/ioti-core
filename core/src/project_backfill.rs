@@ -450,7 +450,7 @@ mod tests {
     }
 
     /// Dry run on a copy of a real database: `HARNESS_BACKFILL_DIR=<dir with harness.db> cargo test -p
-    /// harness-core --lib backfill_dry_run -- --ignored --nocapture`.
+    /// ioti-core --lib backfill_dry_run -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn backfill_dry_run() {
