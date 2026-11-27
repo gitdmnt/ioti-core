@@ -174,7 +174,7 @@ udamanami を動かしてそうなったら、統合の条件を見直す。
 段階 `full` で記憶だけを狭めても、ファイルのツールと bash が DB のファイルと USER.md を読めるので、守りにならない。
 段階 `chat` で持ち主の記憶を見せたい会話は、いまのところない。
 要る会話が出てきたら、そのとき列を足す (NULL を「段階から決める」とすれば、既存の行はそのままでよい)。
-この判断はユーザーに確かめる (8 章の D1)。
+ユーザーはこの判断を認めた (8 章の D1)。
 
 ### 2.5 前置き
 
@@ -309,6 +309,10 @@ udamanami は udasaba で画面なしに動くので、段階を決める場所�
 | `CoreEvent::PlaceStatus { place_id, .. }` | `CoreEvent::ThreadStatus { thread_id, .. }` |
 | `prefix::for_bot`、`prefix::for_place` | `prefix::for_thread` (2.5) |
 | `bots::tools_for(core, bot, Option<&Place>)` | `bots::tools_for(core, bot, &Conversation)` |
+| `bots::compact_place(core, place_id, ..)` (P5) | `bots::compact_thread(core, thread_id, ..)` (既定の会話の `compact` と一つにする) |
+| `slash::run_in_place(core, place_id, ..)`、`slash::expand_in_place(core, &Place, ..)` (P5) | thread_id と `Conversation` を取る形にする |
+| `bots::place_skill_view(bot_id, &Place)` (P5) | `bots::skill_view_for(bot_id, &Conversation)` (段階 `chat` なら自分のスキルだけ) |
+| `places::over(core, &Place, ..)` (P5) | `Conversation` を取る形にする。数え方は今も場の会話の thread_id で events と requests を数えているので変わらない |
 | `Scope::Place(place_id)` (P4 の計画) | `Scope::Thread(thread_id)` |
 | `routines.place_id` (P9 の計画) | `routines.thread_id` |
 
@@ -385,15 +389,17 @@ UPDATE bots SET thread_id =
 ### 5.1 いまの状態
 
 読んだ時点で、P1、P2、P3、P6、P6b は `main` に入っている (事実。P6 は b40e550)。
-P4 (#290、記憶の範囲) と P5 (#291、公開の場の安全装置) は、それぞれの作業ツリーで動いていて、コミットはまだない。
+P5 (#291、公開の場の安全装置) は cfc0957 で `main` に入った。
+P5 は places を指す列を足していない (事実。場ごとの上限は、場の会話の thread_id で events と requests をその都度数える)。places.id を取るのは関数の引数だけで、U1 で 3.5 の表のとおり書き換える。
+P4 (#290、記憶の範囲) は作業ツリーで動いていて、読んだ時点ではまだ `main` に入っていない。
 #293 の入口の設計は 5bb08c7 で `main` に入った。入口の設計は、P6 と P7 の間に P6c (入口を core の `platform.rs` に作る) と P6d (twilight の部分を `ioti-discord` の crate に移す) を置き、どちらも P4 と P5 を待つ。
 P7 から先は始まっていない。
 
 ### 5.2 順序
 
 1. **この設計書**：文書だけなので、どの段階とも衝突しない。
-2. **P4 と P5**：今のまま進める。ただし、会話ごとに新しく持つものの鍵は `places.id` でなく thread_id にしてもらう (5.3)。
-3. **U1 (この設計の実装)**：P4 と P5 が `main` に入ってから行う。U1 は `bots.rs`、`prefix.rs`、`thread.rs`、`places.rs`、`db.rs`、`consolidate.rs`、`forget.rs`、`skills_review.rs`、`stats.rs`、`tasks.rs` と記憶の範囲の規則 (P4 が書く `memory.rs`、`tools/memory.rs`) を書き換える。話者の設計 8 章の項目から推すと、P4 は `memory.rs`、`tools/memory.rs`、`consolidate.rs`、`recall.rs`、`prefix.rs` (話者のカード) に、P5 は `discord`、`slash.rs`、`bots.rs` (上限) に手を入れる (推測。P4 と P5 の差分が出たら突き合わせる)。並べて走らせると同じファイルでぶつかる。
+2. **P4**：今のまま進める。ただし、会話ごとに新しく持つものの鍵は `places.id` でなく thread_id にしてもらう (5.3)。
+3. **U1 (この設計の実装)**：P4 が `main` に入ってから行う。U1 は `bots.rs`、`prefix.rs`、`thread.rs`、`places.rs`、`db.rs`、`consolidate.rs`、`forget.rs`、`skills_review.rs`、`stats.rs`、`tasks.rs`、`slash.rs` と記憶の範囲の規則 (P4 が書く `memory.rs`、`tools/memory.rs`) を書き換える。P5 は `bots.rs`、`places.rs`、`slash.rs`、`discord/images.rs`、`tools/web_fetch.rs`、`web` に手を入れた (事実。cfc0957)。話者の設計 8 章の項目から推すと、P4 は `memory.rs`、`tools/memory.rs`、`consolidate.rs`、`recall.rs`、`prefix.rs` (話者のカード) に手を入れる (推測。P4 の差分が出たら突き合わせる)。並べて走らせると同じファイルでぶつかる。
 4. **P6c と P6d (入口の設計 7.2、7.3)**：U1 のあとに行う。入口の設計 7.1 は、thread の統合と P6c を同時に走らせず、どちらかを先に入れるとしている。U1 を先にするのは、P6c が作る入口の層と P7 が、最初から thread_id と場 (3.5 の関数) の上に書けるからである。P6c を先にすると、入口の層が `places::ensure` と `places.id` を使って書かれ、U1 でそれを書き直すことになる。U1 と P6c が両方触れるのは `bots.rs` の `run_turn` の返信の周り (2.3 の 9 から 13) だと見ている (推測。P6c を始めるときに U1 の差分と突き合わせる)。
 5. **P7**：入口の層の上で、`thread::ensure_place` を使って場の会話を作る。
 6. **P8 から P11**：P9 のルーティンの宛先は `routines.place_id` でなく `routines.thread_id` にする。
@@ -409,8 +415,7 @@ P4 には次の二つを頼む。
 - 場の範囲の記憶は `memories.thread_id` (場の会話の thread_id) で持ち、`Scope::Thread(thread_id)` とする。places を指す外部キーは付けない。いまのコードでも、場の会話の thread_id は `Place.thread_id` で分かり、記憶のツールは `ToolCx::thread_id` を受け取っているので、places.id を経由する理由がない。
 - 範囲を決めるときに `threads.kind` と `places.kind` を新しく読まない。場かどうかは `places::by_thread`、段階は `place.tier` で決める。U1 でそれぞれ「場あり」と `threads.tier` に置き換わる。
 
-P5 には、場ごとの上限 (話者の設計 5.4) の鍵を thread_id にするよう頼む。
-上限をメモリに持つ場合も DB に持つ場合も同じである。
+P5 は申し送りの前に `main` に入ったが、上限は場の会話の thread_id で数えているので、頼むはずだったことは満たされている。
 
 P4 がすでに `memories.place_id` で入っていたら、U1 の手順 6 で付け替える。
 `memories.thread_id` を足し、`UPDATE memories SET thread_id = (SELECT thread_id FROM places WHERE id = memories.place_id) WHERE place_id IS NOT NULL` で写し、`place_id` を消す (4.3 の条件に注意する)。
@@ -453,7 +458,7 @@ twilight と Discord の JSON の設定は、入口の設計の P6d で `ioti-di
 
 - **kind を残して値だけ整理する**：`bot` と `channel` を `conversation` にまとめる案である。kind を見て分岐する作りが残り、メインの会話は「places の行がない」という形で表されたままになる。
 - **threads に「メインか」の列を足す**：kind の言い換えで、`bots.thread_id` と同じ事実を二か所に持つことになる。どの会話がボット単位のものを受けるかはボットの側の事実なので、ボットの行に持つ。
-- **記憶の範囲を独立した列にする** (読む範囲と書く範囲)：2.4 のとおり、独立させても意味を持つ組み合わせがない。8 章の D1 でユーザーに確かめる。
+- **記憶の範囲を独立した列にする** (読む範囲と書く範囲)：2.4 のとおり、独立させても意味を持つ組み合わせがない (8 章の D1 でユーザーが認めた)。
 - **報告とタスクの結果を、頼んだ会話へ返す**：段階 `full` の場のある会話でタスクを作ったら、結果はその会話に返すほうが自然に見える。しかし、報告のカードとフォームは既定の会話に置き、アプリで答えるものである。いま段階 `full` の場のある会話を使う人はいないので、要るようになったら `tasks` に頼んだ会話の列を足す。
 - **場と thread の対応を入口の設定 (JSON) に持つ**：ボットを消したときに対応が残り、外部キーで消せない。同じ宛先を1本にする制約も DB で守れない。
 - **形B と形C**：3.2 のとおり。
@@ -463,7 +468,7 @@ twilight と Discord の JSON の設定は、入口の設計の P6d で `ioti-di
 - **場のない会話にも、その会話の範囲の記憶を持たせる**：2.4 のとおり。
 - **`last_activity` を既定の会話だけで測る**：いまの挙動に近いが、共有の記憶を書いている最中の場の会話を無視して統合を走らせることになる。2.3 の 16 の注意つきで、ボットの会話すべてで測る。
 
-## 8. ユーザーの判断を待つこと
+## 8. ユーザーの判断
 
-- **D1 記憶の範囲を独立した設定にするか**：推奨は、独立させず段階と場から決める (2.4)。独立させる場合は、threads に読む範囲と書く範囲の列を足し、NULL を「段階と場から決める」とする。
-- **D2 P4 と P5 に、鍵を thread_id にするよう今伝えるか**：推奨は、今伝える (5.3)。読んだ時点では P4 と P5 の作業ツリーにコミットがなく、今なら手戻りがない。伝えない場合は、U1 で `memories.place_id` を付け替える (4.2 の手順 6)。
+- **D1 記憶の範囲を独立した設定にするか**：独立させず、段階と場から決める (2.4)。ユーザーが推奨のとおり決めた。
+- **D2 P4 と P5 に、鍵を thread_id にするよう今伝えるか**：今伝える (5.3)。ユーザーが推奨のとおり決めた。P5 はすでに `main` に入っていて、鍵は thread_id になっているので、伝える先は P4 だけである。P4 が `memories.place_id` で入った場合は、U1 で付け替える (4.2 の手順 6)。
