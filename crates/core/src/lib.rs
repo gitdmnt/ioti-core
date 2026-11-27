@@ -16,6 +16,7 @@ pub mod invalidate;
 pub mod judge;
 pub mod limits;
 pub mod memory;
+pub mod mcp;
 pub mod persona;
 pub mod prefix;
 pub mod recall;
