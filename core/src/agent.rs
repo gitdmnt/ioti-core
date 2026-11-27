@@ -921,7 +921,6 @@ mod tests {
     use ioti_router::ScriptedLlm;
 
     use super::*;
-    use crate::tools;
 
     fn params(core: &Arc<Core>, thread_id: i64, cwd: PathBuf) -> LoopParams {
         LoopParams {
