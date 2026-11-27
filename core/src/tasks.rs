@@ -3843,4 +3843,50 @@ for line in sys.stdin:
         let scope = crate::scope::of_task(&core, t.id).unwrap().unwrap();
         assert_eq!(scope.paths, ["src/**"]);
     }
+
+    /// S2 of design-crate-split: a task's tools with the coding tools from the tool registry are those of before
+    /// it (`testdata/s2_task_tools_golden.json`, written by `task_tools` of 765334f), under each kind of bot tool
+    /// setting. `S2_GOLDEN_WRITE=1` writes the file instead.
+    #[test]
+    fn a_tasks_tools_are_those_of_before_the_registry() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let mut out = serde_json::Map::new();
+        let settings: [(&str, &[&str], bool); 3] = [
+            ("all", &[], false),
+            ("some", &["bash", "edit", "web_fetch"], false),
+            ("some_tasks_only", &["bash", "image_generate"], true),
+        ];
+        for (i, (key, names, tasks_only)) in settings.into_iter().enumerate() {
+            let bot = bots::create(
+                &core,
+                &bots::BotInput {
+                    name: format!("B{i}"),
+                    model: "test/m".into(),
+                    tools: names.iter().map(|s| s.to_string()).collect(),
+                    tools_tasks_only: tasks_only,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let defs = agent::tool_defs(&task_tools(&core, &bot, 1, None));
+            out.insert(
+                key.into(),
+                serde_json::json!({
+                    "names": defs.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
+                    "hash": prefix::tools_hash(&defs),
+                }),
+            );
+        }
+        let got = serde_json::Value::Object(out);
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/testdata/s2_task_tools_golden.json"
+        );
+        if std::env::var_os("S2_GOLDEN_WRITE").is_some() {
+            std::fs::write(path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+        }
+        let want: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/s2_task_tools_golden.json")).unwrap();
+        assert_eq!(got, want);
+    }
 }

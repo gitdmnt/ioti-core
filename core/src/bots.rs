@@ -3667,3 +3667,90 @@ mod u1_golden {
         assert_eq!(got, want);
     }
 }
+
+/// S2 of design-crate-split: a conversation's tools from the tool registry are those `tools_for` gave before it
+/// (`testdata/s2_tools_golden.json`, written by `tools_for` of 765334f; tools as their names and
+/// `prefix::tools_hash`), for the default conversation and a channel with and without a list, under each kind of
+/// bot tool setting. `S2_GOLDEN_WRITE=1` writes the file instead.
+#[cfg(test)]
+mod s2_golden {
+    use super::*;
+    use crate::agent::testutil;
+
+    #[test]
+    fn a_conversations_tools_are_those_of_before_the_registry() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let mut out = serde_json::Map::new();
+        let tools = |t: &[Arc<dyn Tool>]| {
+            let defs = agent::tool_defs(t);
+            serde_json::json!({
+                "names": defs.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
+                "hash": prefix::tools_hash(&defs),
+            })
+        };
+        let settings: [(&str, &[&str], bool); 5] = [
+            ("all", &[], false),
+            ("tasks_only", &[], true),
+            ("some", &["bash", "edit", "web_fetch"], false),
+            ("image_only", &["image_generate"], false),
+            ("some_tasks_only", &["bash", "web_search"], true),
+        ];
+        for (i, (key, names, tasks_only)) in settings.into_iter().enumerate() {
+            let bot = create(
+                &core,
+                &BotInput {
+                    name: format!("B{i}"),
+                    model: "test/m".into(),
+                    tools: names.iter().map(|s| s.to_string()).collect(),
+                    tools_tasks_only: tasks_only,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let main = thread::conversation(&core, bot.thread_id).unwrap().unwrap();
+            let listed = testutil::channel(&core, bot.id, "listed");
+            let full = testutil::channel(&core, bot.id, "full");
+            thread::set_tools(&core, full.thread_id, None).unwrap();
+            let narrowed = testutil::channel(&core, bot.id, "narrowed");
+            let few: Vec<String> = ["bash", "memory_get", "web_fetch", "task_list", "gh__issues"]
+                .map(String::from)
+                .into();
+            thread::set_tools(&core, narrowed.thread_id, Some(&few)).unwrap();
+            let mut cases = serde_json::Map::new();
+            cases.insert(
+                "default".into(),
+                tools(&tools_for(&core, &bot, &main).unwrap()),
+            );
+            cases.insert(
+                "channel_listed".into(),
+                tools(&tools_for(&core, &bot, &listed).unwrap()),
+            );
+            cases.insert(
+                "channel_full".into(),
+                tools(&tools_for(&core, &bot, &full).unwrap()),
+            );
+            cases.insert(
+                "channel_narrowed".into(),
+                tools(&tools_for(&core, &bot, &narrowed).unwrap()),
+            );
+            thread::set_tools(&core, bot.thread_id, Some(&few)).unwrap();
+            let main = thread::conversation(&core, bot.thread_id).unwrap().unwrap();
+            cases.insert(
+                "default_narrowed".into(),
+                tools(&tools_for(&core, &bot, &main).unwrap()),
+            );
+            out.insert(key.into(), cases.into());
+        }
+        let got = serde_json::Value::Object(out);
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/testdata/s2_tools_golden.json"
+        );
+        if std::env::var_os("S2_GOLDEN_WRITE").is_some() {
+            std::fs::write(path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+        }
+        let want: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/s2_tools_golden.json")).unwrap();
+        assert_eq!(got, want);
+    }
+}
