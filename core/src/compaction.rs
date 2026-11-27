@@ -21,6 +21,10 @@ the user's goals and open requests, decisions made, facts learned, work in progr
 anything you promised to do, and the names of the skills you read with `skill` (their text leaves with this compaction; \
 read one again when you need it). Omit pleasantries. Reply with the summary only.";
 
+/// Added for a place's conversation (design-multi-speaker 2.4), where several people talk.
+const PLACE_SUMMARY: &str = "Several people talk here: keep who said what (their `from` names and `speaker` ids), \
+what each of them asked for and what you promised each of them.";
+
 /// min(100k, 60% of the context window).
 pub fn threshold(model: &Model) -> u64 {
     match model.context_window {
@@ -83,7 +87,7 @@ pub async fn compact(
     let mut req = ctx.clone();
     req.messages.push(Message::User {
         content: vec![Content::Text {
-            text: summary_prompt(focus),
+            text: summary_prompt(focus, is_place(core, thread_id)),
         }],
         timestamp: now_ms(),
     });
@@ -119,13 +123,23 @@ pub async fn compact(
     Ok(())
 }
 
-fn summary_prompt(focus: Option<&str>) -> String {
-    match focus.map(str::trim).filter(|f| !f.is_empty()) {
-        Some(f) => format!(
-            "{SUMMARY_PROMPT}\n\nThe user asked for this compaction; keep in particular what bears on: {f}"
-        ),
-        None => SUMMARY_PROMPT.into(),
+fn summary_prompt(focus: Option<&str>, place: bool) -> String {
+    let mut s = SUMMARY_PROMPT.to_string();
+    if place {
+        s.push(' ');
+        s.push_str(PLACE_SUMMARY);
     }
+    if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
+        s.push_str(&format!(
+            "\n\nThe user asked for this compaction; keep in particular what bears on: {f}"
+        ));
+    }
+    s
+}
+
+/// Whether `thread_id` is a place's conversation (`places.rs`).
+fn is_place(core: &Core, thread_id: i64) -> bool {
+    crate::places::by_thread(core, thread_id).is_ok_and(|p| p.is_some())
 }
 
 /// The last `KEEP_MESSAGES` user-facing messages, text only, starting with a user message.

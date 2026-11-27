@@ -169,6 +169,7 @@ async fn a_warm_review_forks_the_task_and_writes_a_managed_skill() {
         View {
             bot: Some(bot.id),
             project: None,
+            ..Default::default()
         },
         "deploy-key-rotation",
     )
@@ -705,6 +706,7 @@ async fn a_review_changes_the_projects_copy_of_a_repository_skill() {
     let view = View {
         bot: Some(bot.id),
         project: t.project_id,
+        ..Default::default()
     };
     let copy = skills::find(&core, view, "deploy").unwrap();
     assert_eq!(copy.kind, Kind::Managed);

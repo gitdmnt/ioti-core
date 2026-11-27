@@ -329,6 +329,7 @@ impl Review {
         View {
             bot: Some(self.bot.id),
             project: self.task.project_id,
+            ..Default::default()
         }
     }
 

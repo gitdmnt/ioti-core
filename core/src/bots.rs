@@ -6,6 +6,10 @@
 //! one turn. The memory work after turns (update pass, compaction, consolidation) runs one at a time per bot
 //! (`Lane`), whichever thread it comes from, since it writes the same memory.
 //!
+//! A place (`places.rs`) is a conversation of its own: its messages never cancel the running turn but wait and
+//! are batched into the next one (`send_place_input`), its turns take one of the bot's `PLACE_TURNS` slots, and
+//! it has no unread count, notification, missed action check or Discord hand-off of the main conversation.
+//!
 //! Status (of the main conversation, `bots.status`): `thinking` while a request streams, `working` while tools
 //! run, `waiting` while input is queued behind an interrupt or the current turn, `blocked` on error, else
 //! `idle`. A reply that ended off screen is marked unread (`unread.rs`).
@@ -23,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::memory;
+use crate::places::{self, Place, Tier};
+use crate::slots::{Slots, TurnSlot};
 use crate::{
     Core, CoreEvent, compaction, consolidate, forms, judge, now_ms, persona, prefix, recall, roles,
     skills, thread, tools,
@@ -33,6 +39,8 @@ const MAX_STEPS: usize = 100;
 const PREWARM_INTERVAL: Duration = Duration::from_secs(240);
 /// How often idle bots are checked for a due consolidation.
 const IDLE_CHECK: Duration = Duration::from_secs(300);
+/// Turns a bot runs at once in its places (design-multi-speaker 2.3); the main conversation takes none.
+const PLACE_TURNS: usize = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Bot {
@@ -295,6 +303,8 @@ struct Handle {
     thread_id: i64,
     /// The bot's main conversation (`Bot.thread_id`): only its status goes to `bots.status`.
     main: bool,
+    /// `places.id` when the thread is a place's conversation: its status goes out as `CoreEvent::PlaceStatus`.
+    place: Option<i64>,
     /// Shared by all the bot's threads.
     lane: Arc<Lane>,
     tx: mpsc::UnboundedSender<Input>,
@@ -311,12 +321,23 @@ struct Handle {
 }
 
 /// What the bot's conversations share: their memory work writes the same memory.
-#[derive(Default)]
 struct Lane {
     /// Held by the update pass, compaction and consolidation so they never overlap, whichever thread runs them.
     maint: tokio::sync::Mutex<()>,
     /// When this process last started a consolidation pass (failed passes leave no log memory).
     last_consolidation: Mutex<Option<i64>>,
+    /// The turns of the bot's conversations other than the main one, `PLACE_TURNS` at a time.
+    turns: Arc<Slots>,
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Lane {
+            maint: Default::default(),
+            last_consolidation: Default::default(),
+            turns: Slots::new(PLACE_TURNS),
+        }
+    }
 }
 
 impl Handle {
@@ -324,6 +345,7 @@ impl Handle {
         bot_id: i64,
         thread_id: i64,
         main: bool,
+        place: Option<i64>,
         lane: Arc<Lane>,
         tx: mpsc::UnboundedSender<Input>,
         status: String,
@@ -332,6 +354,7 @@ impl Handle {
             bot_id,
             thread_id,
             main,
+            place,
             lane,
             tx,
             pending: AtomicUsize::new(0),
@@ -360,14 +383,26 @@ impl Handle {
         })
     }
 
+    /// The place of this conversation; None for the main one (and any other thread that is no place).
+    fn place(&self, core: &Core) -> anyhow::Result<Option<Place>> {
+        self.place.map(|id| places::get(core, id)).transpose()
+    }
+
     /// Writes `status` when it differs from the current one and `when(current)` holds. Only the main
-    /// conversation's status is stored and told (`bots.status`, `CoreEvent::BotStatus`).
+    /// conversation's status is stored and told (`bots.status`, `CoreEvent::BotStatus`); a place's is told
+    /// (`CoreEvent::PlaceStatus`) and kept here.
     fn set_status_if(&self, core: &Core, status: &str, when: impl FnOnce(&str) -> bool) {
         let mut cur = self.status.lock().unwrap();
         if *cur != status && when(&cur) {
             *cur = status.to_string();
             if self.main {
                 set_status(core, self.bot_id, status);
+            } else if let Some(place_id) = self.place {
+                core.emit(CoreEvent::PlaceStatus {
+                    place_id,
+                    bot_id: self.bot_id,
+                    status: status.into(),
+                });
             }
         }
     }
@@ -435,6 +470,7 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
                 bot_id,
                 0,
                 false,
+                None,
                 Arc::default(),
                 tx,
                 "idle".into(),
@@ -446,6 +482,15 @@ fn handle(core: &Arc<Core>, bot_id: i64) -> Arc<Handle> {
 /// The queue of `thread_id`, a thread of the bot, started on first use.
 fn thread_handle(core: &Arc<Core>, bot_id: i64, thread_id: i64) -> Arc<Handle> {
     let main = main_thread(core, bot_id) == Some(thread_id);
+    let place = match main {
+        true => None,
+        false => places::by_thread(core, thread_id)
+            .unwrap_or_else(|e| {
+                tracing::warn!("place of thread {thread_id}: {e:#}");
+                None
+            })
+            .map(|p| p.id),
+    };
     let mut all = runtimes().lock().unwrap();
     let rt = runtime(&mut all, core);
     if let Some(h) = rt.threads.get(&thread_id) {
@@ -457,7 +502,9 @@ fn thread_handle(core: &Arc<Core>, bot_id: i64, thread_id: i64) -> Arc<Handle> {
     };
     let lane = rt.lanes.entry(bot_id).or_default().clone();
     let (tx, rx) = mpsc::unbounded_channel();
-    let h = Arc::new(Handle::new(bot_id, thread_id, main, lane, tx, status));
+    let h = Arc::new(Handle::new(
+        bot_id, thread_id, main, place, lane, tx, status,
+    ));
     rt.threads.insert(thread_id, h.clone());
     core.spawn(queue(Arc::downgrade(core), h.clone(), rx));
     h
@@ -508,6 +555,14 @@ pub fn start(core: Arc<Core>) {
         if has_queued(&core, bot.id).unwrap_or(false) {
             let _ = handle(&core, bot.id).send(Input::Queued);
         }
+        for place in places::list(&core, bot.id).unwrap_or_default() {
+            let unfinished = thread::load_live(&core, place.thread_id)
+                .map(|(_, m)| needs_model(&m))
+                .unwrap_or(false);
+            if journaled.contains(&place.thread_id) || unfinished {
+                let _ = thread_handle(&core, bot.id, place.thread_id).send(Input::Resume);
+            }
+        }
     }
 }
 
@@ -550,6 +605,39 @@ pub fn send_user_input(
         origin,
         speaker: None,
     })
+}
+
+/// The queue of a place's conversation (`places.rs`), started on first use.
+fn place_handle(core: &Arc<Core>, place_id: i64) -> anyhow::Result<Arc<Handle>> {
+    let place = places::get(core, place_id)?;
+    Ok(thread_handle(core, place.bot_id, place.thread_id))
+}
+
+/// A message in a place (design-multi-speaker 3.4): `content` as the model reads it (each message in its
+/// `places::mark`), `speaker` who wrote it. Unlike `send_user_input` it never cancels the running turn: the
+/// message waits, and the messages that came meanwhile go into the next turn together. No skill is expanded.
+pub fn send_place_input(
+    core: &Arc<Core>,
+    place_id: i64,
+    content: Vec<Content>,
+    speaker: Option<i64>,
+) -> anyhow::Result<()> {
+    place_handle(core, place_id)?.send(Input::User {
+        content,
+        origin: "discord",
+        speaker,
+    })
+}
+
+/// Stops the running turn of a place (`cancel` for a place).
+pub fn cancel_place(core: &Arc<Core>, place_id: i64) -> anyhow::Result<()> {
+    place_handle(core, place_id)?.turn.lock().unwrap().cancel();
+    Ok(())
+}
+
+/// The status of a place's conversation (the values of `Bot.status`); `idle` before its first turn here.
+pub fn place_status(core: &Arc<Core>, place_id: i64) -> anyhow::Result<String> {
+    Ok(place_handle(core, place_id)?.status.lock().unwrap().clone())
 }
 
 /// A message the user queued while the bot was busy (`queue_user_message`), as the app shows it until its turn.
@@ -673,6 +761,15 @@ pub fn skill_view(bot_id: i64) -> crate::skills::View {
     crate::skills::View {
         bot: Some(bot_id),
         project: None,
+        ..Default::default()
+    }
+}
+
+/// The skills a place's conversation sees: the bot's own only in a `chat` place (design-multi-speaker 5.2).
+pub fn place_skill_view(bot_id: i64, place: &Place) -> crate::skills::View {
+    crate::skills::View {
+        own_only: place.tier == Tier::Chat,
+        ..skill_view(bot_id)
     }
 }
 
@@ -737,7 +834,7 @@ pub async fn prewarm(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<()> {
         .catalog
         .get(&bot.model)
         .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
-    let (ctx, _) = build_context(core, &bot)?;
+    let (ctx, _) = build_context(core, &bot, None)?;
     let mut ctx = ctx;
     if !matches!(ctx.messages.last(), Some(Message::User { .. })) {
         ctx.messages.push(Message::User {
@@ -851,7 +948,9 @@ async fn queue(core: Weak<Core>, h: Arc<Handle>, mut rx: mpsc::UnboundedReceiver
         if let Err(e) = run_turn(&core, &h, bot_id, batch, cancel).await {
             tracing::error!("bot {bot_id} turn failed: {e:#}");
             h.set_status(&core, "blocked");
-            crate::discord::turn_ended(&core, bot_id, None, &[]);
+            if h.main {
+                crate::discord::turn_ended(&core, bot_id, None, &[]);
+            }
         }
         *h.last_request.lock().unwrap() = Some(Instant::now());
         h.busy.store(false, Ordering::SeqCst);
@@ -921,7 +1020,8 @@ async fn compact_between_turns(
             .catalog
             .get(&bot.model)
             .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
-        let (ctx, _) = build_context(core, &bot)?;
+        let place = h.place(core)?;
+        let (ctx, _) = build_context(core, &bot, place.as_ref())?;
         if !ctx
             .messages
             .iter()
@@ -929,11 +1029,7 @@ async fn compact_between_turns(
         {
             return Ok(false);
         }
-        let attribution = Attribution {
-            thread_kind: "bot".into(),
-            bot_id: Some(bot_id),
-            ..Default::default()
-        };
+        let attribution = attribution(bot_id, place.is_some());
         let opts = turn_opts(core, &bot);
         compaction::compact(
             core,
@@ -987,11 +1083,53 @@ fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
     all
 }
 
-/// Frozen prefix + live history. Returns the context and the tools it was built with.
-fn build_context(core: &Arc<Core>, bot: &Bot) -> anyhow::Result<(Context, Vec<Arc<dyn Tool>>)> {
-    let prefix = prefix::for_bot(core, bot)?;
+/// The tools of a conversation (design-multi-speaker 5.2): the main one and a `full` place get `bot_tools`, a
+/// `chat` place `chat_tools`.
+fn tools_for(core: &Arc<Core>, bot: &Bot, place: Option<&Place>) -> Vec<Arc<dyn Tool>> {
+    match place {
+        Some(p) if p.tier == Tier::Chat => chat_tools(core, bot, p),
+        _ => bot_tools(core, bot),
+    }
+}
+
+/// A public place's tools: web search, memory and the bot's own skills. No files, shell, tasks, reports, forms,
+/// routines, letters or skill writing: whoever talks there could use them. web_fetch waits for a guard against
+/// private addresses and image_generate for a per-place switch (5.3).
+fn chat_tools(core: &Arc<Core>, bot: &Bot, place: &Place) -> Vec<Arc<dyn Tool>> {
+    let mut all: Vec<Arc<dyn Tool>> = tools::configured(core, bot.id, &[])
+        .into_iter()
+        .filter(|t| t.def().name == "web_search")
+        .collect();
+    all.extend(tools::memory_tools(core, bot.id));
+    all.push(tools::skill_view_tool(
+        core,
+        place_skill_view(bot.id, place),
+    ));
+    all
+}
+
+/// The attribution of a conversation's requests: `channel` for a place's.
+fn attribution(bot_id: i64, place: bool) -> Attribution {
+    Attribution {
+        thread_kind: if place { "channel" } else { "bot" }.into(),
+        bot_id: Some(bot_id),
+        ..Default::default()
+    }
+}
+
+/// Frozen prefix + live history of the conversation (`place` None: the main one). Returns the context and the
+/// tools it was built with.
+fn build_context(
+    core: &Arc<Core>,
+    bot: &Bot,
+    place: Option<&Place>,
+) -> anyhow::Result<(Context, Vec<Arc<dyn Tool>>)> {
+    let prefix = match place {
+        Some(p) => prefix::for_place(core, bot, p)?,
+        None => prefix::for_bot(core, bot)?,
+    };
     let (_, messages) = thread::load_live(core, bot.thread_id)?;
-    let tools = bot_tools(core, bot);
+    let tools = tools_for(core, bot, place);
     Ok((
         Context {
             system: prefix.blocks,
@@ -1221,6 +1359,8 @@ async fn run_turn(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let bot = h.bot(core)?;
+    // A place's conversation (`places.rs`); None for the main one.
+    let place = h.place(core)?;
 
     let mut replies = Vec::new();
     let mut system = Vec::new();
@@ -1267,7 +1407,8 @@ async fn run_turn(
         .store(if by_user { 0 } else { chain }, Ordering::SeqCst);
     // Discord has no answer form: when the conversation moves there, the bot is told which forms are
     // unanswered; it fetches them with `report` list when it needs them.
-    if from_discord
+    if h.main
+        && from_discord
         && before.as_deref() != Some("discord")
         && let Some(note) = forms::discord_hint(core, bot_id)
     {
@@ -1282,44 +1423,63 @@ async fn run_turn(
         .get(&bot.model)
         .ok_or_else(|| anyhow::anyhow!("unknown model `{}`", bot.model))?;
 
-    let (mut ctx, mut tools) = build_context(core, &bot)?;
+    let (mut ctx, mut tools) = build_context(core, &bot, place.as_ref())?;
     if !needs_model(&ctx.messages) {
         return Ok(());
     }
-    let (extra, _) = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        extra = crate::mcp_config::configured(core, bot.id, None) => extra,
-    };
-    ctx.tools.extend(agent::tool_defs(&extra));
-    tools.extend(extra);
+    // A `chat` place gets no MCP tools (design-multi-speaker 5.2).
+    if place.as_ref().is_none_or(|p| p.tier == Tier::Full) {
+        let (extra, _) = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            extra = crate::mcp_config::configured(core, bot.id, None) => extra,
+        };
+        ctx.tools.extend(agent::tool_defs(&extra));
+        tools.extend(extra);
+    }
     // Only a batch with a message from the user gets a recall, after its inputs (before the skills notice; `recall.rs`).
     if by_user {
         recall::attach(core, &bot, &said.join("\n"), &mut ctx.messages);
     }
-    tell_skills(
-        core,
-        bot.thread_id,
-        skills::View {
-            bot: Some(bot.id),
-            project: None,
-        },
-        &mut ctx.messages,
-    );
+    let view = match &place {
+        Some(p) => place_skill_view(bot.id, p),
+        None => skill_view(bot.id),
+    };
+    tell_skills(core, bot.thread_id, view, &mut ctx.messages);
     // The turn = the trailing user inputs plus everything the loop appends.
     let turn_start = ctx
         .messages
         .iter()
         .rposition(|m| !matches!(m, Message::User { .. }))
         .map_or(0, |i| i + 1);
+    // Any conversation but the main one waits for one of the bot's `PLACE_TURNS` slots (design-multi-speaker
+    // 2.3); a usage limit wait gives it back meanwhile (`TurnSlot`).
+    let slot = if h.main {
+        None
+    } else {
+        let turns = h.lane.turns.clone();
+        if turns.available() == 0 {
+            h.set_status(core, "waiting");
+        }
+        let Some(held) = turns.acquire(&cancel).await else {
+            h.set_status(core, "idle");
+            return Ok(());
+        };
+        let (c, hh, cc) = (core.clone(), h.clone(), cancel.clone());
+        let on_queue = move |queued: bool| {
+            let status = if queued { "waiting" } else { "thinking" };
+            hh.set_status_if(&c, status, |_| !cc.is_cancelled());
+        };
+        Some(Arc::new(TurnSlot::new(
+            turns,
+            Some(held),
+            Box::new(on_queue),
+        )))
+    };
     h.set_status(core, "thinking");
 
     let cwd = core.data_dir.join("bots").join(bot_id.to_string());
     std::fs::create_dir_all(&cwd)?;
-    let attribution = Attribution {
-        thread_kind: "bot".into(),
-        bot_id: Some(bot_id),
-        ..Default::default()
-    };
+    let attribution = attribution(bot_id, place.is_some());
     let params = LoopParams {
         llm: core.llm.clone(),
         model: model.clone(),
@@ -1334,13 +1494,14 @@ async fn run_turn(
             web: None,
         },
         attribution: attribution.clone(),
-        slot: None,
+        slot,
     };
     let watcher = watch_status(core, h, &cancel);
     let result = async {
         let mut stop = agent::run(core, bot.thread_id, &mut ctx, &params).await?;
+        // Only the main conversation: in a place it would push small talk into acting (5.4).
         if action_check_needed(
-            by_user,
+            by_user && h.main,
             stop,
             &ctx.messages[turn_start.min(ctx.messages.len())..],
         ) && action_check(core, &bot, &model, &ctx.messages, turn_start, &cancel).await
@@ -1372,6 +1533,11 @@ async fn run_turn(
         .find(|m| matches!(m, Message::Assistant { .. }))
         .map(thread::visible_text)
         .unwrap_or_default();
+    // A place's bot that keeps quiet answers nothing (3.5); the mark stays in the thread.
+    let answer = match place.is_some() && places::is_no_reply(&answer) {
+        true => String::new(),
+        false => answer,
+    };
     // A routine notifies with its own result (`routines::fire`).
     let reported = !replies.is_empty();
     for r in replies {
@@ -1387,9 +1553,13 @@ async fn run_turn(
         "idle"
     };
     h.set_status(core, status);
-    crate::discord::turn_ended(core, bot_id, Some((&answer, stop)), &turn);
+    // Discord, the unread count and notifications follow the main conversation only: a place's reply is not
+    // for the owner (2.3), and its sending comes with Discord's places.
     let failed = stop == StopReason::Error;
-    if stop != StopReason::Aborted && (failed || !answer.trim().is_empty()) {
+    if h.main {
+        crate::discord::turn_ended(core, bot_id, Some((&answer, stop)), &turn);
+    }
+    if h.main && stop != StopReason::Aborted && (failed || !answer.trim().is_empty()) {
         // The user already has a reply sent to Discord.
         let notify = !reported && !crate::discord::in_discord(core, bot_id);
         crate::unread::reply_ended(core, &bot, &answer, failed, notify).await;
@@ -2718,5 +2888,262 @@ for line in sys.stdin:
         eventually(|| llm.done.load(Ordering::SeqCst) == 2).await;
         assert_eq!(llm.max.load(Ordering::SeqCst), 1);
         assert_eq!(llm.inner.seen.lock().unwrap().len(), 4);
+    }
+
+    fn place(core: &Core, bot: &Bot, channel: &str, tier: Tier) -> Place {
+        places::ensure(
+            core,
+            bot.id,
+            &places::NewPlace {
+                platform: "discord".into(),
+                kind: "channel".into(),
+                guild_id: Some("g1".into()),
+                channel_id: channel.into(),
+                name: "general".into(),
+                tier,
+            },
+        )
+        .unwrap()
+    }
+
+    fn said(text: &str) -> Vec<Content> {
+        vec![Content::Text {
+            text: places::mark("arx", 7, crate::now_ms(), true, text),
+        }]
+    }
+
+    /// A turn request of a place's conversation (not the update pass after it).
+    fn place_turn(c: &Context) -> bool {
+        c.system.iter().any(|s| s.text.contains("# Who is talking"))
+    }
+
+    /// `ScriptedLlm`, except that the first `held` requests wait until `open` gets a permit each.
+    struct Gate {
+        inner: Arc<ScriptedLlm>,
+        held: AtomicUsize,
+        waiting: AtomicUsize,
+        open: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl router::Llm for Gate {
+        fn stream(
+            &self,
+            model: &router::Model,
+            ctx: &Context,
+            opts: &StreamOptions,
+        ) -> router::EventStream {
+            let held = self
+                .held
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if !held {
+                return self.inner.stream(model, ctx, opts);
+            }
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let (inner, open) = (self.inner.clone(), self.open.clone());
+            let (model, ctx, opts) = (model.clone(), ctx.clone(), opts.clone());
+            Box::pin(futures::StreamExt::flatten(futures::stream::once(
+                async move {
+                    open.acquire().await.unwrap().forget();
+                    inner.stream(&model, &ctx, &opts)
+                },
+            )))
+        }
+    }
+
+    /// Messages in a place never cancel the running turn: they wait and go into the next turn together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn place_messages_wait_for_the_turn_and_are_batched() {
+        let llm = Arc::new(Gate {
+            inner: Arc::new(ScriptedLlm::new((0..6).map(|_| ScriptedLlm::text(NOOP)))),
+            held: AtomicUsize::new(1),
+            waiting: AtomicUsize::new(0),
+            open: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let (core, _dir) = core_with(llm.clone());
+        let bot = new_bot(&core);
+        let p = place(&core, &bot, "c1", Tier::Chat);
+
+        send_place_input(&core, p.id, said("first"), Some(7)).unwrap();
+        eventually(|| llm.waiting.load(Ordering::SeqCst) == 1).await;
+        send_place_input(&core, p.id, said("second"), Some(7)).unwrap();
+        send_place_input(&core, p.id, said("third"), None).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(place_status(&core, p.id).unwrap(), "thinking");
+        assert_eq!(texts(&core, p.thread_id).len(), 1);
+
+        llm.open.add_permits(1);
+        eventually(|| texts(&core, p.thread_id).len() == 5).await;
+        let t = texts(&core, p.thread_id);
+        assert!(t[0].contains("first") && t[2].contains("second") && t[3].contains("third"));
+        // The first reply was not cut off by the messages after it.
+        assert_eq!((t[1].as_str(), t[4].as_str()), (NOOP, NOOP));
+        eventually(|| place_status(&core, p.id).unwrap() == "idle").await;
+        let turns: Vec<Context> = llm
+            .inner
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| place_turn(c))
+            .cloned()
+            .collect();
+        assert_eq!(turns.len(), 2);
+        let last: Vec<String> = turns[1].messages[2..]
+            .iter()
+            .map(thread::visible_text)
+            .collect();
+        assert!(last.len() == 2 && last[0].contains("second") && last[1].contains("third"));
+        // The speakers are recorded; the main conversation saw none of it.
+        let rows = thread::events(&core, p.thread_id, None, 10).unwrap();
+        assert_eq!(rows[0].origin.as_deref(), Some("discord"));
+        assert!(texts(&core, bot.thread_id).is_empty());
+    }
+
+    /// A place's turn leaves the owner alone: no unread reply, notification, missed action check or bot status.
+    /// Keeping quiet (`<no-reply/>`) answers nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_place_turn_has_no_unread_notification_or_action_check() {
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text("hello there"),
+                ScriptedLlm::text(NOOP),
+                ScriptedLlm::text(places::NO_REPLY),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let p = place(&core, &bot, "c1", Tier::Chat);
+        let mut events = core.events.subscribe();
+
+        send_place_input(&core, p.id, said("hi, what are you up to?"), Some(7)).unwrap();
+        eventually(|| llm.seen.lock().unwrap().len() == 2).await;
+        eventually(|| place_status(&core, p.id).unwrap() == "idle").await;
+        assert_eq!(texts(&core, p.thread_id)[1], "hello there");
+        let (tx, rx) = oneshot::channel();
+        place_handle(&core, p.id)
+            .unwrap()
+            .send(Input::System {
+                text: "say something".into(),
+                reply: Some(tx),
+                chain: 0,
+            })
+            .unwrap();
+        assert_eq!(rx.await.unwrap(), "");
+        eventually(|| llm.seen.lock().unwrap().len() == 4).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Two turns and their update passes: no judge request.
+        assert_eq!(llm.seen.lock().unwrap().len(), 4);
+        assert_eq!(texts(&core, p.thread_id).last().unwrap(), places::NO_REPLY);
+
+        assert_eq!(get(&core, bot.id).unwrap().unread, 0);
+        assert_eq!(get(&core, bot.id).unwrap().status, "idle");
+        let mut place_statuses = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                CoreEvent::PlaceStatus {
+                    place_id, status, ..
+                } if place_id == p.id => place_statuses.push(status),
+                CoreEvent::BotStatus { .. }
+                | CoreEvent::Notification(_)
+                | CoreEvent::BotUnread { .. } => {
+                    panic!("{ev:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(place_statuses, ["thinking", "idle", "thinking", "idle"]);
+    }
+
+    /// A bot runs `PLACE_TURNS` place turns at once; the next waits for a slot. The main conversation takes none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn place_turns_of_a_bot_run_two_at_a_time() {
+        let llm = Arc::new(testutil::Hanging {
+            inner: Arc::new(ScriptedLlm::new(vec![])),
+            hang: AtomicUsize::new(4),
+        });
+        let (core, _dir) = core_with(llm.clone());
+        let bot = new_bot(&core);
+        let ps: Vec<Place> = ["c1", "c2", "c3"]
+            .iter()
+            .map(|c| place(&core, &bot, c, Tier::Chat))
+            .collect();
+        for p in &ps {
+            send_place_input(&core, p.id, said("hey"), Some(7)).unwrap();
+        }
+        eventually(|| llm.hang.load(Ordering::SeqCst) == 2).await;
+        let statuses = || -> Vec<String> {
+            ps.iter()
+                .map(|p| place_status(&core, p.id).unwrap())
+                .collect()
+        };
+        eventually(|| statuses().iter().filter(|s| *s == "waiting").count() == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(llm.hang.load(Ordering::SeqCst), 2);
+
+        send_user_message(&core, bot.id, "main".into()).unwrap();
+        eventually(|| llm.hang.load(Ordering::SeqCst) == 1).await;
+
+        let running = ps
+            .iter()
+            .find(|p| place_status(&core, p.id).unwrap() == "thinking")
+            .unwrap();
+        cancel_place(&core, running.id).unwrap();
+        eventually(|| llm.hang.load(Ordering::SeqCst) == 0).await;
+        assert!(!statuses().iter().any(|s| s == "waiting"));
+
+        cancel(&core, bot.id);
+        for p in &ps {
+            cancel_place(&core, p.id).unwrap();
+        }
+    }
+
+    /// A `chat` place gets web search, memory and the bot's own skills only (design-multi-speaker 5.2); a `full`
+    /// place the main conversation's tools.
+    #[test]
+    fn a_chat_place_has_no_shell_files_tasks_or_reports() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = new_bot(&core);
+        let chat = place(&core, &bot, "c1", Tier::Chat);
+        let names = |p: &Place| -> Vec<String> {
+            agent::tool_defs(&tools_for(&core, &bot, Some(p)))
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+        let mut got = names(&chat);
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "memory_add",
+                "memory_get",
+                "memory_remove",
+                "memory_search",
+                "memory_update",
+                "skill",
+                "web_search"
+            ]
+        );
+        for absent in [
+            "bash",
+            "read",
+            "write",
+            "task_create",
+            "report",
+            "ask_user",
+            "skill_manage",
+        ] {
+            assert!(!got.iter().any(|n| n == absent), "{absent}");
+        }
+        let full = place(&core, &bot, "c2", Tier::Full);
+        assert_eq!(names(&full), tool_names(&core, &bot));
+        assert_eq!(
+            tools_for(&core, &bot, None).len(),
+            bot_tools(&core, &bot).len()
+        );
+        assert!(place_skill_view(bot.id, &chat).own_only);
+        assert!(!place_skill_view(bot.id, &full).own_only);
     }
 }

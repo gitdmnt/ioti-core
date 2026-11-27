@@ -321,7 +321,8 @@ fn collisions_follow_the_location_order() {
     assert_eq!(
         summary(View {
             bot: Some(1),
-            project: None
+            project: None,
+            ..Default::default()
         }),
         [
             t("w", "bot w", true),
@@ -336,6 +337,7 @@ fn collisions_follow_the_location_order() {
     let task = summary(View {
         bot: Some(1),
         project: Some(5),
+        ..Default::default()
     });
     assert_eq!(
         &task[..3],
@@ -349,7 +351,8 @@ fn collisions_follow_the_location_order() {
     assert_eq!(
         summary(View {
             bot: Some(2),
-            project: None
+            project: None,
+            ..Default::default()
         }),
         [
             t("x", "user x", true),
@@ -370,6 +373,7 @@ fn collisions_follow_the_location_order() {
         View {
             bot: Some(1),
             project: None,
+            ..Default::default()
         },
     );
     let xs: Vec<_> = resolved.iter().filter(|r| r.skill.name == "x").collect();
@@ -579,6 +583,7 @@ fn view(bot: i64) -> View {
     View {
         bot: Some(bot),
         project: None,
+        ..Default::default()
     }
 }
 
@@ -624,6 +629,34 @@ fn every_bot_sees_a_global_skill_and_a_hand_placed_one_is_found() {
     );
     assert!(section(&e, a.id).contains("- mine: Only A"));
     assert!(!section(&e, b.id).contains("mine"));
+}
+
+/// A `chat` place's view (`own_only`, design-multi-speaker 5.2) sees the bot's own skills and no global one.
+#[test]
+fn an_own_only_view_sees_the_bots_own_skills_alone() {
+    let e = env();
+    let a = new_bot(&e, "A");
+    write_skill(
+        &shared_dir(&e.data),
+        "writing",
+        &skill_text("writing", "Global"),
+    );
+    write_skill(
+        &bot_dir(&e.data, a.id),
+        "mine",
+        &skill_text("mine", "Only A"),
+    );
+    let own = View {
+        own_only: true,
+        ..view(a.id)
+    };
+    let s = render_section(&e.core, own).0;
+    assert!(
+        s.contains("- mine: Only A") && !s.contains("writing"),
+        "{s}"
+    );
+    assert!(section(&e, a.id).contains("- writing: Global"));
+    assert!(read(&e.core, own, None, "writing", None).is_err());
 }
 
 #[test]
@@ -1250,7 +1283,8 @@ fn supporting_files_come_back_and_created_ones_go_away() {
             &e.core,
             View {
                 bot: None,
-                project: None
+                project: None,
+                ..Default::default()
             },
             "g"
         )
@@ -2479,6 +2513,7 @@ fn a_task_reads_its_repositorys_skills_from_its_worktree() {
     let view = View {
         bot: Some(a.id),
         project: Some(1),
+        ..Default::default()
     };
     let own = read(&e.core, view, Some(task), "r", None).unwrap();
     assert!(
@@ -2515,6 +2550,7 @@ fn the_review_changes_the_projects_copy_of_a_repository_skill() {
     let view = View {
         bot: Some(a.id),
         project: Some(1),
+        ..Default::default()
     };
     let untouched = |e: &Env| {
         assert_eq!(skill_file(&r), main);
@@ -2601,6 +2637,7 @@ fn the_review_changes_the_projects_copy_of_a_repository_skill() {
     let main_bot = View {
         bot: Some(a.id),
         project: None,
+        ..Default::default()
     };
     assert!(find(&e.core, main_bot, "r").is_err());
     let entry = |e: &Env, id: i64| {

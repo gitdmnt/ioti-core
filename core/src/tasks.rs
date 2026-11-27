@@ -343,6 +343,7 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         crate::skills::View {
             bot: Some(bot_id),
             project: input.project_id,
+            ..Default::default()
         },
         &input.skills,
         &input.instruction(crate::scope::checked(core)),
@@ -502,6 +503,7 @@ fn skill_view(t: &Task) -> crate::skills::View {
     crate::skills::View {
         bot: Some(t.bot_id),
         project: t.project_id,
+        ..Default::default()
     }
 }
 

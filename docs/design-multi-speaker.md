@@ -661,6 +661,23 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 
 ### P3 場と場の会話
 
+実装済み。
+場の台帳と印は `core/src/places.rs` にある (`ensure`、`get`、`by_thread`、`list`、`set_tier`、`mark`、`NO_REPLY`、`is_no_reply`)。
+`set_tier` は段階を変えると thread の epoch を進める (5.1)。
+`bots::send_place_input` は取り消しをせずに列へ送るだけなので、3.4 の `Input::User` の `interrupt` は足していない。
+取り消すかどうかは送る関数で決まり、列は入力の種類を見なくてよいからである。
+場の取り消しは `bots::cancel_place`、場の状態は `bots::place_status` (メモリにだけ持つ) と `CoreEvent::PlaceStatus` で見る。
+並行数の上限 (`PLACE_TURNS`、2) はボットごとの `Lane` の枠で、メインの会話は枠を取らない。
+メインの会話がいまと同じ時刻に動くようにするためである。
+枠は `LoopParams::slot` に渡すので、利用枠の待ちの間は枠を返す。
+`run_turn` の未読、通知、`discord::turn_ended`、取りこぼしの確認、フォームの知らせはメインの列でだけ行う (P2 で場の列にも走っていた点を直した)。
+`chat` の段階では MCP のツールも入れず、スキルの一覧と `skill` はボット自身のスキルだけを見る (`skills::View::own_only`)。
+場の要約の指示には、誰が何を話したかと話者ごとの約束を残す文を足した (2.4)。
+再起動のときは、途中で止まった場のターンも `bots::start` が続きから回す。
+記憶のツールの範囲と更新パスは P4 まで今のままである。
+このため、`chat` の場でも記憶のツールは先導する案件の記憶を読み書きでき、場のターンの後の更新パスは USER.md に書きうる。
+Discord につなぐのは P7 なので、それまで場の会話に外から入力は届かない。
+
 - `places` の表と kind `channel` の thread。
 - `bots::send_place_input(core, place_id, content, speaker)` (取り消さない)、`place_handle`、`CoreEvent::PlaceStatus`、ボットごとの並行数の上限。
 - `prefix::for_place`、チャンネル用の役割の文、発言の頭の印と置き換え (3.2)、`<no-reply/>` (3.5)。

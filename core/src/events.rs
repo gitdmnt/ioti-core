@@ -35,6 +35,13 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
+    /// The status of a place's conversation (`places.rs`), the same values as `BotStatus`. Kept in memory only:
+    /// `bots.status` is the main conversation's.
+    PlaceStatus {
+        place_id: i64,
+        bot_id: i64,
+        status: String,
+    },
     /// The messages queued for a bot (`bots::queued`) changed: one was queued, started its turn or was taken back.
     QueueChanged {
         bot_id: i64,

@@ -187,6 +187,7 @@ impl Manage {
         let view = View {
             bot: Some(bot),
             project,
+            ..Default::default()
         };
         if a.action == "create" {
             let target = match (actor, a.scope.as_deref().unwrap_or("bot")) {

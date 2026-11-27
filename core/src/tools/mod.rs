@@ -163,12 +163,21 @@ pub fn routine_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
 
 /// `skill`: reads the skills the bot sees, plus the ones of `project` for a task in one.
 pub fn skill_tool(core: &Arc<Core>, bot_id: i64, project: Option<i64>) -> Arc<dyn Tool> {
-    Arc::new(skills::Read {
-        core: core.clone(),
-        view: crate::skills::View {
+    skill_view_tool(
+        core,
+        crate::skills::View {
             bot: Some(bot_id),
             project,
+            ..Default::default()
         },
+    )
+}
+
+/// `skill` over the skills of `view`.
+pub fn skill_view_tool(core: &Arc<Core>, view: crate::skills::View) -> Arc<dyn Tool> {
+    Arc::new(skills::Read {
+        core: core.clone(),
+        view,
     })
 }
 

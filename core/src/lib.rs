@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod mcp_config;
 pub mod memory;
 pub mod persona;
+pub mod places;
 pub mod prefix;
 pub mod recall;
 pub mod report_images;

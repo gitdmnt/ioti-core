@@ -74,10 +74,12 @@ impl Actor {
             Actor::Bot(bot) => Some(View {
                 bot: Some(bot),
                 project: None,
+                ..Default::default()
             }),
             Actor::Review { bot, project, .. } => Some(View {
                 bot: Some(bot),
                 project,
+                ..Default::default()
             }),
         }
     }
@@ -497,14 +499,17 @@ fn target_view(target: Target, actor: Actor) -> View {
         Target::Bot(id) => View {
             bot: Some(id),
             project: None,
+            ..Default::default()
         },
         Target::Managed(Scope::Project(p)) => View {
             bot: actor.view().and_then(|v| v.bot),
             project: Some(p),
+            ..Default::default()
         },
         Target::Managed(Scope::Bot(id)) => View {
             bot: Some(id),
             project: None,
+            ..Default::default()
         },
         Target::Shared | Target::Managed(Scope::All) => actor.view().unwrap_or_default(),
     }

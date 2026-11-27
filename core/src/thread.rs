@@ -36,7 +36,8 @@ pub enum EventItem {
     Summary { text: String },
 }
 
-/// kind: bot|task|forget|skill (a skill review; emptied when it ends, `skills_review.rs`)
+/// kind: bot|task|forget|skill (a skill review; emptied when it ends, `skills_review.rs`)|channel (a place's
+/// conversation, `places.rs`)
 pub fn create(core: &Core, kind: &str, bot_id: Option<i64>) -> anyhow::Result<i64> {
     core.db.with(|c| {
         c.execute(
@@ -49,7 +50,7 @@ pub fn create(core: &Core, kind: &str, bot_id: Option<i64>) -> anyhow::Result<i6
 
 /// Appends a message at the thread's current epoch, indexes its text in events_fts, emits ThreadChanged.
 pub fn append_message(core: &Core, thread_id: i64, msg: &Message) -> anyhow::Result<i64> {
-    append(core, thread_id, msg, None, None)
+    append(core, thread_id, msg, None)
 }
 
 /// `append_message` for a user-role input, recording its origin: human|bot|system.
@@ -70,7 +71,7 @@ pub fn append_input_as(
     origin: &str,
     speaker: Option<i64>,
 ) -> anyhow::Result<i64> {
-    append(core, thread_id, msg, Some(origin), speaker)
+    append(core, thread_id, msg, Some((origin, speaker)))
 }
 
 /// How a harness note starts: `<harness-note kind="..." ...>`.
@@ -88,7 +89,7 @@ pub fn is_note(msg: &Message) -> bool {
 
 /// Appends a harness note (origin `note`). `attrs` go into the opening tag, e.g. `kind="report" entry="3"`.
 pub fn append_note(core: &Core, thread_id: i64, attrs: &str, text: &str) -> anyhow::Result<i64> {
-    append(core, thread_id, &note(attrs, text), Some("note"), None)
+    append(core, thread_id, &note(attrs, text), Some(("note", None)))
 }
 
 /// The message `append_note` stores, for a caller that also hands it to the running turn.
@@ -105,17 +106,14 @@ fn append(
     core: &Core,
     thread_id: i64,
     msg: &Message,
-    origin: Option<&str>,
-    speaker: Option<i64>,
+    input: Option<(&str, Option<i64>)>,
 ) -> anyhow::Result<i64> {
     let body = serde_json::to_string(msg)?;
     let text = plain_text(msg);
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         let epoch = epoch_of(&tx, thread_id)?;
-        let id = insert_event(
-            &tx, thread_id, epoch, "message", &body, &text, origin, speaker,
-        )?;
+        let id = insert_event(&tx, thread_id, epoch, "message", &body, &text, input)?;
         tx.commit()?;
         Ok(id)
     })?;
@@ -287,11 +285,10 @@ pub fn commit_compaction(
             &summary_body,
             summary,
             None,
-            None,
         )?;
         for (body, text) in &tail {
             // ponytail: the re-appended tail loses `origin`; `events` falls back to inferring it.
-            insert_event(&tx, thread_id, epoch, "message", body, text, None, None)?;
+            insert_event(&tx, thread_id, epoch, "message", body, text, None)?;
         }
         tx.commit()?;
         Ok(epoch)
@@ -311,6 +308,8 @@ fn infer_origin(thread_kind: &str, msg: &Message) -> &'static str {
     match thread_kind {
         "bot" => "human",
         "task" => "bot",
+        // A place's messages come from its platform (`places.rs`); only Discord is one.
+        "channel" => "discord",
         _ => "system",
     }
 }
@@ -390,9 +389,11 @@ fn insert_event(
     kind: &str,
     body: &str,
     text: &str,
-    origin: Option<&str>,
-    speaker: Option<i64>,
+    // A user-role input's origin and who wrote it (`speakers.id`; None = the owner). None = infer the origin.
+    input: Option<(&str, Option<i64>)>,
 ) -> anyhow::Result<i64> {
+    let (origin, speaker) = input.unzip();
+    let speaker = speaker.flatten();
     c.execute(
         "INSERT INTO events(thread_id, epoch, kind, body, created_at, origin, speaker_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![thread_id, epoch, kind, body, now_ms(), origin, speaker],

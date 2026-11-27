@@ -18,13 +18,31 @@ CREATE TABLE IF NOT EXISTS bots (
 );
 
 -- kind: 'bot' (the bot's eternal thread, one per bot), 'task' (one per sub-agent task, bot_id = owner), 'forget',
--- 'skill' (one per skill review, bot_id = the task's owner; emptied when the review ends)
+-- 'skill' (one per skill review, bot_id = the task's owner; emptied when the review ends), 'channel' (a place's
+-- conversation, one per `places` row)
 CREATE TABLE IF NOT EXISTS threads (
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL,
   bot_id INTEGER REFERENCES bots(id) ON DELETE CASCADE,
   epoch INTEGER NOT NULL DEFAULT 0,   -- compaction epoch; frozen prefix is keyed by it
   created_at INTEGER NOT NULL
+);
+
+-- A place where the bot talks besides its main conversation (design-multi-speaker 2.2): a server channel (or a
+-- Discord thread in one) or a DM with someone other than the owner. One thread of kind 'channel' each.
+-- Content-bearing column (forget scope): name.
+CREATE TABLE IF NOT EXISTS places (
+  id INTEGER PRIMARY KEY,
+  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL,            -- discord
+  kind TEXT NOT NULL,                -- channel | dm
+  guild_id TEXT,                     -- the server; NULL = a DM
+  channel_id TEXT NOT NULL,          -- for a Discord thread, the thread's id
+  name TEXT NOT NULL DEFAULT '',     -- #channel name (shown in the place's prefix)
+  tier TEXT NOT NULL DEFAULT 'chat', -- chat | full: the tools of its conversation (design-multi-speaker 5.2)
+  created_at INTEGER NOT NULL,
+  UNIQUE (bot_id, platform, channel_id)
 );
 
 -- Sub-agent tasks delegated by a bot (the orchestrator). The instruction is the first user message of the task
