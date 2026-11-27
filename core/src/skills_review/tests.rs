@@ -404,11 +404,11 @@ fn requested(core: &Core, thread_id: i64, ago: i64) {
         .unwrap();
 }
 
-fn loop_params(core: &Core, task: &Task) -> LoopParams {
+fn loop_params(core: &Arc<Core>, task: &Task) -> LoopParams {
     LoopParams {
         llm: core.llm.clone(),
         model: testutil::model(200_000),
-        tools: tools::coding_tools(),
+        tools: tools::coding_tools(core),
         opts: StreamOptions::default(),
         max_steps: 10,
         tool_cx: ToolCx {
@@ -416,7 +416,7 @@ fn loop_params(core: &Core, task: &Task) -> LoopParams {
             cwd: core.data_dir.clone(),
             cancel: CancellationToken::new(),
             spill_dir: None,
-            web: None,
+            model: None,
         },
         attribution: Attribution::default(),
         slot: None,

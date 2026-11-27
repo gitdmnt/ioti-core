@@ -753,7 +753,7 @@ mod tests {
             cwd: dir.to_path_buf(),
             cancel: CancellationToken::new(),
             spill_dir: None,
-            web: None,
+            model: None,
         }
     }
 

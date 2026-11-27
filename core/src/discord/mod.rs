@@ -913,11 +913,10 @@ async fn fetch_image(a: &Attachment) -> Option<Content> {
         .error_for_status()
         .ok()?;
     let bytes = resp.bytes().await.ok()?;
-    let img = tokio::task::spawn_blocking(move || {
-        crate::web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET)
-    })
-    .await
-    .ok()??;
+    let img =
+        tokio::task::spawn_blocking(move || web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET))
+            .await
+            .ok()??;
     Some(Content::Image {
         mime_type: img.mime_type,
         data: base64::engine::general_purpose::STANDARD.encode(img.buffer),

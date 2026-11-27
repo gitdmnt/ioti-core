@@ -34,9 +34,9 @@ pub struct ToolCx {
     /// This thread's spilled tool outputs, readable by `read`/`grep` besides `cwd`.
     /// `run` always sets it (`data_dir/tool-outputs/<thread_id>`); construct with `None`.
     pub spill_dir: Option<PathBuf>,
-    /// Credentials, catalog and session model for `web_search`/`web_fetch`.
-    /// `run` always sets it from `Core` and `LoopParams::model`; construct with `None`.
-    pub web: Option<crate::web::WebEnv>,
+    /// The model driving the calling thread (`hosted` web search runs through its provider).
+    /// `run` always sets it from `LoopParams::model`; construct with `None`.
+    pub model: Option<Model>,
 }
 
 /// Where oversized tool results of a thread are written.
@@ -448,7 +448,7 @@ async fn execute_calls(
     let cancel = &p.tool_cx.cancel;
     let tool_cx = ToolCx {
         spill_dir: Some(spill_dir(core, thread_id)),
-        web: Some(crate::web::WebEnv::new(core, Some(p.model.clone()))),
+        model: Some(p.model.clone()),
         ..p.tool_cx.clone()
     };
     for (id, name, args) in calls {
@@ -891,11 +891,11 @@ mod tests {
     use super::*;
     use crate::tools;
 
-    fn params(core: &Core, thread_id: i64, cwd: PathBuf) -> LoopParams {
+    fn params(core: &Arc<Core>, thread_id: i64, cwd: PathBuf) -> LoopParams {
         LoopParams {
             llm: core.llm.clone(),
             model: testutil::model(200_000),
-            tools: tools::coding_tools(),
+            tools: tools::coding_tools(core),
             opts: StreamOptions::default(),
             max_steps: 10,
             tool_cx: ToolCx {
@@ -903,7 +903,7 @@ mod tests {
                 cwd,
                 cancel: CancellationToken::new(),
                 spill_dir: None,
-                web: None,
+                model: None,
             },
             attribution: Attribution {
                 thread_kind: "task".into(),
@@ -920,7 +920,7 @@ mod tests {
         }
     }
 
-    async fn run_one(core: &Core, cwd: PathBuf, prompt: &str) -> (i64, StopReason, Context) {
+    async fn run_one(core: &Arc<Core>, cwd: PathBuf, prompt: &str) -> (i64, StopReason, Context) {
         let thread_id = thread::create(core, None).unwrap();
         let msg = user(prompt);
         thread::append_message(core, thread_id, &msg).unwrap();

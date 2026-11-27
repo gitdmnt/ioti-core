@@ -33,7 +33,6 @@ pub mod tasks;
 pub mod thread;
 pub mod tools;
 pub mod unread;
-pub mod web;
 
 // CoreProjects
 pub mod build_env;
@@ -110,7 +109,6 @@ impl Core {
         // The global skills directory exists from the start (the user drops skills there), and the table is
         // brought in line with whatever is on disk.
         skills::init(&core);
-        tools::init_x_search(&web::WebEnv::new(&core, None));
         Ok(core)
     }
 

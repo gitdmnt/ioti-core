@@ -1,28 +1,21 @@
 //! `web_search` (omp `web/search/index.ts` `WebSearchTool`): runs the search chain in
 //! [`web::search::chain`].
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use router::ToolDef;
 use serde_json::{Value, json};
 
-use super::parse;
+use super::{parse, web_env};
+use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use web::WebCx;
 use web::search::chain::{SearchQueryParams, execute_search, x_search_available};
 
-use crate::web::WebEnv;
-
 /// Whether the X operators are advertised, fixed at the process's first check so auth changes
 /// do not rewrite the description (and invalidate the prompt cache) mid-session.
 static X_SEARCH: OnceLock<bool> = OnceLock::new();
-
-/// Decide once, at startup, whether the description advertises X search (xAI credentials exist).
-/// Never decided mid-session: a changed tool description would bust the prompt cache.
-pub fn init_x_search(env: &WebEnv) -> bool {
-    *X_SEARCH.get_or_init(|| x_search_available(&env.0))
-}
 
 /// omp `prompts/tools/web-search.md` rendered.
 fn description(x_search: bool) -> String {
@@ -40,7 +33,19 @@ fn description(x_search: bool) -> String {
     lines.join("\n")
 }
 
-pub struct WebSearch;
+pub struct WebSearch {
+    core: Arc<Core>,
+}
+
+impl WebSearch {
+    /// Also decides, at the process's first `web_search`, whether the description advertises X
+    /// search (xAI credentials exist). Never decided again: a changed tool description would bust
+    /// the prompt cache.
+    pub fn new(core: &Arc<Core>) -> Self {
+        X_SEARCH.get_or_init(|| x_search_available(&web_env(core, None)));
+        Self { core: core.clone() }
+    }
+}
 
 fn schema() -> Value {
     json!({
@@ -72,11 +77,8 @@ impl Tool for WebSearch {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let Some(crate::web::WebEnv(env)) = cx.web.clone() else {
-                return ToolOutput::error("web tools are unavailable in this context");
-            };
             let wcx = WebCx {
-                env,
+                env: web_env(&self.core, cx.model.clone()),
                 cancel: cx.cancel.clone(),
             };
             match execute_search(&params, &wcx).await {

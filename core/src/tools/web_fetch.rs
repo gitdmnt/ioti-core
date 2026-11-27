@@ -1,6 +1,7 @@
 //! `web_fetch`: read a URL as text/markdown (omp's URL reads, `tools/fetch.ts` `executeReadUrl`). A
 //! channel's copy reads public addresses only (`WebFetch::public_only`, `web::guard`).
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
@@ -8,19 +9,29 @@ use router::{Content, ToolDef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::parse;
+use super::{parse, web_env};
+use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use web::fetch::page::{page_url_output, render_selector};
 use web::fetch::selector::{ParsedSelector, parse_read_url_target};
 use web::fetch::{FETCH_DEFAULT_MAX_LINES, fetch_read_url};
 use web::{WebCx, guard};
 
-#[derive(Default)]
 pub struct WebFetch {
+    core: Arc<Core>,
     /// Refuse internal addresses (loopback, private, link-local, metadata, ...), redirects to them included:
     /// the copy of a conversation with a channel (design-multi-speaker 5.3). The default conversation's reads
     /// anything.
     pub public_only: bool,
+}
+
+impl WebFetch {
+    pub fn new(core: &Arc<Core>, public_only: bool) -> Self {
+        Self {
+            core: core.clone(),
+            public_only,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -90,9 +101,6 @@ impl Tool for WebFetch {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let Some(crate::web::WebEnv(env)) = cx.web.clone() else {
-                return ToolOutput::error("web tools are unavailable in this context");
-            };
             let input = a.url.trim();
             // A bare host (`example.com/docs:5`) reads as https.
             let target = match parse_read_url_target(input) {
@@ -110,7 +118,7 @@ impl Tool for WebFetch {
             };
             let raw = a.raw || target.sel.is_raw();
             let web = WebCx {
-                env,
+                env: web_env(&self.core, cx.model.clone()),
                 cancel: cx.cancel.clone(),
             };
             let read = fetch_read_url(&target.path, raw, &web);
@@ -206,9 +214,9 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: Default::default(),
             spill_dir: None,
-            web: Some(crate::web::WebEnv::new(&core, None)),
+            model: None,
         };
-        let open = WebFetch::default()
+        let open = WebFetch::new(&core, false)
             .call(json!({"url": format!("http://127.0.0.1:{port}/")}), &cx)
             .await;
         assert!(
@@ -216,7 +224,7 @@ mod tests {
             "{open:?}"
         );
 
-        let public = WebFetch { public_only: true };
+        let public = WebFetch::new(&core, true);
         for url in [
             format!("http://127.0.0.1:{port}/"),
             format!("http://localhost:{port}/"),

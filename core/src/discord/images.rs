@@ -370,7 +370,7 @@ pub fn fit(data: Vec<u8>, max: usize) -> Option<(Vec<u8>, &'static str)> {
         let mime = router::sniff_image(&data)?;
         return Some((data, ext(mime)));
     }
-    let img = crate::web::fetch::binary::resize_image(&data, max)?;
+    let img = web::fetch::binary::resize_image(&data, max)?;
     (img.buffer.len() <= max).then(|| (img.buffer, ext(&img.mime_type)))
 }
 

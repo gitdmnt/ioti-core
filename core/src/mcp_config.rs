@@ -524,7 +524,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: tokio_util::sync::CancellationToken::new(),
             spill_dir: None,
-            web: None,
+            model: None,
         };
         let output = tools[0].call(json!({"path":"note.md"}), &cx).await;
         assert!(!output.is_error);
@@ -649,7 +649,7 @@ for line in sys.stdin:
             cwd: dir.path().to_path_buf(),
             cancel: tokio_util::sync::CancellationToken::new(),
             spill_dir: None,
-            web: None,
+            model: None,
         };
         let read = tools[0].call(json!({"path":"brief.md"}), &cx).await;
         assert!(!read.is_error);

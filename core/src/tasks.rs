@@ -1350,7 +1350,7 @@ fn prepare(
             cwd,
             cancel: cancel.clone(),
             spill_dir: None,
-            web: None,
+            model: None,
         },
         attribution: Attribution {
             thread_kind: "task".into(),
@@ -3107,7 +3107,7 @@ for line in sys.stdin:
             cwd: std::env::temp_dir(),
             cancel: Default::default(),
             spill_dir: None,
-            web: None,
+            model: None,
         };
         let out = tool.call(args, &cx).await;
         let text = out

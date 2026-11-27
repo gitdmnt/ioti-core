@@ -15,11 +15,10 @@ mod tasks;
 mod web_fetch;
 mod web_search;
 
-pub use web_search::init_x_search;
-
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use router::Model;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -27,7 +26,7 @@ use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 
 /// read, write, edit, bash, grep, glob (confined to `ToolCx::cwd`), web_search, web_fetch.
-pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
+pub fn coding_tools(core: &Arc<Core>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(fs::Read),
         Arc::new(fs::Write),
@@ -35,14 +34,14 @@ pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(shell::Bash),
         Arc::new(search::Grep::default()),
         Arc::new(search::Glob),
-        Arc::new(web_search::WebSearch),
-        Arc::new(web_fetch::WebFetch::default()),
+        Arc::new(web_search::WebSearch::new(core)),
+        Arc::new(web_fetch::WebFetch::new(core, false)),
     ]
 }
 
 /// The coding tools and `image_generate` named in `Bot.tools`; empty = all of them.
 pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dyn Tool>> {
-    let mut all = coding_tools();
+    let mut all = coding_tools(core);
     if let Some(b) = all.iter_mut().find(|t| t.def().name == "bash") {
         *b = Arc::new(shell::ConfiguredBash { core: core.clone() });
     }
@@ -58,22 +57,44 @@ pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dy
 
 /// `web_search` and the `web_fetch` that reads public addresses only (`web::guard`), which a conversation with a
 /// channel has whatever the bot's tools (design-multi-speaker 5.3, design-thread-unification 4.5).
-pub fn channel_web_tools() -> Vec<Arc<dyn Tool>> {
+pub fn channel_web_tools(core: &Arc<Core>) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(web_search::WebSearch),
-        Arc::new(web_fetch::WebFetch { public_only: true }),
+        Arc::new(web_search::WebSearch::new(core)),
+        Arc::new(web_fetch::WebFetch::new(core, true)),
     ]
 }
 
 /// read, grep, glob, web_search, web_fetch (inspection-only agents).
-pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
+pub fn read_only_tools(core: &Arc<Core>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(fs::Read),
         Arc::new(search::Grep::default()),
         Arc::new(search::Glob),
-        Arc::new(web_search::WebSearch),
-        Arc::new(web_fetch::WebFetch::default()),
+        Arc::new(web_search::WebSearch::new(core)),
+        Arc::new(web_fetch::WebFetch::new(core, false)),
     ]
+}
+
+/// The `web` crate's environment for a call: credentials and catalog of `core`, settings from its DB,
+/// the cache next to the DB file, and the calling thread's model.
+fn web_env(core: &Core, model: Option<Model>) -> web::WebEnv {
+    let db = core.db.clone();
+    let db_path = core
+        .db
+        .with(|conn| Ok(conn.path().map(str::to_string)))
+        .ok()
+        .flatten()
+        .filter(|p| !p.is_empty());
+    web::WebEnv {
+        auth: core.auth.clone(),
+        catalog: core.catalog.clone(),
+        settings: Arc::new(move |key| db.setting(key).ok().flatten()),
+        cache_dir: db_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent())
+            .map(Path::to_path_buf),
+        model,
+    }
 }
 
 /// memory_search, memory_get, memory_add, memory_update, memory_remove over the bot's memories and the projects it leads.
@@ -296,8 +317,19 @@ pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<d
 
 /// Selectable tool names (`Bot.tools`), sorted: the coding tools and `image_generate`.
 pub fn names() -> Vec<String> {
-    let mut names: Vec<String> = coding_tools().iter().map(|t| t.def().name).collect();
-    names.push(image::NAME.into());
+    let mut names: Vec<String> = [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "grep",
+        "glob",
+        "web_search",
+        "web_fetch",
+        image::NAME,
+    ]
+    .map(String::from)
+    .into();
     names.sort();
     names
 }

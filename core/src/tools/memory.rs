@@ -605,7 +605,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             cancel: Default::default(),
             spill_dir: None,
-            web: None,
+            model: None,
         };
         let add = Add {
             core: core.clone(),
@@ -710,7 +710,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             cancel: Default::default(),
             spill_dir: None,
-            web: None,
+            model: None,
         };
         let search = Search {
             core: core.clone(),

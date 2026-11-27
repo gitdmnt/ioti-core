@@ -506,7 +506,7 @@ for line in sys.stdin:
             cwd: std::env::temp_dir(),
             cancel: tokio_util::sync::CancellationToken::new(),
             spill_dir: None,
-            web: None,
+            model: None,
         };
         let output = tools[0].call(json!({"text":"through adapter"}), &cx).await;
         assert!(!output.is_error);

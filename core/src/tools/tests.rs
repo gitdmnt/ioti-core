@@ -9,15 +9,20 @@ fn cx(dir: &Path) -> ToolCx {
         cwd: dir.to_path_buf(),
         cancel: CancellationToken::new(),
         spill_dir: None,
-        web: None,
+        model: None,
     }
 }
 
 fn tool(name: &str) -> Arc<dyn Tool> {
-    coding_tools()
-        .into_iter()
-        .find(|t| t.def().name == name)
-        .unwrap()
+    match name {
+        "read" => Arc::new(fs::Read),
+        "write" => Arc::new(fs::Write),
+        "edit" => Arc::new(fs::Edit),
+        "bash" => Arc::new(shell::Bash),
+        "grep" => Arc::new(search::Grep::default()),
+        "glob" => Arc::new(search::Glob),
+        _ => unreachable!("{name}"),
+    }
 }
 
 fn text(out: &ToolOutput) -> String {
@@ -726,7 +731,10 @@ async fn bash_runs_in_cwd_and_times_out() {
 
 #[test]
 fn descriptions_are_short() {
-    for t in coding_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let core =
+        crate::projects::tests::core_with(Arc::new(router::ScriptedLlm::default()), dir.path());
+    for t in coding_tools(&core) {
         assert!(t.def().description.len() < 4_000);
     }
     assert!(image::schema().to_string().len() + image::DESCRIPTION.len() < 4_000);
@@ -798,7 +806,7 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
             json!({"path": mine_file}),
             &super::super::agent::ToolCx {
                 spill_dir: None,
-                web: None,
+                model: None,
                 ..cx.clone()
             },
         )

@@ -257,7 +257,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             cancel: Default::default(),
             spill_dir: None,
-            web: None,
+            model: None,
         };
         let tool = tools.iter().find(|t| t.def().name == name).unwrap();
         let out = tool.call(args, &cx).await;

@@ -1403,7 +1403,7 @@ async fn run_pass(
                 cwd: core.data_dir.clone(),
                 cancel,
                 spill_dir: None,
-                web: None,
+                model: None,
             },
             attribution: Attribution {
                 thread_kind: "forget".into(),

@@ -433,7 +433,7 @@ impl Review {
                 cwd,
                 cancel: self.cancel.clone(),
                 spill_dir: None,
-                web: None,
+                model: None,
             },
             attribution: Attribution {
                 thread_kind: "skill".into(),

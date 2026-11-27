@@ -1164,7 +1164,7 @@ fn tools_for(
             }
         }
         all.retain(|t| !matches!(t.def().name.as_str(), "web_search" | "web_fetch"));
-        all.extend(tools::channel_web_tools());
+        all.extend(tools::channel_web_tools(core));
     }
     allow(&thread::tools(core, conv.thread_id)?, &mut all);
     Ok(all)
@@ -1585,7 +1585,7 @@ async fn run_turn(
             cwd,
             cancel: cancel.clone(),
             spill_dir: None,
-            web: None,
+            model: None,
         },
         attribution: attribution.clone(),
         slot,
@@ -3338,7 +3338,7 @@ for line in sys.stdin:
             cwd: dir.path().to_path_buf(),
             cancel: Default::default(),
             spill_dir: None,
-            web: Some(crate::web::WebEnv::new(&core, None)),
+            model: None,
         };
         let url = serde_json::json!({"url": "http://127.0.0.1:9/"});
         for full in [false, true] {

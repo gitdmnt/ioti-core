@@ -1025,7 +1025,7 @@ async fn the_tools_read_and_write_for_a_bot() {
         cwd: e.data.clone(),
         cancel: Default::default(),
         spill_dir: None,
-        web: None,
+        model: None,
     };
     let manage = crate::tools::skill_manage_tool(&e.core, a.id);
     let skill = crate::tools::skill_tool(&e.core, a.id, None);
@@ -2112,7 +2112,7 @@ async fn the_bot_reads_a_skill_before_it_changes_it() {
         cwd: e.data.clone(),
         cancel: Default::default(),
         spill_dir: None,
-        web: None,
+        model: None,
     };
     let manage = crate::tools::skill_manage_tool(&e.core, a.id);
     let patch =
@@ -2958,7 +2958,7 @@ async fn the_tool_renames_a_skill_the_bot_has_read() {
         cwd: e.data.clone(),
         cancel: Default::default(),
         spill_dir: None,
-        web: None,
+        model: None,
     };
     let manage = crate::tools::skill_manage_tool(&e.core, a.id);
     let read = crate::tools::skill_tool(&e.core, a.id, None);
