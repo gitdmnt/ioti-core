@@ -877,10 +877,10 @@ core の表から ioti app と ioti-discord の表への外部キー (1.5) は�
 SQLite は外部キーと CHECK を ALTER で外せないからである。
 作り直しは SQLite の文書の 12 の手順に従う。
 外部キーを切り、新しい表を別の名前で作り、行を写し、古い表を消し、新しい表を元の名前に改める。
-古い表を先に別の名前へ改める方法 (いまの `memories_v2_prepare` の `ALTER TABLE memories RENAME TO memories_v1`) は使わない。
+古い表を先に別の名前へ改める方法 (いまの `memories_v2_prepare` の `ALTER TABLE memories RENAME TO memories_v1`) は、そのままでは使わない。
 SQLite 3.26 から、親の表を改名すると、ほかの表の外部キーがその新しい名前を指すように書き換わるからである (`legacy_alter_table` が OFF のとき)。
 `memory_triggers.memory_id` が `memories` を指しているので、`memories` を先に改名すると、`memory_triggers` が古い表を指したままになる。
-いまの `m16_set_aside` が外部キーを切ってから改名しているのと同じ注意である。
+S4 の実装は、`m16_set_aside` と U1 と同じく、外部キーを切り `legacy_alter_table` を ON にした一つのトランザクションで古い表を `<表>_s3` に改め (`s4_set_aside`)、新しい表を元の名前で作って写し、古い表を消す (`s4_copy`)。`legacy_alter_table` が ON なら、ほかの表の外部キーは書き換わらず元の名前を指したままになる。テストは、移行の後に `_s3` を含む表と SQL が残っていないことを確かめる。
 
 | 表 | 変え方 | 行の写し方 |
 |---|---|---|
@@ -890,7 +890,7 @@ SQLite 3.26 から、親の表を改名すると、ほかの表の外部キー�
 | `skill_events` | `actor` の CHECK (`'review','curator','user','bot'`) を外す。`task_id` の外部キーを外し、`origin_kind TEXT`、`origin_id INTEGER` にする | `task_id` あり → `('task', task_id)` |
 | `routines` | `bot_id` を `thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE` に | `bots.thread_id` を引いて写す (いまは 0 行) |
 | `queued_inputs` | 同じく `thread_id` に | 同じ |
-| `requests` | `scope_kind TEXT`、`scope_id INTEGER` を足し、`bot_id` と `project_id` を消す。外部キーがないので作り直しは要らない (ADD COLUMN、UPDATE、DROP COLUMN) | `project_id` あり → `('project', project_id)`。`thread_id` が NULL → `('bot', bot_id)`。それ以外は NULL |
+| `requests` | `scope_kind TEXT`、`scope_id INTEGER` を足し、`bot_id` と `project_id` を消す。外部キーがないので作り直しは要らない (ADD COLUMN、UPDATE、DROP COLUMN) | `project_id` あり → `('project', project_id)`。それ以外で `bot_id` あり → `('bot', bot_id)` (ボットの会話の行も含む)。統計のボットの軸は、範囲がボットならその id、そうでなければ要求の thread を持つボット (`threads.bot_id`) から引く |
 
 `skills` を作り直すと、`skill_reads`、`skill_events`、`skill_versions`、`skill_feedback`、`skill_aliases` が `skills(id)` を指しているので、`skills` を最後に元の名前へ改めるまで外部キーを切っておく。
 `skill_events` の作り直しはいまの `skill_events_v2_set_aside` と `skill_events_v2_copy` に前例がある。
@@ -908,12 +908,28 @@ ioti app の振り返りと整理が `task` を入れ、core は表示のため�
 
 - 移行の前後で、`memories` の行の数が同じで、`(bot_id, project_id, speaker_id)` の組ごとの数が `(scope_kind, scope_id)` の組ごとの数に一対一で写っている。
 - `memories_fts` の検索の数が、移行の前と同じ (いまのテストの「埋め込み」の確かめと同じ)。
-- `skills` の `scope_kind` ごとの数 (いまは `all` 18、`bot` 3、`project` 19)、`created_by_kind = 'task'` の数 (12)、`skill_events` の `origin_kind = 'task'` の数 (38) が、移行の前の数と同じ。
-- `requests` の `scope_kind = 'project'` の数が、移行の前の `project_id` のある行の数 (15,665) と同じで、`thread_id` が NULL の行 (1,144) にすべて `scope_kind = 'bot'` が入っている。
+- `skills` の `scope_kind` ごとの数 (設計を書いたときは `all` 18、`bot` 3、`project` 19)、`created_by_kind = 'task'` の数 (12)、`skill_events` の `origin_kind = 'task'` の数 (38) が、移行の前の数と同じ。
+- `requests` の `scope_kind = 'project'` の数が、移行の前の `project_id` のある行の数 (15,665) と同じで、`project_id` のない行にすべて `scope_kind = 'bot'` が入っている。
 - `pragma_foreign_key_check` が 0 件、`PRAGMA integrity_check` が `ok`。
 - 2回目の `Db::open` が何も変えない (いまのテストと同じく2回回す)。
 
 P4 より後の DB (`memories.speaker_id` がある) は利用者の手元にまだないので、`speaker_id` のある行の写しは、テスト用の DB (`testdata/`) を P4 の形で作って確かめる。
+
+S4 で流した結果 (2026年11月28日の写し) は次のとおりである。
+
+| 確かめ | 移行の前 | 移行の後 |
+|---|---|---|
+| `memories` | 551 行、すべて `bot_id` あり (`project_id`、`speaker_id` は 0) | 551 行、すべて `bot` の範囲で id は 6 通り |
+| `memories_fts` の `the` の検索 | 46 件 | 46 件 |
+| `skills` の範囲 | `all` 18、`bot` 4、`project` 21 | 同じ |
+| タスクから生まれたスキル | `created_task` 15 | `created_by_kind = 'task'` 15 |
+| タスクから出たスキルの出来事 | `task_id` 51 | `origin_kind = 'task'` 51 |
+| `requests` | 22,985 行、`project_id` あり 17,178、`thread_id` なし 1,271 (うち `project_id` あり 6) | `project` 17,178、`bot` 5,807、範囲なし 0 |
+| `routines`、`queued_inputs` | 0、0 | 0、0 |
+| `pragma_foreign_key_check`、`integrity_check` | | 0 件、`ok` |
+
+2回目の `Db::open` で表の行の数が変わらないことと、ボットごとの記憶とスキル、プロジェクトのタスクのスキルの見え方が移行の前と同じことも、同じテストで確かめた。
+`speaker_id` のある行は、P4 の形のテスト用の DB (`testdata/schema_s3.sql` と `s3_db`) で確かめる (`s4_moves_the_columns_and_keeps_the_rows`、途中で落ちたあとの再開、2回目の移行)。
 
 ## 7. 移行の順序
 
@@ -950,7 +966,19 @@ U1 を先に入れ、そのときに 5.4.8 のとおり `threads.tools` でな�
   - ターンの側にはまだ `bots` の名前が残る。列の鍵がボットであること、既定の会話、ツールの設定 (`bot_allows`)、送信待ち (`queued_inputs.bot_id`)、ボットの一覧 (起動と見回り)、記憶と想起の範囲 (`bot_id`) である。範囲と `queued_inputs` は S4、ツールの設定は S5、残りはボットの名簿を出す S8 で消え、そのとき `bots.rs` の `runtime` から下が `turns.rs` になる。`tools::Turn::bot_id` も S4 まで残す。
   - 1.2 のうちこの段で置き換えないもの：`skills.rs` と `skills/write.rs` のプロジェクト (S4 の範囲の種類)、`skills/judge.rs` (app に移る)、`skills/history.rs` と `skills/stash.rs` の `skills_curate` (スキルの側で、S8)、`memory.rs` の `led_projects` (S4)、`mcp_config.rs` の vault (S8)、`db.rs` の過去の移行 (S6)、`i18n.rs` (S8)、`forms.rs`、`bot_icon.rs`、`tools/reports.rs` の `discord` (P6c)。
   - `Core::open` が `HOME` を作る前に渡すようにした (アプリの購読が `Core` の弱い参照を持つので、作ったあとに `Arc::get_mut` で書き換えられない)。
-- **S4 範囲の種類のレジストリと列の移し替え**：`ScopeKind` を足し、`all` と `thread` を core が、`bot` と `project` をまだ core の中にある ioti app のモジュールが登録する。`memories`、`skills`、`skill_events`、`memory_triggers`、`routines`、`queued_inputs`、`requests` を 6.3 のとおり移し、記憶のツールの `project_id` を `scope` にする。6.4 の確かめを実の DB の写しで流す。
+- **S4 範囲の種類のレジストリと列の移し替え** (済み)：`ScopeKind` を足し、`all` と `thread` を core が、`bot` と `project` をまだ core の中にある ioti app のモジュールが登録する。`memories`、`skills`、`skill_events`、`memory_triggers`、`routines`、`queued_inputs`、`requests` を 6.3 のとおり移し、記憶のツールの `project_id` を `scope` にする。6.4 の確かめを実の DB の写しで流す。
+  - `core/src/scopes.rs` に `ScopeRef`、`ScopeKind`、`ScopeKinds`、`Use`、`Visible`、`Section` と、`visible`、`section`、`forget` を足し、`Core` が `scopes` の項目として持つ。`Core::with_db` が `register_base` で `all` (順序 20) と `thread` (順序 50、ツールの一覧だけ) を、`app::register` が `bot` (順序 10、`bots.rs`)、`project` (順序 30、`projects.rs`)、`speaker` (順序 40、`channel.rs`) を登録する。`speaker` は S7 で ioti-discord に移るまで `channel.rs` に置く。
+  - `ScopeRef` は `{"kind": "bot", "id": 3}` の JSON で出し入れする。行や画面から読んだ種類名は、プロセスの間だけ残す名前の表 (`intern`) で `&'static str` にする。
+  - 5.3 の trait から変えた所が三つある。`skill_dirs(core, id, turn)` は、発見のときに種類の全部の範囲のディレクトリを返す `skill_roots(core)` にした。ターンで読む worktree の版 (`skills::thread_tree`) は移さず、いまの所に残した。`memory_add` の `scope` の `enum` にどの種類を出すかを決める `offered` を足した (既定は記憶に見える ID があること。`speaker` はチャンネルのターンで出す)。`Section` に、記憶を前置きの記憶の節に出すかの `prefix` を足した。`bot` と `all` が `prefix` で、前置きは二つを一つの節にまとめる (いままでどおりボットの記憶と同じ所に出る)。`project` と `speaker` は前置きに出さず、ツールで読む (いままでどおり)。
+  - `memories` は `scope_kind` と `scope_id` だけを持つ。`memory::Scope` は `ScopeRef` の別名にし、ioti app の `Scope` の JSON (`{"kind": "bot", "id": 3}`) はそのまま通る。`Memory` の JSON は `bot_id`、`project_id`、`speaker_id` の代わりに `scope` を持つ。`led_projects` は `projects::led` に移した。`memory_add` などの `project_id` の引数は `scope` (`{"kind", "id"}`、`id` はその種類で見える ID が一つなら省ける) になり、答えは前置きに出ない範囲の記憶に `, speaker 7` のように範囲を添える。ツールの名前は変わらず、`memory_add` を含む一覧のツールの hash と、チャンネルのロールの前置きの一文だけが変わった (金の写しを書き直した)。
+  - 話者の記憶は 5.3 のとおり全ボットで共有する。統合 (`consolidate`) はボットごとのまま、ボットの記憶と先導するプロジェクトの記憶と、記憶の行がある話者の記憶を相手にする。古くなった記憶の見直し (`invalidate`) は話者の記憶を相手にしない。`all` の検索で何も当たらなかったときは、想起の統計が変わらないように `memory_ops` に書かない。`memory_ops.bot_id` は変えない。
+  - `scopes::forget` は記憶とツールの一覧を消してから種類の `forget` を呼ぶ。5.3 の「スキルをしまう」はしない。いまはプロジェクトのスキルを、整理 (`skills_curate`) が範囲の持ち主がいないと見てしまう (`archive_reason` は `scope_removed`) ので、二つの所でしまうことになるからである。`bots::delete` と `projects::delete` がこれを呼び、`speaker` の `forget` は想起の札を消す。
+  - `skills::Scope` の列挙と `skills::View { bot, project, .. }` は、ioti app が組むので S8 まで残す。ターンの見える範囲はレジストリの `Use::Skills` から組む (`View::of_turn`)。列挙は `as_ref` と `from_columns` で `ScopeRef` と行き来し、`all` は id 0。`roots` は `base_roots` と、種類の `skill_roots` (`bot` と `project` の種類が `skills::bot_roots` と `skills::project_roots` を返す) を合わせる。`skills::Actor` を `Host` にまとめ直すこと (6.3 の最後) はこの段ではせず、行に書く値 (`created_by_*`、`origin_*`) だけを変えた。整理の報告の `Change.reason` は画面のために `project_removed` のまま返す。
+  - `skill_aliases` も、`scope_kind` の CHECK を外し `scope_id` を NOT NULL にするために作り直した (6.3 の表になかった)。`created_by_id` と `origin_id` は外部キーを持たないので、消えたタスクを指すことがある。
+  - `requests` の範囲は、プロジェクトがあればプロジェクト、なければボットにした (6.3 の表の `thread_id` が NULL のときだけボット、から変えた。ボットの会話の行も、ボットの軸で数えるのにボットの範囲が要るからである)。統計の問い合わせ (`stats.rs` の `req_bot!`、`req_project!`) は、範囲と `threads.bot_id` から `bot_id` と `project_id` を組み直して、画面と同じ形で返す。CSV の書き出しは `bot_id`、`project_id` の代わりに範囲の列を出す。`thread_id` のない画像の要求 6 行はプロジェクトの範囲に入り、統計のボットの軸からは外れる。
+  - `routines` と `queued_inputs` はボットの既定の会話の thread を指す。`Routine` は `thread_id` と、`bots.thread_id` から引いた `bot_id` を返し、`RoutineInput.bot_id` はその既定の会話に写すので、ioti app の呼び出しは変わらない。ルーティンをボットで引く口は S8 まで残す。
+  - `tools::Turn::bot_id` は、ioti app のツールが使うので残す。
+  - ioti app (my-harness の 3ad7a8d) は変更なしで `cargo check` と `cargo test` が通る。app の SQL は `bots` の表の列 (`model`、`model_roles`、`tools_tasks_only`、`avatar` など) しか書かない。画面 (`src/`) で追従が要るのは、スキルのしまった理由に出る `scope_removed` の訳 (いまは `project_removed` の訳しかなく、生の値が出る) と、`api.ts` の `Memory` と `SkillEntry` の型 (`bot_id`、`project_id`、`created_task` を読む所はない) で、S8 で直す。
 - **S5 ツールの一覧と /tool**：5.4 の有効な名前の求め方 (積集合と `group` の和集合)、`/tool` のコマンド、`CommandCx` を足す。`tool_lists` の表は U1 で入っている。
 - **S6 スキーマを分ける**：`Schema` を足し、`core/schema/` を core の分と ioti app の分に分ける (ioti app の分はまだ core の crate の中のファイル)。core のスキーマだけで開く DB で core のテストを走らせる仕組みを入れる。ここで落ちるテストは、core の表から外を指しているか、ioti app の表を読んでいる所である。
 - **S7 P6c と P6d**：入口の設計のとおり入口の層を作り、Discord を `discord/` の ioti-discord に移す。この設計に合わせて、話者の台帳 (`speakers`) と `speaker`、`discord_role` の種類も ioti-discord に入れる (5.7)。
