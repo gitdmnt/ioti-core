@@ -290,10 +290,6 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
         if let Some(pid) = task.project_id {
             s.push_str("\n\n");
             s.push_str(&project_rules(core, task, &projects::get(core, pid)?));
-            if let Some(vault) = crate::mcp_config::vault_prompt(core, pid)? {
-                s.push_str("\n\n");
-                s.push_str(&vault);
-            }
         }
         if !bot.role_prompt.trim().is_empty() {
             s.push_str(&format!("\n\n# {name}'s role (context)\n\n"));

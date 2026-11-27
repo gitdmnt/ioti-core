@@ -1202,7 +1202,7 @@ async fn run_turn(
     if !needs_model(&ctx.messages) {
         return Ok(());
     }
-    let extra = tokio::select! {
+    let (extra, _) = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
         extra = crate::mcp_config::configured(core, bot.id, None) => extra,
     };
@@ -1569,6 +1569,66 @@ mod tests {
             assert_eq!(notifications.len(), 1);
             assert_eq!(notifications[0].body, expected);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configured_mcp_tool_runs_in_bot_turn() {
+        let script = vec![
+            ScriptedLlm::tool_call("c1", "test__echo", serde_json::json!({"text":"from bot"})),
+            ScriptedLlm::text("done"),
+            ScriptedLlm::text(r#"{"reconsider":false}"#),
+            ScriptedLlm::text(NOOP),
+        ];
+        let (core, llm, _dir) = testutil::core(script, 200_000);
+        let bot = new_bot(&core);
+        let server = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if 'id' not in m: continue
+ method=m['method']
+ r={'protocolVersion':'2025-06-18'} if method=='initialize' else {'tools':[{'name':'echo','inputSchema':{'type':'object'}}]} if method=='tools/list' else {'content':[{'type':'text','text':m['params']['arguments']['text']}]}
+ print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)
+"#;
+        crate::mcp_config::set(
+            &core,
+            &crate::mcp_config::Config {
+                servers: vec![crate::mcp_config::ServerConfig {
+                    name: "test".into(),
+                    bot_ids: vec![bot.id],
+                    connection: crate::mcp_config::Connection::Stdio {
+                        command: "python3".into(),
+                        args: vec!["-u".into(), "-c".into(), server.into()],
+                        env: Default::default(),
+                    },
+                }],
+                projects: vec![],
+            },
+        )
+        .unwrap();
+        run_turn(
+            &core,
+            &handle(&core, bot.id),
+            bot.id,
+            vec![Input::User {
+                content: vec![Content::Text {
+                    text: "run tool".into(),
+                }],
+                origin: "human",
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let seen = llm.seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|ctx| ctx.tools.iter().any(|tool| tool.name == "test__echo"))
+        );
+        assert!(seen.iter().any(|ctx| {
+            ctx.messages
+                .iter()
+                .any(|m| thread::visible_text(m).contains("from bot"))
+        }));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1113,10 +1113,13 @@ async fn run_turn(
     let (result, ran) = match prepared {
         Ok((mut ctx, mut params, needs_model)) => {
             if needs_model {
-                let extra = tokio::select! {
-                    _ = cancel.cancelled() => Vec::new(),
+                let (extra, vault) = tokio::select! {
+                    _ = cancel.cancelled() => (Vec::new(), None),
                     extra = crate::mcp_config::configured(core, task.bot_id, task.project_id) => extra,
                 };
+                if let Some(text) = vault {
+                    ctx.system.push(router::SystemBlock { text, cache: None });
+                }
                 ctx.tools.extend(agent::tool_defs(&extra));
                 params.tools.extend(extra);
             }
@@ -2193,6 +2196,62 @@ mod tests {
         cancel(&core, b.id).unwrap();
         eventually(|| status_is(&core, c.id, "done")).await;
         assert_eq!(slots_of(&core).max(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configured_mcp_tool_runs_in_task_turn() {
+        let (core, llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::tool_call("c1", "test__echo", json!({"text":"from task"})),
+                ScriptedLlm::text("Done"),
+                ScriptedLlm::tool_call(
+                    "c2",
+                    "task_report",
+                    json!({"outcome":"Done", "decisions":[]}),
+                ),
+                ScriptedLlm::text("Reported"),
+                ScriptedLlm::text("Relayed"),
+                ScriptedLlm::text(NOOP),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let server = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if 'id' not in m: continue
+ method=m['method']
+ r={'protocolVersion':'2025-06-18'} if method=='initialize' else {'tools':[{'name':'echo','inputSchema':{'type':'object'}}]} if method=='tools/list' else {'content':[{'type':'text','text':m['params']['arguments']['text']}]}
+ print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)
+"#;
+        crate::mcp_config::set(
+            &core,
+            &crate::mcp_config::Config {
+                servers: vec![crate::mcp_config::ServerConfig {
+                    name: "test".into(),
+                    bot_ids: vec![bot.id],
+                    connection: crate::mcp_config::Connection::Stdio {
+                        command: "python3".into(),
+                        args: vec!["-u".into(), "-c".into(), server.into()],
+                        env: Default::default(),
+                    },
+                }],
+                projects: vec![],
+            },
+        )
+        .unwrap();
+        let task = new_task(&core, &bot, "MCP");
+        eventually(|| status_is(&core, task.id, "done")).await;
+        let seen = llm.seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|ctx| ctx.tools.iter().any(|tool| tool.name == "test__echo"))
+        );
+        assert!(seen.iter().any(|ctx| {
+            ctx.messages
+                .iter()
+                .any(|m| thread::visible_text(m).contains("from task"))
+        }));
     }
 
     #[tokio::test(flavor = "multi_thread")]
