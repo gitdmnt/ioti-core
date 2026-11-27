@@ -179,12 +179,15 @@ fn tasks(c: &rusqlite::Connection, from: i64, to: i64, now: i64) -> anyhow::Resu
 }
 
 fn main_sessions(c: &rusqlite::Connection, from: i64, to: i64) -> anyhow::Result<Vec<Interval>> {
-    let mut st = c.prepare(
-        "SELECT r.bot_id, r.ts - r.duration_ms, r.ts, r.input_tokens, r.output_tokens, r.cost_total,
-                r.provider || '/' || r.model
-         FROM requests r
-         WHERE r.thread_kind = 'bot' AND r.bot_id IS NOT NULL AND r.ts >= ?1 AND r.ts - r.duration_ms < ?2",
-    )?;
+    let bot = crate::stats::REQ_BOT;
+    let mut st = c.prepare(&format!(
+        "SELECT b, s, e, i, o, c, m FROM (
+           SELECT {bot} AS b, r.ts - r.duration_ms AS s, r.ts AS e, r.input_tokens AS i, r.output_tokens AS o,
+                  r.cost_total AS c, r.provider || '/' || r.model AS m
+           FROM requests r
+           WHERE r.thread_kind = 'bot' AND r.ts >= ?1 AND r.ts - r.duration_ms < ?2
+         ) WHERE b IS NOT NULL",
+    ))?;
     let mut by_bot: BTreeMap<i64, Vec<Call>> = BTreeMap::new();
     let rows = st.query_map(params![from - LOOKBACK_MS, to], |r| {
         Ok((
@@ -328,13 +331,13 @@ mod tests {
                        VALUES (1, 1, 10, 1, 'build it', 'p/m', 'done', 1000, 5000, 5000, 1100),
                               (2, 1, 12, NULL, 'still going', 'p/m', 'working', 6000, 6000, NULL, 6100),
                               (3, 1, 12, NULL, 'never ran', 'p/m', 'queued', 6000, 6000, NULL, NULL);
-                     INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                     INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                          cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                       VALUES (2000, 11, 'bot', 1, 'p', 'm', 'x', 'stop', 500, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0, 0),
-                              (2600, 11, 'bot', 1, 'p', 'm', 'x', 'stop', 100, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0, 0),
-                              (900000, 11, 'bot', 1, 'p', 'm', 'x', 'stop', 100, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0, 0),
-                              (1500, 10, 'task', 1, 'p', 'm', 'x', 'stop', 300, 7, 1, 0, 0, 0, 0, 0, 0, 0.2, 0, 0);
+                       VALUES (2000, 11, 'bot', 'bot', 1, 'p', 'm', 'x', 'stop', 500, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0, 0),
+                              (2600, 11, 'bot', 'bot', 1, 'p', 'm', 'x', 'stop', 100, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0, 0),
+                              (900000, 11, 'bot', 'bot', 1, 'p', 'm', 'x', 'stop', 100, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0, 0),
+                              (1500, 10, 'task', 'bot', 1, 'p', 'm', 'x', 'stop', 300, 7, 1, 0, 0, 0, 0, 0, 0, 0.2, 0, 0);
                     ",
                 )?;
                 Ok(())

@@ -113,15 +113,7 @@ pub fn register_base(reg: &ToolRegistry) {
     );
     reg.register(
         "memory_add",
-        make(|core, turn| {
-            memory_tool(
-                turn,
-                memory::Add {
-                    core: core.clone(),
-                    bot_id: turn.bot_id,
-                },
-            )
-        }),
+        make(|core, turn| memory_tool(turn, memory::Add::new(core, turn))),
     );
     reg.register(
         "memory_update",
@@ -149,7 +141,12 @@ pub fn register_base(reg: &ToolRegistry) {
     );
     reg.register(
         "skill",
-        make(|core, turn| Some(skill_tool(core, turn.bot_id, None))),
+        make(|core, turn| {
+            let view = crate::skills::View::of_turn(core, turn)
+                .inspect_err(|e| tracing::warn!("skill: the turn's skills: {e:#}"))
+                .ok()?;
+            Some(skill_view_tool(core, view))
+        }),
     );
     reg.register(
         "skill_manage",

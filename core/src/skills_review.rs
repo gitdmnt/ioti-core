@@ -437,8 +437,11 @@ impl Review {
             },
             attribution: Attribution {
                 thread_kind: "skill".into(),
-                bot_id: Some(self.bot.id),
-                project_id: self.task.project_id,
+                scope: Some(
+                    self.task
+                        .project_id
+                        .map_or(crate::bots::scope(self.bot.id), crate::projects::scope),
+                ),
             },
             slot: None,
         }

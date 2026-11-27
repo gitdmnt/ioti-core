@@ -276,12 +276,14 @@ mod tests {
         core.db
             .with(|c| {
                 c.execute_batch(
-                    "INSERT INTO requests(id, ts, thread_id, thread_kind, bot_id, project_id, provider, model, api, stop_reason,
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (2, 'b', 'p/m', 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (11, 2, 0);
+                     INSERT INTO requests(id, ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason,
                          duration_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input,
                          cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                       VALUES (1, 1000, 10, 'bot', 1, NULL, 'p', 'm', 'x', 'stop', 500, 1, 2, 3, 4, 0, 0, 0, 0, 0.5, 0, 0),
-                              (2, 1800, 11, 'worker', 2, 7, 'p', 'm', 'x', 'stop', 300, 10, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0),
-                              (3, 9000, 11, 'worker', 2, 7, 'p', 'm', 'x', 'stop', 100, 10, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0);
+                       VALUES (1, 1000, 10, 'bot', 'bot', 1, 'p', 'm', 'x', 'stop', 500, 1, 2, 3, 4, 0, 0, 0, 0, 0.5, 0, 0),
+                              (2, 1800, 11, 'worker', 'project', 7, 'p', 'm', 'x', 'stop', 300, 10, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0),
+                              (3, 9000, 11, 'worker', 'project', 7, 'p', 'm', 'x', 'stop', 100, 10, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0);
                      INSERT INTO tool_calls(ts, request_id, thread_id, tool, duration_ms, is_error, args_chars, result_chars)
                        VALUES (1400, 1, 10, 'read', 400, 0, 0, 0),
                               (1900, 2, 11, 'bash', 100, 0, 0, 0);",

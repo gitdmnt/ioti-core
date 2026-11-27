@@ -1,4 +1,6 @@
-//! OWNER: CoreBots. Cron routines: a prompt queued to a bot on schedule, its result told as `CoreEvent::RoutineEnded`.
+//! OWNER: CoreBots. Cron routines: a prompt queued to a thread on schedule (design-crate-split 5.5), its result told
+//! as `CoreEvent::RoutineEnded`. ponytail: the thread is a bot's default conversation and the app names a routine by
+//! its bot (`Routine::bot_id`, `RoutineInput::bot_id`) until S8 keys the turns by thread.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -18,6 +20,9 @@ const RESULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Routine {
     pub id: i64,
+    /// Where the prompt goes.
+    pub thread_id: i64,
+    /// The bot whose default conversation `thread_id` is (the app's).
     pub bot_id: i64,
     pub cron: String,
     pub prompt: String,
@@ -29,6 +34,7 @@ pub struct Routine {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoutineInput {
+    /// The bot whose default conversation the prompt goes to.
     pub bot_id: i64,
     /// 5-field (`min hour dom mon dow`) or 6/7-field with seconds (local time).
     pub cron: String,
@@ -56,17 +62,24 @@ pub fn schedule(expr: &str) -> anyhow::Result<cron::Schedule> {
 fn row(r: &Row) -> rusqlite::Result<Routine> {
     Ok(Routine {
         id: r.get(0)?,
-        bot_id: r.get(1)?,
-        cron: r.get(2)?,
-        prompt: r.get(3)?,
-        enabled: r.get(4)?,
-        last_run_at: r.get(5)?,
-        last_result: r.get(6)?,
+        thread_id: r.get(1)?,
+        bot_id: r.get(2)?,
+        cron: r.get(3)?,
+        prompt: r.get(4)?,
+        enabled: r.get(5)?,
+        last_run_at: r.get(6)?,
+        last_result: r.get(7)?,
     })
 }
 
 const SELECT: &str =
-    "SELECT id, bot_id, cron, prompt, enabled, last_run_at, last_result FROM routines";
+    "SELECT r.id, r.thread_id, COALESCE(b.id, 0), r.cron, r.prompt, r.enabled, r.last_run_at,
+    r.last_result FROM routines r LEFT JOIN bots b ON b.thread_id = r.thread_id";
+
+/// The default conversation of the input's bot.
+fn thread_of(core: &Core, input: &RoutineInput) -> anyhow::Result<i64> {
+    Ok(bots::get(core, input.bot_id)?.thread_id)
+}
 
 fn validate(input: &RoutineInput) -> anyhow::Result<()> {
     schedule(&input.cron)?;
@@ -76,10 +89,11 @@ fn validate(input: &RoutineInput) -> anyhow::Result<()> {
 
 pub fn create(core: &Core, input: &RoutineInput) -> anyhow::Result<Routine> {
     validate(input)?;
+    let thread_id = thread_of(core, input)?;
     let id = core.db.with(|c| {
         c.execute(
-            "INSERT INTO routines(bot_id, cron, prompt, enabled) VALUES (?1, ?2, ?3, ?4)",
-            params![input.bot_id, input.cron.trim(), input.prompt, input.enabled],
+            "INSERT INTO routines(thread_id, cron, prompt, enabled) VALUES (?1, ?2, ?3, ?4)",
+            params![thread_id, input.cron.trim(), input.prompt, input.enabled],
         )?;
         Ok(c.last_insert_rowid())
     })?;
@@ -89,7 +103,7 @@ pub fn create(core: &Core, input: &RoutineInput) -> anyhow::Result<Routine> {
 pub fn get(core: &Core, id: i64) -> anyhow::Result<Routine> {
     core.db
         .with(|c| {
-            Ok(c.query_row(&format!("{SELECT} WHERE id = ?1"), [id], row)
+            Ok(c.query_row(&format!("{SELECT} WHERE r.id = ?1"), [id], row)
                 .optional()?)
         })?
         .ok_or_else(|| anyhow::anyhow!("routine {id} does not exist"))
@@ -98,7 +112,7 @@ pub fn get(core: &Core, id: i64) -> anyhow::Result<Routine> {
 pub fn list(core: &Core, bot_id: Option<i64>) -> anyhow::Result<Vec<Routine>> {
     core.db.with(|c| {
         let mut stmt = c.prepare(&format!(
-            "{SELECT} WHERE ?1 IS NULL OR bot_id = ?1 ORDER BY id"
+            "{SELECT} WHERE ?1 IS NULL OR b.id = ?1 ORDER BY r.id"
         ))?;
         Ok(stmt
             .query_map([bot_id], row)?
@@ -108,13 +122,13 @@ pub fn list(core: &Core, bot_id: Option<i64>) -> anyhow::Result<Vec<Routine>> {
 
 pub fn update(core: &Core, id: i64, input: &RoutineInput) -> anyhow::Result<Routine> {
     validate(input)?;
-    let n =
-        core.db.with(|c| {
-            Ok(c.execute(
-            "UPDATE routines SET bot_id = ?1, cron = ?2, prompt = ?3, enabled = ?4 WHERE id = ?5",
-            params![input.bot_id, input.cron.trim(), input.prompt, input.enabled, id],
+    let thread_id = thread_of(core, input)?;
+    let n = core.db.with(|c| {
+        Ok(c.execute(
+            "UPDATE routines SET thread_id = ?1, cron = ?2, prompt = ?3, enabled = ?4 WHERE id = ?5",
+            params![thread_id, input.cron.trim(), input.prompt, input.enabled, id],
         )?)
-        })?;
+    })?;
     anyhow::ensure!(n == 1, "routine {id} does not exist");
     get(core, id)
 }
@@ -199,7 +213,7 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
     });
     core.emit(CoreEvent::RoutineEnded {
         routine_id: r.id,
-        thread_id: bots::get(&core, r.bot_id).map_or(0, |b| b.thread_id),
+        thread_id: r.thread_id,
         text: body,
         failed,
     });

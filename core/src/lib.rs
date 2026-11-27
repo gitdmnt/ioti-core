@@ -32,6 +32,7 @@ pub mod roles;
 pub mod routines;
 pub mod sandbox;
 pub mod scope;
+pub mod scopes;
 pub mod slots;
 pub mod tasks;
 pub mod thread;
@@ -87,6 +88,9 @@ pub struct Core {
     pub home: Option<PathBuf>,
     /// The tools a turn may have (`tools::ToolRegistry`): the base and app tools from the start; a host adds its own.
     pub tools: tools::ToolRegistry,
+    /// What memories, skills and tool lists belong to (`scopes::ScopeKinds`): core's kinds from the start; a host
+    /// adds its own.
+    pub scopes: scopes::ScopeKinds,
     /// Which bot conversation is on screen (`unread.rs`).
     pub(crate) screen: Mutex<unread::Screen>,
     /// One skill review runs at a time (`skills_review.rs`, design-skills 6.5).
@@ -168,6 +172,8 @@ impl Core {
     ) -> Arc<Self> {
         let registry = tools::ToolRegistry::default();
         tools::register_base(&registry);
+        let kinds = scopes::ScopeKinds::default();
+        scopes::register_base(&kinds);
         let core = Arc::new(Self {
             db,
             llm,
@@ -177,6 +183,7 @@ impl Core {
             data_dir,
             home,
             tools: registry,
+            scopes: kinds,
             screen: Mutex::default(),
             skill_review: Arc::new(tokio::sync::Semaphore::new(1)),
             rt,

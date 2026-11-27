@@ -10,7 +10,59 @@ use chrono::{DateTime, FixedOffset};
 use rusqlite::{OptionalExtension, params};
 
 use crate::Core;
+use crate::scopes::{ScopeKind, ScopeRef, Section, Use, Visible};
 use crate::thread::Conversation;
+use crate::tools::Turn;
+
+/// The scope kind of a speaker (design-crate-split 5.7): what is kept about one person (`speakers.id`), shared by
+/// every bot. ponytail: here with the speaker table until S7 moves both to ioti-discord.
+pub const SPEAKER: &str = "speaker";
+
+pub fn speaker_scope(speaker: i64) -> ScopeRef {
+    ScopeRef::new(SPEAKER, speaker)
+}
+
+pub(crate) struct SpeakerScope;
+
+impl ScopeKind for SpeakerScope {
+    fn name(&self) -> &'static str {
+        SPEAKER
+    }
+
+    /// Memory: every speaker something is kept about, whether there or not (5.7.3). Tool lists come with S5.
+    fn visible(&self, core: &Core, _: &Turn<'_>, use_: Use) -> anyhow::Result<Vec<Visible>> {
+        if use_ != Use::Memory {
+            return Ok(Vec::new());
+        }
+        Ok(crate::memory::scope_ids(core, SPEAKER)?
+            .into_iter()
+            .map(|id| Visible::new(id, crate::memory::speaker_label(core, id)))
+            .collect())
+    }
+
+    fn section(&self) -> Section {
+        Section {
+            order: 40,
+            heading: "what you keep about one person, shown when they speak (id: the number of their `speaker=\"s3\"`)",
+            prefix: false,
+        }
+    }
+
+    /// The speaker cards that showed the memories.
+    fn forget(&self, core: &Core, id: i64) -> anyhow::Result<()> {
+        crate::recall::delete_cards(core, id)
+    }
+
+    /// Anyone the speaker table knows, so the first memory about a person can be written (5.3).
+    fn writable(&self, core: &Core, _: &Turn<'_>, id: i64) -> anyhow::Result<bool> {
+        Ok(speaker_name(core, id).is_some())
+    }
+
+    /// In a conversation with a channel, where the people speak.
+    fn offered(&self, _: &Core, turn: &Turn<'_>) -> anyhow::Result<bool> {
+        Ok(turn.channel.is_some())
+    }
+}
 
 /// The speakers who wrote in the thread (`events.speaker_id`), first seen first.
 pub fn thread_speakers(core: &Core, thread_id: i64) -> anyhow::Result<Vec<i64>> {
@@ -144,7 +196,7 @@ pub fn over(
             |r| r.get(0),
         )?;
         let cost: f64 = c.query_row(
-            "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE bot_id = ?1 AND thread_kind = 'channel' AND ts >= ?2",
+            "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE scope_kind = 'bot' AND scope_id = ?1 AND thread_kind = 'channel' AND ts >= ?2",
             params![conv.bot_id, today],
             |r| r.get(0),
         )?;
@@ -419,17 +471,17 @@ mod tests {
         core.db
             .with(|c| {
                 c.execute(
-                    "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                    "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                     VALUES (?1, ?2, ?3, ?4, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
+                     VALUES (?1, ?2, ?3, 'bot', ?4, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
                     params![now, bot.thread_id, "bot", bot.id],
                 )?;
                 c.execute(
-                    "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                    "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                     VALUES (?1, ?2, 'channel', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
+                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
                     params![now, b.thread_id, bot.id],
                 )?;
                 Ok(())
@@ -443,10 +495,10 @@ mod tests {
         core.db
             .with(|c| {
                 c.execute(
-                    "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                    "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                     VALUES (?1, ?2, 'channel', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0)",
+                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0)",
                     params![now, a.thread_id, bot.id],
                 )?;
                 Ok(())

@@ -170,8 +170,8 @@ CREATE TABLE IF NOT EXISTS prefix_snapshots (
 );
 
 -- visibility: pinned (full text in the prompt) | indexed (title + id in the prompt, body via search/get) | search (not in the prompt)
--- scope (memory::Scope): project memories have project_id; every other has bot_id, and a memory a bot keeps about a
--- speaker also speaker_id (design-multi-speaker 4.2); bot_id alone is the bot's global memory
+-- scope (`scopes::ScopeRef`, design-crate-split 5.3): the kind's name and one of its ids; it references nothing,
+-- `scopes::forget` deletes a scope's rows when its owner goes
 -- Memories are permanent; expires_at (explicit only) demotes to `search` when reached, it never deletes.
 -- source: user|self|update|task|consolidation, optionally with a ref (`task:7`)
 -- title: one line for the index ('' = derived from text); invalidate_note: free text for a later LLM check
@@ -179,8 +179,8 @@ CREATE TABLE IF NOT EXISTS prefix_snapshots (
 -- invalidate_checked_at: last time an LLM judged invalidate_note (M10 P3, oldest first, rate limited)
 CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY,
-  bot_id INTEGER REFERENCES bots(id) ON DELETE CASCADE,
-  project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+  scope_kind TEXT NOT NULL,
+  scope_id INTEGER NOT NULL,
   visibility TEXT NOT NULL CHECK (visibility IN ('pinned','indexed','search')),
   title TEXT NOT NULL DEFAULT '',
   text TEXT NOT NULL,
@@ -192,11 +192,9 @@ CREATE TABLE IF NOT EXISTS memories (
   hit_count INTEGER NOT NULL DEFAULT 0,
   invalidate_note TEXT NOT NULL DEFAULT '',
   stale INTEGER NOT NULL DEFAULT 0,
-  invalidate_checked_at INTEGER,
-  speaker_id INTEGER REFERENCES speakers(id) ON DELETE CASCADE
+  invalidate_checked_at INTEGER
 );
-CREATE INDEX IF NOT EXISTS memories_bot ON memories(bot_id, visibility);
-CREATE INDEX IF NOT EXISTS memories_project ON memories(project_id, visibility);
+CREATE INDEX IF NOT EXISTS memories_scope ON memories(scope_kind, scope_id, visibility);
 -- Trigram like events_fts; short query terms are matched on the memories columns.
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, title, invalidate_note, content='memories', content_rowid='id', tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
@@ -211,12 +209,12 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF text, title, invalidate
 END;
 
 -- Machine-checked invalidation: when (target_kind, target_id) emits `event`, apply `action` to the memory once.
--- target_kind task: done|failed|ended; memory: changed|removed. ponytail: databases made before M16 keep 'issue' in the CHECK (no row uses it).
+-- target_kind task: done|failed|ended (the app fires them); memory: changed|removed.
 -- action expire: visibility = search; review: stale = 1. The trigger row is deleted when it fires.
 CREATE TABLE IF NOT EXISTS memory_triggers (
   id INTEGER PRIMARY KEY,
   memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  target_kind TEXT NOT NULL CHECK (target_kind IN ('task','memory')),
+  target_kind TEXT NOT NULL,
   target_id INTEGER NOT NULL,
   event TEXT NOT NULL,
   action TEXT NOT NULL CHECK (action IN ('expire','review'))
@@ -242,11 +240,13 @@ CREATE TABLE IF NOT EXISTS limit_waits (
   error TEXT NOT NULL DEFAULT ''
 );
 
+-- A prompt queued to `thread_id` (5.5) on schedule (`routines.rs`). last_result: what the last run reported.
 CREATE TABLE IF NOT EXISTS routines (
   id INTEGER PRIMARY KEY,
-  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   cron TEXT NOT NULL,
   prompt TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
-  last_run_at INTEGER
+  last_run_at INTEGER,
+  last_result TEXT
 );

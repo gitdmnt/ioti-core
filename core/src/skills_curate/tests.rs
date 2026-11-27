@@ -127,10 +127,10 @@ impl Env {
                 )?;
                 for d in days {
                     c.execute(
-                        "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason,
+                        "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason,
                            duration_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input,
                            cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                         VALUES (?1, ?2, 'task', ?3, 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)",
+                         VALUES (?1, ?2, 'task', 'bot', ?3, 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)",
                         [BASE + d * DAY, thread, bot],
                     )?;
                 }

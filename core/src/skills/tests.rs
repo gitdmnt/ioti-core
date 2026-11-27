@@ -1839,13 +1839,16 @@ fn the_review_makes_managed_skills_and_nobody_else_does() {
             .is_file()
     );
     // The task it came from, on the row and on the history line.
-    assert_eq!(s.created_task, Some(700 + a.id));
+    assert_eq!(
+        (s.created_by_kind.as_deref(), s.created_by_id),
+        (Some("task"), Some(700 + a.id))
+    );
     let task: Option<i64> = e
         .core
         .db
         .with(|c| {
             Ok(c.query_row(
-                "SELECT task_id FROM skill_events WHERE skill_id = ?1",
+                "SELECT origin_id FROM skill_events WHERE skill_id = ?1 AND origin_kind = 'task'",
                 [s.id],
                 |r| r.get(0),
             )?)
@@ -2557,7 +2560,7 @@ fn the_review_changes_the_projects_copy_of_a_repository_skill() {
             copy.kind,
             copy.scope(),
             copy.name.as_str(),
-            copy.created_task
+            copy.created_by_id
         ),
         (Kind::Managed, Scope::Project(1), "r", Some(task))
     );

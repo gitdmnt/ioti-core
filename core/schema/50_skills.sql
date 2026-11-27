@@ -5,8 +5,8 @@
 CREATE TABLE IF NOT EXISTS skills (
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('repo','bot','shared','external','managed')),
-  scope_kind TEXT NOT NULL CHECK (scope_kind IN ('project','bot','all')),
-  scope_id INTEGER,                      -- project or bot id; NULL for all
+  scope_kind TEXT NOT NULL,              -- who sees it (`scopes::ScopeRef`): all, bot, project
+  scope_id INTEGER NOT NULL,             -- the scope's id; 0 for all
   name TEXT NOT NULL,
   dir TEXT NOT NULL,                     -- absolute path of the skill directory as found (not canonicalised)
   description TEXT NOT NULL DEFAULT '',  -- sanitised, one line; when_to_use appended
@@ -20,14 +20,15 @@ CREATE TABLE IF NOT EXISTS skills (
   disabled INTEGER NOT NULL DEFAULT 0,
   locked INTEGER NOT NULL DEFAULT 0,     -- no automatic write of any kind (7.4); set only from the UI
   created_at INTEGER NOT NULL,
-  created_task INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+  created_by_kind TEXT,                  -- the work it came from (`task`, the app's); a label, no scope kind
+  created_by_id INTEGER,
   updated_at INTEGER,
   patch_count INTEGER NOT NULL DEFAULT 0,
   read_count INTEGER NOT NULL DEFAULT 0,
   last_read_at INTEGER,
   merged_into INTEGER REFERENCES skills(id) ON DELETE SET NULL,
   archived_at INTEGER,
-  archive_reason TEXT CHECK (archive_reason IN ('unused','merged','user','project_removed')),
+  archive_reason TEXT CHECK (archive_reason IN ('unused','merged','user','scope_removed')),
   origin_dir TEXT,                       -- archived: where the directory was (restored there); `dir` is where it is
   stash_dir TEXT,                        -- archived: where it was moved (`skills-stash/` or `skills-managed/.archive/`)
   repo_hash TEXT,                        -- the project's copy of its repository's skill of this name (7.7): that skill's hash when copied; NULL = no copy
@@ -57,8 +58,9 @@ CREATE TABLE IF NOT EXISTS skill_events (
   name TEXT NOT NULL,                    -- the skill's name at that time (before the change, for `renamed`)
   action TEXT NOT NULL CHECK (action IN ('created','patched','merged','archived','restored','reverted','promoted',
     'purged','external_changed','renamed','stale')),
-  actor TEXT NOT NULL CHECK (actor IN ('review','curator','user','bot')),
-  task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL, -- the task the change came from
+  actor TEXT NOT NULL,                   -- review|curator (the app's) | user | bot
+  origin_kind TEXT,                      -- the work the change came from (`task`, the app's); a label, no scope kind
+  origin_id INTEGER,
   group_id TEXT,                         -- changes undone together (one curator round, one rename)
   moved_from TEXT,                       -- the skill directory before this change moved it (renamed, archived)
   opened_at INTEGER,                     -- when the user first opened the line; NULL = not seen yet
@@ -127,8 +129,8 @@ CREATE TABLE IF NOT EXISTS skill_aliases (
   id INTEGER PRIMARY KEY,
   skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
   alias TEXT NOT NULL,
-  scope_kind TEXT NOT NULL CHECK (scope_kind IN ('project','bot','all')),
-  scope_id INTEGER,
+  scope_kind TEXT NOT NULL,
+  scope_id INTEGER NOT NULL,             -- 0 for all
   reason TEXT NOT NULL CHECK (reason IN ('renamed','merged')),
   created_at INTEGER NOT NULL,
   UNIQUE (skill_id, alias)

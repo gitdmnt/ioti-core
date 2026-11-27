@@ -7,9 +7,10 @@ use ioti_router::ToolDef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::parse;
+use super::{Turn, parse};
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use crate::memory::{self, Memory, NewMemory, Patch, Scope, TriggerSpec};
+use crate::scopes::{self, Use};
 use crate::{Core, now_ms};
 
 pub const SEARCH: &str = "memory_search";
@@ -22,11 +23,22 @@ fn unavailable(e: anyhow::Error) -> ToolOutput {
     ToolOutput::error(format!("Memory unavailable: {e:#}. Try again later."))
 }
 
-fn line(m: &Memory) -> String {
-    let scope = match Scope::of(m) {
-        Some(Scope::Project(p)) => format!(", project {p}"),
-        Some(Scope::Speaker { speaker, .. }) => format!(", about s{speaker}"),
-        _ => String::new(),
+/// The turn a memory tool of `bot_id` was called in. Which memory a turn sees does not depend on its channel.
+fn turn(bot_id: i64, cx: &ToolCx) -> Turn<'static> {
+    Turn {
+        thread_id: cx.thread_id,
+        bot_id,
+        channel: None,
+    }
+}
+
+/// `- (#id, visibility[, kind id][, needs review]) [title] text`; the kind and id for a scope not in the prompt's
+/// memory section (`Section::prefix`: the bot's own memory, the shared one).
+fn line(core: &Core, m: &Memory) -> String {
+    let scope = if scopes::section(core, m.scope.kind).prefix {
+        String::new()
+    } else {
+        format!(", {} {}", m.scope.kind, m.scope.id)
     };
     let stale = if m.stale { ", needs review" } else { "" };
     let title = if m.title.is_empty() {
@@ -40,15 +52,15 @@ fn line(m: &Memory) -> String {
     )
 }
 
-/// Loads memory `id` if it belongs to one of the bot's scopes (`memory::scopes`).
-fn owned(core: &Core, bot_id: i64, id: i64) -> Result<Memory, ToolOutput> {
-    let scopes = memory::scopes(core, bot_id).map_err(unavailable)?;
+/// Loads memory `id` if it belongs to one of the scopes the turn sees (`memory::scopes`).
+fn owned(core: &Core, turn: &Turn<'_>, id: i64) -> Result<Memory, ToolOutput> {
+    let scopes = memory::scopes(core, turn).map_err(unavailable)?;
     let m = memory::get(core, id).map_err(|_| {
         ToolOutput::error(format!(
             "Memory #{id} does not exist. Find ids with `memory_search`."
         ))
     })?;
-    if Scope::of(&m).is_some_and(|s| scopes.contains(&s)) {
+    if scopes.contains(&m.scope) {
         Ok(m)
     } else {
         Err(ToolOutput::error(format!(
@@ -113,7 +125,7 @@ impl Describe for Search {
             description: if channel {
                 "Search your long-term memory (every visibility, including `search` memories that are not in \
                 your prompt), the memory of projects you lead and what you keep about people. Returns \
-                `(#id, visibility[, project 2 | about s3]) [title] text` lines."
+                `(#id, visibility[, project 2 | speaker 3]) [title] text` lines."
             } else {
                 "Search your long-term memory (every visibility, including `search` memories that are not in \
                 your prompt) and the memory of projects you lead. Returns `(#id, visibility) [title] text` lines."
@@ -129,7 +141,7 @@ impl Tool for Search {
         self.describe(false)
     }
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let a: SearchArgs = match parse(SEARCH, args, &search_schema()) {
                 Ok(a) => a,
@@ -137,7 +149,7 @@ impl Tool for Search {
             };
             let limit = a.limit.unwrap_or(10).clamp(1, 50);
             let mut found = Vec::new();
-            let result = memory::scopes(&self.core, self.bot_id).and_then(|scopes| {
+            let result = memory::scopes(&self.core, &turn(self.bot_id, cx)).and_then(|scopes| {
                 for s in scopes {
                     found.extend(memory::search(
                         &self.core,
@@ -161,7 +173,13 @@ impl Tool for Search {
             }
             found.truncate(limit);
             touch(&self.core, &found.iter().map(|m| m.id).collect::<Vec<_>>());
-            ToolOutput::text(found.iter().map(line).collect::<Vec<_>>().join("\n"))
+            ToolOutput::text(
+                found
+                    .iter()
+                    .map(|m| line(&self.core, m))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
         })
     }
 }
@@ -211,13 +229,13 @@ impl Tool for Get {
         self.describe(false)
     }
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let a: GetArgs = match parse(GET, args, &get_schema()) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let m = match owned(&self.core, self.bot_id, a.id) {
+            let m = match owned(&self.core, &turn(self.bot_id, cx), a.id) {
                 Ok(m) => m,
                 Err(e) => return e,
             };
@@ -331,6 +349,62 @@ fn finish(
 pub struct Add {
     pub core: Arc<Core>,
     pub bot_id: i64,
+    /// The kinds the turn may write to, in section order, with their headings (`ScopeKind::offered`).
+    pub kinds: Vec<(&'static str, &'static str)>,
+}
+
+impl Add {
+    /// memory_add for `turn`: its `scope` offers the kinds the turn may write to.
+    pub fn new(core: &Arc<Core>, turn: &Turn<'_>) -> Self {
+        let kinds = core
+            .scopes
+            .list()
+            .into_iter()
+            .filter(|k| {
+                k.offered(core, turn).unwrap_or_else(|e| {
+                    tracing::warn!("memory_add: scope kind {}: {e:#}", k.name());
+                    false
+                })
+            })
+            .map(|k| (k.name(), k.section().heading))
+            .collect();
+        Self {
+            core: core.clone(),
+            bot_id: turn.bot_id,
+            kinds,
+        }
+    }
+
+    fn schema(&self, channel: bool) -> Value {
+        let mut p = change_properties(channel);
+        p.insert(
+            "text".into(),
+            json!({ "type": "string", "description": "One self-contained fact." }),
+        );
+        let names: Vec<&str> = self.kinds.iter().map(|(n, _)| *n).collect();
+        let kinds: Vec<String> = self
+            .kinds
+            .iter()
+            .map(|(n, h)| format!("`{n}` {h}"))
+            .collect();
+        p.insert(
+            "scope".into(),
+            json!({
+                "type": "object",
+                "description": format!(
+                    "Where to store it: {}. Default: `{}`.",
+                    kinds.join("; "),
+                    names.first().copied().unwrap_or(scopes::ALL)
+                ),
+                "properties": {
+                    "kind": { "type": "string", "enum": names },
+                    "id": { "type": "integer", "description": "Which one of the kind; omit it when there is only one." }
+                },
+                "required": ["kind"]
+            }),
+        );
+        json!({ "type": "object", "properties": p, "required": ["text"] })
+    }
 }
 
 #[derive(Deserialize)]
@@ -338,8 +412,7 @@ struct AddArgs {
     text: String,
     visibility: Option<String>,
     title: Option<String>,
-    project_id: Option<i64>,
-    scope: Option<String>,
+    scope: Option<ScopeArg>,
     expires_in: Option<String>,
     expires_at: Option<String>,
     #[serde(default)]
@@ -347,17 +420,10 @@ struct AddArgs {
     invalidate_note: Option<String>,
 }
 
-fn add_schema(channel: bool) -> Value {
-    let mut p = change_properties(channel);
-    p.insert(
-        "text".into(),
-        json!({ "type": "string", "description": "One self-contained fact." }),
-    );
-    p.insert("project_id".into(), json!({ "type": "integer", "description": "Store in a project you lead instead of your own memory." }));
-    if channel {
-        p.insert("scope".into(), json!({ "type": "string", "description": "Where to store it: `global` (default; shown in all your conversations) or `speaker:s3` (what you keep about s3, shown when they speak)." }));
-    }
-    json!({ "type": "object", "properties": p, "required": ["text"] })
+#[derive(Deserialize)]
+struct ScopeArg {
+    kind: String,
+    id: Option<i64>,
 }
 
 /// Whether `thread_id` is a channel's conversation (not the main one nor a task's).
@@ -365,47 +431,66 @@ fn in_channel(core: &Core, thread_id: i64) -> bool {
     crate::thread::has_channel(core, thread_id).unwrap_or(false)
 }
 
-/// Where memory_add writes: the bot's own memory, or `project_id` a project it leads; in a channel `scope` may
-/// name a speaker's instead (design-multi-speaker 4.1).
-fn add_scope(core: &Core, bot_id: i64, channel: bool, a: &AddArgs) -> Result<Scope, ToolOutput> {
-    let scope = match (channel, a.scope.as_deref().map(str::trim)) {
-        (false, _) | (true, None | Some("" | "global")) => {
-            a.project_id.map_or(Scope::Bot(bot_id), Scope::Project)
-        }
-        (true, Some(_)) if a.project_id.is_some() => {
-            return Err(ToolOutput::error("Give `scope` or `project_id`, not both."));
-        }
-        (true, Some(s)) => {
-            let speaker = s
-                .strip_prefix("speaker:")
-                .unwrap_or(s)
-                .trim()
-                .strip_prefix('s')
-                .and_then(|n| n.parse::<i64>().ok())
-                .filter(|&id| crate::channel::speaker_name(core, id).is_some());
-            let Some(speaker) = speaker else {
-                return Err(ToolOutput::error(format!(
-                    "Unknown scope `{s}`. Use `global`, or `speaker:s3` with the id of someone's messages."
-                )));
-            };
-            Scope::Speaker {
-                bot: bot_id,
-                speaker,
+/// Where memory_add writes (design-crate-split 5.3): without `scope`, the first scope of the turn in the prompt's
+/// memory section (the bot's own memory); with it, an id of one of the kinds offered that the kind lets the turn
+/// write to (`ScopeKind::writable`: a project the bot leads, anyone the speaker table knows).
+fn add_scope(
+    core: &Core,
+    turn: &Turn<'_>,
+    offered: &[(&'static str, &'static str)],
+    a: &AddArgs,
+) -> Result<Scope, ToolOutput> {
+    let Some(arg) = &a.scope else {
+        let own = memory::prefix_scopes(core, turn).map_err(unavailable)?;
+        return own.first().copied().ok_or_else(|| {
+            ToolOutput::error("No memory to store it in by default here. Give `scope`.")
+        });
+    };
+    let kind = offered
+        .iter()
+        .find(|(n, _)| *n == arg.kind.trim())
+        .and_then(|(n, _)| core.scopes.get(n));
+    let Some(kind) = kind else {
+        let names: Vec<&str> = offered.iter().map(|(n, _)| *n).collect();
+        return Err(ToolOutput::error(format!(
+            "Unknown scope kind `{}`; use one of: {}.",
+            arg.kind,
+            names.join(", ")
+        )));
+    };
+    let id = match arg.id {
+        Some(id) => id,
+        None => {
+            let seen = kind.visible(core, turn, Use::Memory).map_err(unavailable)?;
+            match seen.as_slice() {
+                [only] => only.id,
+                _ => {
+                    let ids: Vec<String> = seen
+                        .iter()
+                        .map(|v| format!("{} ({})", v.id, v.label))
+                        .collect();
+                    return Err(ToolOutput::error(format!(
+                        "Give the `id` of the {} to store it in{}.",
+                        kind.name(),
+                        if ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": one of {}", ids.join(", "))
+                        }
+                    )));
+                }
             }
         }
     };
-    if let Scope::Project(_) = scope {
-        match memory::led_projects(core, bot_id) {
-            Ok(led) if led.iter().any(|(id, _)| Scope::Project(*id) == scope) => {}
-            Ok(_) => {
-                return Err(ToolOutput::error(
-                    "You can only write to projects you lead. Omit `project_id` to store it in your own memory.",
-                ));
-            }
-            Err(e) => return Err(unavailable(e)),
-        }
+    match kind.writable(core, turn, id) {
+        Ok(true) => Ok(Scope::new(kind.name(), id)),
+        Ok(false) => Err(ToolOutput::error(format!(
+            "You cannot store memories in {} {id} ({}). Omit `scope` to store it in your own memory.",
+            kind.name(),
+            kind.section().heading
+        ))),
+        Err(e) => Err(unavailable(e)),
     }
-    Ok(scope)
 }
 
 impl Describe for Add {
@@ -415,7 +500,7 @@ impl Describe for Add {
             description: format!(
                 "Add one long-term memory. Memories are permanent unless you set an expiry or a trigger. {FROZEN}"
             ),
-            parameters: add_schema(channel),
+            parameters: self.schema(channel),
         }
     }
 }
@@ -428,7 +513,7 @@ impl Tool for Add {
     fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let channel = in_channel(&self.core, cx.thread_id);
-            let a: AddArgs = match parse(ADD, args, &add_schema(channel)) {
+            let a: AddArgs = match parse(ADD, args, &self.schema(channel)) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
@@ -437,7 +522,7 @@ impl Tool for Add {
                 Ok(e) => e,
                 Err(e) => return ToolOutput::error(format!("{e:#}.")),
             };
-            let scope = match add_scope(core, self.bot_id, channel, &a) {
+            let scope = match add_scope(core, &turn(self.bot_id, cx), &self.kinds, &a) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
@@ -511,7 +596,7 @@ impl Tool for Update {
                 Ok(e) => e,
                 Err(e) => return ToolOutput::error(format!("{e:#}.")),
             };
-            let m = match owned(core, self.bot_id, a.id) {
+            let m = match owned(core, &turn(self.bot_id, cx), a.id) {
                 Ok(m) => m,
                 Err(e) => return e,
             };
@@ -564,14 +649,14 @@ impl Tool for Remove {
         self.describe(false)
     }
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let a: RemoveArgs = match parse(REMOVE, args, &remove_schema()) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
             let core = &self.core;
-            let m = match owned(core, self.bot_id, a.id) {
+            let m = match owned(core, &turn(self.bot_id, cx), a.id) {
                 Ok(m) => m,
                 Err(e) => return e,
             };
@@ -607,10 +692,14 @@ mod tests {
             spill_dir: None,
             model: None,
         };
-        let add = Add {
-            core: core.clone(),
-            bot_id: bot,
-        };
+        let add = Add::new(
+            &core,
+            &Turn {
+                thread_id: 0,
+                bot_id: bot,
+                channel: None,
+            },
+        );
         let update = Update {
             core: core.clone(),
             bot_id: bot,
@@ -626,7 +715,7 @@ mod tests {
             )
             .await;
         assert!(!out.is_error, "{out:?}");
-        let m = memory::list(&core, Scope::Bot(bot), None)
+        let m = memory::list(&core, crate::bots::scope(bot), None)
             .unwrap()
             .remove(0);
         assert_eq!(
@@ -697,14 +786,8 @@ mod tests {
         let add = |scope, text: &str| {
             memory::add(&core, scope, &NewMemory::new("indexed", text, "self")).unwrap()
         };
-        add(Scope::Bot(bot.id), "kestrel in the global memory");
-        add(
-            Scope::Speaker {
-                bot: bot.id,
-                speaker: 7,
-            },
-            "kestrel about arx",
-        );
+        add(crate::bots::scope(bot.id), "kestrel in the global memory");
+        add(crate::channel::speaker_scope(7), "kestrel about arx");
         let cx = ToolCx {
             thread_id: bot.thread_id,
             cwd: std::env::temp_dir(),
@@ -727,7 +810,7 @@ mod tests {
             .collect();
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(
-            text.contains("(#2, indexed, about s7) kestrel about arx"),
+            text.contains("(#2, indexed, speaker 7) kestrel about arx"),
             "{text}"
         );
     }

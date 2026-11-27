@@ -342,7 +342,7 @@ fn repo_copy(core: &Core, skill: &Skill, actor: Actor) -> anyhow::Result<(Skill,
     };
     core.db.with(|c| {
         Ok(c.execute(
-            "UPDATE skills SET repo_hash = ?2, priority = -1, created_task = (SELECT id FROM tasks WHERE id = ?3)
+            "UPDATE skills SET repo_hash = ?2, priority = -1, created_by_kind = 'task', created_by_id = ?3
               WHERE id = ?1",
             params![copy.id, sha256_hex(text.as_bytes()), task],
         )?)
@@ -684,7 +684,7 @@ pub fn create(
     if let Some(task) = actor.task() {
         core.db.with(|c| {
             Ok(c.execute(
-                "UPDATE skills SET created_task = (SELECT id FROM tasks WHERE id = ?2) WHERE id = ?1",
+                "UPDATE skills SET created_by_kind = 'task', created_by_id = ?2 WHERE id = ?1",
                 params![skill.id, task],
             )?)
         })?;

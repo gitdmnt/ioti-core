@@ -4,9 +4,9 @@ CREATE TABLE IF NOT EXISTS requests (
   ts INTEGER NOT NULL,
   thread_id INTEGER,
   epoch INTEGER,                      -- threads.epoch at request time
-  thread_kind TEXT NOT NULL,          -- bot|task|forget|compaction|memory|image|skill
-  bot_id INTEGER,
-  project_id INTEGER,
+  thread_kind TEXT NOT NULL,          -- bot|channel|task|forget|compaction|memory|image|skill
+  scope_kind TEXT,                    -- what the request worked for (`agent::Attribution::scope`); NULL = the thread's
+  scope_id INTEGER,
   provider TEXT NOT NULL,
   model TEXT NOT NULL,
   api TEXT NOT NULL,

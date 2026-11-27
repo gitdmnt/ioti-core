@@ -60,7 +60,8 @@ fn interval_ms(core: &Core) -> i64 {
 }
 
 /// `?1` = bot id: the bot's own memories and those of the projects it leads.
-const OWNED: &str = "(bot_id = ?1 OR project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
+const OWNED: &str = "((scope_kind = 'bot' AND scope_id = ?1) \
+     OR (scope_kind = 'project' AND scope_id IN (SELECT id FROM projects WHERE bot_id = ?1)))";
 
 /// Last check of any memory of the bot, i.e. the last run (the rate limit).
 fn last_run(core: &Core, bot_id: i64) -> anyhow::Result<Option<i64>> {
@@ -184,8 +185,7 @@ pub async fn check(
     let opts = crate::roles::background_opts(500, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
-        bot_id: Some(bot_id),
-        ..Default::default()
+        scope: Some(crate::bots::scope(bot_id)),
     };
     let reply = agent::complete(
         core,
@@ -259,7 +259,7 @@ mod tests {
     use super::*;
     use crate::agent::testutil;
     use crate::bots::{self, BotInput};
-    use crate::memory::{NewMemory, Scope};
+    use crate::memory::NewMemory;
 
     fn bot(core: &Core) -> i64 {
         bots::create(
@@ -277,7 +277,7 @@ mod tests {
     fn noted(core: &Core, b: i64, visibility: &str, text: &str, note: &str) -> i64 {
         memory::add(
             core,
-            Scope::Bot(b),
+            crate::bots::scope(b),
             &NewMemory {
                 invalidate_note: Some(note.into()),
                 ..NewMemory::new(visibility, text, "user")
@@ -316,7 +316,7 @@ mod tests {
         let keep = noted(&core, b, "pinned", "Uses Rust", "they switch languages");
         let plain = memory::add(
             &core,
-            Scope::Bot(b),
+            crate::bots::scope(b),
             &NewMemory::new("pinned", "No note", "user"),
         )
         .unwrap();
@@ -376,7 +376,7 @@ mod tests {
         let b = bot(&core);
         memory::add(
             &core,
-            Scope::Bot(b),
+            crate::bots::scope(b),
             &NewMemory::new("pinned", "No note", "user"),
         )
         .unwrap();

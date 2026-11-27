@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use crate::memory::{self, Scope};
+use crate::memory;
 use crate::projects::{self, Patch, Project, ProjectRow};
 use crate::{Core, bots};
 
@@ -207,7 +207,7 @@ fn details(core: &Core, bot_id: i64, r: &ProjectRow) -> anyhow::Result<String> {
         Some(id) => bots::get(core, id).map_or_else(|_| format!("bot {id}"), |b| b.name),
         None => "none".into(),
     };
-    let mem = memory::render_for_prompt(core, Scope::Project(p.id))?;
+    let mem = memory::render_for_prompt(core, crate::projects::scope(p.id))?;
     let mem = if mem.trim().is_empty() {
         "none".to_string()
     } else if p.bot_id == Some(bot_id) {
@@ -354,7 +354,7 @@ mod tests {
         // Again: the project as it is, with its memory; no second notice.
         memory::add(
             &core,
-            Scope::Project(1),
+            crate::projects::scope(1),
             &memory::NewMemory::new("pinned", "run bun test", "user"),
         )
         .unwrap();

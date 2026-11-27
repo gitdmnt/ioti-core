@@ -2,8 +2,8 @@
 //! workspace before every task had a project. Evidence comes from the task thread's events: project
 //! paths named in the user's messages and in tool call arguments, and commit hashes in tool calls and
 //! results that resolve in a project's repository. A task is attributed only when all its evidence
-//! points to one project. `apply` rewrites `tasks.project_id` and `requests.project_id` of the task's
-//! thread; the result holds counts and ids only, never message text.
+//! points to one project. `apply` rewrites `tasks.project_id` and the scope of the requests of the task's thread
+//! (`requests.scope_kind`); the result holds counts and ids only, never message text.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -74,7 +74,7 @@ pub fn infer_task_projects(core: &Core, apply: bool) -> anyhow::Result<Plan> {
     let tasks: Vec<(i64, i64, String, i64)> = core.db.with(|c| {
         let mut st = c.prepare(
             "SELECT t.id, t.thread_id, t.title,
-                    (SELECT COUNT(*) FROM requests r WHERE r.thread_id = t.thread_id AND r.project_id IS NULL)
+                    (SELECT COUNT(*) FROM requests r WHERE r.thread_id = t.thread_id AND r.scope_kind IS NOT 'project')
              FROM tasks t WHERE t.project_id IS NULL ORDER BY t.id",
         )?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
@@ -136,8 +136,8 @@ pub fn infer_task_projects(core: &Core, apply: bool) -> anyhow::Result<Plan> {
                     params![pid, g.task_id],
                 )?;
                 requests_rewritten += tx.execute(
-                    "UPDATE requests SET project_id = ?1
-                     WHERE thread_id = (SELECT thread_id FROM tasks WHERE id = ?2) AND project_id IS NULL",
+                    "UPDATE requests SET scope_kind = 'project', scope_id = ?1
+                     WHERE thread_id = (SELECT thread_id FROM tasks WHERE id = ?2) AND scope_kind IS NOT 'project'",
                     params![pid, g.task_id],
                 )?;
             }
@@ -428,7 +428,7 @@ mod tests {
             core.db
                 .with(|c| {
                     Ok(c.query_row(
-                        "SELECT COUNT(*) FROM requests WHERE project_id IS NULL",
+                        "SELECT COUNT(*) FROM requests WHERE scope_kind IS NOT 'project'",
                         [],
                         |r| r.get::<_, i64>(0),
                     )?)

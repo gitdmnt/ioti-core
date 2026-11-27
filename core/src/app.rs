@@ -23,8 +23,16 @@ use crate::{
     tools, unread,
 };
 
-/// Registers the app's tools, turn setup, hooks and event handlers on a new Core.
+/// Registers the app's scope kinds (`bot`, `project`, and `speaker` until S7 moves it to ioti-discord), tools, turn
+/// setup, hooks and event handlers on a new Core.
 pub(crate) fn register(core: &Arc<Core>) {
+    for kind in [
+        Arc::new(bots::BotScope) as Arc<dyn crate::scopes::ScopeKind>,
+        Arc::new(crate::projects::ProjectScope),
+        Arc::new(crate::channel::SpeakerScope),
+    ] {
+        core.scopes.register(kind).expect("a new Core");
+    }
     tools::register_app(&core.tools);
     let app = Arc::new(App);
     core.set_setup(app.clone()).expect("a new Core");
@@ -234,8 +242,7 @@ async fn action_check(
     };
     let attribution = Attribution {
         thread_kind: "bot".into(),
-        bot_id: Some(bot.id),
-        ..Default::default()
+        scope: Some(bots::scope(bot.id)),
     };
     let request = judge::ask(
         core,

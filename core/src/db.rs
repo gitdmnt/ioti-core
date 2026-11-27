@@ -13,12 +13,12 @@ const SCHEMA: &[&str] = &[
     QUEUED_INPUTS,
 ];
 
-/// Messages the user queued for a busy bot (Ctrl/Cmd+Enter, `bots::queue_user_message`), oldest first; each starts
+/// Messages the user queued for a busy conversation (Ctrl/Cmd+Enter, `bots::queue_user_message`), oldest first; each starts
 /// a turn of its own once the running one ends. Forget does not search it: a row lives only until that turn.
 /// ponytail: here rather than in `schema/10_bots.sql`, which was outside task #138's scope; move it there.
 const QUEUED_INPUTS: &str = "CREATE TABLE IF NOT EXISTS queued_inputs (
   id INTEGER PRIMARY KEY,
-  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE, -- the conversation it waits for
   text TEXT NOT NULL,     -- as typed: shown while it waits, and put back in the box when taken back
   content TEXT NOT NULL,  -- JSON ioti_router::Content list the turn gets (a skill invocation expanded)
   created_at INTEGER NOT NULL
@@ -43,11 +43,14 @@ impl Db {
         m16_set_aside(&conn)?;
         u1_set_aside(&conn)?;
         skill_events_v2_set_aside(&conn)?;
+        s4_set_aside(&conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // Forget is a hard delete: freed pages must not keep plaintext.
         conn.pragma_update(None, "secure_delete", true)?;
         // One transaction: a crash mid-migration leaves the old schema intact.
         let tx = conn.unchecked_transaction()?;
+        // A copied row may point at one copied after it (`skills.merged_into`): checked at the commit.
+        tx.pragma_update(None, "defer_foreign_keys", true)?;
         let memories_v1 = memories_v2_prepare(&tx)?;
         let retokenized = trigram_prepare(&tx)?;
         drop_draft_reports(&tx)?;
@@ -56,6 +59,7 @@ impl Db {
         }
         m16_copy(&tx)?;
         skill_events_v2_copy(&tx)?;
+        s4_copy(&tx)?;
         migrate(&tx)?;
         if memories_v1 {
             memories_v2_copy(&tx)?;
@@ -110,12 +114,6 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER NOT NULL DEFAULT 0",
     ),
     ("memories", "invalidate_checked_at", "INTEGER"),
-    // design-multi-speaker 4.2: what a bot keeps about a speaker.
-    (
-        "memories",
-        "speaker_id",
-        "INTEGER REFERENCES speakers(id) ON DELETE CASCADE",
-    ),
     ("tasks", "role", "TEXT"),
     ("tasks", "effort", "TEXT"),
     ("bots", "model_roles", "TEXT"),
@@ -147,12 +145,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "skills_repo_autofix",
         "INTEGER NOT NULL DEFAULT 1",
     ),
-    // SK-U2: the history's task, the place a move started from, and when the user opened the line.
-    (
-        "skill_events",
-        "task_id",
-        "INTEGER REFERENCES tasks(id) ON DELETE SET NULL",
-    ),
+    // SK-U2: the place a move started from, and when the user opened the line.
     ("skill_events", "moved_from", "TEXT"),
     ("skill_events", "opened_at", "INTEGER"),
     // SK-P1: a repository's skill is fixed in a copy the project keeps (design-skills 7.7).
@@ -231,8 +224,8 @@ fn m16_set_aside(conn: &Connection) -> anyhow::Result<()> {
     Ok(renamed?)
 }
 
-/// `skill_events` from task #100 allowed only the actions and actors of the first writes; its `CHECK`s now hold
-/// the full design-skills 4.4 lists. A check cannot be altered, so the old table is set aside as
+/// `skill_events` from task #100 allowed only the actions and actors of the first writes; its action `CHECK` now
+/// holds the full design-skills 4.4 list. A check cannot be altered, so the old table is set aside as
 /// `skill_events_v1` (foreign keys off, as in `m16_set_aside`, so `skill_versions` keeps referencing
 /// `skill_events`), the schema makes the new one and `skill_events_v2_copy` moves the rows over, ids kept.
 fn skill_events_v2_set_aside(conn: &Connection) -> anyhow::Result<()> {
@@ -243,7 +236,7 @@ fn skill_events_v2_set_aside(conn: &Connection) -> anyhow::Result<()> {
             |r| r.get(0),
         )
         .ok();
-    if !sql.is_some_and(|s| !s.contains("'curator'")) || has_table(conn, "skill_events_v1")? {
+    if !sql.is_some_and(|s| !s.contains("'merged'")) || has_table(conn, "skill_events_v1")? {
         return Ok(());
     }
     conn.pragma_update(None, "foreign_keys", false)?;
@@ -378,6 +371,257 @@ fn u1_copy(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// S4 (design-crate-split 6.3): the core tables that pointed at the app's tables (bots, projects, tasks, speakers) or
+/// held the app's names in a `CHECK` take the scope columns, and routines and queued inputs a thread. A foreign key
+/// or check cannot be altered, so each old table is set aside as `<table>_s3` like `m16_set_aside` (foreign keys
+/// off and the legacy rename, so the tables pointing at it keep pointing at the name the schema then gives the new
+/// one); `s4_copy` and `s4_copy_to_threads` move the rows over, ids kept. Their indexes, and the memories' FTS
+/// table and triggers, go first: the schema makes them again under the same names (the copy fills the index).
+/// A `<table>_s3` marks a migration a crash left half done.
+const S4_TABLES: [&str; 7] = [
+    "memories",
+    "memory_triggers",
+    "skills",
+    "skill_events",
+    "skill_aliases",
+    "routines",
+    "queued_inputs",
+];
+
+/// Whether `table` has the shape before S4 (a table that is not there has none).
+fn before_s4(conn: &Connection, table: &str) -> anyhow::Result<bool> {
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    Ok(match table {
+        // Before M10 (`layer`) is `memories_v2_prepare`'s.
+        "memories" => has_column(conn, table, "bot_id")? && has_column(conn, table, "visibility")?,
+        "memory_triggers" => sql.contains("CHECK (target_kind"),
+        "skills" => has_column(conn, table, "created_task")?,
+        "skill_events" => has_column(conn, table, "task_id")?,
+        "skill_aliases" => sql.contains("CHECK (scope_kind"),
+        _ => has_column(conn, table, "bot_id")?,
+    })
+}
+
+fn s4_set_aside(conn: &Connection) -> anyhow::Result<()> {
+    let mut old = Vec::new();
+    for table in S4_TABLES {
+        if before_s4(conn, table)? && !has_table(conn, &format!("{table}_s3"))? {
+            old.push(table);
+        }
+    }
+    if old.is_empty() {
+        return Ok(());
+    }
+    let mut sql = String::from("BEGIN;\n");
+    for table in &old {
+        if *table == "memories" {
+            sql.push_str(
+                "DROP TRIGGER IF EXISTS memories_ai;
+                 DROP TRIGGER IF EXISTS memories_ad;
+                 DROP TRIGGER IF EXISTS memories_au;
+                 DROP TABLE IF EXISTS memories_fts;\n",
+            );
+        }
+        let indexes: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL",
+            )?
+            .query_map([table], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for i in indexes {
+            sql.push_str(&format!("DROP INDEX \"{i}\";\n"));
+        }
+        sql.push_str(&format!("ALTER TABLE {table} RENAME TO {table}_s3;\n"));
+    }
+    sql.push_str("COMMIT;");
+    conn.pragma_update(None, "foreign_keys", false)?;
+    conn.pragma_update(None, "legacy_alter_table", true)?;
+    let renamed = conn.execute_batch(&sql);
+    if renamed.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    conn.pragma_update(None, "legacy_alter_table", false)?;
+    Ok(renamed?)
+}
+
+/// `INSERT INTO to(cols) SELECT exprs FROM from` over the columns of `to`: `exprs` gives some of them, the others
+/// are copied when `from` has them and take their default when it does not (a table from before a column came).
+fn copy_columns(
+    conn: &Connection,
+    from: &str,
+    to: &str,
+    exprs: &[(&str, String)],
+    tail: &str,
+) -> anyhow::Result<()> {
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info(?1)")?
+        .query_map([to], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let (mut names, mut values) = (Vec::new(), Vec::new());
+    for c in cols {
+        if let Some((_, e)) = exprs.iter().find(|(n, _)| *n == c) {
+            values.push(e.clone());
+        } else if has_column(conn, from, &c)? {
+            values.push(format!("\"{c}\""));
+        } else {
+            continue;
+        }
+        names.push(format!("\"{c}\""));
+    }
+    conn.execute_batch(&format!(
+        "INSERT INTO {to}({}) SELECT {} FROM {from} {tail};",
+        names.join(", "),
+        values.join(", ")
+    ))?;
+    Ok(())
+}
+
+/// The column `col` of `table` as an expression, NULL when the table has no such column.
+fn or_null(conn: &Connection, table: &str, col: &str) -> anyhow::Result<String> {
+    Ok(if has_column(conn, table, col)? {
+        col.to_string()
+    } else {
+        "NULL".into()
+    })
+}
+
+/// Moves the rows of the memory and skill tables `s4_set_aside` put aside (6.3) and drops the old tables. A
+/// memory's scope: a speaker's when it had one, else a project's, else the bot's. Runs before `migrate`, so
+/// `m16_drop_issues` sees the triggers.
+fn s4_copy(conn: &Connection) -> anyhow::Result<()> {
+    if has_table(conn, "memories_s3")? {
+        let speaker = or_null(conn, "memories_s3", "speaker_id")?;
+        copy_columns(
+            conn,
+            "memories_s3",
+            "memories",
+            &[
+                (
+                    "scope_kind",
+                    format!(
+                        "CASE WHEN {speaker} IS NOT NULL THEN 'speaker' WHEN project_id IS NOT NULL THEN 'project' ELSE 'bot' END"
+                    ),
+                ),
+                (
+                    "scope_id",
+                    format!("COALESCE({speaker}, project_id, bot_id, 0)"),
+                ),
+            ],
+            "ORDER BY id",
+        )?;
+        conn.execute_batch("DROP TABLE memories_s3")?;
+    }
+    if has_table(conn, "memory_triggers_s3")? {
+        copy_columns(
+            conn,
+            "memory_triggers_s3",
+            "memory_triggers",
+            &[],
+            "ORDER BY id",
+        )?;
+        conn.execute_batch("DROP TABLE memory_triggers_s3")?;
+    }
+    if has_table(conn, "skills_s3")? {
+        copy_columns(
+            conn,
+            "skills_s3",
+            "skills",
+            &[
+                ("scope_id", "COALESCE(scope_id, 0)".into()),
+                (
+                    "created_by_kind",
+                    "CASE WHEN created_task IS NOT NULL THEN 'task' END".into(),
+                ),
+                ("created_by_id", "created_task".into()),
+                (
+                    "archive_reason",
+                    "CASE archive_reason WHEN 'project_removed' THEN 'scope_removed' ELSE archive_reason END"
+                        .into(),
+                ),
+            ],
+            "ORDER BY id",
+        )?;
+        conn.execute_batch("DROP TABLE skills_s3")?;
+    }
+    if has_table(conn, "skill_events_s3")? {
+        copy_columns(
+            conn,
+            "skill_events_s3",
+            "skill_events",
+            &[
+                (
+                    "origin_kind",
+                    "CASE WHEN task_id IS NOT NULL THEN 'task' END".into(),
+                ),
+                ("origin_id", "task_id".into()),
+            ],
+            "ORDER BY id",
+        )?;
+        conn.execute_batch("DROP TABLE skill_events_s3")?;
+    }
+    if has_table(conn, "skill_aliases_s3")? {
+        copy_columns(
+            conn,
+            "skill_aliases_s3",
+            "skill_aliases",
+            &[("scope_id", "COALESCE(scope_id, 0)".into())],
+            "ORDER BY id",
+        )?;
+        conn.execute_batch("DROP TABLE skill_aliases_s3")?;
+    }
+    Ok(())
+}
+
+/// Moves the routines and queued inputs `s4_set_aside` put aside to their bot's default conversation (5.5) and
+/// drops the old tables. Runs after `u1_copy`, which gives a database from before it `bots.thread_id`.
+fn s4_copy_to_threads(conn: &Connection) -> anyhow::Result<()> {
+    for table in ["routines", "queued_inputs"] {
+        let old = format!("{table}_s3");
+        if has_table(conn, &old)? {
+            copy_columns(
+                conn,
+                &old,
+                table,
+                &[(
+                    "thread_id",
+                    "(SELECT thread_id FROM bots WHERE bots.id = bot_id)".into(),
+                )],
+                "WHERE (SELECT thread_id FROM bots WHERE bots.id = bot_id) IS NOT NULL ORDER BY id",
+            )?;
+            conn.execute_batch(&format!("DROP TABLE {old}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// S4 (5.9): `requests` says what a request worked for as a scope: a project's when it had one, else the bot's.
+/// Nothing points at these columns, so they are added, filled and dropped in place.
+fn s4_requests(conn: &Connection) -> anyhow::Result<()> {
+    if !has_column(conn, "requests", "bot_id")? {
+        return Ok(());
+    }
+    for col in ["scope_kind TEXT", "scope_id INTEGER"] {
+        let name = col.split(' ').next().unwrap_or_default();
+        if !has_column(conn, "requests", name)? {
+            conn.execute_batch(&format!("ALTER TABLE requests ADD COLUMN {col}"))?;
+        }
+    }
+    conn.execute_batch(
+        "UPDATE requests SET
+           scope_kind = CASE WHEN project_id IS NOT NULL THEN 'project' WHEN bot_id IS NOT NULL THEN 'bot' END,
+           scope_id = COALESCE(project_id, bot_id);
+         ALTER TABLE requests DROP COLUMN bot_id;
+         ALTER TABLE requests DROP COLUMN project_id;",
+    )?;
+    Ok(())
+}
+
 /// Drops tables of unreleased drafts of the reports feature (a `questions` table, and `reports` with a `body`
 /// column) so the schema creates the current ones. They only ever held development data.
 /// ponytail: remove after the next release.
@@ -491,10 +735,14 @@ fn memories_v2_copy(conn: &Connection) -> anyhow::Result<()> {
         .collect::<rusqlite::Result<_>>()?
     };
     let mut ins = conn.prepare(
-        "INSERT INTO memories(id, bot_id, project_id, visibility, title, text, source, created_at, updated_at, expires_at)
+        "INSERT INTO memories(id, scope_kind, scope_id, visibility, title, text, source, created_at, updated_at, expires_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'migration', ?7, ?8, ?9)",
     )?;
     for (id, bot, project, layer, text, created, updated, expires) in rows {
+        let (kind, scope_id) = match project {
+            Some(p) => ("project", p),
+            None => ("bot", bot.unwrap_or(0)),
+        };
         let (visibility, title) = match layer.as_str() {
             "profile" | "note" => ("pinned", String::new()),
             "log" => ("indexed", crate::memory::derive_title(&text)),
@@ -503,7 +751,7 @@ fn memories_v2_copy(conn: &Connection) -> anyhow::Result<()> {
         // Only notes ever had an expiry; keep it so their TTL semantics survive (now a demotion).
         let expires = if layer == "note" { expires } else { None };
         ins.execute(rusqlite::params![
-            id, bot, project, visibility, title, text, created, updated, expires
+            id, kind, scope_id, visibility, title, text, created, updated, expires
         ])?;
     }
     conn.execute_batch("DROP TABLE memories_v1")?;
@@ -525,11 +773,15 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
     crate::reports::migrate_m12(conn)?;
     m16_drop_issues(conn)?;
     u1_copy(conn)?;
+    s4_copy_to_threads(conn)?;
+    s4_requests(conn)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rusqlite::Connection;
 
     #[test]
@@ -670,7 +922,10 @@ mod tests {
                      AND merge_state = 'none' AND hold = 0 AND worktree IS NULL AND base_ref IS NULL"),
                 1
             );
-            assert_eq!(n("SELECT COUNT(*) FROM memories WHERE project_id = 3"), 1);
+            assert_eq!(
+                n("SELECT COUNT(*) FROM memories WHERE scope_kind = 'project' AND scope_id = 3"),
+                1
+            );
             // The memory that waited for an issue is marked for review; the task trigger stays.
             assert_eq!(n("SELECT stale FROM memories WHERE id = 1"), 1);
             assert_eq!(n("SELECT stale FROM memories WHERE id = 3"), 0);
@@ -679,7 +934,10 @@ mod tests {
                 n("SELECT COUNT(*) FROM memory_triggers")
             );
             // Stats rows stay, without the issue column.
-            assert_eq!(n("SELECT COUNT(*) FROM requests WHERE project_id = 3"), 1);
+            assert_eq!(
+                n("SELECT COUNT(*) FROM requests WHERE scope_kind = 'project' AND scope_id = 3"),
+                1
+            );
             assert_eq!(n("SELECT COUNT(*) FROM tool_calls"), 1);
             assert_eq!(n("SELECT COUNT(*) FROM notification_log"), 1);
             let keys: Vec<String> = c
@@ -699,8 +957,9 @@ mod tests {
             );
             c.execute("DELETE FROM threads WHERE id = 2", [])?;
             assert_eq!(n("SELECT COUNT(*) FROM tasks"), 0, "cascade from the new threads table");
+            // A memory points at no project since S4: `scopes::forget` deletes a removed project's.
             c.execute("DELETE FROM projects WHERE id = 3", [])?;
-            assert_eq!(n("SELECT COUNT(*) FROM memories WHERE project_id IS NOT NULL"), 0);
+            assert_eq!(n("SELECT COUNT(*) FROM memories WHERE scope_kind = 'project'"), 1);
             Ok(())
         })
         .unwrap();
@@ -915,6 +1174,217 @@ mod tests {
         .unwrap();
     }
 
+    /// A database as S3 left it (`testdata/schema_s3.sql`), with rows of every shape S4 moves. Bots 1 and 2 with
+    /// default conversations 1 and 2; bot 1 leads project 5, whose task 9 works on thread 3; speaker 7.
+    fn s3_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("testdata/schema_s3.sql"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'p/m', 0), (2, 'b', 'p/m', 0);
+             INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0), (2, 2, 0), (3, 1, 0);
+             UPDATE bots SET thread_id = id;
+             INSERT INTO projects(id, name, path, default_branch, bot_id, created_at) VALUES (5, 'p', '/p', 'main', 1, 0);
+             INSERT INTO tasks(id, bot_id, thread_id, project_id, title, model, created_at, updated_at)
+               VALUES (9, 1, 3, 5, 't', 'p/m', 0, 0);
+             INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at)
+               VALUES (7, 'discord', '70', 'arx', 0, 0);
+             INSERT INTO memories(id, bot_id, project_id, speaker_id, visibility, title, text, created_at, updated_at)
+               VALUES (1, 1, NULL, NULL, 'pinned', '', 'the zebra of bot a', 0, 0),
+                      (2, NULL, 5, NULL, 'indexed', 'proj', 'the project fact', 0, 0),
+                      (3, 1, NULL, 7, 'pinned', '', 'arx as bot a knows them', 0, 0),
+                      (4, 2, NULL, 7, 'indexed', '', 'arx as bot b knows them', 0, 0),
+                      (5, 2, NULL, NULL, 'search', '', 'the zebra of bot b', 0, 0);
+             INSERT INTO memory_triggers(id, memory_id, target_kind, target_id, event, action)
+               VALUES (1, 1, 'task', 9, 'done', 'expire'), (2, 5, 'memory', 1, 'changed', 'review');
+             INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at, created_task, merged_into, state,
+                 archive_reason)
+               VALUES (1, 'shared', 'all', NULL, 's', '/s', 0, NULL, 2, 'archived', 'merged'),
+                      (2, 'bot', 'bot', 1, 'b', '/b', 0, NULL, NULL, 'active', NULL),
+                      (3, 'managed', 'project', 5, 'm', '/m', 0, 9, NULL, 'archived', 'project_removed');
+             INSERT INTO skill_events(id, ts, skill_id, name, action, actor, task_id, summary)
+               VALUES (1, 0, 3, 'm', 'created', 'review', 9, ''), (2, 0, 2, 'b', 'patched', 'user', NULL, '');
+             INSERT INTO skill_versions(event_id, skill_id, rel_path, existed) VALUES (1, 3, 'SKILL.md', 0);
+             INSERT INTO skill_reads(ts, skill_id, thread_id, bot_id) VALUES (0, 2, 1, 1);
+             INSERT INTO skill_feedback(ts, skill_id, task_id, verdict) VALUES (0, 3, 9, 'helped');
+             INSERT INTO skill_aliases(skill_id, alias, scope_kind, scope_id, reason, created_at)
+               VALUES (1, 'old', 'all', NULL, 'renamed', 0);
+             INSERT INTO routines(id, bot_id, cron, prompt) VALUES (1, 2, '0 9 * * *', 'check');
+             INSERT INTO queued_inputs(id, bot_id, text, content, created_at) VALUES (1, 1, 'hi', '[]', 0);
+             INSERT INTO requests(id, ts, thread_id, thread_kind, bot_id, project_id, provider, model, api, stop_reason,
+                 duration_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                 cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
+               VALUES (1, 0, 1, 'bot', 1, NULL, 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                      (2, 0, 3, 'task', 1, 5, 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                      (3, 0, NULL, 'memory', 2, NULL, 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                      (4, 0, NULL, 'image', 1, 5, 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// What S4 left of `s3_db`, as rows.
+    fn s4_rows(c: &Connection) -> rusqlite::Result<Vec<String>> {
+        let rows = |sql: &str| -> rusqlite::Result<Vec<String>> {
+            let mut st = c.prepare(sql)?;
+            let n = st.column_count();
+            st.query_map([], |r| {
+                (0..n)
+                    .map(|i| {
+                        Ok(match r.get_ref(i)? {
+                            rusqlite::types::ValueRef::Null => "NULL".to_string(),
+                            rusqlite::types::ValueRef::Integer(v) => v.to_string(),
+                            rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into(),
+                            v => format!("{v:?}"),
+                        })
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map(|v| v.join("|"))
+            })?
+            .collect()
+        };
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT id, scope_kind, scope_id, visibility, text FROM memories ORDER BY id",
+            "SELECT id, memory_id, target_kind FROM memory_triggers ORDER BY id",
+            "SELECT id, scope_kind, scope_id, created_by_kind, created_by_id, merged_into, archive_reason FROM skills ORDER BY id",
+            "SELECT id, skill_id, actor, origin_kind, origin_id FROM skill_events ORDER BY id",
+            "SELECT skill_id, scope_kind, scope_id FROM skill_aliases",
+            "SELECT id, thread_id, prompt FROM routines",
+            "SELECT id, thread_id, text FROM queued_inputs",
+            "SELECT id, thread_id, scope_kind, scope_id FROM requests ORDER BY id",
+            "SELECT COUNT(*) FROM skill_versions v JOIN skill_events e ON e.id = v.event_id",
+            "SELECT COUNT(*) FROM skill_reads r JOIN skills s ON s.id = r.skill_id",
+            "SELECT COUNT(*) FROM skill_feedback f JOIN skills s ON s.id = f.skill_id",
+            "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zebra' ORDER BY rowid",
+        ] {
+            out.extend(rows(sql)?);
+        }
+        Ok(out)
+    }
+
+    /// S4 (design-crate-split 6.3): memories take a scope (a speaker's, a project's or the bot's), skills and their
+    /// history name the task they came from without pointing at it, routines and queued inputs a thread, requests
+    /// a scope; ids, children and the full-text index stay, nothing points at an old table and the foreign keys
+    /// left point where they did.
+    #[test]
+    fn s4_moves_the_columns_and_keeps_the_rows() {
+        let db = super::Db::init(s3_db()).unwrap();
+        db.with(|c| {
+            let want = [
+                "1|bot|1|pinned|the zebra of bot a",
+                "2|project|5|indexed|the project fact",
+                "3|speaker|7|pinned|arx as bot a knows them",
+                "4|speaker|7|indexed|arx as bot b knows them",
+                "5|bot|2|search|the zebra of bot b",
+                "1|1|task",
+                "2|5|memory",
+                "1|all|0|NULL|NULL|2|merged",
+                "2|bot|1|NULL|NULL|NULL|NULL",
+                "3|project|5|task|9|NULL|scope_removed",
+                "1|3|review|task|9",
+                "2|2|user|NULL|NULL",
+                "1|all|0",
+                "1|2|check",
+                "1|1|hi",
+                "1|1|bot|1",
+                "2|3|project|5",
+                "3|NULL|bot|2",
+                "4|NULL|project|5",
+                "1",
+                "1",
+                "1",
+                "1",
+                "5",
+            ];
+            assert_eq!(s4_rows(c)?, want);
+            let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+            assert_eq!(
+                n("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%!_s3' ESCAPE '!' OR sql LIKE '%!_s3%' ESCAPE '!'"),
+                0
+            );
+            assert_eq!(n("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+            for (table, column) in [
+                ("memories", "bot_id"),
+                ("memories", "project_id"),
+                ("memories", "speaker_id"),
+                ("skills", "created_task"),
+                ("skill_events", "task_id"),
+                ("routines", "bot_id"),
+                ("queued_inputs", "bot_id"),
+                ("requests", "bot_id"),
+                ("requests", "project_id"),
+            ] {
+                assert!(!super::has_column(c, table, column)?, "{table}.{column}");
+            }
+            for (index, table) in [
+                ("memories_scope", "memories"),
+                ("memory_triggers_target", "memory_triggers"),
+                ("memory_triggers_memory", "memory_triggers"),
+                ("skills_name", "skills"),
+                ("skill_events_skill", "skill_events"),
+                ("skill_aliases_alias", "skill_aliases"),
+            ] {
+                let on: String = c.query_row(
+                    "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [index],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(on, table, "{index}");
+            }
+            // Core's tables point at no app table: any kind and any id go in.
+            c.execute(
+                "INSERT INTO memory_triggers(memory_id, target_kind, target_id, event, action) VALUES (2, 'ticket', 1, 'done', 'review')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO skills(kind, scope_kind, scope_id, name, dir, created_at, created_by_kind, created_by_id)
+                 VALUES ('managed', 'discord_role', 42, 'r', '/r', 0, 'task', 999)",
+                [],
+            )?;
+            // The foreign keys left go where they went: a memory's triggers, a thread's routines (a bot's threads
+            // with the bot) and a skill's history go with them; a bot's memories stay for `scopes::forget`.
+            c.execute("DELETE FROM memories WHERE id = 1", [])?;
+            assert_eq!(n("SELECT COUNT(*) FROM memory_triggers WHERE memory_id = 1"), 0);
+            c.execute("DELETE FROM bots WHERE id = 2", [])?;
+            assert_eq!(n("SELECT COUNT(*) FROM routines"), 0);
+            assert_eq!(n("SELECT COUNT(*) FROM memories WHERE scope_kind = 'bot' AND scope_id = 2"), 1);
+            c.execute("DELETE FROM skills WHERE id = 3", [])?;
+            assert_eq!(n("SELECT COUNT(*) FROM skill_events WHERE skill_id = 3"), 0);
+            assert_eq!(n("SELECT COUNT(*) FROM skill_versions"), 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn s4_finishes_after_a_crash_between_rename_and_copy() {
+        let conn = s3_db();
+        super::s4_set_aside(&conn).unwrap();
+        assert!(
+            super::has_table(&conn, "memories_s3").unwrap()
+                && !super::has_table(&conn, "memories").unwrap()
+        );
+        let want = s4_rows(&super::Db::init(s3_db()).unwrap().0.lock().unwrap()).unwrap();
+        let db = super::Db::init(conn).unwrap();
+        assert_eq!(db.with(|c| Ok(s4_rows(c)?)).unwrap(), want);
+    }
+
+    #[test]
+    fn s4_runs_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness.db");
+        s3_db()
+            .execute("VACUUM INTO ?1", [path.to_string_lossy()])
+            .unwrap();
+        let first = super::Db::open(&path)
+            .unwrap()
+            .with(|c| Ok(s4_rows(c)?))
+            .unwrap();
+        let db = super::Db::open(&path).unwrap();
+        assert_eq!(db.with(|c| Ok(s4_rows(c)?)).unwrap(), first);
+    }
+
     /// Migrates a copy of a real database: `HARNESS_DB_COPY=/tmp/copy.db cargo test --workspace -- --ignored real_copy`.
     /// Make the copy with `sqlite3 'file:<data dir>/harness.db?mode=ro' "VACUUM INTO '/tmp/copy.db'"`.
     #[test]
@@ -964,8 +1434,17 @@ mod tests {
                 })
                 .collect()
         };
+        let s4 = S4Before::read(&Connection::open(&path).unwrap());
+        let mut tables: Option<Vec<(String, i64)>> = None;
         for _ in 0..2 {
             let db = super::Db::open(std::path::Path::new(&path)).unwrap();
+            s4.check(&db);
+            // The second start changes nothing.
+            let now = db.with(|c| Ok(table_counts(c))).unwrap();
+            if let Some(first) = &tables {
+                assert_eq!(&now, first);
+            }
+            tables = Some(now);
             db.with(|c| {
                 let after: Vec<i64> = KEPT.iter().map(|t| count(c, t)).collect();
                 assert_eq!(before, after, "{KEPT:?}");
@@ -1004,28 +1483,282 @@ mod tests {
         }
     }
 
+    /// Every table's row count, by name.
+    fn table_counts(c: &Connection) -> Vec<(String, i64)> {
+        let names: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        names
+            .into_iter()
+            .map(|t| {
+                let n = c
+                    .query_row(&format!("SELECT COUNT(*) FROM \"{t}\""), [], |r| r.get(0))
+                    .unwrap();
+                (t, n)
+            })
+            .collect()
+    }
+
+    /// A memory's (bot_id, project_id, speaker_id) before S4.
+    type Owner = (Option<i64>, Option<i64>, Option<i64>);
+
+    /// What design-crate-split 6.4 checks a real database's S4 against, read before the migration.
+    struct S4Before {
+        /// Memory id -> its owner.
+        memories: std::collections::BTreeMap<i64, Owner>,
+        /// Rows a full-text search for `埋め込み` finds.
+        found: i64,
+        skill_kinds: Vec<(String, i64)>,
+        created_by_task: i64,
+        events_of_tasks: i64,
+        requests_of_projects: i64,
+        /// Requests without a thread: all, and those with a project.
+        threadless: (i64, i64),
+        /// Bot -> the memory ids its memory tools see (its own, its projects', its speakers').
+        seen: Vec<(i64, Vec<i64>)>,
+        /// Bot -> the skill ids its conversations see (the global ones and its own).
+        skills_seen: Vec<(i64, Vec<i64>)>,
+        /// Task with a project -> (bot, project, the skill ids it sees).
+        task_skills: Vec<(i64, i64, i64, Vec<i64>)>,
+    }
+
+    impl S4Before {
+        fn read(c: &Connection) -> Self {
+            let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+            let ids = |sql: &str, p: &[i64]| -> Vec<i64> {
+                c.prepare(sql)
+                    .unwrap()
+                    .query_map(rusqlite::params_from_iter(p), |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            };
+            let speaker = super::or_null(c, "memories", "speaker_id").unwrap();
+            let memories = c
+                .prepare(&format!(
+                    "SELECT id, bot_id, project_id, {speaker} FROM memories"
+                ))
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let skill_kinds = c
+                .prepare("SELECT scope_kind, COUNT(*) FROM skills GROUP BY 1 ORDER BY 1")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let bots = ids("SELECT id FROM bots ORDER BY id", &[]);
+            let seen = bots
+                .iter()
+                .map(|&b| {
+                    (
+                        b,
+                        ids(
+                            "SELECT id FROM memories WHERE bot_id = ?1
+                               OR project_id IN (SELECT id FROM projects WHERE bot_id = ?1) ORDER BY id",
+                            &[b],
+                        ),
+                    )
+                })
+                .collect();
+            let skills_seen = bots
+                .iter()
+                .map(|&b| {
+                    (
+                        b,
+                        ids(
+                            "SELECT id FROM skills WHERE scope_kind = 'all' OR (scope_kind = 'bot' AND scope_id = ?1)
+                             ORDER BY id",
+                            &[b],
+                        ),
+                    )
+                })
+                .collect();
+            let tasks: Vec<(i64, i64, i64)> = c
+                .prepare("SELECT id, bot_id, project_id FROM tasks WHERE project_id IS NOT NULL ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let task_skills = tasks
+                .into_iter()
+                .map(|(t, b, p)| {
+                    let seen = ids(
+                        "SELECT id FROM skills WHERE scope_kind = 'all' OR (scope_kind = 'bot' AND scope_id = ?1)
+                           OR (scope_kind = 'project' AND scope_id = ?2) ORDER BY id",
+                        &[b, p],
+                    );
+                    (t, b, p, seen)
+                })
+                .collect();
+            Self {
+                memories,
+                found: n("SELECT COUNT(*) FROM memories WHERE instr(text, '埋め込み') OR instr(title, '埋め込み')
+                            OR instr(invalidate_note, '埋め込み')"),
+                skill_kinds,
+                created_by_task: n("SELECT COUNT(*) FROM skills WHERE created_task IS NOT NULL"),
+                events_of_tasks: n("SELECT COUNT(*) FROM skill_events WHERE task_id IS NOT NULL"),
+                requests_of_projects: n("SELECT COUNT(*) FROM requests WHERE project_id IS NOT NULL"),
+                threadless: (
+                    n("SELECT COUNT(*) FROM requests WHERE thread_id IS NULL"),
+                    n("SELECT COUNT(*) FROM requests WHERE thread_id IS NULL AND project_id IS NOT NULL"),
+                ),
+                seen,
+                skills_seen,
+                task_skills,
+            }
+        }
+
+        fn check(&self, db: &super::Db) {
+            db.with(|c| {
+                let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+                // Each (bot_id, project_id, speaker_id) of before is one (scope_kind, scope_id) now, and back.
+                let now: std::collections::BTreeMap<i64, (String, i64)> = c
+                    .prepare("SELECT id, scope_kind, scope_id FROM memories")?
+                    .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(
+                    now.keys().collect::<Vec<_>>(),
+                    self.memories.keys().collect::<Vec<_>>()
+                );
+                let mut there = std::collections::HashMap::new();
+                let mut back = std::collections::HashMap::new();
+                for (id, old) in &self.memories {
+                    let new = &now[id];
+                    assert_eq!(there.entry(*old).or_insert(new.clone()), new, "#{id}");
+                    assert_eq!(back.entry(new.clone()).or_insert(*old), old, "#{id}");
+                }
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH '\"埋め込み\"'"),
+                    self.found
+                );
+                let kinds: Vec<(String, i64)> = c
+                    .prepare("SELECT scope_kind, COUNT(*) FROM skills GROUP BY 1 ORDER BY 1")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(kinds, self.skill_kinds);
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM skills WHERE created_by_kind = 'task'"),
+                    self.created_by_task
+                );
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM skill_events WHERE origin_kind = 'task'"),
+                    self.events_of_tasks
+                );
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM requests WHERE scope_kind = 'project'"),
+                    self.requests_of_projects
+                );
+                // A request without a thread keeps its bot, but the task's images, which keep their project.
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM requests WHERE thread_id IS NULL AND scope_kind = 'bot'"),
+                    self.threadless.0 - self.threadless.1
+                );
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM requests WHERE thread_id IS NULL AND scope_kind IS NULL"),
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
+            // What each bot's memory tools and conversations see, through the scope kinds: as before, and the
+            // shared and the speakers' memories (none before S4).
+            let dir = tempfile::tempdir().unwrap();
+            let core = crate::Core::with_db(
+                db.clone(),
+                dir.path().to_path_buf(),
+                None,
+                Arc::new(ioti_router::ScriptedLlm::new([])),
+                Arc::new(ioti_router::Catalog::from_models(vec![])),
+                Arc::new(ioti_router::AuthStore::in_memory()),
+                crate::fallback_runtime(),
+            );
+            let shared: Vec<i64> = db
+                .with(|c| {
+                    Ok(
+                        c.prepare(
+                            "SELECT id FROM memories WHERE scope_kind IN ('all', 'speaker')",
+                        )?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?,
+                    )
+                })
+                .unwrap();
+            let skills = db.with(|c| crate::skills::list(c)).unwrap();
+            let skill_ids = |view: crate::skills::View| -> Vec<i64> {
+                let mut v: Vec<i64> = skills
+                    .iter()
+                    .filter(|s| crate::skills::in_view(s, view))
+                    .map(|s| s.id)
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            for ((bot, want), (_, skills_want)) in self.seen.iter().zip(&self.skills_seen) {
+                let thread_id = crate::bots::get(&core, *bot).unwrap().thread_id;
+                let turn = crate::tools::Turn {
+                    thread_id,
+                    bot_id: *bot,
+                    channel: None,
+                };
+                let mut got: Vec<i64> = crate::memory::scopes(&core, &turn)
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|s| crate::memory::list(&core, s, None).unwrap())
+                    .map(|m| m.id)
+                    .collect();
+                got.sort_unstable();
+                let mut want = want.clone();
+                want.extend(&shared);
+                want.sort_unstable();
+                want.dedup();
+                assert_eq!(got, want, "the memory bot {bot} sees");
+                let view = crate::skills::View::of_turn(&core, &turn).unwrap();
+                assert_eq!(view, crate::bots::skill_view(*bot));
+                assert_eq!(&skill_ids(view), skills_want, "the skills bot {bot} sees");
+            }
+            for (task, bot, project, want) in &self.task_skills {
+                let thread_id = crate::tasks::get(&core, *task).unwrap().thread_id;
+                let turn = crate::tools::Turn {
+                    thread_id,
+                    bot_id: *bot,
+                    channel: None,
+                };
+                let view = crate::skills::View::of_turn(&core, &turn).unwrap();
+                assert_eq!((view.bot, view.project), (Some(*bot), Some(*project)));
+                assert_eq!(&skill_ids(view), want, "the skills task {task} sees");
+            }
+        }
+    }
+
     #[test]
     fn skill_events_get_the_full_action_list_and_keep_their_rows() {
         let conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        // The task #100 shape: few actions, no curator.
+        // The task #100 shape: few actions.
         let old = include_str!("../schema/50_skills.sql")
             .replace(
                 "CHECK (action IN ('created','patched','merged','archived','restored','reverted','promoted',\n    'purged','external_changed','renamed','stale'))",
                 "CHECK (action IN ('created','patched','promoted','reverted','external_changed'))",
-            )
-            .replace(
-                "CHECK (actor IN ('review','curator','user','bot'))",
-                "CHECK (actor IN ('bot','user'))",
             );
-        assert!(!old.contains("'curator'"));
+        assert!(old.contains(
+            "CHECK (action IN ('created','patched','promoted','reverted','external_changed'))"
+        ));
         conn.execute_batch(include_str!("../schema/00_core.sql"))
             .unwrap();
         conn.execute_batch(include_str!("../schema/10_bots.sql"))
             .unwrap();
         conn.execute_batch(&old).unwrap();
         conn.execute_batch(
-            "INSERT INTO skills(id, kind, scope_kind, name, dir, created_at) VALUES (1, 'shared', 'all', 's', '/s', 0);
+            "INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at) VALUES (1, 'shared', 'all', 0, 's', '/s', 0);
              INSERT INTO skill_events(id, ts, skill_id, name, action, actor) VALUES (7, 1, 1, 's', 'created', 'user');
              INSERT INTO skill_versions(event_id, skill_id, rel_path, existed) VALUES (7, 1, 'SKILL.md', 0);",
         )
@@ -1263,8 +1996,8 @@ mod tests {
                  CREATE VIRTUAL TABLE events_fts USING fts5(text, content='', contentless_delete=1);
                  INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'p/m', 0);
                  INSERT INTO threads(id, bot_id, epoch, created_at) VALUES (1, 1, 0, 0);
-                 INSERT INTO memories(id, bot_id, visibility, title, text, created_at, updated_at)
-                   VALUES (4, 1, 'indexed', 'SK の設計', '埋め込みで記憶を探す', 0, 0);
+                 INSERT INTO memories(id, scope_kind, scope_id, visibility, title, text, created_at, updated_at)
+                   VALUES (4, 'bot', 1, 'indexed', 'SK の設計', '埋め込みで記憶を探す', 0, 0);
                  INSERT INTO events(id, thread_id, epoch, kind, body, created_at)
                    VALUES (6, 1, 0, 'summary', '{\"text\":\"埋め込みの話をした\"}', 0);
                  INSERT INTO events_fts(rowid, text) VALUES (6, '埋め込みの話をした');",

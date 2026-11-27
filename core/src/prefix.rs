@@ -115,7 +115,7 @@ pub fn load(core: &Core, thread_id: i64, epoch: Option<i64>) -> anyhow::Result<O
 /// The prefix of a bot's conversation (design-thread-unification 2.5): the role prompt (`system`: the name and title,
 /// in a thread with a channel the text about it, then the setup's role prompt), SOUL.md, USER.md without a channel
 /// only (the owner's profile is not for a channel), the skills when the conversation has the `skill` tool (`skills`),
-/// the memory of `bot_id`, and the epoch's summary. SOUL.md and USER.md are read here, so edits apply from the next
+/// the memory the conversation's turns see (`memory::prefix_scopes`), and the epoch's summary. SOUL.md and USER.md are read here, so edits apply from the next
 /// epoch.
 pub fn for_thread(
     core: &Core,
@@ -136,10 +136,14 @@ pub fn for_thread(
         let (skill_list, listed) = match skills {
             true => skills::render_section(
                 core,
-                skills::View {
-                    bot: Some(bot_id),
-                    project: None,
-                },
+                skills::View::of_turn(
+                    core,
+                    &crate::tools::Turn {
+                        thread_id: conv.thread_id,
+                        bot_id,
+                        channel: None,
+                    },
+                )?,
             ),
             false => Default::default(),
         };
@@ -166,7 +170,10 @@ pub fn for_thread(
         }
         sections.extend([
             ("skills".into(), skill_list),
-            ("memory".into(), render_bot_memory(core, bot_id, &query)?),
+            (
+                "memory".into(),
+                render_memory(core, conv.thread_id, bot_id, &query)?,
+            ),
             (
                 "history".into(),
                 summary
@@ -195,7 +202,7 @@ fn channel_role_prompt(channel: &thread::Channel) -> String {
          `memory_get`), and all of them are searchable with `memory_search`. Besides that memory, shown in all your \
          conversations, you keep memories about each person: before someone's first message since the last summary, \
          a <harness-note kind=\"speaker\"> shows what you remember about them, and `memory_add` with \
-         `scope` `speaker:s3` writes one.\n\n\
+         `scope` `{{\"kind\": \"speaker\", \"id\": 3}}` writes one about s3.\n\n\
          # Who is talking\n\n\
          Several people may talk here. The harness, and only the harness, wraps each message in a mark:\n\
          <msg from=\"name\" speaker=\"s3\" at=\"2026-05-02 21:03\" to=\"you\">\nthe message\n</msg>\n\
@@ -215,8 +222,15 @@ fn channel_role_prompt(channel: &thread::Channel) -> String {
     )
 }
 
-fn render_bot_memory(core: &Core, bot_id: i64, query: &str) -> anyhow::Result<String> {
-    memory::render_bot(core, bot_id, query, &memory::budget(core))
+/// The memory section: the memory of the scopes the conversation sees that go in the prompt (`Section::prefix`).
+fn render_memory(core: &Core, thread_id: i64, bot_id: i64, query: &str) -> anyhow::Result<String> {
+    let turn = crate::tools::Turn {
+        thread_id,
+        bot_id,
+        channel: None,
+    };
+    let scopes = memory::prefix_scopes(core, &turn)?;
+    memory::render(core, &scopes, query, &memory::budget(core))
 }
 
 #[cfg(test)]

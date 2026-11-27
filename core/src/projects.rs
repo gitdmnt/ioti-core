@@ -7,6 +7,8 @@ use anyhow::{Context as _, bail};
 use rusqlite::{OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::scopes::{ScopeKind, ScopeRef, Section, Use, Visible};
+use crate::tools::Turn;
 use crate::worktree::git;
 use crate::{Core, now_ms};
 
@@ -948,7 +950,79 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
         }
         c.execute("DELETE FROM projects WHERE id = ?1", [id])?;
         Ok(())
+    })?;
+    crate::scopes::forget(core, scope(id))?;
+    Ok(())
+}
+
+/// The scope kind of a project (design-crate-split 5.3): its memory (seen by its lead bot), its skills and its tool
+/// list (seen by the turns of its tasks).
+pub const KIND: &str = "project";
+
+/// The project's scope.
+pub fn scope(project_id: i64) -> ScopeRef {
+    ScopeRef::new(KIND, project_id)
+}
+
+/// Projects whose lead bot is `bot_id`: (id, name).
+pub fn led(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(i64, String)>> {
+    core.db.with(|c| {
+        let mut stmt = c.prepare("SELECT id, name FROM projects WHERE bot_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([bot_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
+}
+
+pub(crate) struct ProjectScope;
+
+impl ScopeKind for ProjectScope {
+    fn name(&self) -> &'static str {
+        KIND
+    }
+
+    /// Memory: the projects the turn's bot leads. Skills and tools: the project of the task whose thread it is.
+    fn visible(&self, core: &Core, turn: &Turn<'_>, use_: Use) -> anyhow::Result<Vec<Visible>> {
+        if use_ == Use::Memory {
+            return Ok(led(core, turn.bot_id)?
+                .into_iter()
+                .map(|(id, name)| Visible::new(id, name))
+                .collect());
+        }
+        let project: Option<(i64, String)> = core.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT p.id, p.name FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.thread_id = ?1",
+                [turn.thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        Ok(project
+            .into_iter()
+            .map(|(id, name)| Visible::new(id, name))
+            .collect())
+    }
+
+    fn section(&self) -> Section {
+        Section {
+            order: 30,
+            heading: "a project you lead (id: the project's)",
+            prefix: false,
+        }
+    }
+
+    /// The skill directories of every live project's main checkout and `skills-managed/project-<id>`.
+    fn skill_roots(&self, core: &Core) -> anyhow::Result<Vec<crate::skills::Root>> {
+        let projects: Vec<(i64, PathBuf)> = core.db.with(|c| {
+            let mut st = c.prepare("SELECT id, path FROM projects WHERE archived_at IS NULL")?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?)))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        Ok(crate::skills::project_roots(&core.data_dir, &projects))
+    }
 }
 
 #[cfg(test)]
@@ -1174,7 +1248,7 @@ pub(crate) mod tests {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'test/m', 0);
                      INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0);
-                     INSERT INTO memories(project_id, visibility, text, created_at, updated_at) VALUES (1, 'pinned', 'm', 0, 0);
+                     INSERT INTO memories(scope_kind, scope_id, visibility, text, created_at, updated_at) VALUES ('project', 1, 'pinned', 'm', 0, 0);
                      INSERT INTO project_hooks(project_id, point, name, command, created_at) VALUES (1, 'pre_merge', 'test', 'true', 0);
                      INSERT INTO tasks(bot_id, thread_id, project_id, title, model, status, worktree, branch, created_at, updated_at) VALUES
                        (1, 1, 1, 'a', 'test/m', 'working', '/wt/1', 'harness/task-1', 0, 0),

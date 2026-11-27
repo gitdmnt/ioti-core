@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::scopes::ScopeRef;
 use crate::{Core, now_ms};
 
 /// Setting: external skill directories read (JSON array of paths, `~` allowed). Unset = `EXTERNAL_DIRS_DEFAULT`.
@@ -81,7 +82,8 @@ impl Kind {
     }
 }
 
-/// Who sees a skill.
+/// Who sees a skill: the three scope kinds skills have (design-crate-split 5.3). ponytail: an enum over
+/// `scopes::ScopeRef` while the app builds a `View` of a bot and a project; S8 makes both scope lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scope {
     Project(i64),
@@ -90,18 +92,23 @@ pub enum Scope {
 }
 
 impl Scope {
-    fn columns(self) -> (&'static str, Option<i64>) {
+    pub fn as_ref(self) -> ScopeRef {
         match self {
-            Scope::Project(id) => ("project", Some(id)),
-            Scope::Bot(id) => ("bot", Some(id)),
-            Scope::All => ("all", None),
+            Scope::Project(id) => crate::projects::scope(id),
+            Scope::Bot(id) => crate::bots::scope(id),
+            Scope::All => ScopeRef::ALL,
         }
     }
 
-    pub(crate) fn from_columns(kind: &str, id: Option<i64>) -> Self {
-        match (kind, id) {
-            ("project", Some(id)) => Scope::Project(id),
-            ("bot", Some(id)) => Scope::Bot(id),
+    fn columns(self) -> (&'static str, i64) {
+        let s = self.as_ref();
+        (s.kind, s.id)
+    }
+
+    pub(crate) fn from_columns(kind: &str, id: i64) -> Self {
+        match kind {
+            crate::projects::KIND => Scope::Project(id),
+            crate::bots::KIND => Scope::Bot(id),
             _ => Scope::All,
         }
     }
@@ -405,10 +412,35 @@ pub fn roots(
     external: &[String],
     projects: &[(i64, PathBuf)],
 ) -> Vec<Root> {
+    let mut out = base_roots(data_dir, home, external);
+    out.extend(project_roots(data_dir, projects));
+    out.extend(bot_roots(data_dir));
+    out.sort_by_key(|r| r.priority);
+    out
+}
+
+/// The skill directories of the projects (`projects`: id, main checkout) and their managed skills (the project
+/// scope kind's, `projects::ProjectScope`).
+pub fn project_roots(data_dir: &Path, projects: &[(i64, PathBuf)]) -> Vec<Root> {
     let mut out = Vec::new();
     for (id, path) in projects {
         out.extend(repo_roots(*id, path));
     }
+    let managed = managed_dir(data_dir);
+    for id in numbered(&managed, "project-") {
+        out.push(Root {
+            kind: Kind::Managed,
+            scope: Scope::Project(id),
+            dir: managed.join(format!("project-{id}")),
+            priority: priority(Kind::Managed, 0),
+        });
+    }
+    out
+}
+
+/// The bots' skill directories and their managed skills (the bot scope kind's, `bots::BotScope`).
+pub fn bot_roots(data_dir: &Path) -> Vec<Root> {
+    let mut out = Vec::new();
     for id in numbered(&data_dir.join("bots"), "") {
         out.push(Root {
             kind: Kind::Bot,
@@ -417,6 +449,21 @@ pub fn roots(
             priority: priority(Kind::Bot, 0),
         });
     }
+    let managed = managed_dir(data_dir);
+    for id in numbered(&managed, "bot-") {
+        out.push(Root {
+            kind: Kind::Managed,
+            scope: Scope::Bot(id),
+            dir: managed.join(format!("bot-{id}")),
+            priority: priority(Kind::Managed, 1),
+        });
+    }
+    out
+}
+
+/// core's own locations: the global directory and the external ones.
+fn base_roots(data_dir: &Path, home: Option<&Path>, external: &[String]) -> Vec<Root> {
+    let mut out = Vec::new();
     out.push(Root {
         kind: Kind::Shared,
         scope: Scope::All,
@@ -431,24 +478,6 @@ pub fn roots(
             priority: priority(Kind::External, i as i64),
         });
     }
-    let managed = managed_dir(data_dir);
-    for id in numbered(&managed, "project-") {
-        out.push(Root {
-            kind: Kind::Managed,
-            scope: Scope::Project(id),
-            dir: managed.join(format!("project-{id}")),
-            priority: priority(Kind::Managed, 0),
-        });
-    }
-    for id in numbered(&managed, "bot-") {
-        out.push(Root {
-            kind: Kind::Managed,
-            scope: Scope::Bot(id),
-            dir: managed.join(format!("bot-{id}")),
-            priority: priority(Kind::Managed, 1),
-        });
-    }
-    out.sort_by_key(|r| r.priority);
     out
 }
 
@@ -601,16 +630,11 @@ pub fn sync_with_home(core: &Core, home: Option<&Path>) -> anyhow::Result<SyncRe
     let _guard = SYNC.lock().unwrap_or_else(|e| e.into_inner());
     let external = external_dirs(core)?;
     let lock_new = lock_new_external(core)?;
-    let projects: Vec<(i64, PathBuf)> = core.db.with(|c| {
-        let mut st = c.prepare("SELECT id, path FROM projects WHERE archived_at IS NULL")?;
-        let rows = st
-            .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?)))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    })?;
-    let found = scan(&roots(&core.data_dir, home, &external, &projects));
+    let mut roots = base_roots(&core.data_dir, home, &external);
+    for kind in core.scopes.list() {
+        roots.extend(kind.skill_roots(core)?);
+    }
+    let found = scan(&roots);
     core.db.with(|c| {
         let tx = c.transaction()?;
         let report = apply(&tx, &found, now_ms(), lock_new)?;
@@ -845,7 +869,8 @@ pub struct Skill {
     pub id: i64,
     pub kind: Kind,
     pub scope_kind: String,
-    pub scope_id: Option<i64>,
+    /// 0 for `all`.
+    pub scope_id: i64,
     pub name: String,
     pub dir: String,
     pub description: String,
@@ -859,7 +884,9 @@ pub struct Skill {
     pub disabled: bool,
     pub locked: bool,
     pub created_at: i64,
-    pub created_task: Option<i64>,
+    /// The work it came from (`task` and the task's id, the app's label); None for one found on disk.
+    pub created_by_kind: Option<String>,
+    pub created_by_id: Option<i64>,
     pub updated_at: Option<i64>,
     pub patch_count: i64,
     pub read_count: i64,
@@ -906,7 +933,8 @@ impl Skill {
             disabled: r.get("disabled")?,
             locked: r.get("locked")?,
             created_at: r.get("created_at")?,
-            created_task: r.get("created_task")?,
+            created_by_kind: r.get("created_by_kind")?,
+            created_by_id: r.get("created_by_id")?,
             updated_at: r.get("updated_at")?,
             patch_count: r.get("patch_count")?,
             read_count: r.get("read_count")?,
@@ -941,6 +969,21 @@ pub fn get(conn: &Connection, id: i64) -> anyhow::Result<Option<Skill>> {
 pub struct View {
     pub bot: Option<i64>,
     pub project: Option<i64>,
+}
+
+impl View {
+    /// The skills `turn` sees (`scopes::visible` for `Use::Skills`): its bot's, and its task's project's.
+    pub fn of_turn(core: &Core, turn: &crate::tools::Turn<'_>) -> anyhow::Result<View> {
+        let mut view = View::default();
+        for (s, _) in crate::scopes::visible(core, turn, crate::scopes::Use::Skills)? {
+            match Scope::from_columns(s.kind, s.id) {
+                Scope::Bot(id) => view.bot = Some(id),
+                Scope::Project(id) => view.project = Some(id),
+                Scope::All => {}
+            }
+        }
+        Ok(view)
+    }
 }
 
 /// A skill the view sees, and the stronger skill of the same name it loses to.

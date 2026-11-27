@@ -202,8 +202,7 @@ pub(crate) fn record(
     };
     let attribution = Attribution {
         thread_kind: "image".into(),
-        bot_id: Some(bot_id),
-        project_id,
+        scope: Some(project_id.map_or(crate::bots::scope(bot_id), crate::projects::scope)),
     };
     let r = stats::record_request(
         core,

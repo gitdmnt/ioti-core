@@ -53,7 +53,7 @@ pub struct Member {
 pub struct Candidate {
     pub kind: Kind,
     pub scope_kind: String,
-    pub scope_id: Option<i64>,
+    pub scope_id: i64,
     pub skills: Vec<Member>,
     /// prefix | words | coread | body | size
     pub reasons: Vec<String>,
@@ -367,8 +367,7 @@ async fn ask(
     let opts = roles::background_opts(ANSWER_TOKENS, effort);
     let attribution = Attribution {
         thread_kind: "skill".into(),
-        bot_id: Some(bot_id),
-        ..Default::default()
+        scope: Some(crate::bots::scope(bot_id)),
     };
     let reply = agent::complete(
         core,

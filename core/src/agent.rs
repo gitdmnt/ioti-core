@@ -83,10 +83,12 @@ pub fn tool_defs(tools: &[Arc<dyn Tool>]) -> Vec<ToolDef> {
 /// Stats attribution for every request the loop makes.
 #[derive(Clone, Debug, Default)]
 pub struct Attribution {
-    /// bot|task|forget|compaction|memory|image|skill (a skill review, `skills_review.rs`)
+    /// bot|channel|task|forget|compaction|memory|image|skill (a skill review, `skills_review.rs`): a label core
+    /// does not read.
     pub thread_kind: String,
-    pub bot_id: Option<i64>,
-    pub project_id: Option<i64>,
+    /// What the request works for (design-crate-split 5.9): the project of a task, the bot of a memory pass or a
+    /// conversation. None: the thread's.
+    pub scope: Option<crate::scopes::ScopeRef>,
 }
 
 pub struct LoopParams {
@@ -559,8 +561,7 @@ fn write_journal(core: &Core, thread_id: i64, step: usize, p: &LoopParams) -> an
     let state = json!({
         "step": step,
         "thread_kind": a.thread_kind,
-        "bot_id": a.bot_id,
-        "project_id": a.project_id,
+        "scope": a.scope,
     })
     .to_string();
     core.db.with(|c| {

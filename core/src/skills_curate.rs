@@ -41,7 +41,7 @@ pub struct Change {
     pub action: String,
     /// Opportunity days since the skill was last read (or found, or restored).
     pub days: i64,
-    /// archived: unused | project_removed
+    /// archived: unused | project_removed (`skills.archive_reason` `scope_removed`)
     pub reason: Option<String>,
     /// archived: where the directory went (dry: would go).
     pub to: Option<String>,
@@ -329,7 +329,11 @@ pub fn run_at(core: &Core, now: i64, dry_run: bool) -> anyhow::Result<Report> {
                 ),
             };
             let put = PutAway {
-                reason,
+                // The row says its scope is gone (design-crate-split 6.3); the report keeps the app's word.
+                reason: match reason {
+                    "project_removed" => "scope_removed",
+                    r => r,
+                },
                 summary: &summary,
                 to: &to,
                 group: &report.group_id,

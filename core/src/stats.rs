@@ -92,7 +92,7 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
             }
         }
         tx.execute(
-            "INSERT INTO requests (ts, thread_id, epoch, thread_kind, bot_id, project_id, provider, model, api,
+            "INSERT INTO requests (ts, thread_id, epoch, thread_kind, scope_kind, scope_id, provider, model, api,
                 stop_reason, error_kind, http_status, retries, duration_ms, ttft_ms,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                 cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache,
@@ -103,8 +103,8 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
                 r.thread_id,
                 epoch,
                 r.attribution.thread_kind,
-                r.attribution.bot_id,
-                r.attribution.project_id,
+                r.attribution.scope.map(|s| s.kind),
+                r.attribution.scope.map(|s| s.id),
                 r.model.provider,
                 r.model.id,
                 r.model.api,
@@ -354,6 +354,22 @@ fn same_reset(a: Option<i64>, b: Option<i64>) -> bool {
 
 // Dashboard queries
 
+/// The project a request over alias `r` worked for: its scope when that is a project (design-crate-split 5.9).
+macro_rules! req_project {
+    () => {
+        "(CASE WHEN r.scope_kind = 'project' THEN r.scope_id END)"
+    };
+}
+/// The bot a request over alias `r` worked for: its scope when that is a bot, else the bot of its thread (the
+/// app's `threads.bot_id`).
+macro_rules! req_bot {
+    () => {
+        "COALESCE(CASE WHEN r.scope_kind = 'bot' THEN r.scope_id END, (SELECT rq_t.bot_id FROM threads rq_t WHERE rq_t.id = r.thread_id))"
+    };
+}
+const REQ_PROJECT: &str = req_project!();
+pub(crate) const REQ_BOT: &str = req_bot!();
+
 /// Common dashboard filter. Time range is unix ms, `from` inclusive, `to` exclusive.
 /// `model` is a `provider/id` ref.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -384,11 +400,16 @@ impl Filter {
         if let Some(v) = self.to {
             add(format!("{ts} < ?"), v.into());
         }
+        // Over requests (`r.`) the project and the bot come from the scope; the other tables have the columns.
+        let (project, bot) = match r {
+            "r." => (REQ_PROJECT.to_string(), REQ_BOT.to_string()),
+            _ => (format!("{r}project_id"), format!("{r}bot_id")),
+        };
         if let Some(v) = self.project_id {
-            add(format!("{r}project_id = ?"), v.into());
+            add(format!("{project} = ?"), v.into());
         }
         if let Some(v) = self.bot_id {
-            add(format!("{r}bot_id = ?"), v.into());
+            add(format!("{bot} = ?"), v.into());
         }
         if let Some(v) = &self.model {
             add(
@@ -574,12 +595,16 @@ fn dimension(by: &str) -> anyhow::Result<(&'static str, &'static str)> {
         "model" => ("r.provider || '/' || r.model", "NULL"),
         "provider" => ("r.provider", "NULL"),
         "project" => (
-            "CAST(r.project_id AS TEXT)",
-            "(SELECT name FROM projects WHERE id = r.project_id)",
+            concat!("CAST(", req_project!(), " AS TEXT)"),
+            concat!(
+                "(SELECT name FROM projects WHERE id = ",
+                req_project!(),
+                ")"
+            ),
         ),
         "bot" => (
-            "CAST(r.bot_id AS TEXT)",
-            "(SELECT name FROM bots WHERE id = r.bot_id)",
+            concat!("CAST(", req_bot!(), " AS TEXT)"),
+            concat!("(SELECT name FROM bots WHERE id = ", req_bot!(), ")"),
         ),
         "thread_kind" => ("r.thread_kind", "NULL"),
         other => anyhow::bail!("unknown breakdown dimension {other}"),
@@ -638,8 +663,12 @@ pub fn breakdown_series(
 /// Which comparison row a request belongs to over requests alias `r` and threads alias `th`: `project`
 /// (recorded with a project), `unassigned` (a task thread without one) or `bot` (the bots' own work:
 /// conversation, memory passes, compaction of a bot thread, images outside a task, forget).
-const PROJECT_GROUP_SQL: &str = "CASE WHEN r.project_id IS NOT NULL THEN 'project'
-    WHEN r.thread_kind = 'task' OR th.id IN (SELECT thread_id FROM tasks) THEN 'unassigned' ELSE 'bot' END";
+const PROJECT_GROUP_SQL: &str = concat!(
+    "CASE WHEN ",
+    req_project!(),
+    " IS NOT NULL THEN 'project'
+    WHEN r.thread_kind = 'task' OR th.id IN (SELECT thread_id FROM tasks) THEN 'unassigned' ELSE 'bot' END"
+);
 
 /// Whether a request ran on a task thread (its turns and compactions).
 const TASK_THREAD_SQL: &str = "(r.thread_kind = 'task' OR th.id IN (SELECT thread_id FROM tasks))";
@@ -669,11 +698,11 @@ pub struct ProjectCompareRow {
 pub fn project_compare(core: &Core, f: &Filter) -> anyhow::Result<Vec<ProjectCompareRow>> {
     let (w, p) = f.clause("r.ts", "r.");
     let sql = format!(
-        "SELECT {PROJECT_GROUP_SQL} AS g, r.project_id AS pid, MAX(pr.name),
+        "SELECT {PROJECT_GROUP_SQL} AS g, {REQ_PROJECT} AS pid, MAX(pr.name),
                 COUNT(DISTINCT CASE WHEN {TASK_THREAD_SQL} THEN r.thread_id END), COUNT(DISTINCT tk.id),
                 COALESCE(SUM(r.duration_ms), 0), {TOTALS_SQL}
          FROM requests r LEFT JOIN threads th ON th.id = r.thread_id
-           LEFT JOIN projects pr ON pr.id = r.project_id
+           LEFT JOIN projects pr ON pr.id = {REQ_PROJECT}
            LEFT JOIN tasks tk ON tk.thread_id = r.thread_id AND tk.merge_state = 'merged'
          WHERE {w} GROUP BY g, pid ORDER BY g = 'bot', g = 'unassigned', SUM(r.cost_total) DESC"
     );
@@ -695,10 +724,10 @@ pub fn project_compare(core: &Core, f: &Filter) -> anyhow::Result<Vec<ProjectCom
     pr.append(&mut pc);
     let sql = format!(
         "WITH iv AS (
-           SELECT r.thread_id AS t, {PROJECT_GROUP_SQL} AS g, r.project_id AS pid, r.ts - r.duration_ms AS s, r.ts AS e
+           SELECT r.thread_id AS t, {PROJECT_GROUP_SQL} AS g, {REQ_PROJECT} AS pid, r.ts - r.duration_ms AS s, r.ts AS e
            FROM requests r LEFT JOIN threads th ON th.id = r.thread_id WHERE {wr} AND {TASK_THREAD_SQL}
            UNION ALL
-           SELECT r.thread_id, {PROJECT_GROUP_SQL}, r.project_id, c.ts - c.duration_ms, c.ts
+           SELECT r.thread_id, {PROJECT_GROUP_SQL}, {REQ_PROJECT}, c.ts - c.duration_ms, c.ts
            FROM tool_calls c JOIN requests r ON r.id = c.request_id LEFT JOIN threads th ON th.id = r.thread_id
            WHERE {wc} AND {TASK_THREAD_SQL}
          ), m AS (
@@ -928,7 +957,7 @@ pub fn cache_diagnostics(core: &Core, f: &Filter) -> anyhow::Result<CacheDiagnos
     let by_epoch = query(
         core,
         &format!(
-            "SELECT r.bot_id, r.thread_id, r.epoch, COUNT(*), SUM(r.cache_read_tokens),
+            "SELECT {REQ_BOT}, r.thread_id, r.epoch, COUNT(*), SUM(r.cache_read_tokens),
                     SUM(r.input_tokens + r.cache_read_tokens + r.cache_write_tokens), SUM(r.cache_miss_cost)
              FROM requests r WHERE r.thread_id IS NOT NULL AND {w}
              GROUP BY r.thread_id, r.epoch ORDER BY r.thread_id, r.epoch"
@@ -1361,7 +1390,7 @@ pub fn memory(core: &Core, f: &Filter) -> anyhow::Result<MemoryStats> {
     )?;
     let bot: Vec<Value> = f.bot_id.map(Value::from).into_iter().collect();
     let bot_cond = if f.bot_id.is_some() {
-        "bot_id = ?"
+        "scope_kind = 'bot' AND scope_id = ?"
     } else {
         "1=1"
     };
@@ -1426,11 +1455,17 @@ pub struct RequestRow {
     pub cache_miss_cost: f64,
 }
 
-const REQUEST_COLS: &str = "r.id, r.ts, r.thread_id, r.epoch, r.thread_kind, r.bot_id, r.project_id, r.provider, r.model, r.api,
+const REQUEST_COLS: &str = concat!(
+    "r.id, r.ts, r.thread_id, r.epoch, r.thread_kind, ",
+    req_bot!(),
+    ", ",
+    req_project!(),
+    ", r.provider, r.model, r.api,
     r.stop_reason, r.error_kind, r.http_status, r.retries, r.duration_ms, r.ttft_ms,
     r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens,
     r.cost_input, r.cost_output, r.cost_cache_read, r.cost_cache_write, r.cost_total, r.cost_no_cache,
-    r.context_window, r.sections, r.prefix_hashes, r.cache_break, r.cache_miss_cost";
+    r.context_window, r.sections, r.prefix_hashes, r.cache_break, r.cache_miss_cost"
+);
 
 fn request_row(r: &rusqlite::Row) -> rusqlite::Result<RequestRow> {
     let sections: String = r.get(27)?;
@@ -1901,8 +1936,7 @@ mod tests {
     ) -> i64 {
         let attribution = Attribution {
             thread_kind: "bot".into(),
-            bot_id: Some(1),
-            project_id: None,
+            scope: Some(crate::bots::scope(1)),
         };
         let sections = BTreeMap::from([
             ("system".to_string(), 1000u64),
@@ -2021,16 +2055,16 @@ mod tests {
                      INSERT INTO tasks(id, bot_id, thread_id, project_id, title, model, status, merge_state, created_at, updated_at)
                        VALUES (1, 1, 11, 1, 't', 'anthropic/claude', 'done', 'merged', 0, 0),
                               (2, 1, 12, NULL, 't', 'anthropic/claude', 'done', 'none', 0, 0);
-                     INSERT INTO requests (id, ts, thread_id, thread_kind, bot_id, project_id, provider, model, api, stop_reason,
+                     INSERT INTO requests (id, ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason,
                        duration_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window) VALUES
-                       (1, 2000, 11, 'task', 1, 1, 'p', 'm', 'a', 'stop', 1000, 10, 5, 30, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
-                       (2, 5000, 11, 'task', 1, 1, 'p', 'm', 'a', 'stop', 1000, 10, 5, 30, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
-                       (3, 100000, 11, 'compaction', 1, 1, 'p', 'm', 'a', 'stop', 2000, 10, 5, 0, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
-                       (4, 2000, 12, 'task', 1, NULL, 'p', 'm', 'a', 'stop', 500, 1, 1, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 1),
-                       (5, 2000, 13, 'bot', 1, NULL, 'p', 'm', 'a', 'stop', 800, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1),
-                       (6, 2500, NULL, 'memory', 1, NULL, 'p', 'm', 'a', 'stop', 300, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1),
-                       (7, 3000, 13, 'compaction', 1, NULL, 'p', 'm', 'a', 'stop', 300, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1);
+                       (1, 2000, 11, 'task', 'project', 1, 'p', 'm', 'a', 'stop', 1000, 10, 5, 30, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
+                       (2, 5000, 11, 'task', 'project', 1, 'p', 'm', 'a', 'stop', 1000, 10, 5, 30, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
+                       (3, 100000, 11, 'compaction', 'project', 1, 'p', 'm', 'a', 'stop', 2000, 10, 5, 0, 0, 0, 0, 0, 0, 1.0, 1.0, 1),
+                       (4, 2000, 12, 'task', 'bot', 1, 'p', 'm', 'a', 'stop', 500, 1, 1, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 1),
+                       (5, 2000, 13, 'bot', 'bot', 1, 'p', 'm', 'a', 'stop', 800, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1),
+                       (6, 2500, NULL, 'memory', 'bot', 1, 'p', 'm', 'a', 'stop', 300, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1),
+                       (7, 3000, 13, 'compaction', 'bot', 1, 'p', 'm', 'a', 'stop', 300, 1, 1, 0, 0, 0, 0, 0, 0, 0.1, 0.1, 1);
                      INSERT INTO tool_calls (ts, request_id, thread_id, tool, duration_ms, is_error, args_chars, result_chars) VALUES
                        (3500, 1, 11, 'bash', 1500, 0, 1, 1),
                        (3000, 1, 11, 'read', 500, 0, 1, 1),
@@ -2769,10 +2803,10 @@ mod bench {
             .with(|c| {
                 c.execute_batch(
                     "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
-                     INSERT INTO requests (ts, thread_id, epoch, thread_kind, bot_id, project_id, provider, model, api, stop_reason,
+                     INSERT INTO requests (ts, thread_id, epoch, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason,
                        duration_ms, ttft_ms, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cache_break, cache_miss_cost)
-                     SELECT i * 2600, i % 500, i % 7, CASE i % 3 WHEN 0 THEN 'bot' ELSE 'worker' END, i % 10, i % 20,
+                     SELECT i * 2600, i % 500, i % 7, CASE i % 3 WHEN 0 THEN 'bot' ELSE 'worker' END, 'project', i % 20,
                        'p' || (i % 5), 'm' || (i % 12), 'a', CASE WHEN i % 50 = 0 THEN 'error' ELSE 'stop' END,
                        1000 + i % 5000, 300 + i % 700, 500, 200, 20000, 1000, 0.001, 0.003, 0.0006, 0.0037, 0.0083, 0.07, 200000,
                        CASE WHEN i % 100 = 0 THEN 'system' END, 0.0

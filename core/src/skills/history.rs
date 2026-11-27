@@ -115,14 +115,16 @@ fn insert_event(
     // outside edit (it is filed under the user), so it waits too.
     let opened = (origin.actor == "user" && action != "external_changed").then_some(now);
     conn.execute(
-        "INSERT INTO skill_events (ts, skill_id, name, action, actor, task_id, group_id, moved_from, opened_at, summary)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO skill_events (ts, skill_id, name, action, actor, origin_kind, origin_id, group_id, moved_from,
+           opened_at, summary)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             now,
             skill.id,
             skill.name,
             action,
             origin.actor,
+            origin.task_id.map(|_| "task"),
             origin.task_id,
             origin.group_id,
             origin.moved_from,
@@ -316,9 +318,10 @@ pub struct Event {
     /// Where the skill comes from: repo, bot, shared, external, managed.
     pub kind: Kind,
     pub scope_kind: String,
-    pub scope_id: Option<i64>,
+    pub scope_id: i64,
     pub action: String,
     pub actor: String,
+    /// The task the change came from (`skill_events.origin_*` of kind `task`).
     pub task_id: Option<i64>,
     pub group_id: Option<String>,
     pub summary: String,
@@ -400,8 +403,8 @@ struct Row {
     summary: String,
 }
 
-const ROW_COLUMNS: &str =
-    "id, ts, skill_id, name, action, actor, task_id, group_id, moved_from, opened_at, summary";
+const ROW_COLUMNS: &str = "id, ts, skill_id, name, action, actor, CASE WHEN origin_kind = 'task' THEN origin_id END, \
+     group_id, moved_from, opened_at, summary";
 
 fn row_of(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     Ok(Row {

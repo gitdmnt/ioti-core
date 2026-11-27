@@ -33,16 +33,20 @@ const THREAD_KIND: &str = "CASE WHEN EXISTS (SELECT 1 FROM bots WHERE thread_id 
      WHEN t.platform IS NOT NULL THEN 'channel' \
      WHEN EXISTS (SELECT 1 FROM tasks WHERE thread_id = t.id) THEN 'task' \
      WHEN EXISTS (SELECT 1 FROM skill_reviews WHERE thread_id = t.id) THEN 'skill' ELSE 'thread' END";
-const MEMORY_SCOPE: &str =
-    "(?1 IS NULL OR m.bot_id = ?1 OR m.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
+/// Memories the bot sees: its own, those of the projects it leads, and the shared and the speakers' ones (every
+/// bot's, design-crate-split 5.3).
+const MEMORY_SCOPE: &str = "(?1 IS NULL OR (m.scope_kind = 'bot' AND m.scope_id = ?1) \
+     OR (m.scope_kind = 'project' AND m.scope_id IN (SELECT id FROM projects WHERE bot_id = ?1)) \
+     OR m.scope_kind NOT IN ('bot', 'project'))";
 /// Hooks of the projects the bot leads.
 const HOOK_SCOPE: &str =
     "(?1 IS NULL OR h.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
 const TASK_SCOPE: &str = "(?1 IS NULL OR k.bot_id = ?1)";
 const REPORT_SCOPE: &str = "(?1 IS NULL OR r.bot_id = ?1)";
-/// Speakers who wrote in the bot's threads or whom it keeps memories about (`speakers` is shared by all bots).
+/// Speakers who wrote in the bot's threads or whom memories are kept about (`speakers` and their memories are
+/// shared by all bots).
 const SPEAKER_SCOPE: &str = "(?1 IS NULL OR s.id IN (SELECT e.speaker_id FROM events e JOIN threads t ON t.id = e.thread_id \
-     WHERE t.bot_id = ?1) OR s.id IN (SELECT m.speaker_id FROM memories m WHERE m.bot_id = ?1))";
+     WHERE t.bot_id = ?1) OR s.id IN (SELECT m.scope_id FROM memories m WHERE m.scope_kind = 'speaker'))";
 
 const TOOL_OUTPUTS: &str = "tool-outputs/";
 
@@ -1098,24 +1102,30 @@ fn apply_tx(
     for item in &plan.items {
         match item {
             PlanItem::DeleteMemory { id, .. } | PlanItem::RewriteMemory { id, .. } => {
-                let owner: Option<(Option<i64>, Option<i64>)> = tx
+                let owner: Option<(String, i64)> = tx
                     .query_row(
-                        "SELECT bot_id, project_id FROM memories WHERE id = ?1",
+                        "SELECT scope_kind, scope_id FROM memories WHERE id = ?1",
                         [id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let Some((mem_bot, mem_project)) = owner else {
+                let Some((kind, scope_id)) = owner else {
                     continue;
                 };
+                // A shared or a speaker's memory may be in any thread's prompt.
+                let mem_bot = (kind == crate::bots::KIND).then_some(scope_id);
+                let mem_project = (kind == crate::projects::KIND).then_some(scope_id);
+                let anywhere = mem_bot.is_none() && mem_project.is_none();
                 // Pinned memories live in the frozen prefix of every thread that renders them.
                 let mut st = tx.prepare(
                     "SELECT id FROM threads WHERE id NOT IN (SELECT thread_id FROM forget_jobs WHERE thread_id IS NOT NULL) \
-                     AND (bot_id = ?1 OR (?2 IS NOT NULL AND \
+                     AND (?3 OR bot_id = ?1 OR (?2 IS NOT NULL AND \
                      (id IN (SELECT thread_id FROM tasks WHERE project_id = ?2) \
                       OR bot_id = (SELECT bot_id FROM projects WHERE id = ?2))))",
                 )?;
-                for t in st.query_map(params![mem_bot, mem_project], |r| r.get::<_, i64>(0))? {
+                for t in st.query_map(params![mem_bot, mem_project, anywhere], |r| {
+                    r.get::<_, i64>(0)
+                })? {
                     threads.insert(t?);
                 }
                 if let PlanItem::RewriteMemory {
@@ -1409,8 +1419,7 @@ async fn run_pass(
             },
             attribution: Attribution {
                 thread_kind: "forget".into(),
-                bot_id,
-                ..Default::default()
+                scope: bot_id.map(crate::bots::scope),
             },
             slot: None,
         };
@@ -2064,11 +2073,11 @@ mod tests {
                 let t = c.last_insert_rowid();
                 c.execute("INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes) VALUES (?1, 0, '[]', '{}')", [t])?;
                 c.execute(
-                    "INSERT INTO memories(bot_id, visibility, text, created_at, updated_at) VALUES (1, 'pinned', 'favourite animal is a zebra', 0, 0)",
+                    "INSERT INTO memories(scope_kind, scope_id, visibility, text, created_at, updated_at) VALUES ('bot', 1, 'pinned', 'favourite animal is a zebra', 0, 0)",
                     [],
                 )?;
                 let m = c.last_insert_rowid();
-                c.execute("INSERT INTO memories(bot_id, visibility, text, created_at, updated_at) VALUES (1, 'pinned', 'likes tea', 0, 0)", [])?;
+                c.execute("INSERT INTO memories(scope_kind, scope_id, visibility, text, created_at, updated_at) VALUES ('bot', 1, 'pinned', 'likes tea', 0, 0)", [])?;
                 Ok((t, m))
             })
             .unwrap();
@@ -2749,8 +2758,8 @@ mod tests {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
                      INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0), (2, 2, 0); UPDATE bots SET thread_id = 1 WHERE id = 1; UPDATE bots SET thread_id = 2 WHERE id = 2;
-                     INSERT INTO memories(id, bot_id, visibility, text, created_at, updated_at)
-                       VALUES (1, 1, 'search', '埋め込みの記憶を消す', 0, 0), (2, 2, 'search', '埋め込み', 0, 0);",
+                     INSERT INTO memories(id, scope_kind, scope_id, visibility, text, created_at, updated_at)
+                       VALUES (1, 'bot', 1, 'search', '埋め込みの記憶を消す', 0, 0), (2, 'bot', 2, 'search', '埋め込み', 0, 0);",
                 )?;
                 Ok(())
             })
@@ -2931,8 +2940,8 @@ mod tests {
             .db
             .with(|c| {
                 c.execute(
-                    "INSERT INTO memories(bot_id, visibility, title, text, invalidate_note, created_at, updated_at) \
-                     VALUES (1, 'indexed', 'zebra stripes', 'animal notes', 'until the zebra moves', 0, 0)",
+                    "INSERT INTO memories(scope_kind, scope_id, visibility, title, text, invalidate_note, created_at, updated_at) \
+                     VALUES ('bot', 1, 'indexed', 'zebra stripes', 'animal notes', 'until the zebra moves', 0, 0)",
                     [],
                 )?;
                 let id = c.last_insert_rowid();
@@ -3097,7 +3106,7 @@ mod tests {
                 c.execute_batch(&format!(
                     "INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, description, state, origin_dir, stash_dir,
                        archived_at, archive_reason, created_at)
-                       VALUES (5, 'shared', 'all', NULL, 'old-zebra', '{stash}', 'Zebra stash', 'archived', '{origin}',
+                       VALUES (5, 'shared', 'all', 0, 'old-zebra', '{stash}', 'Zebra stash', 'archived', '{origin}',
                        '{stash}', 1, 'unused', 0);
                      INSERT INTO skill_events(id, ts, skill_id, name, action, actor, summary)
                        VALUES (1, 0, 1, 'notes', 'patched', 'bot', 'added the zebra keeper'),

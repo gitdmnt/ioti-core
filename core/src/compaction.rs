@@ -117,7 +117,16 @@ pub async fn compact(
         "compaction produced an empty summary"
     );
     thread::commit_compaction(core, thread_id, summary.trim(), &tail(&ctx.messages))?;
-    if let Err(e) = stats::record_memory_op(core, attribution.bot_id, "compaction", None, 1) {
+    if let Err(e) = stats::record_memory_op(
+        core,
+        attribution
+            .scope
+            .and_then(crate::bots::scope_bot)
+            .or_else(|| crate::bots::of_thread(core, thread_id)),
+        "compaction",
+        None,
+        1,
+    ) {
         tracing::warn!("record_memory_op failed: {e:#}");
     }
     Ok(())
@@ -174,7 +183,7 @@ mod tests {
     use super::*;
     use crate::agent::testutil::{self, eventually};
     use crate::bots::{self, BotInput};
-    use crate::memory::{self, Scope};
+    use crate::memory;
 
     const NOOP: &str = r#"{"ops":[]}"#;
 
@@ -226,7 +235,7 @@ mod tests {
         .unwrap();
         memory::add(
             &core,
-            Scope::Bot(bot.id),
+            crate::bots::scope(bot.id),
             &memory::NewMemory::new("pinned", "Likes green tea", "user"),
         )
         .unwrap();
@@ -236,7 +245,7 @@ mod tests {
         // Memory added mid-epoch must not change the frozen prefix.
         memory::add(
             &core,
-            Scope::Bot(bot.id),
+            crate::bots::scope(bot.id),
             &memory::NewMemory::new("pinned", "Likes coffee", "user"),
         )
         .unwrap();
@@ -265,8 +274,7 @@ mod tests {
         };
         let attribution = Attribution {
             thread_kind: "bot".into(),
-            bot_id: Some(bot.id),
-            ..Default::default()
+            scope: Some(crate::bots::scope(bot.id)),
         };
         let epoch = thread::epoch(&core, bot.thread_id).unwrap();
         compact(

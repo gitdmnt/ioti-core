@@ -376,7 +376,7 @@ mod tests {
                 params![format!("{o}/wt/1/2"), format!("see {o}/bots/3/notes.md")],
             )?;
             c.execute(
-                "INSERT INTO memories(id, bot_id, visibility, text, created_at, updated_at) VALUES (1, 1, 'pinned', ?1, 0, 0)",
+                "INSERT INTO memories(id, scope_kind, scope_id, visibility, text, created_at, updated_at) VALUES (1, 'bot', 1, 'pinned', ?1, 0, 0)",
                 [format!("profile lives in {o}/USER.md")],
             )?;
             c.execute(

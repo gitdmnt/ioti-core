@@ -1476,8 +1476,10 @@ fn prepare(
         },
         attribution: Attribution {
             thread_kind: "task".into(),
-            bot_id: Some(task.bot_id),
-            project_id: task.project_id,
+            scope: Some(
+                task.project_id
+                    .map_or(crate::bots::scope(task.bot_id), crate::projects::scope),
+            ),
         },
         slot: None,
     };
@@ -1966,7 +1968,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn task_done_fires_memory_triggers() {
-        use crate::memory::{self, NewMemory, Scope, TriggerSpec};
+        use crate::memory::{self, NewMemory, TriggerSpec};
         // Plain text replies only, so it does not matter which turn (task, owner, memory pass) takes which.
         let (core, _llm, _dir) =
             testutil::core((0..12).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
@@ -1981,7 +1983,7 @@ mod tests {
         let add = |text: &str, triggers: Vec<TriggerSpec>| {
             memory::add(
                 &core,
-                Scope::Bot(bot.id),
+                crate::bots::scope(bot.id),
                 &NewMemory {
                     triggers,
                     ..NewMemory::new("pinned", text, "self")

@@ -388,7 +388,7 @@ pub(super) struct FileChanges {
 fn listing_threads(
     c: &Connection,
     scope_kind: &str,
-    scope_id: Option<i64>,
+    scope_id: i64,
     threads: &mut BTreeSet<i64>,
 ) -> anyhow::Result<()> {
     let sql = match scope_kind {
@@ -402,7 +402,7 @@ fn listing_threads(
               AND id NOT IN (SELECT thread_id FROM forget_jobs WHERE thread_id IS NOT NULL)"
         }
     };
-    let id = if scope_kind == "all" { None } else { scope_id };
+    let id = (scope_kind != "all").then_some(scope_id);
     let mut st = c.prepare(sql)?;
     for t in st.query_map([id], |r| r.get::<_, i64>(0))? {
         threads.insert(t?);

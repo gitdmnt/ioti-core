@@ -174,8 +174,12 @@ async fn a_warm_review_forks_the_task_and_writes_a_managed_skill() {
     )
     .unwrap();
     assert_eq!(
-        (skill.kind, skill.created_task),
-        (Kind::Managed, Some(t.id))
+        (
+            skill.kind,
+            skill.created_by_kind.as_deref(),
+            skill.created_by_id
+        ),
+        (Kind::Managed, Some("task"), Some(t.id))
     );
     let events = skills::events(&core, skill.id).unwrap();
     assert_eq!(
@@ -187,7 +191,7 @@ async fn a_warm_review_forks_the_task_and_writes_a_managed_skill() {
         .db
         .with(|c| {
             Ok(c.query_row(
-                "SELECT actor, task_id FROM skill_events WHERE skill_id = ?1 AND action = 'created'",
+                "SELECT actor, origin_id FROM skill_events WHERE skill_id = ?1 AND action = 'created'",
                 [skill.id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)

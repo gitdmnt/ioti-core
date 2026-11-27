@@ -19,7 +19,8 @@ use ioti_router::{Content, Message};
 
 use crate::bots::Bot;
 use crate::memory::{self, Memory, Scope};
-use crate::{Core, prefix, slash, stats, thread};
+use crate::tools::Turn;
+use crate::{Core, channel, prefix, slash, stats, thread};
 
 /// Titles per note.
 pub const LIMIT: usize = 5;
@@ -100,24 +101,24 @@ fn scopes(core: &Core, bot: &Bot) -> anyhow::Result<Vec<Scope>> {
     let mut s = main_scopes(core, bot.id)?;
     if crate::thread::has_channel(core, bot.thread_id)? {
         for speaker in crate::channel::thread_speakers(core, bot.thread_id)? {
-            s.push(Scope::Speaker {
-                bot: bot.id,
-                speaker,
-            });
+            s.push(channel::speaker_scope(speaker));
         }
     }
     Ok(s)
 }
 
-/// The bot's own scope and those of the projects it leads.
+/// The scopes the memory tools of the bot's default conversation see but the speakers: its own, the shared one and
+/// those of the projects it leads.
 fn main_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
-    let mut s = vec![Scope::Bot(bot_id)];
-    s.extend(
-        memory::led_projects(core, bot_id)?
-            .into_iter()
-            .map(|(id, _)| Scope::Project(id)),
-    );
-    Ok(s)
+    let turn = Turn {
+        thread_id: crate::bots::get(core, bot_id)?.thread_id,
+        bot_id,
+        channel: None,
+    };
+    Ok(memory::scopes(core, &turn)?
+        .into_iter()
+        .filter(|s| s.kind != channel::SPEAKER)
+        .collect())
 }
 
 /// The memories to name for `query`: those of [`candidates`] with a relevance of `MIN_SCORE` or more, the
@@ -200,6 +201,38 @@ fn candidates_in(
 
 // ---------- speaker cards ----------
 
+/// Deletes the speaker cards about `speaker` from every thread (the speaker's memories are gone,
+/// `channel::SpeakerScope::forget`).
+pub(crate) fn delete_cards(core: &Core, speaker: i64) -> anyhow::Result<()> {
+    let card = card_start(speaker);
+    let threads = core.db.with(|c| {
+        let tx = c.transaction()?;
+        let found: Vec<(i64, i64, String)> = {
+            let mut st = tx.prepare(
+                "SELECT id, thread_id, body FROM events WHERE origin = 'note' AND kind = 'message'",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut threads = HashSet::new();
+        for (id, thread_id, body) in found {
+            let Ok(msg) = serde_json::from_str::<Message>(&body) else {
+                continue;
+            };
+            if thread::visible_text(&msg).starts_with(&card) {
+                tx.execute("DELETE FROM events WHERE id = ?1", [id])?;
+                threads.insert(thread_id);
+            }
+        }
+        tx.commit()?;
+        Ok(threads)
+    })?;
+    for thread_id in threads {
+        core.emit(crate::CoreEvent::ThreadChanged { thread_id });
+    }
+    Ok(())
+}
+
 /// How the card of `speaker` starts: `<harness-note kind="speaker" speaker="s3">`.
 pub(crate) fn card_start(speaker: i64) -> String {
     format!(
@@ -234,17 +267,11 @@ fn carded(messages: &[Message]) -> HashSet<i64> {
         .collect()
 }
 
-/// The card of a speaker (design-multi-speaker 4.5): what the bot keeps about them, the pinned memories in full
+/// The card of a speaker (design-multi-speaker 4.5): what is kept about them, the pinned memories in full
 /// and the indexed ones by title, as a harness note to go right before their first message of the epoch (the
 /// frozen prefix cannot take in someone who comes in later). None when it keeps nothing about them.
-pub fn speaker_card(core: &Core, bot_id: i64, speaker: i64) -> anyhow::Result<Option<Message>> {
-    let body = memory::render_for_prompt(
-        core,
-        Scope::Speaker {
-            bot: bot_id,
-            speaker,
-        },
-    )?;
+pub fn speaker_card(core: &Core, speaker: i64) -> anyhow::Result<Option<Message>> {
+    let body = memory::render_for_prompt(core, channel::speaker_scope(speaker))?;
     if body.trim().is_empty() {
         return Ok(None);
     }
@@ -350,8 +377,8 @@ mod tests {
             .with(|c| {
                 c.execute(
                     "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
-                     INSERT INTO memories(visibility, text, created_at, updated_at)
-                     SELECT 'search', 'filler note ' || i || ' ' || ?1, 0, 0 FROM n",
+                     INSERT INTO memories(scope_kind, scope_id, visibility, text, created_at, updated_at)
+                     SELECT 'bot', 0, 'search', 'filler note ' || i || ' ' || ?1, 0, 0 FROM n",
                     ["x".repeat(200)],
                 )?;
                 Ok(())
@@ -390,13 +417,13 @@ mod tests {
         crowd(&core);
         let pinned = add(
             &core,
-            Scope::Bot(bot.id),
+            crate::bots::scope(bot.id),
             "pinned",
             "fact: zephyr is pinned",
         );
         let indexed = add(
             &core,
-            Scope::Bot(bot.id),
+            crate::bots::scope(bot.id),
             "indexed",
             "fact: zephyr is indexed",
         );
@@ -404,13 +431,13 @@ mod tests {
             .map(|i| {
                 add(
                     &core,
-                    Scope::Bot(bot.id),
+                    crate::bots::scope(bot.id),
                     "search",
                     &format!("zephyr fact {i}"),
                 )
             })
             .collect();
-        let unrelated = add(&core, Scope::Bot(bot.id), "search", "kestrel only");
+        let unrelated = add(&core, crate::bots::scope(bot.id), "search", "kestrel only");
         core.db
             .with(|c| {
                 c.execute(
@@ -419,7 +446,7 @@ mod tests {
                 )?;
                 Ok(c.last_insert_rowid())
             })
-            .map(|pid| add(&core, Scope::Project(pid), "search", "quokka in the project"))
+            .map(|pid| add(&core, crate::projects::scope(pid), "search", "quokka in the project"))
             .unwrap();
 
         say(&core, &llm, &bot, "what about zephyr fact").await;
@@ -500,7 +527,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn system_input_gets_no_recall() {
         let (core, llm, _dir, bot) = setup();
-        add(&core, Scope::Bot(bot.id), "search", "zephyr fact");
+        add(&core, crate::bots::scope(bot.id), "search", "zephyr fact");
         bots::enqueue_system_input(&core, bot.id, "Task #1 zephyr finished".into()).unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= 2).await;
         let t = turns(&llm);
@@ -515,7 +542,7 @@ mod tests {
             .map(|i| {
                 add(
                     &core,
-                    Scope::Bot(bot.id),
+                    crate::bots::scope(bot.id),
                     "search",
                     &format!("zephyr kestrel {i} {long}"),
                 )
@@ -535,7 +562,12 @@ mod tests {
         let skip: HashSet<i64> = ids.iter().copied().take(5).collect();
         let rest = find(&core, bot.id, "zephyr kestrel", &skip).unwrap();
         assert_eq!(rest.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ids[5]]);
-        add(&core, Scope::Bot(bot.id), "pinned", "quokka wombat pinned");
+        add(
+            &core,
+            crate::bots::scope(bot.id),
+            "pinned",
+            "quokka wombat pinned",
+        );
         assert!(
             find(&core, bot.id, "quokka wombat", &HashSet::new())
                 .unwrap()
@@ -554,11 +586,16 @@ mod tests {
     fn weak_matches_and_wordless_messages_get_nothing() {
         let (core, _llm, _dir, bot) = setup();
         crowd(&core);
-        let about = add(&core, Scope::Bot(bot.id), "search", "zephyr kestrel task");
+        let about = add(
+            &core,
+            crate::bots::scope(bot.id),
+            "search",
+            "zephyr kestrel task",
+        );
         for i in 0..30 {
             add(
                 &core,
-                Scope::Bot(bot.id),
+                crate::bots::scope(bot.id),
                 "search",
                 &format!("task {i} done"),
             );

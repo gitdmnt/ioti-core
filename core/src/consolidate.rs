@@ -68,7 +68,7 @@ pub fn model(core: &Core, bot_id: i64) -> anyhow::Result<(Model, Option<ioti_rou
 
 /// Estimated pinned tokens of a scope and its budget cap (`memory::pinned_cap`).
 pub fn pinned_usage(core: &Core, scope: Scope) -> anyhow::Result<(usize, usize)> {
-    let cap = memory::pinned_cap(&memory::budget(core), scope);
+    let cap = memory::pinned_cap(core, &memory::budget(core), scope);
     // ponytail: mirrors memory::line_full (how a pinned memory renders) to stay out of memory.rs.
     let used = memory::list(core, scope, Some("pinned"))?
         .iter()
@@ -82,27 +82,25 @@ pub fn pinned_usage(core: &Core, scope: Scope) -> anyhow::Result<(usize, usize)>
 
 /// The bot's own scope followed by its led projects (most recently active first).
 fn scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
-    let mut out = vec![(Scope::Bot(bot_id), "Bot".to_string())];
-    for (pid, name) in memory::led_projects(core, bot_id)? {
-        out.push((Scope::Project(pid), format!("Project {name}")));
+    let mut out = vec![(crate::bots::scope(bot_id), "Bot".to_string())];
+    for (pid, name) in crate::projects::led(core, bot_id)? {
+        out.push((crate::projects::scope(pid), format!("Project {name}")));
     }
     Ok(out)
 }
 
-/// The speakers the bot keeps memories about (design-multi-speaker 4.6), each a section of its own. They are
-/// consolidated in a call of their own, without USER.md (`run`).
-fn channel_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
-    let mut out = Vec::new();
-    for scope in memory::speaker_scopes(core, bot_id)? {
-        let label = match scope {
-            Scope::Speaker { speaker, .. } => {
-                format!("Speaker {}", memory::speaker_label(core, speaker))
-            }
-            _ => continue,
-        };
-        out.push((scope, label));
-    }
-    Ok(out)
+/// The speakers memories are kept about (design-multi-speaker 4.6, shared by every bot since design-crate-split
+/// 5.7.3), each a section of its own. They are consolidated in a call of their own, without USER.md (`run`).
+fn channel_scopes(core: &Core, _bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
+    Ok(memory::scope_ids(core, crate::channel::SPEAKER)?
+        .into_iter()
+        .map(|speaker| {
+            (
+                crate::channel::speaker_scope(speaker),
+                format!("Speaker {}", memory::speaker_label(core, speaker)),
+            )
+        })
+        .collect())
 }
 
 fn over_budget(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
@@ -135,7 +133,7 @@ pub(crate) fn last_activity(core: &Core, bot_id: i64) -> anyhow::Result<Option<i
 fn last_run(core: &Core, bot_id: i64) -> anyhow::Result<Option<i64>> {
     core.db.with(|c| {
         Ok(c.query_row(
-            "SELECT MAX(created_at) FROM memories WHERE bot_id = ?1 AND source = 'consolidation'",
+            "SELECT MAX(created_at) FROM memories WHERE scope_kind = 'bot' AND scope_id = ?1 AND source = 'consolidation'",
             [bot_id],
             |r| r.get(0),
         )?)
@@ -248,7 +246,7 @@ fn section(
         .cloned()
         .collect();
     let indexed = indexed[indexed.len().saturating_sub(INDEXED_LIMIT)..].to_vec();
-    if !matches!(scope, Scope::Bot(_)) && pinned.is_empty() && indexed.is_empty() {
+    if scope.kind != crate::bots::KIND && pinned.is_empty() && indexed.is_empty() {
         return Ok(());
     }
     let (used, cap) = pinned_usage(core, scope)?;
@@ -401,7 +399,7 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     }
 
     // Search memories: stale or recently expired ones first, then those related to the shown titles.
-    let scope = Scope::Bot(bot_id);
+    let scope = crate::bots::scope(bot_id);
     let mut search: Vec<Memory> = memory::list(core, scope, Some("search"))?
         .into_iter()
         .rev()
@@ -540,8 +538,7 @@ async fn ask(
     let opts = crate::roles::background_opts(8_000, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
-        bot_id: Some(bot_id),
-        ..Default::default()
+        scope: Some(crate::bots::scope(bot_id)),
     };
     let reply = agent::complete(
         core,
@@ -596,7 +593,7 @@ fn apply(
             for &id in &uniq {
                 let m = get(id)?;
                 full(id)?;
-                anyhow::ensure!(Scope::of(m) == Scope::of(into), "merge across sections");
+                anyhow::ensure!(m.scope == into.scope, "merge across sections");
             }
             memory::update(
                 core,
@@ -700,7 +697,7 @@ mod tests {
     fn add(core: &Core, bot_id: i64, visibility: &str, text: &str) -> i64 {
         memory::add(
             core,
-            Scope::Bot(bot_id),
+            crate::bots::scope(bot_id),
             &NewMemory::new(visibility, text, "user"),
         )
         .unwrap()
@@ -766,7 +763,9 @@ mod tests {
         )
         .unwrap();
         set_pending(&core, b.id, true);
-        let before = memory::list(&core, Scope::Bot(b.id), None).unwrap().len();
+        let before = memory::list(&core, crate::bots::scope(b.id), None)
+            .unwrap()
+            .len();
 
         let r = run(&core, b.id).await.unwrap();
         assert_eq!(
@@ -790,7 +789,7 @@ mod tests {
             "{prompt}"
         );
 
-        let all = memory::list(&core, Scope::Bot(b.id), None).unwrap();
+        let all = memory::list(&core, crate::bots::scope(b.id), None).unwrap();
         assert_eq!(all.len(), before + 1, "nothing deleted, one log added");
         let m = |id| memory::get(&core, id).unwrap();
         assert_eq!(m(a).text, "Likes green tea, every morning");
@@ -1076,15 +1075,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let about = Scope::Speaker {
-            bot: b.id,
-            speaker: 7,
-        };
+        let about = crate::channel::speaker_scope(7);
         let put = |scope, text: &str| {
             memory::add(&core, scope, &NewMemory::new("pinned", text, "user")).unwrap()
         };
         let ids = [
-            put(Scope::Bot(b.id), "Likes green tea"),
+            put(crate::bots::scope(b.id), "Likes green tea"),
             put(about, "call them arx-chan"),
             put(about, "arx likes tea"),
         ];

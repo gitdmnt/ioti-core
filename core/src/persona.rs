@@ -268,8 +268,7 @@ async fn tidy(
     let opts = crate::roles::background_opts(4_000, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
-        bot_id: Some(bot_id),
-        ..Default::default()
+        scope: Some(crate::bots::scope(bot_id)),
     };
     let reply = agent::complete(
         core,

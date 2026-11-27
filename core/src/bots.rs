@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{self, Attribution, LoopParams, Tool, ToolCx};
 use crate::memory;
+use crate::scopes::{ScopeKind, ScopeRef, Section, Use, Visible};
 use crate::slots::{Slots, TurnSlot};
 use crate::{
     AfterTurn, Core, CoreEvent, TurnSetup, channel, compaction, consolidate, now_ms, persona,
@@ -257,6 +258,8 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
             std::fs::remove_dir_all(spill)?;
         }
     }
+    // Its memories and its tool list went with it before S4 (foreign keys); the scope's rows go now.
+    crate::scopes::forget(core, scope(id))?;
     // Its unread replies leave the Dock badge.
     crate::notify::refresh_badge(core)
 }
@@ -862,7 +865,7 @@ pub fn queue_user_message(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow
     let content = serde_json::to_string(&content)?;
     core.db.with(|c| {
         c.execute(
-            "INSERT INTO queued_inputs(bot_id, text, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO queued_inputs(thread_id, text, content, created_at) VALUES ((SELECT thread_id FROM bots WHERE id = ?1), ?2, ?3, ?4)",
             params![bot_id, text, content, now_ms()],
         )?;
         Ok(())
@@ -876,7 +879,7 @@ pub fn queue_user_message(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow
 pub fn queued(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Queued>> {
     core.db.with(|c| {
         let mut st = c.prepare(
-            "SELECT id, text, created_at FROM queued_inputs WHERE bot_id = ?1 ORDER BY id",
+            "SELECT id, text, created_at FROM queued_inputs WHERE thread_id = (SELECT thread_id FROM bots WHERE id = ?1) ORDER BY id",
         )?;
         let rows = st.query_map([bot_id], |r| {
             Ok(Queued {
@@ -892,7 +895,7 @@ pub fn queued(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Queued>> {
 fn has_queued(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
     core.db.with(|c| {
         Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE bot_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE thread_id = (SELECT thread_id FROM bots WHERE id = ?1))",
             [bot_id],
             |r| r.get(0),
         )?)
@@ -904,7 +907,7 @@ fn has_queued(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
 pub fn unqueue(core: &Core, bot_id: i64, id: Option<i64>) -> anyhow::Result<Vec<String>> {
     let texts = core.db.with(|c| {
         let mut st = c.prepare(
-            "DELETE FROM queued_inputs WHERE bot_id = ?1 AND (?2 IS NULL OR id = ?2) RETURNING id, text",
+            "DELETE FROM queued_inputs WHERE thread_id = (SELECT thread_id FROM bots WHERE id = ?1) AND (?2 IS NULL OR id = ?2) RETURNING id, text",
         )?;
         let mut rows = st
             .query_map(params![bot_id, id], |r| {
@@ -924,7 +927,7 @@ pub fn unqueue(core: &Core, bot_id: i64, id: Option<i64>) -> anyhow::Result<Vec<
 fn take_queued(core: &Core, bot_id: i64) -> Option<Vec<Content>> {
     let taken = core.db.with(|c| {
         Ok(c.query_row(
-            "DELETE FROM queued_inputs WHERE id = (SELECT MIN(id) FROM queued_inputs WHERE bot_id = ?1)
+            "DELETE FROM queued_inputs WHERE id = (SELECT MIN(id) FROM queued_inputs WHERE thread_id = (SELECT thread_id FROM bots WHERE id = ?1))
              RETURNING content",
             [bot_id],
             |r| r.get::<_, String>(0),
@@ -943,6 +946,79 @@ fn take_queued(core: &Core, bot_id: i64) -> Option<Vec<Content>> {
     serde_json::from_str(&content)
         .inspect_err(|e| tracing::warn!("bot {bot_id} queued message does not decode: {e}"))
         .ok()
+}
+
+/// The scope kind of a bot (design-crate-split 5.3): its memory, its skills and its tool list, seen by every
+/// thread of the bot (its conversations and its tasks').
+pub const KIND: &str = "bot";
+
+/// The bot's scope.
+pub fn scope(bot_id: i64) -> ScopeRef {
+    ScopeRef::new(KIND, bot_id)
+}
+
+/// The bot of a bot's scope.
+pub fn scope_bot(scope: ScopeRef) -> Option<i64> {
+    (scope.kind == KIND).then_some(scope.id)
+}
+
+/// The bot a thread belongs to (the app's `threads.bot_id`); None for a thread of no bot.
+pub fn of_thread(core: &Core, thread_id: i64) -> Option<i64> {
+    core.db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT bot_id FROM threads WHERE id = ?1",
+                [thread_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten())
+        })
+        .ok()
+        .flatten()
+}
+
+/// The bot whose consolidation brings the scope's memory under its budget: the bot's own, a project's lead bot.
+pub fn consolidating_bot(core: &Core, scope: ScopeRef) -> anyhow::Result<Option<i64>> {
+    if scope.kind == crate::projects::KIND {
+        return core.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT bot_id FROM projects WHERE id = ?1",
+                [scope.id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten())
+        });
+    }
+    Ok(scope_bot(scope))
+}
+
+pub(crate) struct BotScope;
+
+impl ScopeKind for BotScope {
+    fn name(&self) -> &'static str {
+        KIND
+    }
+
+    /// The turn's bot, for everything.
+    fn visible(&self, core: &Core, turn: &tools::Turn<'_>, _: Use) -> anyhow::Result<Vec<Visible>> {
+        let name = get(core, turn.bot_id).map(|b| b.name).unwrap_or_default();
+        Ok(vec![Visible::new(turn.bot_id, name)])
+    }
+
+    fn section(&self) -> Section {
+        Section {
+            order: 10,
+            heading: "your own memory, in all your conversations",
+            prefix: true,
+        }
+    }
+
+    /// `bots/<id>/skills` and `skills-managed/bot-<id>` of every bot that has one.
+    fn skill_roots(&self, core: &Core) -> anyhow::Result<Vec<skills::Root>> {
+        Ok(skills::bot_roots(&core.data_dir))
+    }
 }
 
 /// The skills a bot's conversations see (no project's: design-skills 5.2), with a channel or without
@@ -1034,8 +1110,7 @@ pub async fn prewarm(core: &Arc<Core>, bot_id: i64) -> anyhow::Result<()> {
     };
     let attribution = Attribution {
         thread_kind: "bot".into(),
-        bot_id: Some(bot_id),
-        ..Default::default()
+        scope: Some(crate::bots::scope(bot_id)),
     };
     agent::complete(
         core,
@@ -1272,8 +1347,7 @@ fn bot_allows(bot: &Bot, coding: &[String], name: &str, channel: bool) -> bool {
 fn attribution(bot_id: i64, channel: bool) -> Attribution {
     Attribution {
         thread_kind: if channel { "channel" } else { "bot" }.into(),
-        bot_id: Some(bot_id),
-        ..Default::default()
+        scope: Some(crate::bots::scope(bot_id)),
     }
 }
 
@@ -1440,7 +1514,7 @@ async fn run_turn(
                     }
                     for &s in &wrote {
                         if !carded.contains(&s)
-                            && let Some(card) = recall::speaker_card(core, bot_id, s)?
+                            && let Some(card) = recall::speaker_card(core, s)?
                         {
                             thread::append_input(core, bot.thread_id, &card, "note")?;
                             carded.insert(s);
@@ -2667,7 +2741,7 @@ for line in sys.stdin:
         core.db
             .with(|c| {
                 c.execute(
-                    "INSERT INTO queued_inputs(bot_id, text, content, created_at) VALUES (?1, ?2, ?3, 0)",
+                    "INSERT INTO queued_inputs(thread_id, text, content, created_at) VALUES ((SELECT thread_id FROM bots WHERE id = ?1), ?2, ?3, 0)",
                     params![bot.id, "after restart", content],
                 )?;
                 Ok(())
@@ -3449,10 +3523,10 @@ for line in sys.stdin:
         core.db
             .with(|c| {
                 c.execute(
-                    "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                    "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                     VALUES (?1, ?2, 'channel', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?4, 0, 0)",
+                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?4, 0, 0)",
                     params![crate::now_ms(), other.thread_id, bot.id, channel::LIMITS.bot_cost_per_day],
                 )?;
                 Ok(())
@@ -3507,19 +3581,19 @@ for line in sys.stdin:
                 ),
                 add(
                     "a2",
-                    serde_json::json!({ "text": "call them arx-chan", "scope": "speaker:s7", "visibility": "pinned" }),
+                    serde_json::json!({ "text": "call them arx-chan", "scope": {"kind": "speaker", "id": 7}, "visibility": "pinned" }),
                 ),
                 add(
                     "a3",
-                    serde_json::json!({ "text": "mio is away", "scope": "speaker:s9" }),
+                    serde_json::json!({ "text": "mio is away", "scope": {"kind": "speaker", "id": 9} }),
                 ),
                 add(
                     "a4",
-                    serde_json::json!({ "text": "nobody", "scope": "speaker:s42" }),
+                    serde_json::json!({ "text": "nobody", "scope": {"kind": "speaker", "id": 42} }),
                 ),
                 add(
                     "a5",
-                    serde_json::json!({ "text": "general is for dreams", "scope": "place" }),
+                    serde_json::json!({ "text": "general is for dreams", "scope": {"kind": "place"} }),
                 ),
                 ScriptedLlm::text("noted"),
                 ScriptedLlm::text(NOOP),
@@ -3534,23 +3608,23 @@ for line in sys.stdin:
         eventually(|| channel_status(&core, p.thread_id).unwrap() == "idle").await;
 
         assert_eq!(
-            memory_texts(&core, memory::Scope::Bot(bot.id)),
+            memory_texts(&core, crate::bots::scope(bot.id)),
             ["the server meets on Fridays"]
         );
-        let about = |speaker| memory::Scope::Speaker {
-            bot: bot.id,
-            speaker,
-        };
+        let about = crate::channel::speaker_scope;
         assert_eq!(memory_texts(&core, about(7)), ["call them arx-chan"]);
         assert_eq!(memory_texts(&core, about(9)), ["mio is away"]);
         let t = texts(&core, p.thread_id);
         assert_eq!(
-            t.iter().filter(|t| t.contains("Unknown scope")).count(),
+            t.iter()
+                .filter(|t| t.contains("Unknown scope kind `place`")
+                    || t.contains("You cannot store memories in speaker 42"))
+                .count(),
             2,
             "{t:?}"
         );
 
-        // The channel's memory_add takes a scope; the main conversation's is unchanged.
+        // The channel's memory_add offers the speakers; the main conversation's does not.
         let def = |tools: Vec<Arc<dyn Tool>>| {
             tools
                 .into_iter()
@@ -3559,10 +3633,13 @@ for line in sys.stdin:
                 .unwrap()
                 .parameters
         };
+        let kinds = |def: &serde_json::Value| {
+            def["properties"]["scope"]["properties"]["kind"]["enum"].clone()
+        };
         let here = def(tools_for(&core, &bot, &p).unwrap());
-        assert!(here["properties"]["scope"].is_object());
+        assert_eq!(kinds(&here), serde_json::json!(["bot", "all", "speaker"]));
         let main = def(tools_for(&core, &bot, &default_conv(&core, &bot)).unwrap());
-        assert!(main["properties"]["scope"].is_null());
+        assert_eq!(kinds(&main), serde_json::json!(["bot", "all"]));
         assert_eq!(main, def(testutil::tools(&core, bot.id)));
     }
 
@@ -3579,10 +3656,7 @@ for line in sys.stdin:
         let bot = new_bot(&core);
         speakers(&core);
         let p = channel_conv(&core, &bot, "c1", false);
-        let about = memory::Scope::Speaker {
-            bot: bot.id,
-            speaker: 7,
-        };
+        let about = crate::channel::speaker_scope(7);
         memory::add(
             &core,
             about,
@@ -3688,6 +3762,10 @@ mod u1_golden {
         let got = serde_json::to_string_pretty(&out)
             .unwrap()
             .replace(&dir.path().display().to_string(), "<data>");
+        if std::env::var_os("U1_GOLDEN_WRITE").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/u1_golden.json");
+            std::fs::write(path, got.clone() + "\n").unwrap();
+        }
         let want = include_str!("testdata/u1_golden.json");
         let (mut got, mut want): (serde_json::Value, serde_json::Value) = (
             serde_json::from_str(&got).unwrap(),
