@@ -1501,27 +1501,20 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "cron",
- "encoding_rs",
- "flate2",
  "futures",
  "globset",
- "html-to-markdown-rs",
  "ignore",
  "image",
  "libc",
- "pdf-extract",
  "rand 0.10.4",
  "regex",
  "reqwest",
  "router",
- "roxmltree",
  "rusqlite",
- "scraper",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "similar",
- "tar",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1531,7 +1524,7 @@ dependencies = [
  "twilight-model",
  "url",
  "urlencoding",
- "zip",
+ "web",
 ]
 
 [[package]]
@@ -4266,6 +4259,37 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chrono",
+ "encoding_rs",
+ "flate2",
+ "futures",
+ "html-to-markdown-rs",
+ "image",
+ "pdf-extract",
+ "rand 0.10.4",
+ "regex",
+ "reqwest",
+ "router",
+ "roxmltree",
+ "rusqlite",
+ "scraper",
+ "serde",
+ "serde_json",
+ "tar",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "urlencoding",
+ "zip",
 ]
 
 [[package]]

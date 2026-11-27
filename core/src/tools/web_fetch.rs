@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use crate::web::fetch::page::{page_url_output, render_selector};
-use crate::web::fetch::selector::{ParsedSelector, parse_read_url_target};
-use crate::web::fetch::{FETCH_DEFAULT_MAX_LINES, fetch_read_url};
-use crate::web::{WebCx, guard};
+use web::fetch::page::{page_url_output, render_selector};
+use web::fetch::selector::{ParsedSelector, parse_read_url_target};
+use web::fetch::{FETCH_DEFAULT_MAX_LINES, fetch_read_url};
+use web::{WebCx, guard};
 
 #[derive(Default)]
 pub struct WebFetch {
@@ -89,7 +89,7 @@ impl Tool for WebFetch {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let Some(env) = cx.web.clone() else {
+            let Some(crate::web::WebEnv(env)) = cx.web.clone() else {
                 return ToolOutput::error("web tools are unavailable in this context");
             };
             let input = a.url.trim();

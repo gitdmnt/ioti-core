@@ -1,5 +1,5 @@
 //! `web_search` (omp `web/search/index.ts` `WebSearchTool`): runs the search chain in
-//! [`crate::web::search::chain`].
+//! [`web::search::chain`].
 
 use std::sync::OnceLock;
 
@@ -9,8 +9,10 @@ use serde_json::{Value, json};
 
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use crate::web::search::chain::{SearchQueryParams, execute_search, x_search_available};
-use crate::web::{WebCx, WebEnv};
+use web::WebCx;
+use web::search::chain::{SearchQueryParams, execute_search, x_search_available};
+
+use crate::web::WebEnv;
 
 /// Whether the X operators are advertised, fixed at the process's first check so auth changes
 /// do not rewrite the description (and invalidate the prompt cache) mid-session.
@@ -19,7 +21,7 @@ static X_SEARCH: OnceLock<bool> = OnceLock::new();
 /// Decide once, at startup, whether the description advertises X search (xAI credentials exist).
 /// Never decided mid-session: a changed tool description would bust the prompt cache.
 pub fn init_x_search(env: &WebEnv) -> bool {
-    *X_SEARCH.get_or_init(|| x_search_available(env))
+    *X_SEARCH.get_or_init(|| x_search_available(&env.0))
 }
 
 /// omp `prompts/tools/web-search.md` rendered.
@@ -70,7 +72,7 @@ impl Tool for WebSearch {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let Some(env) = cx.web.clone() else {
+            let Some(crate::web::WebEnv(env)) = cx.web.clone() else {
                 return ToolOutput::error("web tools are unavailable in this context");
             };
             let wcx = WebCx {
