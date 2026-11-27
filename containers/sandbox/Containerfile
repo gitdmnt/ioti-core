@@ -1,0 +1,10 @@
+# Image of the `bash` tool's podman sandbox (core/src/sandbox.rs).
+#   podman build -t localhost/ioti-sandbox:latest containers/sandbox
+FROM docker.io/library/debian:13-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash coreutils git python3 curl ca-certificates ripgrep findutils grep sed gawk diffutils less \
+ && rm -rf /var/lib/apt/lists/*
+# The user is the host user (--userns=keep-id); git must accept the bind-mounted directory.
+RUN git config --system --add safe.directory '*'
+WORKDIR /work
