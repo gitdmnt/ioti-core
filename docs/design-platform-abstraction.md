@@ -1,15 +1,16 @@
 # 設計: チャンネルの入口を core の抽象にし、Discord を別 crate にする
 
 task #293 の成果物である。
+task #298 で、crate を分ける設計 (`docs/design-crate-split.md`、以下「crate 分割の設計」) に合わせて、crate の名前、話者の台帳の持ち主、ツールの一覧の記述を直した。
 コードは変えていない。
-読んだコードは `main` の b40e550 (P6 まで入った ioti-core) と、それを使う ioti アプリ (`my-harness` の 1f3e788) の呼び出し側、および udamanami の棚卸し (`udamanami/docs/migration-inventory.md`、ca448b3) である。
+読んだコードは `main` の b40e550 (P6 まで入った ioti-core) と、それを使う ioti app (`my-harness` の 1f3e788) の呼び出し側、および udamanami の棚卸し (`udamanami/docs/migration-inventory.md`、ca448b3) である。
 パスの書き方は `docs/design-multi-speaker.md` (以下「話者の設計書」) と同じにする。
 本文で「事実」として書くことはコードで確かめた。
 確かめていないことは「推測」と書き、確かめ方を添えた。
 
 目的は、core が twilight (Discord の Rust ライブラリ) を知らないようにすることである。
 core にはチャンネルの入口のインターフェースだけを置き、Discord の接続はワークスペースの別 crate `ioti-discord` に移す。
-ioti アプリ (Mac の Tauri アプリ) と udamanami (udasaba で動く別プロセス、別リポジトリ) の両方が、この crate を使う。
+ioti app (Mac の Tauri アプリ) と udamanami (udasaba で動く別プロセス、別リポジトリ) の両方が、この crate を使う。
 話者の設計書の段階 P7 以降は、この設計の上に載せる。
 
 ## 言葉の使い方
@@ -20,8 +21,8 @@ ioti アプリ (Mac の Tauri アプリ) と udamanami (udasaba で動く別プ�
 - **入口**：チャンネルを外の世界につなぐもの。いまは Discord だけである。Rust では trait `Platform` で表し、`threads.platform` (U1 の前は `places.platform`) と `speakers.platform` の列の値 (`discord`) がその名前になる。
 - **発言**：入口が受け取った1通。Rust では `Incoming`。
 - **宛先**：入口が文を送る所。Discord ならチャンネル (Discord スレッドを含む) と、返信にするなら元の発言。Rust では `Address`。
-- **フレームワーク**：ioti-core のワークスペースにある crate。`router`、`core` (パッケージ名 `harness-core`、ライブラリ名 `core_lib`)、この設計で足す `ioti-discord` の三つ。
-- **ホスト**：フレームワークを使う実行ファイル。ioti アプリと udamanami の二つ。
+- **フレームワーク**：ioti-core のワークスペースにある crate。`ioti-router` (`ioti_router`、いまの `router`)、`ioti-web` (`ioti_web`、いまの `core/src/web`)、`ioti-core` (`ioti_core`、いまのパッケージ名 `harness-core`、ライブラリ名 `core_lib`)、この設計で足す `ioti-discord` (`ioti_discord`) の四つ (crate 分割の設計 3.1)。
+- **ホスト**：フレームワークを使う実行ファイル。ioti app と udamanami の二つ。
 
 ## 1. いまの結びつき
 
@@ -62,7 +63,7 @@ twilight の型を使うのは `core/src/discord/mod.rs` と `core/src/discord/t
 
 ### 1.3 ホストからの呼び出し
 
-ioti アプリは `core_lib::discord` の `start`、`connect`、`status`、`set_token`、`remove_token`、`bot_updated`、`Status`、`CONFIG_KEY` を使う (`my-harness/src-tauri/src/lib.rs`、`src-tauri/src/commands/discord.rs`、`commands/bots.rs`、`commands/settings.rs`)。
+ioti app は `core_lib::discord` の `start`、`connect`、`status`、`set_token`、`remove_token`、`bot_updated`、`Status`、`CONFIG_KEY` を使う (`my-harness/src-tauri/src/lib.rs`、`src-tauri/src/commands/discord.rs`、`commands/bots.rs`、`commands/settings.rs`)。
 設定の JSON (`discord_bots`) はアプリの設定画面 (`my-harness/src/views/Discord.tsx`) が読み書きする。
 
 udamanami はまだ ioti-core を使っていない。
@@ -87,21 +88,23 @@ udamanami はまだ ioti-core を使っていない。
 
 ```text
 ioti-core/
-  router/          router (変えない)
-  core/            harness-core (core_lib)。twilight に依存しない
+  router/          ioti-router (ioti_router)。いまの router を改名する (crate 分割の設計の S0)
+  web/             ioti-web (ioti_web)。core/src/web を移す (同 S1)
+  core/            ioti-core (ioti_core)。いまの harness-core (core_lib) を改名する (同 S0)。twilight に依存しない
   discord/         ioti-discord (ioti_discord)。新しい crate
 ```
 
-依存の向きは次のとおりである。
+依存の向きは次のとおりである (crate 分割の設計 3.2)。
 
 ```text
-router  <-  core_lib  <-  ioti_discord
-                ^              ^
-                |              |
-          ioti アプリ、udamanami (どちらも両方に依存する)
+ioti-router  <-  ioti-web  <-  ioti-core  <-  ioti-discord
+     ^              ^              ^               ^
+     +--------------+--------------+---------------+
+                          |
+              ioti app (src-tauri)、udamanami
 ```
 
-`ioti_discord` は `core_lib` に依存し、逆はない。
+`ioti_discord` は `ioti_core` に依存し、逆はない。
 core は twilight の crate を依存に持たないので、core に twilight の型を書けばビルドが通らない。
 「core は twilight を知らない」は、注意書きではなく依存の向きで強制される。
 
@@ -124,9 +127,15 @@ pub fn remove_token(core: &Core, bot_id: i64) -> anyhow::Result<()>;
 pub fn bot_updated(core: &Arc<Core>, bot_id: i64);
 ```
 
-アプリの変更は、`Cargo.toml` に `ioti-discord` を足し、`core_lib::discord` を `ioti_discord` に書き換えるだけで済む。
+アプリの変更は、`Cargo.toml` に `ioti-discord` を足し、`ioti_core::discord` を `ioti_discord` に書き換えるだけで済む。
+P6d (7.3) は crate 分割の設計の S7 で、S0 の改名のあとなので、このとき ioti app が書き換える名前は `ioti_core::discord` である (S0 の前の名前は `core_lib::discord`)。
 接続の表 (`CONNS`) は、いまと同じく Core の番地とボットの id を鍵にした static のまま crate に移す。
 bots の実行の列 (`bots.rs` の `runtimes`) と同じ作りで、テストが複数の Core を立てても混ざらない。
+
+この文書の `bot_id` (この節の関数、4.3 の `Platform`、4.4 の `receive` など) は、ボットがまだ core にある P6c と P6d の時点の書き方である。
+crate 分割の設計の S8 でボットが ioti app に移ったあとは、ホストが決める接続の番号 (ioti app ではボットの id、udamanami では 1) と読み替える (crate 分割の設計 5.6.2)。
+`Main` の発言を送る既定の会話の thread は、接続ごとにホストが `ioti_discord::start` に渡す (同 8.2)。
+ボットを消すときに接続を切るのは、ボットを消す ioti app である (同 5.6.2)。
 
 ## 4. 入口のインターフェース
 
@@ -155,8 +164,10 @@ pub struct Incoming {
 pub struct ChannelRef {
     /// サーバー。DM なら None。
     pub group: Option<String>,
-    /// チャンネルの id。Discord スレッドならそのスレッド。
+    /// チャンネルの id。Discord スレッドならそのスレッド。設定 (`Audience::channels`) を引く鍵。
     pub id: String,
+    /// threads.address に書く宛先。入口が接続ごとに区別できる形で作る (Discord は `<接続の番号>/<id>`)。core は中身を読まない。
+    pub address: String,
     /// Discord スレッドの親のチャンネル。設定を親から引くため。
     pub parent: Option<String>,
     /// #チャンネル名 (チャンネルの前置きに出す)。
@@ -164,10 +175,14 @@ pub struct ChannelRef {
 }
 
 pub struct Author {
-    /// 入口のユーザー id (speakers.external_id)。
+    /// 入口のユーザー id (ioti-discord の表 speakers の external_id)。
     pub id: String,
     /// 表示名。サーバーのニックネーム、なければ表示名、なければユーザー名 (話者の設計書 3.2)。
     pub name: String,
+    /// 話者の台帳 (speakers) の id。入口が台帳に登録して引く。
+    pub speaker: i64,
+    /// 書き手が持つロールの ID。DM では空。discord_role の範囲の見える ID になる。
+    pub roles: Vec<i64>,
 }
 
 pub struct Attachment {
@@ -183,6 +198,20 @@ pub struct Attachment {
 チャンネルの kind (`channel` か `dm`) は `group` の有無で決まるので、項目にしない。
 「ボットに向けた発言」(話者の設計書 6.2) のうち、メンションと返信は Discord の型を見ないと分からないので入口が判定し、呼び名 (`call_names`) は本文だけで分かるので core が判定する。
 いまの `HookMessage::mentions_bot` と `route` の `mentioned` はメンションだけを見ているので、`mentioned` と `reply_to_bot` を分けて持つ。
+
+話者の登録は入口が行う (crate 分割の設計 5.7.2、決定 D2)。
+話者の台帳 `speakers` は表ごと `ioti-discord` の表になり、`ioti-discord` が書き手を台帳に登録して (なければ足し、表示名と最後に見た時刻を書き直す)、その id を `Author::speaker` に入れて渡す。
+core は話者の番号を、入口が決める不透明な整数として、発言の頭の印 (`mark`) と `events.speaker_id` に書くだけで、台帳を読まない。
+話者の名前が要る所 (記憶の範囲の見出しなど) は、`speaker` の範囲の種類 (`ioti-discord` が登録する) の `visible` が返す名前を使う (同 5.7.1)。
+
+ロールの ID は発言ごとに変わりうるので台帳に持たず、`ioti-discord` が gateway の `member.roles` から発言のたびに入れる (同 5.7.4)。
+サーバーの発言では、`@everyone` のロール (ID はサーバーの ID と同じ) も入れる。
+ロールで与える一覧 (同 5.4.2) は `@everyone` に一覧を置くことを前提にしているからである。
+`member.roles` に `@everyone` が含まれないことは確かめていない (推測。Discord の開発者ドキュメントの Guild Member の `roles` の説明と、実際の gateway の発言で確かめる)。
+Discord の ID は 64 ビットの符号なし整数なので、`i64` への変換は `ioti-discord` が行い、収まらない値は捨ててログに出す (同 5.7.5)。
+
+`address` を入口が作るのは、threads の一意索引 `(platform, address)` で接続ごとの区別を表すためである (`docs/design-thread-unification.md` 3.3、crate 分割の設計 5.6.2)。
+チャンネルの会話に返事を送るとき、core は `threads.address` をそのまま `Address::channel` に入れて渡し、入口がそれを読み解く (4.3)。
 
 入口は、次の発言を core に渡す前に落とす。
 
@@ -233,9 +262,9 @@ JSON の名前はアプリの設定画面との約束なので、`ioti-discord` 
 発言のたびに読むので、設定の編集はすぐ効く (いまと同じ)。
 
 チャンネルの規則は、発言をどの会話へ送るかだけを決める。
-会話で使えるツールは規則に持たず、core の `threads.tools` (会話ごとに許可するツールの名前の一覧) に持つ (`docs/design-thread-unification.md` 3.4)。
+会話で使えるツールは規則に持たず、core の `tool_lists` (範囲ごとに許可するツールの名前の一覧、crate 分割の設計 5.4) に持つ (`docs/design-thread-unification.md` 3.4)。
 P6 が `ChannelConfig` に足した `tier` と `image` は U1 で消し、`ChannelRule` にも写さない。
-一覧は、チャンネルの会話を作るときに core が初期値で入れ、あとは持ち主の組み込みコマンド (`/channel tool +名前`、`-名前`) で変わる。
+一覧は、チャンネルの会話を作るときに入口の層が入口の初期の一覧 (`Platform::channel_tools`、4.3) を thread の範囲に書き、あとは持ち主の組み込みコマンド (`/tool add 名前`、`/tool remove 名前`) で変わる。
 どちらが正かという問題は、置き場所を一つにしたので起きない。
 
 Discord スレッドの設定は、自分の `channels` の項目がなければ `parent` の項目を使う。
@@ -253,6 +282,8 @@ pub trait Platform: Send + Sync {
     fn name(&self) -> &'static str;
     /// ボットの振り分けの規則 (4.2)。発言のたびに呼ぶ。
     fn audience(&self, bot_id: i64) -> Audience;
+    /// チャンネルの会話を作るときに thread の範囲に書く、ツールの初期の一覧 (ioti-discord は CHANNEL_DEFAULT)。
+    fn channel_tools(&self) -> &'static [&'static str];
     /// ボットがこの入口につながっている (つなぎかけを含む)。
     fn online(&self, bot_id: i64) -> bool;
     /// 文と添付を送る。分割と再試行は入口が行う。
@@ -267,6 +298,7 @@ pub trait Platform: Send + Sync {
 }
 
 pub struct Address {
+    /// 送り先。チャンネルの会話への返事では threads.address、メインの会話の返事では返信先 (4.5)。どちらも入口が作った値で、core は中身を読まない。
     pub channel: String,
     /// この発言への返信にする (話者の設計書 6.4 の message reference)。
     pub reply_to: Option<String>,
@@ -287,6 +319,9 @@ pub struct File {
 送る側は、送信、入力中の表示、添付の三つである (添付は `Outgoing::files`)。
 編集は入れない。
 core に編集を呼ぶ所がないからである (8 章の案D)。
+
+`channel_tools` を trait に置くのは、チャンネルの会話の初期の一覧が入口の種類で決まり、core は初期の一覧を持たないからである (crate 分割の設計 5.4.7)。
+組み込みコマンドの既定の範囲 (同 5.4.5) は打った所で決まるので trait に置かないのと、ちょうど逆の理由である。
 
 `send` を `async fn` にせず `BoxFuture` を返すのは、`dyn Platform` で呼ぶためである。
 trait の `async fn` は Rust 2024 でも `dyn` にできない。
@@ -334,7 +369,7 @@ pub(crate) fn turn_ended(core: &Arc<Core>, thread_id: i64, result: Option<(&str,
 1. `blocked` の人の発言を落とす。
 2. フックに見せる (5 章)。`Handled` なら返事を同じチャンネルに送って次の発言へ。
 3. `route` で行き先を決める。
-4. 組み込みコマンド (`slash::builtin`) なら実行して答えを同じチャンネルに送る。
+4. 組み込みコマンド (`slash::builtin`) なら、書き手が持ち主 (`Audience::owners`) のときだけ、`CommandCx` (crate 分割の設計 5.4.5) を渡して実行し、答えを同じチャンネルに送る。`CommandCx::default_scope` は振り分け先の thread の範囲で、`Channel` ならそのチャンネルの thread (`thread::ensure_channel` で得たもの)、`Main` なら既定の会話の thread である。範囲を省いた `/tool` はここに効く。持ち主でない人の組み込みコマンドは、ふつうの発言として次の手順へ進む (話者の設計書 5.3)。
 5. 添付の画像を取りに行く (モデルが画像を受けるとき)。
 6. 行き先へ渡す。`Main` は `bots::send_user_input` (origin は入口の名前)、`Channel` は `bots::send_channel_input` (P7。U1 の前の名前は `send_place_input`)、`Ambient` は呼ばれていない発言のバッファ (P8)。
 7. 取れなかった画像やスキルの誤りの知らせを同じチャンネルに送る。
@@ -347,10 +382,11 @@ pub(crate) fn turn_ended(core: &Arc<Core>, thread_id: i64, result: Option<(&str,
 
 いまはボットに1つの返信先 (`discord_state` の `channel_id`) を Discord のモジュールが持ち、`reply_channel` が「最新の利用者入力が Discord からか」と合わせて決めている。
 返信先は会話の事実なので core に移す。
-core の設定 `main_reply_to` に、ボットごとに `{ "platform": "discord", "channel": "<id>" }` を持ち、`receive` が `Main` の発言を渡すたびに書く。
+core の設定 `main_reply_to` に、ボットごとに `{ "platform": "discord", "channel": "<ChannelRef::address>" }` を持ち、`receive` が `Main` の発言を渡すたびに書く。
+`channel` の値は入口が作った宛先で、送るときに `Address::channel` としてそのまま入口に返す (4.1)。
 返す先の入口は、最新の利用者入力の origin (入口の名前) で決まる。
 
-移すときは、`ioti-discord` が起動のときに一度だけ、`main_reply_to` が空なら `discord_state` の `channel_id` を写す。
+移すときは、`ioti-discord` が起動のときに一度だけ、`main_reply_to` が空なら `discord_state` の `channel_id` を、接続の番号を前に付けた `address` の形にして写す。
 写さないと、移行の直後に持ち主が Discord で書く前に終わったターンの返事が、どこにも送られない。
 `greet` が最初の DM のチャンネルを返信先に入れる処理 (`s.channel_id.get_or_insert`) は移さない。
 返信先が使われるのは最新の利用者入力が Discord からのときだけで、そのときは必ずその発言が返信先を書いているからである。
@@ -375,7 +411,7 @@ core は会話の状態を知っているので、状態を見て止める判断
 
 | もの | 残す理由 |
 |---|---|
-| origin の値 `discord`、`threads.platform` と `speakers.platform` の値 | 保存済みのデータの値である。入口の名前 (`Platform::name`) と同じ文字列として扱う |
+| origin の値 `discord`、`threads.platform` の値 | 保存済みのデータの値である。入口の名前 (`Platform::name`) と同じ文字列として扱う。同じ値を持つ `speakers.platform` は、台帳ごと `ioti-discord` の表に移る (4.1) |
 | 前置きとツールの説明の「Discord」(`prefix.rs`、`tools/reports.rs`) | メインの会話の前置きとツール一覧は1バイトも変えない (話者の設計書 7.1)。キャッシュの鍵が変わるからである |
 | `i18n::Msg::Discord*` | 利用者に見せる文言の表は1つにまとめる。`ioti-discord` も core の `Msg` を使う |
 | `CoreEvent::DiscordChanged` | アプリが受けている。`ioti-discord` が送る |
@@ -456,15 +492,17 @@ udamanami のスラッシュコマンドとボタンはいま serenity で書か
 | 接続の状態 (`Status`、`DiscordChanged`)、招待の URL | | ○ | アプリが表示する |
 | 名前とアイコンを Discord に合わせる、最初の DM | | ○ | |
 | 再接続のあとの読み直し、渡した発言の印 (`discord_state`) | | ○ | |
-| Discord の発言を `Incoming` に訳す (メンション、返信、表示名、Discord スレッドの親) | | ○ | |
+| Discord の発言を `Incoming` に訳す (メンション、返信、表示名、Discord スレッドの親、接続ごとの `address`、書き手のロールの ID) | | ○ | |
+| 話者の台帳 (`speakers`) と話者の登録、`speaker` と `discord_role` の範囲の種類 (crate 分割の設計 5.7) | | ○ | |
+| チャンネルの会話のツールの初期の一覧 (`CHANNEL_DEFAULT`、`Platform::channel_tools`) | | ○ | |
 | 設定の JSON (`discord_bots`) を読み、`Audience` に写す | | ○ | アプリは設定画面 |
 | 文の分割、添付のまとめ、画像を縮める、長い返事をファイルにする、通知しない、再試行 | | ○ | |
 | 入力中の表示を出し続ける | | ○ | |
 | 振り分け (`route`)、呼び名、`blocked` | ○ | | |
 | フックを呼ぶ所と順 | ○ | | フックの中身 (udamanami) |
-| 組み込みコマンド、スキルの展開 | ○ | | |
+| 組み込みコマンド (`/tool` を含む)、スキルの展開 | ○ | | |
 | 添付の画像を取りに行き、モデル向けに縮める | ○ | | |
-| 話者の登録、発言の頭の印、待ち合わせ、呼ばれていない発言のバッファ (P7、P8) | ○ | | |
+| 発言の頭の印、待ち合わせ、呼ばれていない発言のバッファ (P7、P8) | ○ | | |
 | 返事に出してよいファイル、埋め込みの展開、画像を集める (P5 の制限) | ○ | | |
 | 返信先、入力中の表示を出す時期、`<no-reply/>` なら送らない | ○ | | |
 | 報告カードとフォームを返信先に投稿する | ○ | | |
@@ -474,7 +512,7 @@ udamanami のスラッシュコマンドとボタンはいま serenity で書か
 
 ホストに残るものをホストごとにまとめる。
 
-- **ioti アプリ**：起動のときに `ioti_discord::start` を呼ぶ。トークン、状態、再接続の Tauri コマンドは `ioti_discord` の関数を呼ぶ。設定画面が `discord_bots` を読み書きする。フックは入れない。
+- **ioti app**：起動のときに `ioti_discord::start` を呼ぶ。トークン、状態、再接続の Tauri コマンドは `ioti_discord` の関数を呼ぶ。設定画面が `discord_bots` を読み書きする。フックは入れない。
 - **udamanami**：`Core::open` で core を開き、`ioti_discord::start` の前に `platform::set_hook` で `InputHook` を入れる。`!` のコマンドと代筆はフックで、スラッシュコマンド、ボタン、ロール、発言のログは `ioti_discord` の生の口で書く。計算の変数や発言のログはホストの SQLite に持つ (棚卸しの K3、Q4)。
 
 ## 7. 移行の順序
@@ -495,6 +533,10 @@ thread の統合 (U1、`docs/design-thread-unification.md`) とツールの一�
 P6c と同時に走らせると衝突するので、U1 と U2 を先に入れてから P6c を始める (同 5.2)。
 P6c は、最初から thread_id とチャンネルの名前 (`ChannelRef`、`Route::Channel`、`thread::ensure_channel`) の上に書く。
 
+crate 分割の設計 7 章の段では、P6c と P6d は S7 に当たる。
+U1 は S2 から S5 より先に入り (S1 とは並行してよい)、U2 はツールの一覧と `/tool` の段 S5 として入る (thread の設計書 5.2)。
+このため P6c を始める時点で、crate の名前は S0 で `ioti_core` に改まり、範囲の種類のレジストリ (S4)、`/tool` と `CommandCx` (S5)、crate ごとのスキーマ (S6) がそろっている。
+
 ### 7.2 P6c 入口を core に作る
 
 core の中の整理で、twilight はまだ core にある。
@@ -504,7 +546,9 @@ core の中の整理で、twilight はまだ core にある。
 - `route`、`addressed` の呼び名の判定、`hooked`、組み込みコマンド、画像の取り込み、`watch` とカードの文、返信先、入力中の表示の時期を `discord/mod.rs` から `platform.rs` に移す。
 - `images.rs` の `prepare`、`generated`、`Roots`、印の関数と `embeds.rs` を `core/src/reply.rs` に移す。`split.rs`、`parts`、`batches`、`fit` は `discord/` に残す。
 - `discord/mod.rs` は `Platform` を実装し、Discord の発言を `Incoming` に訳して `receive` に渡す作りにする。`BotConfig` を `Audience` に写す。
-- `Core::discord_hook` を `Core::input_hook` に、`DiscordHook` を `InputHook` に替える。使っているホストはまだないので、別名は残さない。
+- `Core::discord_hook` の欄は入口の層 (`platform.rs`) の欄に移し、`platform::set_hook` で入れる (crate 分割の設計 4 章の `lib.rs` の行)。`DiscordHook` は `InputHook` に替える。使っているホストはまだないので、別名は残さない。
+- 話者の登録を、入口の層でなく Discord のコードに置く。Discord のコードが書き手を台帳に登録して `Author::speaker` に入れ、書き手のロールの ID を `Author::roles` に、接続ごとの宛先を `ChannelRef::address` に入れる (4.1)。
+- `Platform::channel_tools` に `CHANNEL_DEFAULT` を返させ、入口の層がチャンネルの会話を作るときに `thread::ensure_channel` へ渡す (4.2)。
 - 4.7 の表のとおり、判断に Discord の名前を使う所を直す。
 - `main_reply_to` を足し、`discord_state` の `channel_id` を一度だけ写す (4.5)。
 
@@ -521,8 +565,9 @@ core の中の整理で、twilight はまだ core にある。
 
 - `core/src/discord/` (P6c のあとに残る twilight の部分) を `discord/src/` に移し、ワークスペースの `members` に `discord` を足す。
 - `core/Cargo.toml` から `twilight-gateway`、`twilight-http`、`twilight-model` を消し、`discord/Cargo.toml` に移す。`core/src/lib.rs` の `pub mod discord` を消す。
-- ioti アプリの変更 (`ioti-discord` を依存に足し、`core_lib::discord` を `ioti_discord` に替える) を同じ日に入れる。アプリは path 依存なので、core の変更だけが先に入るとアプリのビルドが通らない。アプリの変更は my-harness の作業として、ioti-core の P6d と対で起票する。
-- 確かめ方：`cargo tree -p harness-core` に twilight が出ないこと。core のテストと `ioti-discord` のテストと、アプリの `cargo test` と `bun run build` が通ること。
+- ioti app の変更 (`ioti-discord` を依存に足し、`ioti_core::discord` を `ioti_discord` に替える) を同じ日に入れる。アプリは path 依存なので、core の変更だけが先に入るとアプリのビルドが通らない。アプリの変更は my-harness の作業として、ioti-core の P6d と対で起票する。
+- 話者の台帳の表 (`speakers`) の `CREATE` を `ioti-discord` のスキーマ (crate 分割の設計 6.2 の `Schema`) に移し、`speaker` と `discord_role` の範囲の種類を `ioti-discord` が登録する (同 5.7、S7)。
+- 確かめ方：`cargo tree -p ioti-core` に twilight が出ないこと。core のテストと `ioti-discord` のテストと、アプリの `cargo test` と `bun run build` が通ること。
 
 P6c と P6d を一つにしないのは、P6c は一つの crate の中で挙動が変わらないことをテストで示せる整理で、P6d は二つのリポジトリにまたがる機械的な移動だからである。
 分けておけば、P6d で壊れたときに原因が移動だけに絞れる。
@@ -531,7 +576,7 @@ P6c と P6d を一つにしないのは、P6c は一つの crate の中で挙動
 
 | 段階 | core | ioti-discord |
 |---|---|---|
-| P7 Discord のチャンネルごとの送受信 | `receive` の `Channel` (話者の登録と表示名、印、待ち合わせ)、チャンネルの返信先と返信の `reply_to`、チャンネルごとの入力中の表示、`<no-reply/>` なら送らない | Discord スレッドの親 (`parent`)、返信の message reference、チャンネルの読み直しとチャンネルごとの印 |
+| P7 Discord のチャンネルごとの送受信 | `receive` の `Channel` (印、待ち合わせ)、チャンネルの返信先と返信の `reply_to`、チャンネルごとの入力中の表示、`<no-reply/>` なら送らない | 話者の登録と表示名 (台帳)、書き手のロールの ID、Discord スレッドの親 (`parent`)、返信の message reference、チャンネルの読み直しとチャンネルごとの印 |
 | P8 listen のモード | 呼ばれていない発言のバッファ、`reply_rate` | `listen` のチャンネルか呼び名があるときに MESSAGE_CONTENT のインテントを足す |
 | P9 ルーティンの宛先 | チャンネルへの発火 | 変更なし |
 | P10 アプリの画面 | 変更なし | 変更なし (アプリが `discord_bots` の新しい項目を書く) |

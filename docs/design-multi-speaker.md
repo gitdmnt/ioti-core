@@ -1,9 +1,10 @@
 # 設計: core に話者とチャンネルの概念を入れる
 
 task #280 の成果物である。
+task #298 で、crate を分ける設計 (`docs/design-crate-split.md`、以下「crate 分割の設計」) に合わせて、記憶の範囲、ツールの一覧、話者の台帳の持ち主の記述を直した。
 コードは変えていない。
-読んだコードは `main` の 5d85044 (ioti-core) と、それを使う ioti アプリ (`my-harness`、Tauri) の呼び出し側、および udamanami の現行実装である。
-`core/` で始まるパスはこのリポジトリのもの、`my-harness/` と `udamanami/` で始まるパスは、それぞれ ioti アプリと udamanami のリポジトリのものである。
+読んだコードは `main` の 5d85044 (ioti-core) と、それを使う ioti app (`my-harness`、Tauri) の呼び出し側、および udamanami の現行実装である。
+`core/` で始まるパスはこのリポジトリのもの、`my-harness/` と `udamanami/` で始まるパスは、それぞれ ioti app と udamanami のリポジトリのものである。
 アプリのリポジトリの中を指すときは、`src/api.ts` のように `my-harness/` を省くこともある。
 本文で「事実」として書くことはコードで確かめた。
 確かめていないことは「推測」と書き、確かめ方を添えた。
@@ -14,11 +15,12 @@ Discord の接続を core から別 crate (`ioti-discord`) に出し、core に�
 いまの core の Discord は、許可した1人との DM を前提にしている。
 thread、記憶、ツールの権限も、持ち主1人を前提にしている。
 これを、複数の話者と複数の会話のチャンネルを扱えるように広げる。
-ioti アプリ (持ち主1人で使う) の挙動は変えない。
+ioti app (持ち主1人で使う) の挙動は変えない。
 thread の kind と places の表は、`docs/design-thread-unification.md` で整理し直す (8 章の U1)。
-この文書の kind `channel`、`places.id`、`place_id` の記述は、U1 で thread_id と thread の列 (ツールの一覧とチャンネル) に置き換わる。
+この文書の kind `channel`、`places.id`、`place_id` の記述は、U1 で thread_id と thread のチャンネルの列に置き換わる。
 コードの名前の place は、U1 で channel の名前に改める (`docs/design-thread-unification.md` 3.6)。
-会話の権限を段階 (`chat` と `full`) で表していた記述は、#296 で会話ごとに許可するツールの名前の一覧に改めた (5 章)。
+会話の権限を段階 (`chat` と `full`) で表していた記述は、#296 で会話ごとに許可するツールの名前の一覧に改め、task #298 で crate 分割の設計の範囲ごとの一覧 (`tool_lists`) に合わせた (5 章)。
+記憶の範囲は同じ設計の範囲の種類 (`scope_kind` と `scope_id` の組) に合わせ (4 章)、話者の台帳は表ごと `ioti-discord` の持ち物にした (2.2)。
 
 ## 言葉の使い方
 
@@ -30,7 +32,7 @@ thread の kind と places の表は、`docs/design-thread-unification.md` で�
 - **会話**：ioti の thread 1本と、その thread のターンを順に回す実行の列。
 - **メインの会話**：いまのボットの thread (kind が `bot` のもの)。アプリと持ち主の DM がここに入る。
 - **チャンネルの会話**：この設計で足す、サーバーのチャンネルごと、持ち主以外との DM ごとの会話。
-- **ツールの一覧**：会話ごとに許可するツールの名前の一覧 (5.2)。持ち主がコマンドで1つずつ足し引きする。
+- **ツールの一覧**：範囲ごとに許可するツールの名前の一覧 (`tool_lists`、5.2)。会話の一覧は thread の範囲 `("thread", thread_id)` の一覧である。一覧のない範囲は制限しない。持ち主がコマンド `/tool` で1つずつ足し引きする。
 
 ioti の thread と Discord の「スレッド」機能は別物である。
 この文書で thread と書けば ioti のものを指し、Discord の機能は「Discord スレッド」と書く。
@@ -68,10 +70,10 @@ ioti の thread と Discord の「スレッド」機能は別物である。
 
 | ファイル | 関数や型 | 前提にしていること | 行き先 |
 |---|---|---|---|
-| `core/src/memory.rs` | `Scope`、`SCOPE` 定数、`list`、`search_scored` | 範囲はボット (`Bot`) と案件 (`Project`) だけ | 4.2 |
+| `core/src/memory.rs` | `Scope`、`SCOPE` 定数、`list`、`search_scored` | 範囲はボット (`Bot`) とプロジェクト (`Project`) だけ | 4.2 |
 | `core/src/memory.rs` | `update_pass`、`UPDATE_PROMPT` | ターン後の更新パスは、利用者についての事実を `user_add` と `user_rewrite` で USER.md (持ち主の人物像) にだけ書く。話者が誰でも持ち主の事実として書かれる | 4.4 |
 | `core/src/persona.rs` | `read_user`、`write_user`、`apply_user_ops`、`user_path` | USER.md はデータディレクトリに1つで、全ボットが共有する持ち主の人物像 | 4.3 |
-| `core/src/consolidate.rs` | `run` | 統合は USER.md を読み書きし、ボットの記憶と先導する案件の記憶をまとめて扱う | 4.6 |
+| `core/src/consolidate.rs` | `run` | 統合は USER.md を読み書きし、ボットの記憶と先導するプロジェクトの記憶をまとめて扱う | 4.6 |
 | `core/src/recall.rs` | `attach`、`find` | 想起は `bot.thread_id` に note を足し、ボットの範囲から探す | 4.5 |
 | `core/src/prefix.rs` | `for_bot`、`render_bot_memory` | 固定の前置きは、役割、SOUL.md、USER.md、スキル、ボットの記憶、要約の順。USER.md は必ず入る | 4.5 |
 | `core/src/prefix.rs` | `role_prompt` | 「あなたは持ち主の窓口でタスクの管理役」「返信は持ち主のチャットに流れる」「判断は report で聞く」と書いてある | 2.4 |
@@ -85,8 +87,8 @@ ioti の thread と Discord の「スレッド」機能は別物である。
 | `core/src/tools/mod.rs` | `configured`、`coding_tools` | read、write、edit、bash、grep、glob、web_search、web_fetch、image_generate。`Bot.tools` が空なら全部 | 5.2 |
 | `core/src/tools/shell.rs` | `Bash` | `bash -c` を作業ディレクトリで実行する。囲い込み (sandbox) はない | 5.2 |
 | `core/src/tools/mod.rs` | `resolve_in` | ファイルツールは作業ディレクトリに閉じるが、共有の USER.md だけは書ける | 5.2 |
-| `core/src/tools/memory.rs` | `scopes` | 記憶ツールはボットの範囲と先導する案件の範囲を読み書きする | 4.4 |
-| `core/src/tools/mod.rs` | `task_tools`、`project_tools` | タスクを作れば、サブエージェントが設定したコーディングツールで案件のリポジトリを触る | 5.2 |
+| `core/src/tools/memory.rs` | `scopes` | 記憶ツールはボットの範囲と先導するプロジェクトの範囲を読み書きする | 4.4 |
+| `core/src/tools/mod.rs` | `task_tools`、`project_tools` | タスクを作れば、サブエージェントが設定したコーディングツールでプロジェクトのリポジトリを触る | 5.2 |
 | `core/src/tools/mod.rs` | `skill_manage_tool` (`skills::write::Actor::Bot`) | ボットは自分のスキルと全ボット共有のスキルを書ける | 5.2 |
 | `core/src/tools/mod.rs` | `letter_tools` (`tools/letters.rs`) | `bot_list` は「持ち主のボット」を見せ、`bot_message` で手紙を出せる | 5.2 |
 | `core/src/mcp_config.rs` | `configured` | 設定した MCP サーバーのツールがボットの thread に入る | 5.2 |
@@ -143,7 +145,7 @@ ioti の thread と Discord の「スレッド」機能は別物である。
 
 案Aを推奨する。
 案Bを選ばない理由は、記憶と SOUL.md がボットに属するため、チャンネルをまたいで同じ人格と同じ全体の記憶を持てないことにある。
-共有の記憶を案件 (`Project`) の範囲で代用する手もあるが、案件はリポジトリのための概念であり、筋が悪い。
+共有の記憶をプロジェクト (`Project`) の範囲で代用する手もあるが、プロジェクトはリポジトリのための概念であり、筋が悪い。
 案Cを選ばない理由は二つある。
 一つは、チャンネルの話が混ざることである。
 udamanami は会話のバッファをチャンネルごとに分けて混線を防いでいる (`udamanami/app/src/ai/mod.rs` の `conversations`)。
@@ -159,6 +161,7 @@ udamanami は会話のバッファをチャンネルごとに分けて混線を�
 
 ```sql
 -- 話者: プラットフォーム上の1人。ボットをまたいで1行。
+-- P1 で core の表として入れた。crate 分割の設計で表ごと ioti-discord の表に移る (同 5.7.2、S7)。
 CREATE TABLE IF NOT EXISTS speakers (
   id INTEGER PRIMARY KEY,
   platform TEXT NOT NULL,          -- discord
@@ -179,7 +182,7 @@ CREATE TABLE IF NOT EXISTS places (
   guild_id TEXT,                   -- サーバー。DM なら NULL
   channel_id TEXT NOT NULL,        -- Discord スレッドならそのスレッドの id
   name TEXT NOT NULL DEFAULT '',   -- #チャンネル名 (前置きに出す)
-  tier TEXT NOT NULL DEFAULT 'chat', -- P3 で入れた。U1 で threads.tools (ツールの一覧、5.2) に替わる
+  tier TEXT NOT NULL DEFAULT 'chat', -- P3 で入れた。U1 で tool_lists の thread の範囲の一覧 (ツールの一覧、5.2) に替わる
   created_at INTEGER NOT NULL,
   UNIQUE (bot_id, platform, channel_id)
 );
@@ -189,18 +192,23 @@ CREATE TABLE IF NOT EXISTS places (
 どれも `core/src/db.rs` の `ADDED_COLUMNS` で足す (既存の DB にもそのまま入る)。
 
 - `events.speaker_id INTEGER`：その利用者行を書いた話者。NULL は持ち主 (アプリ、または持ち主の DM)。
-- `memories.speaker_id INTEGER`：話者の記憶 (4章)。
-- `routines.thread_id INTEGER`：ルーティンの宛先の会話。NULL はメインの会話 (7.2)。P9 は U1 のあとなので、最初から thread_id で持つ。
+- `memories.speaker_id INTEGER`：話者の記憶 (4章)。crate 分割の設計の S4 で、範囲の列 (`scope_kind`、`scope_id`) の `("speaker", id)` に移る (4.2)。
+- `routines.thread_id INTEGER`：ルーティンの宛先の会話。NULL はメインの会話 (7.2)。P9 は U1 のあとなので、最初から thread_id で持つ。crate 分割の設計では、`routines.bot_id` をやめて `routines.thread_id` を NOT NULL の宛先にする (同 5.5、6.3)。
 
 チャンネルの thread は `thread::create(core, "channel", Some(bot_id))` で作る。
 kind を `bot` にしないのは、`bots.rs` の `SELECT` が `t.kind = 'bot'` で JOIN しているからで、同じボットに `bot` の thread が2本あるとボットが2行に増える。
 ボットを消すと、`threads` と `places` の外部キーでチャンネルと thread も消える。
-U1 のあとは、チャンネルは places の行でなく thread の列 (`platform`、`address`、`label`) になり、ツールの一覧は `threads.tools` に入り、kind はなくなる (`docs/design-thread-unification.md` 3 章)。
+U1 のあとは、チャンネルは places の行でなく thread の列 (`platform`、`address`、`label`) になり、ツールの一覧は threads の列でなく `tool_lists` の thread の範囲の行に入り、kind はなくなる (`docs/design-thread-unification.md` 3 章)。
 
 持ち主を話者の表に入れない理由は、互換のためである。
 アプリの入力は今後も `speaker_id` が NULL のまま記録されるので、既存の行と新しい行を区別する必要がない。
 持ち主の Discord アカウントは話者の表に入るが、持ち主かどうかは設定 (6.1) で決め、表には持たない。
 いまの `BotConfig` が「発言のたびに読むので、編集はすぐ効く」作りなので、それに合わせる。
+
+話者の台帳を書くのは Discord の入口だけで、core が台帳から要るのは名前だけである。
+このため crate 分割の設計で、台帳は表ごと `ioti-discord` に移り、話者の登録も `ioti-discord` が行う (同 5.7.2、決定 D2)。
+core にとって話者の番号は、入口が決める不透明な整数になり、発言の頭の印 (3.2) と `events.speaker_id` に書かれるだけである。
+二つ目の入口ができて同じ人を入口の間で結びたくなったら、そのとき台帳を core に戻す。
 
 ### 2.3 実行の列を thread ごとにする
 
@@ -218,6 +226,7 @@ U1 のあとは、チャンネルは places の行でなく thread の列 (`plat
 チャンネルが増えると、同じボットのターンが並行して走る。
 上限を置かないと、多くのチャンネルで同時に呼ばれたとき API を一度に叩く。
 ボットごとに並行数の上限 (既定 2) を置く。
+crate 分割の設計の後は、core がボットを知らないので、この上限は Core 全体で数える (同 5.6.4、決定 D1)。
 タスクの並行数は `slots.rs` の枠 (セマフォ) で管理しているので、同じものをボットごとに一つ持たせる。
 その枠を `LoopParams::slot` に渡せば、利用枠の待ちの間は枠を返す動き (タスクと同じ) もそのまま得られる。
 
@@ -244,6 +253,7 @@ U1 のあとは、チャンネルは places の行でなく thread の列 (`plat
 `Input::User` に `speaker: Option<i64>` を足し、`thread::append_input` に話者を渡せる版 (`append_input_as`) を足す。
 `events.speaker_id` に話者を書き、`EventRow` に `speaker` (id と表示名) を足す。
 `speaker` がない行は、いままでどおり `skip_serializing_if` で出さないので、アプリの `src/api.ts` の型と表示 (`Transcript.tsx` の `origin` による分岐) は変わらない。
+台帳が `ioti-discord` に移ったあと (2.2) は、`thread.rs` が台帳を JOIN して表示名を付けることはできないので、表示名は ioti app の画面の側で `ioti-discord` に引く (crate 分割の設計 5.7.1)。
 
 origin はいまの値のまま使う。
 チャンネルの会話に入る発言の origin は `discord` で、誰が書いたかは `speaker_id` が持つ。
@@ -333,11 +343,17 @@ udamanami も会話のバッファはメモリだけに持っている (`BUFFER_
 
 ### 4.1 範囲の種類
 
-記憶の範囲を次の三つにする。
+記憶の範囲は、crate 分割の設計の範囲の種類 (`scope_kind` と `scope_id` の組、同 5.3) で表す。
+種類は、起動のときに core とホストのコードが登録する。
+記憶に使う種類は次のとおりである。
 
-- **全体**：ボットのすべての会話で読む。いまの `Scope::Bot`。
-- **話者**：その人についての記憶。呼び名、好きな話題、嫌いな話題、その人との約束。
-- **案件**：いまの `Scope::Project`。ioti のメインの会話とタスクが使う。公開ボットの udamanami は案件を持たない。
+- **全体**：ボットのすべての会話で読む記憶。udamanami では `all` (core が登録する)、ioti app では `bot` (いまの `Scope::Bot`、ioti app が登録する) の範囲である。ioti app にも `all` の範囲 (すべてのボットで共有する記憶) があるが、いまは行がない (crate 分割の設計 5.3)。
+- **話者** (`speaker`)：その人についての記憶。呼び名、好きな話題、嫌いな話題、その人との約束。`ioti-discord` が登録する。
+- **プロジェクト** (`project`)：いまの `Scope::Project`。ioti app のメインの会話とタスクが使い、ioti app が登録する。公開ボットの udamanami はこの種類を持たない。
+
+Discord のロール (`discord_role`、`ioti-discord` が登録する) の範囲も記憶を持てるが、いまは使う所がない。
+記憶を書く先を省いたときは、そのターンで記憶に見える範囲のうち前置きで先に出るもの (ioti app のボットの会話では `bot`、udamanami では `all`) に書く (crate 分割の設計 5.3)。
+この文書で「全体の記憶」と書くのは、この書き先のことである。
 
 チャンネルごとの範囲は持たない (#296 のユーザーの方針)。
 記憶は会話の間で共有するもので、会話の違いはツールの一覧とチャンネルの有無だけにする (`docs/design-thread-unification.md` 2.1)。
@@ -350,11 +366,16 @@ ioti では、チャンネルごとの会話の流れは各チャンネルの会
 
 ### 4.2 データの形
 
-記憶の行はどれもボットに属させる (`memories.bot_id` を入れる)。
-ボットを消せば消え、統合もボット単位で回るので、いまの仕組みを崩さない。
-話者の記憶は `speaker_id` の列で区別する。
+記憶の行は範囲 (`memories.scope_kind`、`memories.scope_id`) に属させる (crate 分割の設計 5.3、6.3)。
+話者の記憶は `("speaker", 話者の id)` で、ボットごとに分けない。
+外部キーは持たず、範囲が消えたときは core の `forget(kind, id)` が行を消す。
+
+いまのコードは P4 (4d86688) の形で、範囲を列で分けている。
+記憶の行はどれもボットに属し (`memories.bot_id`)、話者の記憶は `speaker_id` の列で区別する。
+crate 分割の設計の S4 で、この形を上の範囲の列に移す。
 
 ```rust
+// いまの形 (P4)。S4 で ScopeRef { kind: &'static str, id: i64 } に置き換わる
 pub enum Scope {
     Bot(i64),
     Project(i64),
@@ -362,10 +383,11 @@ pub enum Scope {
 }
 ```
 
-`memory.rs` の `SCOPE` 定数は、`Bot` を `bot_id = ?1 AND speaker_id IS NULL` に直す。
+P4 では、`memory.rs` の `SCOPE` 定数を、`Bot` を `bot_id = ?1 AND speaker_id IS NULL` に直した。
 既存の行は新しい列が NULL なので、全体の記憶の一覧と検索の結果は変わらない。
-`Scope::of` も新しい列を先に見るように直す。
+`Scope::of` も新しい列を先に見るように直した。
 直さないと、話者の記憶が `bot_id` を持つせいで全体の記憶と判定される。
+S4 のあとは、範囲の WHERE は `(m.scope_kind = ?1 AND m.scope_id = ?2)` の一通りになる (crate 分割の設計 5.3)。
 
 `Scope` はアプリに `{kind, id}` の形で渡っている (`src/api.ts` の `Scope`)。
 新しい種類は足すだけなので、アプリの既存の画面は影響を受けない。
@@ -385,10 +407,11 @@ udamanami のプロフィール (呼び名、好きな話題、嫌いな話題) 
 記憶に書く道は二つある。
 記憶のツール (`memory_add`、`memory_update`、`memory_remove`) と、ターンの後の更新パス (`memory::update_pass_in`) である。
 
-記憶のツールは、ほかのツールと同じく会話のツールの一覧で1つずつ許す (5.2)。
+記憶のツールは、ほかのツールと同じくツールの一覧で1つずつ許す (5.2)。
 範囲ごとの許可は持たない。
-ツールの中の範囲は `memory::scopes` (全体、先導する案件、記憶のある話者) で、どの会話でも同じである。
-チャンネルの会話では、同じ名前のツールがチャンネル用の版 (`tools::place_memory_tools`) になり、USER.md に触れない説明と、`memory_add` の `scope` 引数 (`global` か `speaker:s3`、既定は全体) を持つ。
+ツールの中の範囲は、そのターンで記憶に見える範囲 (全体、先導するプロジェクト、記憶の行がある話者。いまの `memory::scopes`、crate 分割の設計 5.7.3) で、どの会話でも同じである。
+チャンネルの会話では、同じ名前のツールがチャンネル用の版 (`tools::place_memory_tools`) になり、USER.md に触れない説明と、`memory_add` の `scope` 引数 (いまは `global` か `speaker:s3`、既定は全体) を持つ。
+crate 分割の設計の S4 のあとは、`scope` 引数は `{"kind": "speaker", "id": 3}` の形になり、そのターンで記憶に見える範囲の種類だけを受ける (同 5.3)。
 版を決めるのはチャンネルの有無で、一覧ではない (`web_fetch` と同じ)。
 メインの会話のツールの定義は変えない (7.1)。
 
@@ -402,7 +425,7 @@ USER.md にチャンネルの発言が入らないことは、この会話の種
 |---|---|---|
 | 全体 | 前置きで読む。ツールと更新パスで書く | 前置きで読む。ツールと更新パスで書く |
 | 話者 | ツールの検索で読む | カードと想起で読む (4.5)。ツールと更新パスで書く |
-| 案件 | ツールで読む、書く (いまのまま) | ツールで読む、書く (udamanami には案件がない) |
+| プロジェクト | ツールで読む、書く (いまのまま) | ツールで読む、書く (udamanami には `project` の種類がない) |
 | USER.md | いまのまま | 読まない、書かない |
 
 チャンネルからも全体の記憶に書けるようにする (10 章の決定 3)。
@@ -411,7 +434,9 @@ USER.md にチャンネルの発言が入らないことは、この会話の種
 これには、持ち主がアプリの記憶の画面で見て消すことで対処する。
 
 話者の記憶に書ける相手を、そのターンに話した話者に絞る仕組みは置かない (P4 で計画から外した)。
-記憶のツールの `speaker:s3` は、話者の表にある話者ならだれでも受け付ける。
+P4 のいまの実装では、記憶のツールの `speaker:s3` は、話者の表にある話者ならだれでも受け付ける。
+crate 分割の設計の後は、記憶のツールが書けるのは、そのターンで記憶に見える範囲だけである (同 5.3)。
+記憶に見える話者は記憶の行がある話者すべてなので、まだ記憶のない話者の最初の記憶は、そのターンの発言の印に出た話者に書く更新パス (`speaker_add`) が書く。
 
 ### 4.5 読み込みの経路
 
@@ -419,7 +444,7 @@ USER.md にチャンネルの発言が入らないことは、この会話の種
 
 - 固定の前置きの `memory` 節：全体の記憶を、いまの `render_bot` と同じ規則 (pinned は全文、indexed は題名) で出す。
 - **話者のカード**：その epoch で初めて話した話者について、話者の pinned の記憶と indexed の題名を harness の note (`kind="speaker" speaker="s3"`) として、その人の発言の直前に足す。前置きは epoch の始めに固まるので、途中から来た人をそこに入れられないからである。同じ epoch の会話にもうカードがあれば足さない。想起の note が、前の note で出した記憶を二度出さないのと同じ判定で済む (`recall::recalled`)。
-- 想起：`recall::attach` は、全体と案件に加えて、そのチャンネルで話した話者の記憶も探す。
+- 想起：`recall::attach` は、全体とプロジェクトに加えて、そのチャンネルで話した話者の記憶も探す。
 
 どれも記憶のツールの一覧とは関係なく働く。
 ツールを許さない会話でも、前置き、カード、想起でボットは覚えたことを使える。
@@ -427,9 +452,15 @@ USER.md にチャンネルの発言が入らないことは、この会話の種
 メインの会話の前置きは変えない。
 話者の記憶は、メインの会話では `memory_search` で探したときだけ出る。
 
+話者の記憶は範囲 `("speaker", id)` だけで持つので、crate 分割の設計の後は、ioti app では同じ話者についての記憶をすべてのボットが共有する (同 5.3)。
+同じボットの全部のチャンネルで使うこと (10 章の決定 5) は変わらず、そのうえでほかのボットとも共有になる。
+udamanami はボットが1つなので、いまと同じになる。
+
 ### 4.6 統合
 
-統合 (`consolidate::run`) はボット単位のまま回す。
+統合 (`consolidate::run`) は、いまはボット単位で回る。
+crate 分割の設計の後は単位が範囲になり、記憶に見える範囲ごとに、固定表示の量がその範囲の予算の 80% を超えたら走る (同 5.6.3)。
+同じ範囲を二つの thread が同時に統合しないよう、範囲ごとに鍵をかける。
 まとめてよいのは同じ範囲の記憶どうしだけとする。
 範囲をまたいでまとめると、ある話者の記憶が別の人の記憶や全体に混ざるからである。
 pinned の予算も範囲ごとに測る。
@@ -437,6 +468,7 @@ pinned の予算も範囲ごとに測る。
 ### 4.7 忘れること
 
 話者が「自分のことを忘れて」と頼んだときや、持ち主が話者を消したときのために、話者を指定して記憶を消す関数 (`memory::forget_speaker`) を足す。
+crate 分割の設計の後は、これが core の `forget("speaker", id)` になる (同 5.3、5.7.1)。
 いまの忘却の仕組み (`forget.rs`) は thread の履歴を検索して消すもので、話者の範囲の記憶を消すだけならこれを通す必要はない。
 Discord で消された発言は、thread からも記憶からも消さない (10 章の決定 6)。
 消された発言はそのまま thread に残り、次のターン以降もモデルから見える。
@@ -445,7 +477,8 @@ Discord で消された発言は、thread からも記憶からも消さない (
 
 ### 5.1 原則
 
-ツールは会話ごとのツールの一覧で決め、話者では決めない。
+ツールの天井は、会話 (thread の範囲) と、それより広い範囲 (`all`、`bot`、`project`) のツールの一覧で決める。
+話者であることを理由に天井を広げることはしない。
 
 その理由は「持ち主の発言なら強いツールを許してよい」とは言えないことにある。
 モデルがツールを呼ぶかどうかは、そのターンの入力だけでなく、thread に残っているほかの話者の発言全体に左右される。
@@ -455,43 +488,56 @@ Discord で消された発言は、thread からも記憶からも消さない (
 もう一つの理由はキャッシュである。
 ツールの定義はリクエストの先頭に出るので、ターンごとに変えるとキャッシュが崩れる。
 会話で決めれば、一覧が変わるのは持ち主が一覧を変えたときだけで済む。
-一覧を変えたときは、その thread の epoch を進める (`thread::bump_epoch`)。
+一覧を変えたときは、その一覧が見える thread の epoch を進める (`thread::bump_epoch`)。
 前置きの控えが組み直され、会話の履歴は残る (`docs/design-thread-unification.md` 3.4.3)。
+
+crate 分割の設計では、話者 (`speaker`) とロール (`discord_role`) の範囲もツールの一覧を持てる (同 5.4.2、決定 D3)。
+どちらも天井の中で絞るもので、天井を越えて広げる道にはならない。
+話者の一覧は、たとえば荒らす人の発言のターンで `web_fetch` を使わせないために置く。
+ロールの一覧は、一人の話者が持つロールの間で和集合をとるので、天井の中で「Moderator のロールの人だけに `image_generate` を許す」ように使い分けられる。
+ただし上の理由から、天井の中でロールに許したツールは、同じ会話のほかの話者の発言にも促されうる。
+ロールの一覧は使い方の区別で、プロンプトインジェクションへの守りではなく、守りの境界は天井の一覧である。
+話者とロールの一覧はツールの定義に出さず、実行のときに断る (同 5.4.3) ので、話者が変わってもキャッシュは崩れない。
 
 ### 5.2 ツールの一覧
 
-会話ごとに、許可するツールの名前の一覧 (`threads.tools`) を持つ。
-会話で使えるのは、ボットが持つツール (コーディングのツールは `Bot.tools` の設定どおり、MCP はそのボットに割り当てたサーバーのもの) のうち、一覧に名前があるものである。
+ツールは、範囲ごとに許可するツールの名前の一覧 (`tool_lists`、crate 分割の設計 5.4) で決める。
+会話の一覧は thread の範囲 `("thread", thread_id)` の一覧で、threads の列には持たない。
+有効なツールは、そのターンでツールに見える範囲すべての一覧の積集合で、一覧のない範囲は制限しない (同 5.4.1)。
+ツールの一覧に見える話者は、そのターンの入力の印に出る話者である (同 5.4.2、5.7.3)。
+U1 の時点では、会話で使えるのは、ボットが持つツール (コーディングのツールは `Bot.tools` の設定どおり、MCP はそのボットに割り当てたサーバーのもの) のうち、thread の範囲の一覧に名前があるもの (一覧がなければすべて) である。
 MCP のツールも同じ一覧に、`サーバー__ツール` の名前で書く。
 
-初期値は二つの定数で、`chat` や `full` という名前を core の概念にはしない。
+初期の一覧は thread を作る側が決め、core は持たない (同 5.4.7)。
+`chat` や `full` という名前を core の概念にはしない。
 
-- メインの会話 (既定の会話)：`*` (ボットのツールすべて)。いまのボットと同じである。
-- チャンネルの会話：`tools::CHANNEL_DEFAULT`。下の表の「チャンネルの初期の一覧」の列で、いまの `chat_tools` と同じ組である。
+- メインの会話 (既定の会話)：一覧を書かない (制限しない)。いまのボットと同じである。
+- チャンネルの会話：Discord の入口の定数 `CHANNEL_DEFAULT` (U1 の時点は core の Discord のモジュール、P6d のあとは `ioti-discord`)。下の表の「チャンネルの初期の一覧」の列で、いまの `chat_tools` と同じ組である。
 
-| ツール | メインの会話 (`*`) | チャンネルの初期の一覧 | チャンネルに足したときに届く所 |
+| ツール | メインの会話 (一覧なし) | チャンネルの初期の一覧 | チャンネルに足したときに届く所 |
 |---|---|---|---|
 | read、write、edit、bash、grep、glob | 設定どおり | なし | 持ち主の機械のファイルの読み書きと、何でも実行すること |
 | web_search | 設定どおり | あり | |
 | web_fetch | 設定どおり | あり (内向きのアドレスを拒む版、5.3) | |
 | image_generate | 設定どおり | なし | 画像の費用。話者ごとの枚数の上限が効く (5.4) |
 | memory_search、memory_get、memory_add、memory_update、memory_remove | あり | あり | |
-| skill | すべてのスキル | あり (ボット自身のスキルだけ、5.3) | |
+| skill | すべてのスキル | あり (見える範囲のスキル、5.3) | |
 | skill_manage | あり | なし | 全ボット共有のスキルを書くこと |
-| task_*、project_* | あり | なし | サブエージェントが案件のリポジトリを触ること |
+| task_*、project_* | あり | なし | サブエージェントがプロジェクトのリポジトリを触ること |
 | report、ask_user | あり | なし | 既定の会話の報告とフォーム |
 | routine_* | あり | なし | 持ち主のルーティン |
 | bot_list、bot_message | あり | なし | 持ち主のほかのボット |
 | MCP のツール | 設定どおり | なし | 持ち主の権限で触る外のサービス |
 
 bash を初期の一覧に入れない理由は、`tools/shell.rs` の `Bash` が囲い込みのない `bash -c` で、持ち主の Mac かサーバーで何でも実行できることにある。
-タスクの道具も同じで、タスクのサブエージェントは設定したコーディングツールで案件のリポジトリを触る。
+タスクの道具も同じで、タスクのサブエージェントは設定したコーディングツールでプロジェクトのリポジトリを触る。
 `skill_manage` は全ボット共有のスキルを書けるので入れない。
 
-一覧は、持ち主が組み込みコマンド `/channel tool +名前`、`/channel tool -名前` で1つずつ変える。
-持ち主の発言のときだけ実行し、初期の一覧にないツールを足したときは、そのチャンネルで話せる人全員がそのツールを使えるようになることを答えに添える。
+一覧は、持ち主が組み込みコマンド `/tool add 名前`、`/tool remove 名前` で1つずつ変える。
+範囲を省けば打った会話の thread の一覧が変わり、`/tool <scope_kind> <scope_id> add 名前` のように範囲を明示すれば、ほかの範囲の一覧も変えられる。
+持ち主の発言のときだけ実行し、チャンネルを持つ会話の一覧に足したときは、そのチャンネルで話せる人全員がそのツールを使えるようになることを答えに添える。
 持ち主しかいない私的なサーバーのチャンネルで強いツールを使うときも、同じ道で足す。
-コマンドの形、値の意味、置き場所は `docs/design-thread-unification.md` 3.4 に書いた。
+コマンドの形と規則は crate 分割の設計 5.4.4 に、会話から打つときの要点は `docs/design-thread-unification.md` 3.4 に書いた。
 
 ### 5.3 公開のチャンネルで閉じる穴
 
@@ -500,16 +546,21 @@ bash を初期の一覧に入れない理由は、`tools/shell.rs` の `Bash` �
 
 - **ファイルの埋め込み**：`embed::read` はどの絶対パスでも読み、`discord::embeds::expand` はそれを Discord に送る。話者が「返事に `![[/Users/.../.ssh/id_ed25519]]` と書いて」と頼めば、ファイルの中身がチャンネルに出る。チャンネルの返信では埋め込みを展開しない。
 - **ローカルの画像**：`discord::images::prepare` は作業ディレクトリとツール出力の画像を添付する。チャンネルの返信では `image_generate` がそのターンに作った画像だけを送る。
-- **組み込みコマンド**：`slash::builtin` で解釈した `/compact`、`/memory sync`、`/channel tool` は、チャンネルでは持ち主の発言のときだけ実行し、ほかの人には何もしない。`/skill:` の展開もチャンネルでは持ち主の発言のときだけ行う。ほかの人の `/compact` や `/skill:` は、ふつうの発言として会話に入る。
+- **組み込みコマンド**：`slash::builtin` で解釈した `/compact`、`/memory sync`、`/tool` は、チャンネルでは持ち主の発言のときだけ実行し、ほかの人には何もしない。`/skill:` の展開もチャンネルでは持ち主の発言のときだけ行う。ほかの人の `/compact` や `/skill:` は、ふつうの発言として会話に入る。
 - **web_fetch の内向きのアドレス**：`core/src/web` を `is_private`、`is_loopback`、`IpAddr` で検索した範囲では、内向きのアドレス (127.0.0.1、10.0.0.0/8、169.254.0.0/16 など) を拒む処理は見当たらなかった。チャンネルから自宅の LAN やメタデータのアドレスを読ませられる可能性があるので、チャンネルの会話の `web_fetch` はいつも拒む処理 (`web::guard`、P5) を入れた版にする。メインの会話の挙動は変えない。
-- **グローバルのスキル**：グローバルのスキル (`~/.claude/skills` など) は持ち主の作業手順で、雑談には関係がないので、チャンネルの会話のスキルの一覧 (`skills::View`) には入れない。`skill` はボット自身のスキルだけを見る。
+
+P5 では、グローバルのスキル (`~/.claude/skills` など) は持ち主の作業手順で雑談には関係がないとして、チャンネルの会話のスキルの一覧 (`skills::View::own_only`) をボット自身のスキルだけにした。
+crate 分割の設計でこれをやめ、チャンネルでも見える範囲のスキルをすべて出す (同 5.3、決定 D6)。
+公開ボットは持ち主のボットと分け、別のプロセスの別の DB で動く (10 章の決定 1、2) ので、ioti app のチャンネルは持ち主の私的な使い方になるからである。
+チャンネルでスキルを見せたくなければ、そのチャンネルの一覧から `skill` を外す。
 
 ### 5.4 話者ごとに効かせるもの
 
-話者で変えるのは、権限ではなく量である。
+話者ごとに効かせるのは、主に量である。
+権限で話者ごとに変えられるのは、話者とロールの一覧で天井の中を絞ることだけである (5.1)。
 
 - 話者ごとのターン数の上限 (既定 1 時間に 20 ターン)。超えたら黙る。
-- チャンネルごとのターン数の上限 (既定 1 日に 200) と、ボットごとの1日の費用の上限 (既定 5 ドル、チャンネルの会話の要求だけを数える)。超えたら「今日はもう話せない」と一度だけ書いて黙る。1日は日本時間の0時で区切る。
+- チャンネルごとのターン数の上限 (既定 1 日に 200) と、ボットごとの1日の費用の上限 (既定 5 ドル、チャンネルの会話の要求だけを数える)。超えたら「今日はもう話せない」と一度だけ書いて黙る。1日は日本時間の0時で区切る。費用の上限は、crate 分割の設計の後は Core 全体で数える (同 5.6.4、決定 D1)。
 - `image_generate` を一覧に足したチャンネルでは、話者ごとの1日の枚数の上限。
 
 チャンネルのターンでは、取りこぼしの確認 (`bots::action_check`) を行わない。
@@ -518,6 +569,8 @@ bash を初期の一覧に入れない理由は、`tools/shell.rs` の `Bash` �
 ## 6. Discord モジュール
 
 入口の設計書の後は、この章の振り分け (6.2) と返信先 (6.4) は core の `platform.rs` に、インテント (6.3) と Discord の型の読み方は `ioti-discord` に入る (入口の設計書 6 章)。
+話者の台帳 (`speakers`、2.2) と話者の登録も、crate 分割の設計で表ごと `ioti-discord` に移る (同 5.7.2)。
+`ioti-discord` が書き手を台帳に登録し、話者の番号と書き手のロールの ID を発言 (`Incoming`) に入れて core に渡す (入口の設計書 4.1)。
 
 ### 6.1 設定と許可の考え方
 
@@ -626,7 +679,7 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 アプリ (持ち主1人) の挙動を変えないために、次のことを守る。
 
 - `Bot.thread_id` はメインの会話の thread を指し続ける。bot_id を受け取る公開の関数 (`bots::send_user_message`、`send_user_input`、`queue_user_message`、`enqueue_system_input`、`cancel`、`prewarm`、`consolidate`、`compact`) は、メインの会話について今と同じに動く。
-- 表の変更は、新しい表と NULL を許す列の追加だけにする。既存の行は新しい列が NULL で、NULL は「いまの意味」である (`speaker_id` NULL は持ち主、`routines.thread_id` NULL はメイン)。U1 だけは例外で、threads を作り直して places を消す (`docs/design-thread-unification.md` 4 章)。
+- 表の変更は、新しい表と NULL を許す列の追加だけにする。既存の行は新しい列が NULL で、NULL は「いまの意味」である (`speaker_id` NULL は持ち主、`routines.thread_id` NULL はメイン)。U1 だけは例外で、threads を作り直して places を消す (`docs/design-thread-unification.md` 4 章)。crate 分割の設計の S4 も、範囲の列に移すために `memories`、`skills`、`routines` などを作り直す (同 6.3)。
 - 設定の JSON の新しい項目は `serde(default)` にし、既定値はいまの挙動にする。
 - アプリが使う core の型と関数 (`thread::events` と `EventRow`、`discord::{start, connect, status, set_token, remove_token, bot_updated, CONFIG_KEY, Status}`、`memory::Scope` の JSON) は足すだけにし、形を変えない。`discord::` の関数は P6d で名前と引数のまま `ioti_discord` に移る (入口の設計書 3.2)。
 - メインの会話の前置き、ツール一覧、入力の本文は1バイトも変えない。キャッシュの鍵が変わらないようにするためである。
@@ -634,11 +687,14 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 ### 7.2 ルーティンと送信待ち
 
 ルーティンには `routines.thread_id` を足し、NULL ならいまと同じくメインの会話へ入れる。
+crate 分割の設計では、宛先は `routines.thread_id` (NOT NULL) だけになり、`routines.bot_id` はなくなる (同 5.5、6.3。利用者の DB の `routines` は 0 行で、移す行はない)。
 チャンネルを宛先にしたルーティン (朝のあいさつなど) は、チャンネルの会話に system 入力として入り、返事はそのチャンネルへ送る。
 結果の通知 (`routines::fire` の `notify::send`) は宛先によらず持ち主に送る。
+crate 分割の設計の後は、core が結果をイベント `CoreEvent::RoutineEnded` で出し、ioti app がそれを OS の通知にする (同 5.5)。
 ルーティンを作れるのはメインの会話だけで、チャンネルの会話にはルーティンの道具がない (5.2)。
 
 送信待ち (`queued_inputs`) はアプリの Cmd+Enter のためのもので、メインの会話でしか使わない。
+crate 分割の設計で、送信待ちは thread ごとの列 (`queued_inputs.thread_id`) になる (同 5.6.2)。
 チャンネルの会話は取り消しをしないので、送信待ちは要らない。
 
 ### 7.3 テストの前提
@@ -646,7 +702,7 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 各段階で、次のテストが変更なしで通ることを完了の条件にする。
 
 - ioti-core：`cargo test --workspace`。
-- ioti アプリ (`my-harness`)：`cargo test` と `bun run build` (`tsc` の型検査を含む)。
+- ioti app (`my-harness`)：`cargo test` と `bun run build` (`tsc` の型検査を含む)。
 
 既存のテストの期待値を書き換える変更は、挙動を変えたしるしなので入れない。
 U1 だけは、`thread::create` の kind と `places::ensure` を呼ぶテストの呼び出し方を直す (期待値は変えない。`docs/design-thread-unification.md` 4.4)。
@@ -660,7 +716,7 @@ U1 だけは、`thread::create` の kind と `places::ensure` を呼ぶテスト
 
 ### P1 話者の台帳と入力の記録 (実装済み)
 
-- `speakers` の表、`events.speaker_id` の列。
+- `speakers` の表、`events.speaker_id` の列。`speakers` の表は crate 分割の設計の S7 (入口の設計書の P6d) で表ごと `ioti-discord` に移り、話者の登録も `ioti-discord` が行う (2.2)。`events.speaker_id` は core に残る。
 - `Input::User` の `speaker`、`thread::append_input_as`、`EventRow::speaker`。
 - 呼び出し側はまだ話者を渡さない (どこも NULL)。
 - 足すテスト：話者つきの入力が保存され、`thread::events` に出ること。話者のない行の JSON がいまと同じであること。
@@ -711,14 +767,14 @@ Discord につなぐのは P7 なので、それまでチャンネルの会話�
 チャンネルの記憶 (`memories.place_id`、`Scope::Place`) は作らない。
 誰の発言でも全体の記憶に書けて全部のチャンネルで読むので分ける目的がなく、チャンネルの文脈は thread の履歴と圧縮で保たれるからである。
 書き込みの範囲を会話で絞る仕組み (`bots::turn_speakers`、そのターンに話した話者だけに書ける制限) も作らない。
-公開のボットは別のプロセスと別の DB で動き、案件の記憶を持たないからである。
+公開のボットは別のプロセスと別の DB で動き、プロジェクトの記憶を持たないからである。
 4 章はこの実際の形に合わせて書き直した。
-記憶の範囲は全体 (`Scope::Bot`)、案件 (`Scope::Project`、ioti のメインの会話だけが使う)、話者 (`Scope::Speaker`) の三つである。
+記憶の範囲は全体 (`Scope::Bot`)、プロジェクト (`Scope::Project`、ioti のメインの会話だけが使う)、話者 (`Scope::Speaker`) の三つである。crate 分割の設計の S4 で範囲の種類 (`scope_kind`、`scope_id`) に付け替える (4.1、4.2)。
 
 - `memories.speaker_id` (`speakers` への外部キー。places への外部キーはない) と `Scope::Speaker { bot, speaker }`。話者の記憶も `bot_id` を持つ。`SCOPE` 定数は `Scope::sql` に置き換え、`Scope::Bot` は `speaker_id IS NULL` の行だけを指す。既存の行は新しい列が NULL なので、全体の記憶の一覧、検索、前置きは変わらない。`Memory` の JSON は `speaker_id` があるときだけ足す。
-- 記憶のツールは `memory::scopes` (全体、先導する案件、記憶のある話者) を読み書きする。チャンネルの会話の一覧には `tools::place_memory_tools` が入り、USER.md に触れない説明と、`memory_add` の `scope` (`global` か `speaker:s3`) を持つ。メインの会話のツールの定義は変えていない。
+- 記憶のツールは `memory::scopes` (全体、先導するプロジェクト、記憶のある話者) を読み書きする。チャンネルの会話の一覧には `tools::place_memory_tools` が入り、USER.md に触れない説明と、`memory_add` の `scope` (`global` か `speaker:s3`) を持つ。メインの会話のツールの定義は変えていない。
 - チャンネルのターンの後の更新パスは `memory::update_pass_in(core, bot_id, true, ..)` で回る。USER.md を見せず、`user_add` と `user_rewrite` は捨てる。全体の記憶と、そのターンの発言の印に出た話者の記憶を見せ、`add` は全体に、`speaker_add` は話者の記憶に書く。
-- 話者のカード (`recall::speaker_card`)：チャンネルで話者がその epoch で初めて話すと、その発言の直前に `kind="speaker"` の note で話者の pinned の記憶と indexed の題名を出す。記憶がなければ出さない。チャンネルの想起は、全体と案件に加えて、そのチャンネルで話した話者の記憶も探す。
+- 話者のカード (`recall::speaker_card`)：チャンネルで話者がその epoch で初めて話すと、その発言の直前に `kind="speaker"` の note で話者の pinned の記憶と indexed の題名を出す。記憶がなければ出さない。チャンネルの想起は、全体とプロジェクトに加えて、そのチャンネルで話した話者の記憶も探す。
 - 統合は、話者の記憶を USER.md のない別の呼び出しで行う (`consolidate::PLACE_PROMPT`)。範囲をまたぐ統合はできない。
 - `memory::forget_speaker` は、すべてのボットがその話者について持つ記憶と、それを出したカードを消す。忘却のエージェントは `search_speakers` と `rewrite_speaker_name` で `speakers.name` を扱う。
 - 足したテスト：チャンネルから全体と話者の記憶に書けること (未知の話者と `place` の範囲は断られる)。チャンネルの更新パスが USER.md を読まず変えないこと。話者の記憶が全体の記憶に混ざらないこと。カードが最初の発言の前に一度だけ出ること。統合が話者の記憶を USER.md と分けること。`forget_speaker`、`speakers.name` の忘却。既存の記憶のテストは変えずに通る。
@@ -737,7 +793,7 @@ Discord からチャンネルへの送受信は P7 なので、ここで足し�
 ### P6 Discord の設定と振り分け (実装済み)
 
 実装は `core/src/discord/mod.rs`。`BotConfig` の Rust の項目名は `owners` (JSON は `allowed_users`)。`route` は乱数 (0 から 99) を引数に取り、`listen` の `reply_rate` と比べる。`take` は `Route::Main` だけを取り込み、`Place` と `Ambient` は P7 と P8 までは捨てる。`HookMessage::mode` は公開のサーバーでだけ `Some` (DM と公開でないサーバーは `None`)。Discord スレッドが親のチャンネルの設定を使う件は、発言から親が分からないので P7 で扱う (今は発言のチャンネル ID だけで引く)。
-P6 は `ChannelConfig` に `tier` と `image` も足したが、どこからも使われておらず、U1 で消す (ツールの一覧は Discord の設定でなく `threads.tools` に持つ。`docs/design-thread-unification.md` 3.4.1)。
+P6 は `ChannelConfig` に `tier` と `image` も足したが、どこからも使われておらず、U1 で消す (ツールの一覧は Discord の設定でなく core の `tool_lists` に持つ。`docs/design-thread-unification.md` 3.4.1)。
 
 - `BotConfig` の新しい項目 (JSON の `allowed_users` は名前を変えない)、`route` (6.2)。
 - `discord/tests.rs` の既存のテスト (`only_allowed_users_in_dms_or_mentioning_the_bot_in_a_server`、`a_command_mentioning_the_bot_in_a_server_is_still_a_command` など) は、既定の設定で同じ結果になる。
@@ -750,27 +806,27 @@ P6 は `ChannelConfig` に `tier` と `image` も足したが、どこからも�
 
 ### U1 thread の統合
 
-- `docs/design-thread-unification.md` の実装。P4 と P5 が入ってから、P6c より前に行う (同 5.2)。
-- threads の kind をやめ、places を threads の列にまとめ、`bots.thread_id` で既定の会話を指す。
-- 段階 (`places::Tier`、`ChannelConfig.tier`、`ChannelConfig.image`) をやめ、会話ごとのツールの一覧 (`threads.tools`) にする (5.2)。コードの place の名前を channel の名前に改める (同 3.6)。
+- `docs/design-thread-unification.md` の実装。P4 と P5 が入ってから、P6c より前に行う (同 5.2)。crate 分割の設計の S2 から S5 よりも先に入れ、S1 (ioti-web を分ける) とは並行してよい (同 7 章、決定 D7)。
+- threads の kind をやめ、places を threads の列にまとめ、`bots.thread_id` で既定の会話を指す。`threads.bot_id` はボットを持つホストが足す列にする。
+- 段階 (`places::Tier`、`ChannelConfig.tier`、`ChannelConfig.image`) をやめ、`tool_lists` の表の thread の範囲の一覧にする (5.2)。threads に `tools` の列は作らない (crate 分割の設計 5.4.8)。コードの place の名前を channel の名前に改める (同 3.6)。
 
 ### U2 ツールの一覧のコマンド
 
-- `/channel tool +名前`、`-名前` と、初期の一覧にないツールを足したときの警告 (5.2、`docs/design-thread-unification.md` 3.4.5 と 3.4.6)。U1 のあと、P6c の前に行う。
+- `/tool` (範囲ごとの一覧の足し引き) と、チャンネルを持つ会話の一覧に足したときの警告 (5.2、`docs/design-thread-unification.md` 3.4.5 と 3.4.6)。crate 分割の設計の S5 (ツールの一覧と `/tool`) と同じ作業で、そこで行う。U1 のあと、P6c の前に行う。
 
 ### P6c 入口を core に作る
 
-- 入口の設計書 7.2。P4 と P5 が入ってから始める。`core/src/platform.rs` に入口のインターフェース、振り分け、フック (`InputHook`)、返信先を移す。twilight はまだ core にある。
+- 入口の設計書 7.2。P4 と P5 が入ってから始める。`core/src/platform.rs` に入口のインターフェース、振り分け、フック (`InputHook`)、返信先を移す。twilight はまだ core にある。crate 分割の設計の S7 に当たる。
 
 ### P6d Discord を ioti-discord に移す
 
-- 入口の設計書 7.3。twilight の部分を `discord/` の crate に移し、core の依存から twilight を消す。アプリの import の変更と対で入れる。
+- 入口の設計書 7.3。twilight の部分を `discord/` の crate に移し、core の依存から twilight を消す。アプリの import の変更と対で入れる。話者の台帳 (`speakers`) と、`speaker` と `discord_role` の範囲の種類も `ioti-discord` に入れる (crate 分割の設計の S7)。
 
 P7 から P11 の core と `ioti-discord` の分担は、入口の設計書 7.4 の表のとおりである。
 
 ### P7 Discord のチャンネルごとの送受信
 
-- チャンネルの会話への入力 (話者の登録と表示名、印の付与)、待ち合わせ (3.4)。
+- チャンネルの会話への入力 (話者の登録と表示名は `ioti-discord`、印の付与は core)、待ち合わせ (3.4)。
 - `BotState::places`、チャンネルごとの入力中の表示、`turn_ended` の宛先、返信の message reference、チャンネルの `catch_up`。
 - 足すテスト：二つのチャンネルの返事がそれぞれのチャンネルに行くこと。待ち合わせで続けて書かれた発言が1つの入力になること。
 
@@ -786,7 +842,7 @@ P7 から P11 の core と `ioti-discord` の分担は、入口の設計書 7.4 
 ### P10 アプリの画面 (my-harness の側)
 
 - Discord の設定画面に、公開のサーバー、チャンネルのモード、呼び名の欄を足す。ツールの一覧は画面でなくコマンド (5.2) で変える。
-- チャンネルの会話を読むだけの画面 (話者の名前を出す)、チャンネルの状態の表示、話者とチャンネルの記憶の画面。
+- チャンネルの会話を読むだけの画面 (話者の名前を出す)、チャンネルの状態の表示、話者の記憶の画面。チャンネルごとの記憶の範囲は作らない (4.1、P4)。
 - ioti-core の外の変更なので、この文書の段階とは別に起票する。
 
 ### P11 udamanami を載せる
@@ -826,7 +882,7 @@ Anthropic の thinking の署名つきの応答を書き換えることになり
 
 udamanami には LLM の会話のほかに、`!` で始まるコマンド (dice、calc、var、jail、bf など) と、代筆 (DM の発言を指定のチャンネルに送る) と、ログの保存がある。
 これらは ioti の会話の仕組みとは関係がないので、core に入れない。
-ここで core と書くのは、このリポジトリの `core/` のクレート (Rust のライブラリ) で、ioti アプリが会話、記憶、ツール、Discord の接続に使っている本体である。
+ここで core と書くのは、このリポジトリの `core/` のクレート (Rust のライブラリ) で、ioti appが会話、記憶、ツール、Discord の接続に使っている本体である。
 udamanami を ioti に載せ替えるとは、udamanami の実行ファイルがこのクレートを使うことを指す。
 コマンドの置き場所は二つ考えられた。
 
@@ -852,7 +908,7 @@ pub enum HookResult {
 }
 ```
 
-- 置き場所：`Core` にフックの欄 (`OnceLock`) を足し、udamanami の実行ファイルが `discord::start` の前に `discord::set_hook(core, hook)` で入れる (最初の1回だけ効く)。ioti アプリは入れないので、アプリの挙動は変わらない。
+- 置き場所：`Core` にフックの欄 (`OnceLock`) を足し、udamanami の実行ファイルが `discord::start` の前に `discord::set_hook(core, hook)` で入れる (最初の1回だけ効く)。ioti appは入れないので、アプリの挙動は変わらない。
 - 呼ぶ順：実際の経路は `discord::take` である。6.2 の判定の1番目 (ボットの発言と `blocked_users` を落とす) のあと、チャンネルのモードや `allowed_users` を見る前に呼ぶ (実装では、取り込み済みの印 `last_message_id` 以前の発言、ボットと自分の発言、通常の発言と返信以外の種類を落としたあとに `hooked` で呼ぶ。P6 が入るまで `blocked_users` はないので、P6 では `hooked` の手前に `blocked_users` の判定を足す)。udamanami のコマンドは、ボットに向けていない発言でも、どのチャンネルでも効くからである。ただし `off` のチャンネルを除くかはフックの側で決められるよう、P6 の `route` が入ったときに `HookMessage` にチャンネルのモードを足す (今の `HookMessage` は `id`、`channel_id`、`guild_id`、`author_id`、`author_name`、`content`、`mentions_bot`)。
 - 返事：core の送信 (`send_text`。分割し、誰にも通知しない。message reference は付けない) を通す。`Handled` にした発言は `last_message_id` だけ進める (再接続後の `catch_up` で二度処理しないため)。返信先のチャンネル (`channel_id`) は動かさない。コマンドの発言と返事は thread にも呼ばれていない発言のバッファにも入れない。LLM の会話の文脈に dice の結果が混ざる理由がないからである。
 - 代筆 (DM の発言を指定のチャンネルに送る) も、このフックで DM を受けて `Handled` を返し、送り先には core の送信の関数を使う。そのために、チャンネルを指定して文を送る公開の関数 (`discord::send_to(core, bot_id, channel_id, text)`) を足す。
@@ -864,10 +920,10 @@ pub enum HookResult {
 ユーザーの判断で次のように決まった (報告 #182 と #183 への回答)。
 
 1. **公開ボットは持ち主のボットと分ける**。udamanami は ioti の別のボットとして作る。全体の記憶はボットに属し、チャンネルから読める (4.4) ので、持ち主が日ごろ使うボットをそのまま公開すると、仕事の記憶が公開のチャンネルの前置きに出るからである。
-2. **udamanami は udasaba で動かす**。公開ボットは常に応答できる必要があり、ioti アプリは Mac が起きている間しか返事ができない (`my-harness/docs/discord.md`)。構成は P11 に書いた。
+2. **udamanami は udasaba で動かす**。公開ボットは常に応答できる必要があり、ioti app は Mac が起きている間しか返事ができない (`my-harness/docs/discord.md`)。構成は P11 に書いた。
 3. **チャンネルからも全体の記憶に書ける**。誰の発言でも全体に書けるいまの udamanami の挙動を保つ (4.4)。チャンネルの記憶から全体への昇格の仕組みは置かない (4.6)。
-4. **持ち主がチャンネルで話しても、話者によってツールを変えない**。ツールは会話ごとのツールの一覧で決める (5.1)。強いツールは持ち主がコマンドで一覧に足したときだけ使える (5.2、#296 で段階から一覧に改めた)。
-5. **話者の記憶は同じボットの全部のチャンネルで使う** (4.5)。udamanami のプロフィールがチャンネルをまたいで使われているのと同じである。
+4. **持ち主がチャンネルで話しても、話者によってツールを変えない**。ツールは会話ごとのツールの一覧で決める (5.1)。強いツールは持ち主がコマンドで一覧に足したときだけ使える (5.2、#296 で段階から一覧に改めた)。その後 crate 分割の設計で、話者とロールの範囲も一覧を持ち、天井の中で絞れるようになった (同 5.4.2、決定 D3)。持ち主であることでツールが増えることはないままである。
+5. **話者の記憶は同じボットの全部のチャンネルで使う** (4.5)。udamanami のプロフィールがチャンネルをまたいで使われているのと同じである。crate 分割の設計の後は、ioti app ではほかのボットとも共有になる (4.5、同 5.3)。
 6. **Discord で消された発言には何もしない**。thread と記憶のどちらからも消さない (4.7)。
 7. **2段構成は1段で始める** (9.2)。知ったかぶりが再発したら、口調を整える声の段 (案2) を足す。
 8. **LLM 以外のコマンドは core のフックで扱う** (9.3)。Discord の接続は core が持ち、udamanami の実行ファイルは LLM に渡る前の発言をフックで受け取ってコマンドを処理する。入口の設計書の後は、接続は `ioti-discord` が持ち、フックは core の `InputHook` である。
