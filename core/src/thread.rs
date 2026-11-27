@@ -113,7 +113,9 @@ fn append(
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         let epoch = epoch_of(&tx, thread_id)?;
-        let id = insert_event(&tx, thread_id, epoch, "message", &body, &text, origin, speaker)?;
+        let id = insert_event(
+            &tx, thread_id, epoch, "message", &body, &text, origin, speaker,
+        )?;
         tx.commit()?;
         Ok(id)
     })?;
@@ -189,37 +191,58 @@ pub fn events(
 ) -> anyhow::Result<Vec<EventRow>> {
     core.db.with(|c| {
         let thread_kind: String =
-            c.query_row("SELECT kind FROM threads WHERE id = ?1", [thread_id], |r| r.get(0))?;
+            c.query_row("SELECT kind FROM threads WHERE id = ?1", [thread_id], |r| {
+                r.get(0)
+            })?;
         let mut stmt = c.prepare(
             "SELECT e.id, e.epoch, e.kind, e.body, e.created_at, e.origin, s.id, s.name
              FROM events e LEFT JOIN speakers s ON s.id = e.speaker_id
              WHERE e.thread_id = ?1 AND e.id < ?2 ORDER BY e.id DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![thread_id, before_id.unwrap_or(i64::MAX), limit as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![thread_id, before_id.unwrap_or(i64::MAX), limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )?;
         let mut out = Vec::new();
         for row in rows {
             let (id, epoch, kind, body, created_at, mut origin, speaker_id, speaker_name) = row?;
             let item = if kind == "summary" {
-                EventItem::Summary { text: summary_text(&body)? }
+                EventItem::Summary {
+                    text: summary_text(&body)?,
+                }
             } else {
-                EventItem::Message { message: serde_json::from_str(&body)? }
+                EventItem::Message {
+                    message: serde_json::from_str(&body)?,
+                }
             };
-            if let EventItem::Message { message: msg @ Message::User { .. } } = &item {
+            if let EventItem::Message {
+                message: msg @ Message::User { .. },
+            } = &item
+            {
                 origin = origin.or_else(|| Some(infer_origin(&thread_kind, msg).into()));
             }
-            let speaker = speaker_id.zip(speaker_name).map(|(id, name)| Speaker { id, name });
-            out.push(EventRow { id, epoch, created_at, origin, speaker, item });
+            let speaker = speaker_id
+                .zip(speaker_name)
+                .map(|(id, name)| Speaker { id, name });
+            out.push(EventRow {
+                id,
+                epoch,
+                created_at,
+                origin,
+                speaker,
+                item,
+            });
         }
         out.reverse();
         Ok(out)
@@ -435,7 +458,10 @@ mod tests {
         let rows = super::events(&core, t, None, 10).unwrap();
         assert_eq!(
             rows[0].speaker,
-            Some(super::Speaker { id: sid, name: "Alice".into() })
+            Some(super::Speaker {
+                id: sid,
+                name: "Alice".into()
+            })
         );
         assert_eq!(rows[0].origin.as_deref(), Some("discord"));
         assert_eq!(rows[1].speaker, None);

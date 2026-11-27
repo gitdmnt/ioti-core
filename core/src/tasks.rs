@@ -1318,6 +1318,7 @@ fn prepare(
         let bash: Arc<dyn Tool> = Arc::new(tools::shell::WorktreeBash {
             main: PathBuf::from(&p.path),
             worktree: cwd.clone(),
+            core: core.clone(),
         });
         let name = bash.def().name;
         for t in tools.iter_mut().filter(|t| t.def().name == name) {

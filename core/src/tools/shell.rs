@@ -180,6 +180,8 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
 pub struct WorktreeBash {
     pub main: std::path::PathBuf,
     pub worktree: std::path::PathBuf,
+    /// Where the `sandbox` setting is read from.
+    pub core: std::sync::Arc<crate::Core>,
 }
 
 /// `command` contains `path` as a whole path (not as the start of a longer name).
@@ -208,7 +210,7 @@ impl Tool for WorktreeBash {
             ));
             return Box::pin(async move { out });
         }
-        Box::pin(async move { Bash.call(args, cx).await })
+        Box::pin(run(Some(&self.core), args, cx))
     }
 }
 
