@@ -588,18 +588,13 @@ core は初期の一覧を持たない。
 ボットの会話のツールには、ioti app がボットの設定を変えたときに `("bot", id)` の一覧を書いて効かせる。
 `bots.tools` が空 (全部) で `tools_tasks_only` が 0 なら一覧を書かず、そうでなければ「レジストリの名前から、選ばれていないコーディングのツールを除いた一覧」を書く。
 
-#### 5.4.8 threads.tools からの移し替え
+#### 5.4.8 U1 との関係
 
 thread の設計書の U1 (`threads.tools` の列) はまだ実装されていない (事実、`main` の d5e4a09 時点で設計だけ)。
-U1 の実装の時点でこの設計を採るなら、U1 は `threads.tools` の列を作らず、最初から `tool_lists` に書く。
-これを推奨する (報告の決定事項)。
-
-U1 が `threads.tools` で先に入った場合は、次のとおり移す。
-
-- `["*"]` は行を作らない (制限しない)。
-- それ以外の配列は、`("thread", id)` の行にそのまま写す。
-- NULL (作業の thread) は行を作らない。
-- 写したら `threads.tools` の列を消す (列に外部キーも索引もないので `ALTER TABLE DROP COLUMN` で済む。推測。thread の設計書 3.3 の CHECK `address IS NULL OR tools IS NOT NULL` が列を参照しているので、CHECK を含む表は作り直しになる。確かめ方: 移行のテストで `DROP COLUMN` を流す)。
+U1 は `threads.tools` の列を作らず、最初から `tool_lists` の表に `("thread", id)` の行として書く (決定済み)。
+thread の設計書の `["*"]` は行を作らないこと (制限しない) に、そのほかの配列はその行の `tools` に当たる。
+作業の thread (設計書の NULL) には行を作らない。
+列を作ってから移す段階はないので、移し替えの規則は持たない。
 
 ### 5.5 ルーティン
 
@@ -916,14 +911,14 @@ ioti app は ioti-core を隣のチェックアウトのパスで使っている
 
 thread の設計書の U1 と U2 (`threads` の作り直しと、ツールの一覧のコマンド)、入口の設計の P6c と P6d との順序は次のとおりである。
 U1 は `bots.rs`、`places.rs`、`thread.rs`、`db.rs` を書き換え、この設計の S1 から S5 も同じファイルに触れるので、同時には走らせない。
-U1 を先に入れ、そのときに 5.4.8 の推奨どおり `threads.tools` でなく `tool_lists` で作るのが、作り直しの回数がいちばん少ない。
+U1 を先に入れ、そのときに 5.4.8 のとおり `threads.tools` でなく `tool_lists` で作る (決定済み)。これが作り直しの回数がいちばん少ない。
 
 - **S0 名前を変える**：`router` を `ioti-router` (`ioti_router`)、`harness-core` を `ioti-core` (`ioti_core`) に改める。ディレクトリ (`router/`、`core/`) は変えない。ioti app は `Cargo.toml` の依存の名前と、`use core_lib::` と `router::` を書き換える。コードの意味は変えない。
 - **S1 ioti-web を分ける**：`core/src/web/` を `web/` の crate に移し、`WebEnv` の `db` を設定を引く関数にし、`ToolCx::web` を `ToolCx::model` にする。web のツールは core に残る。テストは web の crate に一緒に移る。
 - **S2 ツールのレジストリ**：`ToolRegistry`、`MakeTool`、`ToolSource`、`Turn` を足し、`tools/mod.rs` の集める関数をレジストリへの登録に置き換える。タスクと手紙とプロジェクトと報告のツールも、この段では core の中から同じレジストリに登録する (登録する場所が `Core::open` の中にあるだけで、ホストから足す形と同じ)。ボットの会話のツールは、いまの `tools_for` と同じ組になることをテストで確かめる。
 - **S3 フックとイベント**：`TurnHooks`、`Setup`、`CoreEvent::TurnEnded`、`RoutineEnded`、`ThreadStatus`、`Host` を足し、1.2 の呼び出しを置き換える。ioti app に出すモジュールは、まだ core の中から自分を登録する。この段で、core のターンの側のコードから ioti app のモジュールの名前が消える。`cargo test` は一つの crate のまま通る。
 - **S4 範囲の種類のレジストリと列の移し替え**：`ScopeKind` を足し、`all` と `thread` を core が、`bot` と `project` をまだ core の中にある ioti app のモジュールが登録する。`memories`、`skills`、`skill_events`、`memory_triggers`、`routines`、`queued_inputs`、`requests` を 6.3 のとおり移し、記憶のツールの `project_id` を `scope` にする。6.4 の確かめを実の DB の写しで流す。
-- **S5 ツールの一覧と /tool**：`tool_lists` と 5.4 の有効な名前の求め方、`/tool` のコマンド、`CommandCx` を足す。U1 が `threads.tools` で入っていたら 5.4.8 の移し替えをこの段で行う。
+- **S5 ツールの一覧と /tool**：5.4 の有効な名前の求め方 (積集合と `group` の和集合)、`/tool` のコマンド、`CommandCx` を足す。`tool_lists` の表は U1 で入っている。
 - **S6 スキーマを分ける**：`Schema` を足し、`core/schema/` を core の分と ioti app の分に分ける (ioti app の分はまだ core の crate の中のファイル)。core のスキーマだけで開く DB で core のテストを走らせる仕組みを入れる。ここで落ちるテストは、core の表から外を指しているか、ioti app の表を読んでいる所である。
 - **S7 P6c と P6d**：入口の設計のとおり入口の層を作り、Discord を `discord/` の ioti-discord に移す。この設計に合わせて、話者の台帳 (`speakers`) と `speaker`、`discord_role` の種類も ioti-discord に入れる (5.7)。
 - **S8 ioti app へ移す**：ioti app に出すモジュール (4 章) を `src-tauri` に移し、core から消す。一度に移す。これらは互いを呼び合うので、分けて移すと移す途中の段でだけ要る口ができるからである。ioti app 側の作業は 8 章のとおり。core のテストの道具 (`agent::testutil`、`ScriptedLlm` を使う Core の作り方) は、`testutil` の feature で公開する。
@@ -1045,4 +1040,4 @@ ioti app に移すモジュールが使う crate (`cron`、`chrono`、`similar`�
 - **D4 ロールの種類名**：決定済み。`discord_role` (5.7.4)。
 - **D5 見える話者**：決定済み。記憶はいまのとおり記憶の行がある話者すべて、ツールの一覧はターンの入力に印のある話者 (5.7.3)。
 - **D6 チャンネルでのスキル**：決定済み。`own_only` をやめ、見える範囲のスキルをすべて出す (5.3)。
-- **D7 U1 との順序**：決まっていない。U1 が `threads.tools` を作らず最初から `tool_lists` で作る (推奨、5.4.8) か、U1 を設計どおり入れてから移すか。報告の決定事項として改めて挙げる。
+- **D7 U1 との順序**：決定済み。U1 は `threads.tools` を作らず、最初から `tool_lists` で作る (5.4.8)。
