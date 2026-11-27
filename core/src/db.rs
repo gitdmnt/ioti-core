@@ -101,6 +101,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("bots", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
     ("bots", "tools_tasks_only", "INTEGER NOT NULL DEFAULT 0"),
     ("events", "origin", "TEXT"),
+    ("events", "speaker_id", "INTEGER"),
     ("routines", "last_result", "TEXT"),
     (
         "bots",

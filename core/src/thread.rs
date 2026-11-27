@@ -15,8 +15,18 @@ pub struct EventRow {
     /// (a harness note, `append_note`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Who wrote a user-role message; absent for the owner (app, or the owner's DM) and for non-user rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Speaker>,
     #[serde(flatten)]
     pub item: EventItem,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Speaker {
+    pub id: i64,
+    /// The display name last seen (`speakers.name`).
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,7 +49,7 @@ pub fn create(core: &Core, kind: &str, bot_id: Option<i64>) -> anyhow::Result<i6
 
 /// Appends a message at the thread's current epoch, indexes its text in events_fts, emits ThreadChanged.
 pub fn append_message(core: &Core, thread_id: i64, msg: &Message) -> anyhow::Result<i64> {
-    append(core, thread_id, msg, None)
+    append(core, thread_id, msg, None, None)
 }
 
 /// `append_message` for a user-role input, recording its origin: human|bot|system.
@@ -49,7 +59,18 @@ pub fn append_input(
     msg: &Message,
     origin: &str,
 ) -> anyhow::Result<i64> {
-    append(core, thread_id, msg, Some(origin))
+    append_input_as(core, thread_id, msg, origin, None)
+}
+
+/// `append_input` recording who wrote it (`speakers.id`); `None` is the owner.
+pub fn append_input_as(
+    core: &Core,
+    thread_id: i64,
+    msg: &Message,
+    origin: &str,
+    speaker: Option<i64>,
+) -> anyhow::Result<i64> {
+    append(core, thread_id, msg, Some(origin), speaker)
 }
 
 /// How a harness note starts: `<harness-note kind="..." ...>`.
@@ -67,7 +88,7 @@ pub fn is_note(msg: &Message) -> bool {
 
 /// Appends a harness note (origin `note`). `attrs` go into the opening tag, e.g. `kind="report" entry="3"`.
 pub fn append_note(core: &Core, thread_id: i64, attrs: &str, text: &str) -> anyhow::Result<i64> {
-    append(core, thread_id, &note(attrs, text), Some("note"))
+    append(core, thread_id, &note(attrs, text), Some("note"), None)
 }
 
 /// The message `append_note` stores, for a caller that also hands it to the running turn.
@@ -80,13 +101,19 @@ pub fn note(attrs: &str, text: &str) -> Message {
     }
 }
 
-fn append(core: &Core, thread_id: i64, msg: &Message, origin: Option<&str>) -> anyhow::Result<i64> {
+fn append(
+    core: &Core,
+    thread_id: i64,
+    msg: &Message,
+    origin: Option<&str>,
+    speaker: Option<i64>,
+) -> anyhow::Result<i64> {
     let body = serde_json::to_string(msg)?;
     let text = plain_text(msg);
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         let epoch = epoch_of(&tx, thread_id)?;
-        let id = insert_event(&tx, thread_id, epoch, "message", &body, &text, origin)?;
+        let id = insert_event(&tx, thread_id, epoch, "message", &body, &text, origin, speaker)?;
         tx.commit()?;
         Ok(id)
     })?;
@@ -164,7 +191,9 @@ pub fn events(
         let thread_kind: String =
             c.query_row("SELECT kind FROM threads WHERE id = ?1", [thread_id], |r| r.get(0))?;
         let mut stmt = c.prepare(
-            "SELECT id, epoch, kind, body, created_at, origin FROM events WHERE thread_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+            "SELECT e.id, e.epoch, e.kind, e.body, e.created_at, e.origin, s.id, s.name
+             FROM events e LEFT JOIN speakers s ON s.id = e.speaker_id
+             WHERE e.thread_id = ?1 AND e.id < ?2 ORDER BY e.id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![thread_id, before_id.unwrap_or(i64::MAX), limit as i64], |r| {
             Ok((
@@ -174,11 +203,13 @@ pub fn events(
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, epoch, kind, body, created_at, mut origin) = row?;
+            let (id, epoch, kind, body, created_at, mut origin, speaker_id, speaker_name) = row?;
             let item = if kind == "summary" {
                 EventItem::Summary { text: summary_text(&body)? }
             } else {
@@ -187,7 +218,8 @@ pub fn events(
             if let EventItem::Message { message: msg @ Message::User { .. } } = &item {
                 origin = origin.or_else(|| Some(infer_origin(&thread_kind, msg).into()));
             }
-            out.push(EventRow { id, epoch, created_at, origin, item });
+            let speaker = speaker_id.zip(speaker_name).map(|(id, name)| Speaker { id, name });
+            out.push(EventRow { id, epoch, created_at, origin, speaker, item });
         }
         out.reverse();
         Ok(out)
@@ -232,10 +264,11 @@ pub fn commit_compaction(
             &summary_body,
             summary,
             None,
+            None,
         )?;
         for (body, text) in &tail {
             // ponytail: the re-appended tail loses `origin`; `events` falls back to inferring it.
-            insert_event(&tx, thread_id, epoch, "message", body, text, None)?;
+            insert_event(&tx, thread_id, epoch, "message", body, text, None, None)?;
         }
         tx.commit()?;
         Ok(epoch)
@@ -335,10 +368,11 @@ fn insert_event(
     body: &str,
     text: &str,
     origin: Option<&str>,
+    speaker: Option<i64>,
 ) -> anyhow::Result<i64> {
     c.execute(
-        "INSERT INTO events(thread_id, epoch, kind, body, created_at, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![thread_id, epoch, kind, body, now_ms(), origin],
+        "INSERT INTO events(thread_id, epoch, kind, body, created_at, origin, speaker_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![thread_id, epoch, kind, body, now_ms(), origin, speaker],
     )?;
     let id = c.last_insert_rowid();
     c.execute(
@@ -380,6 +414,43 @@ mod tests {
             .map(|r| r.origin.unwrap())
             .collect();
         assert_eq!(origins, ["human", "system", "human"]);
+    }
+
+    #[test]
+    fn speaker_is_stored_and_shown() {
+        let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
+        let t = super::create(&core, "bot", None).unwrap();
+        let sid = core
+            .db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO speakers(platform, external_id, name, created_at, last_seen_at) VALUES ('discord', '42', 'Alice', 0, 0)",
+                    [],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .unwrap();
+        super::append_input_as(&core, t, &user("hi"), "discord", Some(sid)).unwrap();
+        super::append_input(&core, t, &user("owner"), "human").unwrap();
+        let rows = super::events(&core, t, None, 10).unwrap();
+        assert_eq!(
+            rows[0].speaker,
+            Some(super::Speaker { id: sid, name: "Alice".into() })
+        );
+        assert_eq!(rows[0].origin.as_deref(), Some("discord"));
+        assert_eq!(rows[1].speaker, None);
+    }
+
+    /// A row without a speaker serializes as it did before the field existed.
+    #[test]
+    fn row_without_speaker_json_is_unchanged() {
+        let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
+        let t = super::create(&core, "bot", None).unwrap();
+        super::append_input(&core, t, &user("hi"), "human").unwrap();
+        let rows = super::events(&core, t, None, 10).unwrap();
+        let v = serde_json::to_value(&rows[0]).unwrap();
+        assert!(v.get("speaker").is_none());
+        assert_eq!(v["origin"], "human");
     }
 
     /// A note written in the middle of a tool exchange waits for the next message; at the end it is

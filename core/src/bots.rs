@@ -258,6 +258,8 @@ enum Input {
     User {
         content: Vec<Content>,
         origin: &'static str,
+        /// `speakers.id` of who wrote it; `None` is the owner.
+        speaker: Option<i64>,
     },
     /// `chain`: how many letters between bots led here without the user in between (0 = not a letter,
     /// `tools::letters`).
@@ -463,7 +465,11 @@ pub fn send_user_input(
     if h.busy.load(Ordering::SeqCst) {
         h.set_status(core, bot_id, "waiting");
     }
-    h.send(Input::User { content, origin })
+    h.send(Input::User {
+        content,
+        origin,
+        speaker: None,
+    })
 }
 
 /// A message the user queued while the bot was busy (`queue_user_message`), as the app shows it until its turn.
@@ -753,6 +759,7 @@ async fn queue(
                 Input::User {
                     content,
                     origin: "human",
+                    speaker: None,
                 },
             );
         }
@@ -1153,7 +1160,11 @@ async fn run_turn(
     let mut said = Vec::new();
     for input in batch {
         match input {
-            Input::User { content, origin } => {
+            Input::User {
+                content,
+                origin,
+                speaker,
+            } => {
                 from_discord |= origin == "discord";
                 by_user = true;
                 said.push(recall::typed(&content));
@@ -1161,7 +1172,7 @@ async fn run_turn(
                     content,
                     timestamp: now_ms(),
                 };
-                thread::append_input(core, bot.thread_id, &msg, origin)?;
+                thread::append_input_as(core, bot.thread_id, &msg, origin, speaker)?;
             }
             Input::System {
                 text,
@@ -1532,6 +1543,7 @@ mod tests {
                 vec![Input::User {
                     content: vec![Content::Text { text: input.into() }],
                     origin: "human",
+                    speaker: None,
                 }],
                 CancellationToken::new(),
             )
@@ -1614,6 +1626,7 @@ for line in sys.stdin:
                     text: "run tool".into(),
                 }],
                 origin: "human",
+                speaker: None,
             }],
             CancellationToken::new(),
         )
@@ -1654,6 +1667,7 @@ for line in sys.stdin:
                     text: "確認して".into(),
                 }],
                 origin: "human",
+                speaker: None,
             }],
             CancellationToken::new(),
         )
@@ -1777,6 +1791,7 @@ for line in sys.stdin:
                     text: "こんにちは".into(),
                 }],
                 origin: "human",
+                speaker: None,
             }],
             CancellationToken::new(),
         )
@@ -1874,6 +1889,7 @@ for line in sys.stdin:
                         text: "余白が詰まりすぎる".into(),
                     }],
                     origin: "human",
+                    speaker: None,
                 }],
                 CancellationToken::new(),
             )

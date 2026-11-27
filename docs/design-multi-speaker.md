@@ -638,7 +638,7 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 どの段階でも 7.3 のテストが通り、アプリから見た挙動は変わらない。
 新しい挙動は P6 で Discord の設定に公開のサーバーを入れるまで表に出ない。
 
-### P1 話者の台帳と入力の記録
+### P1 話者の台帳と入力の記録 (実装済み)
 
 - `speakers` の表、`events.speaker_id` の列。
 - `Input::User` の `speaker`、`thread::append_input_as`、`EventRow::speaker`。

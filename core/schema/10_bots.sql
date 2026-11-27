@@ -112,6 +112,18 @@ CREATE TABLE IF NOT EXISTS user_forms (
 );
 CREATE INDEX IF NOT EXISTS idx_user_forms_bot ON user_forms(bot_id, status, id);
 
+-- A person on a platform, one row across bots (design-multi-speaker 2.2). The owner typing in the app has no row.
+-- Content-bearing column (forget scope): name.
+CREATE TABLE IF NOT EXISTS speakers (
+  id INTEGER PRIMARY KEY,
+  platform TEXT NOT NULL,          -- discord
+  external_id TEXT NOT NULL,       -- the platform's user id
+  name TEXT NOT NULL DEFAULT '',   -- display name last seen
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  UNIQUE (platform, external_id)
+);
+
 -- Append-only transcript. kind: 'message' (body = router::Message JSON) | 'summary' (body = {"text": ...}, starts an epoch)
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY,
@@ -120,7 +132,8 @@ CREATE TABLE IF NOT EXISTS events (
   kind TEXT NOT NULL,
   body TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  origin TEXT -- user-role messages: human | bot (orchestrator → task) | system (routines, reports); NULL = infer
+  origin TEXT, -- user-role messages: human | bot (orchestrator → task) | system (routines, reports); NULL = infer
+  speaker_id INTEGER -- speakers.id of who wrote a user-role message; NULL = the owner (app, or the owner's DM)
 );
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(thread_id, id);
 -- rowid = events.id; text = plain text extracted from body. Inserts are maintained by thread.rs (extraction needs Rust);
