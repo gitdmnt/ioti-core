@@ -65,5 +65,5 @@ settings の `sandbox` キーに JSON オブジェクトを入れる。全項目
 
 ## 範囲と既知の制限
 
-- 適用先は `tools::configured` が作る `bash` (ボットの通常の場)。タスクの worktree 用 `WorktreeBash` (core/src/tasks.rs が組み立てる) は現状ホスト実行のまま。適用するには tasks.rs の変更が要る。
-- 設定キーは `src-tauri/src/commands/settings.rs` の KEYS に未登録なので、ioti アプリの設定画面からは編集できない。
+- 適用先は `tools::configured` が作る `bash` と、タスクの worktree 用 `WorktreeBash` (どちらも同じ設定に従う)。
+- 設定キー `sandbox` を ioti アプリの設定画面 (src-tauri の KEYS) から編集できるようにするには、アプリ側のリポジトリでの登録が要る。このリポジトリには src-tauri が無い。
