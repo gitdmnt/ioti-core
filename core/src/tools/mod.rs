@@ -43,6 +43,9 @@ pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
 /// The coding tools and `image_generate` named in `Bot.tools`; empty = all of them.
 pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dyn Tool>> {
     let mut all = coding_tools();
+    if let Some(b) = all.iter_mut().find(|t| t.def().name == "bash") {
+        *b = Arc::new(shell::ConfiguredBash { core: core.clone() });
+    }
     all.push(Arc::new(image::ImageGenerate {
         core: core.clone(),
         bot_id,

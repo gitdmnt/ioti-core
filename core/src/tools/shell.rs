@@ -16,6 +16,21 @@ const MAX_TIMEOUT_S: u64 = 1_200;
 
 pub struct Bash;
 
+/// `bash` that follows the `sandbox` setting (read at each call): the host, or a podman container.
+pub struct ConfiguredBash {
+    pub core: std::sync::Arc<crate::Core>,
+}
+
+impl Tool for ConfiguredBash {
+    fn def(&self) -> ToolDef {
+        Bash.def()
+    }
+
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move { run(Some(&self.core), args, cx).await })
+    }
+}
+
 #[derive(Deserialize)]
 struct Args {
     command: String,
@@ -46,82 +61,116 @@ impl Tool for Bash {
     }
 
     fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
-        Box::pin(async move {
-            let a: Args = match parse("bash", args, &schema()) {
-                Ok(a) => a,
-                Err(e) => return e,
-            };
-            let timeout = a
-                .timeout
-                .unwrap_or(DEFAULT_TIMEOUT_S)
-                .clamp(1, MAX_TIMEOUT_S);
-            // Held until the command is gone, whichever way this future ends.
-            let build = crate::build_env::enter();
-            let mut cmd = tokio::process::Command::new("bash");
-            cmd.envs(build.vars.iter().map(|(k, v)| (k, v)))
-                .arg("-c")
-                .arg(&a.command)
-                .current_dir(&cx.cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(unix)]
-            cmd.process_group(0);
-            let child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    return ToolOutput::error(format!(
-                        "Cannot start bash: {e}. Check that bash is installed and the working directory exists."
-                    ));
-                }
-            };
-            let pid = child.id();
-            let out = tokio::select! {
-                out = child.wait_with_output() => out,
-                _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
-                    kill_group(pid);
-                    return ToolOutput::error(format!(
-                        "Command timed out after {timeout}s and was killed. Pass a larger `timeout` (max {MAX_TIMEOUT_S}) \
-                         or split the work into shorter commands."
-                    ));
-                }
-                _ = cx.cancel.cancelled() => {
-                    kill_group(pid);
-                    return ToolOutput::error("Command killed: the turn was cancelled.");
-                }
-            };
-            let out = match out {
-                Ok(o) => o,
-                Err(e) => {
-                    return ToolOutput::error(format!(
-                        "Failed while waiting for the command: {e}. Try running it again."
-                    ));
-                }
-            };
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str("[stderr]\n");
-                text.push_str(&stderr);
+        Box::pin(run(None, args, cx))
+    }
+}
+
+async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolCx) -> ToolOutput {
+    let a: Args = match parse("bash", args, &schema()) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let timeout = a
+        .timeout
+        .unwrap_or(DEFAULT_TIMEOUT_S)
+        .clamp(1, MAX_TIMEOUT_S);
+    // Held until the command is gone, whichever way this future ends.
+    let build = crate::build_env::enter();
+    let sb = match core {
+        Some(core) => crate::sandbox::Config::load(core),
+        None => Default::default(),
+    };
+    let mut guard = None;
+    let mut cmd = if sb.backend == crate::sandbox::Backend::Podman {
+        let cwd = match std::fs::canonicalize(&cx.cwd) {
+            Ok(p) => p,
+            Err(e) => {
+                return ToolOutput::error(format!(
+                    "Cannot run in the sandbox: the working directory {} is unusable: {e}.",
+                    cx.cwd.display()
+                ));
             }
-            let ok = out.status.success();
-            match out.status.code() {
-                Some(0) => {}
-                Some(code) => text.push_str(&format!("\n[exit code {code}]")),
-                None => text.push_str("\n[killed by signal]"),
-            }
-            if text.is_empty() {
-                text = "(no output)".into();
-            }
-            ToolOutput {
-                content: vec![router::Content::Text { text }],
-                is_error: !ok,
-            }
-        })
+        };
+        let name = crate::sandbox::new_name();
+        let mut c = tokio::process::Command::new(&sb.podman);
+        c.args(crate::sandbox::run_args(&sb, &cwd, &name, &a.command));
+        guard = Some(crate::sandbox::Guard {
+            podman: sb.podman.clone(),
+            name,
+        });
+        c
+    } else {
+        let mut c = tokio::process::Command::new("bash");
+        c.envs(build.vars.iter().map(|(k, v)| (k, v)))
+            .arg("-c")
+            .arg(&a.command)
+            .current_dir(&cx.cwd);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let _guard = guard;
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ToolOutput::error(format!(
+                "Cannot start {}: {e}. Check that it is installed and the working directory exists.",
+                if _guard.is_some() {
+                    sb.podman.as_str()
+                } else {
+                    "bash"
+                }
+            ));
+        }
+    };
+    let pid = child.id();
+    let out = tokio::select! {
+        out = child.wait_with_output() => out,
+        _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
+            kill_group(pid);
+            return ToolOutput::error(format!(
+                "Command timed out after {timeout}s and was killed. Pass a larger `timeout` (max {MAX_TIMEOUT_S}) \
+                 or split the work into shorter commands."
+            ));
+        }
+        _ = cx.cancel.cancelled() => {
+            kill_group(pid);
+            return ToolOutput::error("Command killed: the turn was cancelled.");
+        }
+    };
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            return ToolOutput::error(format!(
+                "Failed while waiting for the command: {e}. Try running it again."
+            ));
+        }
+    };
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(&stderr);
+    }
+    let ok = out.status.success();
+    match out.status.code() {
+        Some(0) => {}
+        Some(code) => text.push_str(&format!("\n[exit code {code}]")),
+        None => text.push_str("\n[killed by signal]"),
+    }
+    if text.is_empty() {
+        text = "(no output)".into();
+    }
+    ToolOutput {
+        content: vec![router::Content::Text { text }],
+        is_error: !ok,
     }
 }
 
