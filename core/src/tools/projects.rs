@@ -296,7 +296,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let tools = super::super::project_tools(&core, 1);
+        let tools = crate::agent::testutil::tools(&core, 1);
         let mut events = core.events.subscribe();
 
         let (out, err) = call(&tools, "project_list", json!({})).await;

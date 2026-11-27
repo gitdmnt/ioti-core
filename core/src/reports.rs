@@ -1169,7 +1169,7 @@ mod tests {
         let bot = bots::create(&core, &input).unwrap();
         let task = tasks::create(&core, bot.id, &TaskInput::brief("A", "go")).unwrap();
         eventually(|| tasks::get(&core, task.id).unwrap().status == "done").await;
-        let main = tools::task_tools(&core, bot.id);
+        let main = testutil::tools(&core, bot.id);
         let sub = tools::sub_agent_tools(&core, bot.id, task.id);
 
         // Outside the data folder, a name with a space as a screenshot folder may have.
@@ -1288,8 +1288,8 @@ mod tests {
         .await;
         let sub_a = tools::sub_agent_tools(&core, bot.id, a.id);
         let sub_b = tools::sub_agent_tools(&core, bot.id, b.id);
-        let main = tools::task_tools(&core, bot.id);
-        let theirs = tools::task_tools(&core, other.id);
+        let main = testutil::tools(&core, bot.id);
+        let theirs = testutil::tools(&core, other.id);
         for removed in ["ask", "queue"] {
             assert!(
                 main.iter().chain(&sub_a).all(|t| t.def().name != removed),

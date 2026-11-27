@@ -759,6 +759,38 @@ pub(crate) mod testutil {
         (core, llm, dir)
     }
 
+    /// All the registered tools for bot `bot_id` outside a channel (thread 0).
+    pub fn tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn crate::agent::Tool>> {
+        let turn = crate::tools::Turn {
+            thread_id: 0,
+            bot_id,
+            channel: None,
+        };
+        core.tools.for_turn(core, &turn, None)
+    }
+
+    /// read, write, edit, bash, grep, glob, web_search, web_fetch from the registry for bot `bot_id` (thread 0).
+    pub fn coding_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn crate::agent::Tool>> {
+        let turn = crate::tools::Turn {
+            thread_id: 0,
+            bot_id,
+            channel: None,
+        };
+        [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "grep",
+            "glob",
+            "web_search",
+            "web_fetch",
+        ]
+        .iter()
+        .filter_map(|n| core.tools.make(n, core, &turn))
+        .collect()
+    }
+
     /// The bot's conversation in Discord channel `id` (`#general`, on the bot's connection) with the tools a
     /// Discord channel starts with (`discord::CHANNEL_DEFAULT`).
     pub fn channel(core: &Core, bot_id: i64, id: &str) -> crate::thread::Conversation {
@@ -895,7 +927,7 @@ mod tests {
         LoopParams {
             llm: core.llm.clone(),
             model: testutil::model(200_000),
-            tools: tools::coding_tools(core),
+            tools: testutil::coding_tools(core, 0),
             opts: StreamOptions::default(),
             max_steps: 10,
             tool_cx: ToolCx {

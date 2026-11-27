@@ -1313,7 +1313,7 @@ fn prepare(
     };
     let prefix = prefix::for_task(core, &bot, task, &cwd)?;
     let (_, mut messages) = thread::load_live(core, task.thread_id)?;
-    let mut tools = task_tools(core, &bot, task.id, task.project_id);
+    let mut tools = task_tools(core, &bot, task.thread_id, task.id, task.project_id);
     if let (Some(p), Some(_)) = (&project, &task.worktree) {
         // The task's `bash` refuses commands that name the main checkout (design 5.3).
         let bash: Arc<dyn Tool> = Arc::new(tools::shell::WorktreeBash {
@@ -1363,15 +1363,25 @@ fn prepare(
     Ok((ctx, params, needs_model))
 }
 
-/// Coding tools (filtered by `bot.tools` when non-empty), `memory_search`, `memory_get`, `skill`, `task_progress`
-/// and `skill_manage` (listed, not run).
+/// Coding tools from the tool registry (filtered by `bot.tools` when non-empty), `memory_search`, `memory_get`,
+/// `skill`, `task_progress` and `skill_manage` (listed, not run).
 fn task_tools(
     core: &Arc<Core>,
     bot: &bots::Bot,
+    thread_id: i64,
     task_id: i64,
     project_id: Option<i64>,
 ) -> Vec<Arc<dyn Tool>> {
-    let mut all = tools::configured(core, bot.id, &bot.tools);
+    let turn = tools::Turn {
+        thread_id,
+        bot_id: bot.id,
+        channel: None,
+    };
+    let mut all: Vec<Arc<dyn Tool>> = tools::names()
+        .iter()
+        .filter(|n| bot.tools.is_empty() || bot.tools.contains(n))
+        .filter_map(|n| core.tools.make(n, core, &turn))
+        .collect();
     all.extend(tools::sub_agent_tools(core, bot.id, task_id));
     all.push(tools::skill_tool(core, bot.id, project_id));
     // In the list from the start, because the list is part of the prompt cache key and the review after the
@@ -3101,7 +3111,7 @@ for line in sys.stdin:
         name: &str,
         args: serde_json::Value,
     ) -> (String, bool) {
-        let all = tools::task_tools(core, bot.id);
+        let all = testutil::tools(core, bot.id);
         let tool = all.iter().find(|t| t.def().name == name).unwrap();
         let cx = ToolCx {
             thread_id: bot.thread_id,
@@ -3868,7 +3878,7 @@ for line in sys.stdin:
                 },
             )
             .unwrap();
-            let defs = agent::tool_defs(&task_tools(&core, &bot, 1, None));
+            let defs = agent::tool_defs(&task_tools(&core, &bot, bot.thread_id, 1, None));
             out.insert(
                 key.into(),
                 serde_json::json!({

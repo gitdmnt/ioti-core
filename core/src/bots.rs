@@ -1130,51 +1130,38 @@ fn turn_opts(core: &Core, bot: &Bot) -> StreamOptions {
     }
 }
 
-/// Memory and task tools, plus the bot's configured coding tools unless they are for its tasks only.
-fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
-    let mut all = if bot.tools_tasks_only {
-        Vec::new()
-    } else {
-        tools::configured(core, bot.id, &bot.tools)
-    };
-    all.extend(tools::memory_tools(core, bot.id));
-    all.push(tools::skill_tool(core, bot.id, None));
-    all.push(tools::skill_manage_tool(core, bot.id));
-    all.extend(tools::task_tools(core, bot.id));
-    all.extend(tools::routine_tools(core, bot.id));
-    all.extend(tools::letter_tools(core, bot.id));
-    all
+/// The turn of a conversation the tool registry makes the tools for.
+fn tool_turn<'a>(bot: &Bot, conv: &'a Conversation) -> tools::Turn<'a> {
+    tools::Turn {
+        thread_id: conv.thread_id,
+        bot_id: bot.id,
+        channel: conv.channel.as_ref(),
+    }
 }
 
-/// The tools of a conversation (design-thread-unification 3.4.2): the bot's (`bot_tools`) that its thread's tool
-/// list names, all of them without a list. A channel's conversation has `tools::channel_memory_tools`
-/// (design-multi-speaker 4.1) for the memory tools and `tools::channel_web_tools` for the web ones, whatever the
-/// bot's tools (design-thread-unification 4.5); its list narrows them as it does the rest.
+/// The tools of a conversation (design-thread-unification 3.4.2): those of the tool registry that its thread's tool
+/// list names (all of them without a list) and the bot's settings allow (`bot_allows`).
 fn tools_for(
     core: &Arc<Core>,
     bot: &Bot,
     conv: &Conversation,
 ) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
-    let mut all = bot_tools(core, bot);
-    if conv.channel.is_some() {
-        let memory = tools::channel_memory_tools(core, bot.id);
-        for t in all.iter_mut() {
-            if let Some(m) = memory.iter().find(|m| m.def().name == t.def().name) {
-                *t = m.clone();
-            }
-        }
-        all.retain(|t| !matches!(t.def().name.as_str(), "web_search" | "web_fetch"));
-        all.extend(tools::channel_web_tools(core));
-    }
-    allow(&thread::tools(core, conv.thread_id)?, &mut all);
+    let list = thread::tools(core, conv.thread_id)?;
+    let mut all = core
+        .tools
+        .for_turn(core, &tool_turn(bot, conv), list.as_deref());
+    let coding = tools::names();
+    all.retain(|t| bot_allows(bot, &coding, &t.def().name, conv.channel.is_some()));
     Ok(all)
 }
 
-/// Keeps the tools `list` names; None keeps all.
-fn allow(list: &Option<Vec<String>>, tools: &mut Vec<Arc<dyn Tool>>) {
-    if let Some(list) = list {
-        tools.retain(|t| list.contains(&t.def().name));
-    }
+/// Whether the bot's settings let its conversations have tool `name`: a coding tool (`coding`, `tools::names`) only
+/// when `Bot.tools` names it (empty: all of them) and they are not for its tasks only. A conversation with a channel
+/// has `web_search` and `web_fetch` whatever the settings (design-thread-unification 4.5).
+fn bot_allows(bot: &Bot, coding: &[String], name: &str, channel: bool) -> bool {
+    !coding.iter().any(|c| c == name)
+        || (channel && matches!(name, "web_search" | "web_fetch"))
+        || (!bot.tools_tasks_only && (bot.tools.is_empty() || bot.tools.iter().any(|t| t == name)))
 }
 
 /// The attribution of a conversation's requests: `channel` for one with a channel.
@@ -1517,21 +1504,15 @@ async fn run_turn(
     if !needs_model(&ctx.messages) {
         return Ok(());
     }
-    // MCP tools (`<server>__<tool>`) by the same list (design-thread-unification 3.4.2); a list naming none
-    // asks no server.
+    // MCP tools (`<server>__<tool>`, the registry's sources) by the same list (design-thread-unification 3.4.2).
     let list = thread::tools(core, conv.thread_id)?;
-    if list
-        .as_ref()
-        .is_none_or(|l| l.iter().any(|n| n.contains("__")))
-    {
-        let (mut extra, _) = tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            extra = crate::mcp_config::configured(core, bot.id, None) => extra,
-        };
-        allow(&list, &mut extra);
-        ctx.tools.extend(agent::tool_defs(&extra));
-        tools.extend(extra);
-    }
+    let turn = tool_turn(&bot, &conv);
+    let (extra, _) = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        extra = core.tools.from_sources(core, &turn, list.as_deref()) => extra,
+    };
+    ctx.tools.extend(agent::tool_defs(&extra));
+    tools.extend(extra);
     // Only a batch with a message from the user gets a recall, after its inputs (before the skills notice; `recall.rs`).
     if by_user {
         recall::attach(core, &bot, &said.join("\n"), &mut ctx.messages);
@@ -2339,7 +2320,7 @@ for line in sys.stdin:
         );
         assert!(roles::for_bot(&plain, "scribe").is_err());
         let def = |b: &Bot| {
-            let tools = bot_tools(&core, b);
+            let tools = testutil::tools(&core, b.id);
             let t = tools
                 .iter()
                 .find(|t| t.def().name == "task_create")
@@ -2410,7 +2391,7 @@ for line in sys.stdin:
     }
 
     fn tool_names(core: &Arc<Core>, bot: &Bot) -> Vec<String> {
-        agent::tool_defs(&bot_tools(core, bot))
+        agent::tool_defs(&tools_for(core, bot, &default_conv(core, bot)).unwrap())
             .into_iter()
             .map(|d| d.name)
             .collect()
@@ -3237,12 +3218,6 @@ for line in sys.stdin:
         }
         let full = channel_conv(&core, &bot, "c2", true);
         assert_eq!(names(&full), tool_names(&core, &bot));
-        assert_eq!(
-            tools_for(&core, &bot, &default_conv(&core, &bot))
-                .unwrap()
-                .len(),
-            bot_tools(&core, &bot).len()
-        );
     }
 
     /// The default conversation without `bash` in its list (design-thread-unification 3.4.3): the next turn's
@@ -3294,8 +3269,8 @@ for line in sys.stdin:
 
     /// The list narrows MCP tools by their `<server>__<tool>` names like any other (design-thread-unification
     /// 3.4.2).
-    #[test]
-    fn the_list_narrows_mcp_tools_by_name() {
+    #[tokio::test]
+    async fn the_list_narrows_mcp_tools_by_name() {
         struct Named(&'static str);
         impl Tool for Named {
             fn def(&self) -> ioti_router::ToolDef {
@@ -3313,18 +3288,42 @@ for line in sys.stdin:
                 Box::pin(async { agent::ToolOutput::error("") })
             }
         }
-        let mcp = || -> Vec<Arc<dyn Tool>> {
-            vec![Arc::new(Named("gh__issues")), Arc::new(Named("gh__push"))]
+        struct Gh;
+        impl tools::ToolSource for Gh {
+            fn tools<'a>(
+                &'a self,
+                _: &'a Arc<Core>,
+                _: &'a tools::Turn<'a>,
+            ) -> futures::future::BoxFuture<'a, tools::Sourced> {
+                Box::pin(async {
+                    let tools: Vec<Arc<dyn Tool>> =
+                        vec![Arc::new(Named("gh__issues")), Arc::new(Named("gh__push"))];
+                    (tools, Some("gh".into()))
+                })
+            }
+        }
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        core.tools.register_source(Arc::new(Gh));
+        let turn = tools::Turn {
+            thread_id: 1,
+            bot_id: 1,
+            channel: None,
         };
-        let mut some = mcp();
-        allow(&Some(vec!["gh__issues".into(), "skill".into()]), &mut some);
+        let sourced = async |list: Option<Vec<&str>>| {
+            let list: Option<Vec<String>> = list.map(|l| l.into_iter().map(String::from).collect());
+            let (tools, texts) = core.tools.from_sources(&core, &turn, list.as_deref()).await;
+            (
+                tools.iter().map(|t| t.def().name).collect::<Vec<_>>(),
+                texts,
+            )
+        };
         assert_eq!(
-            some.iter().map(|t| t.def().name).collect::<Vec<_>>(),
-            ["gh__issues"]
+            sourced(Some(vec!["gh__issues", "skill"])).await,
+            (vec!["gh__issues".to_string()], vec!["gh".to_string()])
         );
-        let mut all = mcp();
-        allow(&None, &mut all);
-        assert_eq!(all.len(), 2);
+        assert_eq!(sourced(None).await.0, ["gh__issues", "gh__push"]);
+        // A list naming registered tools only asks no source.
+        assert_eq!(sourced(Some(vec!["skill"])).await, (vec![], vec![]));
     }
 
     /// In a channel `web_fetch` refuses internal addresses whatever the list (design-thread-unification 3.4.6),
@@ -3519,7 +3518,7 @@ for line in sys.stdin:
         assert!(here["properties"]["scope"].is_object());
         let main = def(tools_for(&core, &bot, &default_conv(&core, &bot)).unwrap());
         assert!(main["properties"]["scope"].is_null());
-        assert_eq!(main, def(tools::memory_tools(&core, bot.id)));
+        assert_eq!(main, def(testutil::tools(&core, bot.id)));
     }
 
     /// The first message of a speaker in an epoch comes after their card (design-multi-speaker 4.5): what the bot

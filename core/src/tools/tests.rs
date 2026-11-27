@@ -736,7 +736,7 @@ fn descriptions_are_short() {
         Arc::new(ioti_router::ScriptedLlm::default()),
         dir.path(),
     );
-    for t in coding_tools(&core) {
+    for t in crate::agent::testutil::tools(&core, 1) {
         assert!(t.def().description.len() < 4_000);
     }
     assert!(image::schema().to_string().len() + image::DESCRIPTION.len() < 4_000);
@@ -816,25 +816,66 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
     assert!(out.is_error);
 }
 
-#[test]
-fn configured_filters_coding_tools() {
-    let names = |v: Vec<Arc<dyn Tool>>| -> Vec<String> {
-        crate::agent::tool_defs(&v)
-            .into_iter()
-            .map(|d| d.name)
-            .collect()
-    };
+/// The selectable names are registered, and every registered tool is named as it is registered, in a channel and
+/// outside one.
+#[tokio::test]
+async fn selectable_names_are_registered() {
     let dir = tempfile::tempdir().unwrap();
     let core = crate::projects::tests::core_with(
         Arc::new(ioti_router::ScriptedLlm::default()),
         dir.path(),
     );
-    assert_eq!(names(super::configured(&core, 1, &[])), super::names());
+    let channel = crate::thread::Channel {
+        platform: "discord".into(),
+        address: "1/c".into(),
+        label: "#general".into(),
+    };
+    let turn = |channel| Turn {
+        thread_id: 1,
+        bot_id: 1,
+        channel,
+    };
+    let registered = core.tools.names(&core, &turn(None)).await;
+    assert!(super::names().iter().all(|n| registered.contains(n)));
     assert!(super::names().contains(&"image_generate".to_string()));
-    assert_eq!(
-        names(super::configured(&core, 1, &["edit".into(), "bash".into()])),
-        ["bash", "edit"]
+    for t in [turn(None), turn(Some(&channel))] {
+        for name in &registered {
+            assert_eq!(&core.tools.make(name, &core, &t).unwrap().def().name, name);
+        }
+        let made: Vec<String> = core
+            .tools
+            .for_turn(&core, &t, None)
+            .iter()
+            .map(|t| t.def().name)
+            .collect();
+        assert_eq!(made, registered);
+    }
+}
+
+/// A host's tool of the same name replaces the registered one; `allowed` narrows the tools to those it names.
+#[test]
+fn a_registered_tool_replaces_one_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::projects::tests::core_with(
+        Arc::new(ioti_router::ScriptedLlm::default()),
+        dir.path(),
     );
+    let turn = Turn {
+        thread_id: 1,
+        bot_id: 1,
+        channel: None,
+    };
+    core.tools
+        .register("read", Arc::new(|_: &Arc<crate::Core>, _: &Turn<'_>| None));
+    assert!(core.tools.make("read", &core, &turn).is_none());
+    let allowed = ["read".to_string(), "grep".to_string(), "nope".to_string()];
+    let made: Vec<String> = core
+        .tools
+        .for_turn(&core, &turn, Some(&allowed))
+        .iter()
+        .map(|t| t.def().name)
+        .collect();
+    assert_eq!(made, ["grep"]);
 }
 
 /// A core whose catalog has the chat test model and one image model, plus a bot.

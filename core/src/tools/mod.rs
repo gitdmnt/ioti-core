@@ -6,6 +6,7 @@ pub mod image;
 pub mod letters;
 mod memory;
 mod projects;
+mod registry;
 mod reports;
 mod routines;
 mod search;
@@ -25,55 +26,7 @@ use serde_json::Value;
 use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 
-/// read, write, edit, bash, grep, glob (confined to `ToolCx::cwd`), web_search, web_fetch.
-pub fn coding_tools(core: &Arc<Core>) -> Vec<Arc<dyn Tool>> {
-    vec![
-        Arc::new(fs::Read),
-        Arc::new(fs::Write),
-        Arc::new(fs::Edit),
-        Arc::new(shell::Bash),
-        Arc::new(search::Grep::default()),
-        Arc::new(search::Glob),
-        Arc::new(web_search::WebSearch::new(core)),
-        Arc::new(web_fetch::WebFetch::new(core, false)),
-    ]
-}
-
-/// The coding tools and `image_generate` named in `Bot.tools`; empty = all of them.
-pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dyn Tool>> {
-    let mut all = coding_tools(core);
-    if let Some(b) = all.iter_mut().find(|t| t.def().name == "bash") {
-        *b = Arc::new(shell::ConfiguredBash { core: core.clone() });
-    }
-    all.push(Arc::new(image::ImageGenerate {
-        core: core.clone(),
-        bot_id,
-    }));
-    if !names.is_empty() {
-        all.retain(|t| names.contains(&t.def().name));
-    }
-    all
-}
-
-/// `web_search` and the `web_fetch` that reads public addresses only (`ioti_web::guard`), which a conversation with a
-/// channel has whatever the bot's tools (design-multi-speaker 5.3, design-thread-unification 4.5).
-pub fn channel_web_tools(core: &Arc<Core>) -> Vec<Arc<dyn Tool>> {
-    vec![
-        Arc::new(web_search::WebSearch::new(core)),
-        Arc::new(web_fetch::WebFetch::new(core, true)),
-    ]
-}
-
-/// read, grep, glob, web_search, web_fetch (inspection-only agents).
-pub fn read_only_tools(core: &Arc<Core>) -> Vec<Arc<dyn Tool>> {
-    vec![
-        Arc::new(fs::Read),
-        Arc::new(search::Grep::default()),
-        Arc::new(search::Glob),
-        Arc::new(web_search::WebSearch::new(core)),
-        Arc::new(web_fetch::WebFetch::new(core, false)),
-    ]
-}
+pub use registry::{MakeTool, Sourced, ToolRegistry, ToolSource, Turn};
 
 /// The `web` crate's environment for a call: credentials and catalog of `core`, settings from its DB,
 /// the cache next to the DB file, and the calling thread's model.
@@ -97,112 +50,210 @@ fn web_env(core: &Core, model: Option<Model>) -> ioti_web::WebEnv {
     }
 }
 
-/// memory_search, memory_get, memory_add, memory_update, memory_remove over the bot's memories and the projects it leads.
-pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
-    vec![
-        Arc::new(memory::Search {
-            core: core.clone(),
-            bot_id,
+/// Registers the base tools (design-crate-split 5.2) on `reg`: read, write, edit, grep, glob (confined to
+/// `ToolCx::cwd`), `bash` (following the `sandbox` setting), web_search, web_fetch (public addresses only in a
+/// channel, `ioti_web::guard`), image_generate, the memory tools over the bot's memories and the projects it leads
+/// (described without USER.md in a channel, design-multi-speaker 4.1), skill, skill_manage, the routine tools over
+/// the bot's own routines, and the MCP servers assigned to the bot.
+pub fn register_base(reg: &ToolRegistry) {
+    reg.register("read", make(|_, _| Some(Arc::new(fs::Read))));
+    reg.register("write", make(|_, _| Some(Arc::new(fs::Write))));
+    reg.register("edit", make(|_, _| Some(Arc::new(fs::Edit))));
+    reg.register(
+        "bash",
+        make(|core, _| Some(Arc::new(shell::ConfiguredBash { core: core.clone() }))),
+    );
+    reg.register("grep", make(|_, _| Some(Arc::new(search::Grep::default()))));
+    reg.register("glob", make(|_, _| Some(Arc::new(search::Glob))));
+    reg.register(
+        "web_search",
+        make(|core, _| Some(Arc::new(web_search::WebSearch::new(core)))),
+    );
+    reg.register(
+        "web_fetch",
+        make(|core, turn| {
+            Some(Arc::new(web_fetch::WebFetch::new(
+                core,
+                turn.channel.is_some(),
+            )))
         }),
-        Arc::new(memory::Get {
-            core: core.clone(),
-            bot_id,
-        }),
-        Arc::new(memory::Add {
-            core: core.clone(),
-            bot_id,
-        }),
-        Arc::new(memory::Update {
-            core: core.clone(),
-            bot_id,
-        }),
-        Arc::new(memory::Remove {
-            core: core.clone(),
-            bot_id,
-        }),
-    ]
-}
-
-/// `memory_tools` as a conversation with a channel lists them (design-multi-speaker 4.1): described without
-/// USER.md, and memory_add takes a `scope` to write what the bot keeps about a speaker. Whether a call is in a
-/// channel comes from its thread.
-pub fn channel_memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
-    let c = || core.clone();
-    vec![
-        Arc::new(memory::InChannel(memory::Search { core: c(), bot_id })),
-        Arc::new(memory::InChannel(memory::Get { core: c(), bot_id })),
-        Arc::new(memory::InChannel(memory::Add { core: c(), bot_id })),
-        Arc::new(memory::InChannel(memory::Update { core: c(), bot_id })),
-        Arc::new(memory::InChannel(memory::Remove { core: c(), bot_id })),
-    ]
-}
-
-/// task_create, task_list, task_get, task_message, task_cancel over the bot's own tasks (orchestrator),
-/// report (reports for the user: report cards with answer forms), ask_user (quick forms for what must be
-/// asked right away) and the project tools.
-pub fn task_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
-    let mut all: Vec<Arc<dyn Tool>> = tasks::NAMES
-        .into_iter()
-        .map(|name| {
-            Arc::new(tasks::Orchestrate {
+    );
+    reg.register(
+        image::NAME,
+        make(|core, turn| {
+            Some(Arc::new(image::ImageGenerate {
                 core: core.clone(),
-                bot_id,
-                name,
-            }) as Arc<dyn Tool>
-        })
-        .collect();
-    all.push(Arc::new(reports::BotReport {
-        core: core.clone(),
-        bot_id,
-    }));
-    all.push(Arc::new(reports::AskUser {
-        core: core.clone(),
-        bot_id,
-    }));
-    all.extend(project_tools(core, bot_id));
-    all
-}
-
-/// bot_list and bot_message: letters to the user's other bots (a bot's own thread only).
-pub fn letter_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
-    vec![
-        Arc::new(letters::BotList {
-            core: core.clone(),
-            bot_id,
+                bot_id: turn.bot_id,
+            }))
         }),
-        Arc::new(letters::BotMessage {
-            core: core.clone(),
-            bot_id,
+    );
+    reg.register(
+        "memory_search",
+        make(|core, turn| {
+            memory_tool(
+                turn,
+                memory::Search {
+                    core: core.clone(),
+                    bot_id: turn.bot_id,
+                },
+            )
         }),
-    ]
+    );
+    reg.register(
+        "memory_get",
+        make(|core, turn| {
+            memory_tool(
+                turn,
+                memory::Get {
+                    core: core.clone(),
+                    bot_id: turn.bot_id,
+                },
+            )
+        }),
+    );
+    reg.register(
+        "memory_add",
+        make(|core, turn| {
+            memory_tool(
+                turn,
+                memory::Add {
+                    core: core.clone(),
+                    bot_id: turn.bot_id,
+                },
+            )
+        }),
+    );
+    reg.register(
+        "memory_update",
+        make(|core, turn| {
+            memory_tool(
+                turn,
+                memory::Update {
+                    core: core.clone(),
+                    bot_id: turn.bot_id,
+                },
+            )
+        }),
+    );
+    reg.register(
+        "memory_remove",
+        make(|core, turn| {
+            memory_tool(
+                turn,
+                memory::Remove {
+                    core: core.clone(),
+                    bot_id: turn.bot_id,
+                },
+            )
+        }),
+    );
+    reg.register(
+        "skill",
+        make(|core, turn| Some(skill_tool(core, turn.bot_id, None))),
+    );
+    reg.register(
+        "skill_manage",
+        make(|core, turn| Some(skill_manage_tool(core, turn.bot_id))),
+    );
+    for name in routines::NAMES {
+        reg.register(
+            name,
+            make(move |core, turn| {
+                Some(Arc::new(routines::Routines {
+                    core: core.clone(),
+                    bot_id: turn.bot_id,
+                    name,
+                }))
+            }),
+        );
+    }
+    reg.register_source(Arc::new(crate::mcp_config::Servers));
 }
 
-/// project_list, project_create, project_update (orchestrator; sub-agents get none).
-pub fn project_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
-    projects::NAMES
-        .into_iter()
-        .map(|name| {
-            Arc::new(projects::Projects {
+/// Registers the ioti app's tools that still live in core (design-crate-split 5.2, until S8 moves them) on `reg`:
+/// task_create, task_list, task_get, task_message, task_cancel, task_move, task_merge over the bot's own tasks,
+/// report (report cards with answer forms), ask_user (quick forms for what must be asked right away), the project
+/// tools, and bot_list and bot_message (letters to the user's other bots).
+pub fn register_app(reg: &ToolRegistry) {
+    for name in tasks::NAMES {
+        reg.register(
+            name,
+            make(move |core, turn| {
+                Some(Arc::new(tasks::Orchestrate {
+                    core: core.clone(),
+                    bot_id: turn.bot_id,
+                    name,
+                }))
+            }),
+        );
+    }
+    reg.register(
+        "report",
+        make(|core, turn| {
+            Some(Arc::new(reports::BotReport {
                 core: core.clone(),
-                bot_id,
-                name,
-            }) as Arc<dyn Tool>
-        })
-        .collect()
+                bot_id: turn.bot_id,
+            }))
+        }),
+    );
+    reg.register(
+        "ask_user",
+        make(|core, turn| {
+            Some(Arc::new(reports::AskUser {
+                core: core.clone(),
+                bot_id: turn.bot_id,
+            }))
+        }),
+    );
+    for name in projects::NAMES {
+        reg.register(
+            name,
+            make(move |core, turn| {
+                Some(Arc::new(projects::Projects {
+                    core: core.clone(),
+                    bot_id: turn.bot_id,
+                    name,
+                }))
+            }),
+        );
+    }
+    reg.register(
+        "bot_list",
+        make(|core, turn| {
+            Some(Arc::new(letters::BotList {
+                core: core.clone(),
+                bot_id: turn.bot_id,
+            }))
+        }),
+    );
+    reg.register(
+        "bot_message",
+        make(|core, turn| {
+            Some(Arc::new(letters::BotMessage {
+                core: core.clone(),
+                bot_id: turn.bot_id,
+            }))
+        }),
+    );
 }
 
-/// routine_list, routine_create, routine_update, routine_delete, routine_run over the bot's own routines.
-pub fn routine_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
-    routines::NAMES
-        .into_iter()
-        .map(|name| {
-            Arc::new(routines::Routines {
-                core: core.clone(),
-                bot_id,
-                name,
-            }) as Arc<dyn Tool>
-        })
-        .collect()
+/// `f` as a `MakeTool` (a closure passed here gets the signature the trait wants).
+fn make(
+    f: impl Fn(&Arc<Core>, &Turn<'_>) -> Option<Arc<dyn Tool>> + Send + Sync + 'static,
+) -> Arc<dyn MakeTool> {
+    Arc::new(f)
+}
+
+/// A memory tool as the turn lists it: `memory::InChannel` in a channel.
+fn memory_tool<T: Tool + memory::Describe + 'static>(
+    turn: &Turn<'_>,
+    tool: T,
+) -> Option<Arc<dyn Tool>> {
+    Some(if turn.channel.is_some() {
+        Arc::new(memory::InChannel(tool))
+    } else {
+        Arc::new(tool)
+    })
 }
 
 /// `skill`: reads the skills the bot sees, plus the ones of `project` for a task in one.
@@ -315,8 +366,8 @@ pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<d
     ]
 }
 
-/// Selectable tool names (`Bot.tools`), sorted: the coding tools and `image_generate`.
-/// Listed by hand since building the tools takes a `Core`; `configured_filters_coding_tools` keeps them in step.
+/// Selectable tool names (`Bot.tools`), sorted: the coding tools and `image_generate`, all registered by
+/// `register_base` (`selectable_names_are_registered` keeps them in step).
 pub fn names() -> Vec<String> {
     let mut names: Vec<String> = [
         "read",

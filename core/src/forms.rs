@@ -625,7 +625,6 @@ mod tests {
     use crate::agent::{Tool, ToolCx};
     use crate::bots::BotInput;
     use crate::reports::{Author, Body, Decision};
-    use crate::tools;
 
     const NOOP: &str = r#"{"ops":[]}"#;
 
@@ -790,8 +789,8 @@ mod tests {
             testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
         let (bot, other) = (new_bot(&core, "Yuzu"), new_bot(&core, "Bob"));
         let (main, theirs) = (
-            tools::task_tools(&core, bot.id),
-            tools::task_tools(&core, other.id),
+            testutil::tools(&core, bot.id),
+            testutil::tools(&core, other.id),
         );
         assert!(
             discord_hint(&core, bot.id).is_none(),
@@ -936,8 +935,8 @@ mod tests {
             testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
         let (bot, other) = (new_bot(&core, "Yuzu"), new_bot(&core, "Bob"));
         let (main, theirs) = (
-            tools::task_tools(&core, bot.id),
-            tools::task_tools(&core, other.id),
+            testutil::tools(&core, bot.id),
+            testutil::tools(&core, other.id),
         );
         let ask = |title: &str| json!({"title": title, "questions": [{"id": "x", "question": "x?", "options": ["a", "b"], "recommended": "a"}]});
         let (out, err) = call(&main, "ask_user", json!({"questions": []})).await;

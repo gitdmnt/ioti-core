@@ -80,6 +80,8 @@ pub struct Core {
     pub data_dir: PathBuf,
     /// `~` in the external skill directories (`$HOME`). None in tests, so they never read the real home.
     pub home: Option<PathBuf>,
+    /// The tools a turn may have (`tools::ToolRegistry`): the base and app tools from the start; a host adds its own.
+    pub tools: tools::ToolRegistry,
     /// Which bot conversation is on screen (`unread.rs`).
     pub(crate) screen: Mutex<unread::Screen>,
     /// One skill review runs at a time (`skills_review.rs`, design-skills 6.5).
@@ -139,6 +141,9 @@ impl Core {
         auth: Arc<AuthStore>,
         rt: tokio::runtime::Handle,
     ) -> Arc<Self> {
+        let registry = tools::ToolRegistry::default();
+        tools::register_base(&registry);
+        tools::register_app(&registry);
         Arc::new(Self {
             db,
             llm,
@@ -147,6 +152,7 @@ impl Core {
             events: events::Bus::default(),
             data_dir,
             home: None,
+            tools: registry,
             screen: Mutex::default(),
             skill_review: Arc::new(tokio::sync::Semaphore::new(1)),
             rt,

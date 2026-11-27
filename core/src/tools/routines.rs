@@ -269,8 +269,8 @@ mod tests {
             .unwrap()
         };
         let (a, b) = (mk("A"), mk("B"));
-        let mine = crate::tools::routine_tools(&core, a.id);
-        let theirs = crate::tools::routine_tools(&core, b.id);
+        let mine = crate::agent::testutil::tools(&core, a.id);
+        let theirs = crate::agent::testutil::tools(&core, b.id);
 
         let (out, err) = call(&mine, "routine_list", json!({})).await;
         assert!(!err && out.starts_with("No routines"), "{out}");
