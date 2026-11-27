@@ -63,6 +63,11 @@ pub fn read_soul(core: &Core, bot_id: i64) -> String {
     read(&soul_path(core, bot_id))
 }
 
+/// SOUL.md at `path` (a turn's `TurnSetup::soul`).
+pub fn read_soul_file(path: &Path) -> String {
+    read(path)
+}
+
 pub fn write_soul(core: &Core, bot_id: i64, text: &str) -> anyhow::Result<()> {
     write(&soul_path(core, bot_id), text)
 }

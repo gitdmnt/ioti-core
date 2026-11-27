@@ -2057,7 +2057,7 @@ fn the_users_switches_pin_and_lock() {
 #[test]
 fn external_directories_are_turned_on_and_off_and_rows_keep_their_lock() {
     let mut e = env();
-    Arc::get_mut(&mut e.core).expect("fresh Core").home = Some(e.home.clone());
+    e.core = Core::open_in_memory_at_home(e.data.clone(), e.home.clone());
     let core = e.core.clone();
     write_skill(
         &e.home.join(".claude/skills"),

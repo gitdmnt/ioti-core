@@ -117,9 +117,9 @@ pub fn for_bot(bot: &Bot, role: &str) -> anyhow::Result<Resolved> {
     resolve_in(&bot.model_roles, role, &bot.model)
 }
 
-/// Effort of the bot's `default` role: its own turns use it.
-pub fn default_effort(bot: &Bot) -> Option<Effort> {
-    bot.model_roles.get(DEFAULT).and_then(|s| s.effort)
+/// Effort of the `default` role: a conversation's own turns use it.
+pub fn default_effort(roles: &Roles) -> Option<Effort> {
+    roles.get(DEFAULT).and_then(|s| s.effort)
 }
 
 /// Model and effort for one of the bot's internal background calls: the role's if its model is in the
@@ -130,7 +130,18 @@ pub fn model_for(
     role: &str,
     fallback: &ioti_router::Model,
 ) -> (ioti_router::Model, Option<Effort>) {
-    for_bot(bot, role)
+    model_in(core, &bot.model_roles, &bot.model, role, fallback)
+}
+
+/// `model_for` with `roles` and `model` (a turn's `TurnSetup`).
+pub fn model_in(
+    core: &Core,
+    roles: &Roles,
+    model: &str,
+    role: &str,
+    fallback: &ioti_router::Model,
+) -> (ioti_router::Model, Option<Effort>) {
+    resolve_in(roles, role, model)
         .ok()
         .and_then(|r| Some((core.catalog.get(&r.model)?, r.effort)))
         .unwrap_or_else(|| (fallback.clone(), None))

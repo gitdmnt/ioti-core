@@ -13,7 +13,8 @@ use crate::thread::Channel;
 /// The turn a tool is made for.
 pub struct Turn<'a> {
     pub thread_id: i64,
-    /// The thread's bot. ponytail: stands for the turn's setup (design-crate-split 5.6.1) until S3 brings it.
+    /// The thread's bot. ponytail: the memory and task tools are keyed by bot until scopes replace it (S4 of
+    /// design-crate-split 7); the turn's setup (`TurnSetup`) stays out until a tool needs it.
     pub bot_id: i64,
     /// The thread's channel; None: only the owner writes there.
     pub channel: Option<&'a Channel>,

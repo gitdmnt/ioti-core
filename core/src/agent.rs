@@ -216,13 +216,15 @@ async fn limited_step(
     cancel: &CancellationToken,
 ) -> anyhow::Result<Option<(Message, RequestMetrics)>> {
     let mut wait = crate::limits::get(core, thread_id)?;
+    // The wait has just begun here, not left by the last run or renewed.
+    let mut started = false;
     loop {
         if let Some(w) = &wait {
             // The slot goes back for the wait and is taken again (maybe queued) before the request.
             if let Some(slot) = &p.slot {
                 slot.release();
             }
-            if !crate::limits::sleep(core, w, cancel).await? {
+            if !crate::limits::sleep(core, w, started, cancel).await? {
                 return Ok(None);
             }
             if let Some(slot) = &p.slot
@@ -244,7 +246,8 @@ async fn limited_step(
             unreachable!()
         };
         let error = error.as_deref().unwrap_or_default();
-        wait = Some(crate::limits::enter(core, thread_id, window, error).await?);
+        let (w, new) = crate::limits::enter(core, thread_id, window, error)?;
+        (wait, started) = (Some(w), new);
     }
 }
 
@@ -1153,14 +1156,15 @@ mod tests {
         ));
         assert_eq!(llm.seen.lock().unwrap().len(), 1);
         assert_eq!(crate::limits::get(&core, thread_id).unwrap(), None);
-        assert_eq!(notices(&core), 1);
+        // The app notifies from the event (`app.rs`).
+        testutil::eventually(|| notices(&core) == 1).await;
         let mut waits = Vec::new();
         while let Ok(ev) = rx.try_recv() {
-            if let CoreEvent::LimitWait { until, .. } = ev {
-                waits.push(until.is_some());
+            if let CoreEvent::LimitWait { until, started, .. } = ev {
+                waits.push((until.is_some(), started));
             }
         }
-        assert_eq!(waits, [true, false]);
+        assert_eq!(waits, [(true, true), (false, false)]);
     }
 
     #[tokio::test]
@@ -1169,7 +1173,7 @@ mod tests {
         let (_, stop, _) = run_one(&core, dir.path().to_path_buf(), "hello").await;
         assert_eq!(stop, StopReason::Stop);
         assert_eq!(llm.seen.lock().unwrap().len(), 1);
-        assert_eq!(notices(&core), 1);
+        testutil::eventually(|| notices(&core) == 1).await;
         // The refused requests are in stats.
         let errors: i64 = core
             .db

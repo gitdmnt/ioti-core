@@ -92,14 +92,14 @@ pub(crate) fn get_in(c: &Connection, thread_id: i64) -> anyhow::Result<Option<Li
         .optional()?)
 }
 
-/// Starts (or renews) the wait of `thread_id` for the window `w` that refused its request. Notifies once per
-/// wait: a renewed wait (the window still refuses after the wait) or a resumed one sends nothing.
-pub(crate) async fn enter(
+/// Starts (or renews) the wait of `thread_id` for the window `w` that refused its request. True with it when the wait
+/// has just begun: a renewed wait (the window still refuses after the wait) has not (`CoreEvent::LimitWait::started`).
+pub(crate) fn enter(
     core: &Core,
     thread_id: i64,
     w: &QuotaWindow,
     error: &str,
-) -> anyhow::Result<LimitWait> {
+) -> anyhow::Result<(LimitWait, bool)> {
     let now = now_ms();
     let resets_at = w
         .resets_at
@@ -133,12 +133,7 @@ pub(crate) async fn enter(
         )?;
         Ok(())
     })?;
-    if prev.is_none()
-        && let Err(e) = crate::notify::limit_wait(core, &wait).await
-    {
-        tracing::warn!("limit wait notification failed: {e:#}");
-    }
-    Ok(wait)
+    Ok((wait, prev.is_none()))
 }
 
 /// Ends the wait of `thread_id` (the request went through, or the turn was cancelled).
@@ -150,6 +145,7 @@ pub(crate) fn clear(core: &Core, thread_id: i64) -> anyhow::Result<()> {
         core.emit(CoreEvent::LimitWait {
             thread_id,
             until: None,
+            started: false,
         });
     }
     Ok(())
@@ -166,16 +162,18 @@ pub fn prune(core: &Core) -> anyhow::Result<()> {
     })
 }
 
-/// Sleeps until `w.until`. False when cancelled first (the wait is cleared then: a cancelled turn does not
-/// resume by itself).
+/// Sleeps until `w.until`; `started`: the wait has just begun (`enter`). False when cancelled first (the wait is
+/// cleared then: a cancelled turn does not resume by itself).
 pub(crate) async fn sleep(
     core: &Core,
     w: &LimitWait,
+    started: bool,
     cancel: &CancellationToken,
 ) -> anyhow::Result<bool> {
     core.emit(CoreEvent::LimitWait {
         thread_id: w.thread_id,
         until: Some(w.until),
+        started,
     });
     loop {
         let left = w.until - now_ms();

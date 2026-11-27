@@ -35,6 +35,34 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
+    /// The status of a conversation's queue (`bots.rs`): idle|thinking|working|waiting|blocked|limited. The app turns
+    /// it into `BotStatus` for a bot's default conversation and `ChannelStatus` for one with a channel (`app.rs`).
+    ThreadStatus {
+        thread_id: i64,
+        status: String,
+    },
+    /// A conversation's turn ended after the model ran (not when it failed before, or ran no model).
+    TurnEnded {
+        thread_id: i64,
+        /// The visible text of its last assistant message; empty when a channel's bot kept quiet.
+        answer: String,
+        failed: bool,
+        /// Stopped (by the user, or by a message that interrupts).
+        aborted: bool,
+        /// The names of the tools it called, in order.
+        tools_called: Vec<String>,
+        /// Someone waited for the answer (`bots::enqueue` with a reply: a routine), and tells it itself.
+        awaited: bool,
+    },
+    /// A routine's run ended (`routines::fire`): `text` is what it reports (`Routine::last_result`).
+    RoutineEnded {
+        routine_id: i64,
+        /// Where the routine's prompt went; 0 when the bot is gone.
+        thread_id: i64,
+        text: String,
+        /// It never started, ended early or is still running; false when the turn answered.
+        failed: bool,
+    },
     /// The status of a conversation with a channel (`thread::Conversation`), the same values as `BotStatus`.
     /// Kept in memory only: `bots.status` is the default conversation's.
     ChannelStatus {
@@ -92,11 +120,17 @@ pub enum CoreEvent {
     LimitWait {
         thread_id: i64,
         until: Option<i64>,
+        /// The wait has just begun (not renewed, not one left by the last run).
+        #[serde(default)]
+        started: bool,
     },
     /// A bot's Discord connection (`discord.rs`) changed state; read it with `discord::status`.
     DiscordChanged {
         bot_id: i64,
     },
+    /// A host's own event, sent as its JSON as is (`{"type": "...", ...}`).
+    #[serde(untagged)]
+    Host(serde_json::Value),
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -352,5 +386,18 @@ mod tests {
             Ok(CoreEvent::TaskChanged { task_id: 1, .. })
         ));
         assert!(matches!(rx.recv().await, Err(RecvError::Closed)));
+    }
+
+    /// A host's event goes to the webview as the JSON of the variant it stands for, and reads back as `Host`.
+    #[test]
+    fn a_host_event_is_its_json_as_is() {
+        let task = serde_json::to_value(task(7)).unwrap();
+        let host = CoreEvent::Host(task.clone());
+        assert_eq!(serde_json::to_value(&host).unwrap(), task);
+        let other = serde_json::json!({"type": "app_only", "n": 1});
+        let back: CoreEvent = serde_json::from_value(other.clone()).unwrap();
+        assert!(matches!(back, CoreEvent::Host(v) if v == other));
+        let back: CoreEvent = serde_json::from_value(task).unwrap();
+        assert!(matches!(back, CoreEvent::TaskChanged { task_id: 7, .. }));
     }
 }

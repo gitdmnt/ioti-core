@@ -2,7 +2,11 @@
 
 pub mod db;
 pub mod events;
+pub mod hooks;
 pub mod relocate;
+
+// The ioti app's hooks, turn setup and event handlers, registered from here until S8 (design-crate-split 7).
+mod app;
 
 // CoreBots
 pub mod agent;
@@ -67,6 +71,7 @@ use ioti_router::{AuthStore, Catalog, Llm};
 
 pub use db::Db;
 pub use events::{CoreEvent, Notification, NotificationKind};
+pub use hooks::{AfterTurn, Setup, TurnHooks, TurnSetup};
 
 pub struct Core {
     pub db: Db,
@@ -90,6 +95,10 @@ pub struct Core {
     rt: tokio::runtime::Handle,
     /// Sees Discord messages before the conversation does (`discord::DiscordHook`). None in the app.
     pub(crate) discord_hook: std::sync::OnceLock<Arc<dyn discord::DiscordHook>>,
+    /// What a conversation's turn runs with (`hooks::Setup`), set once.
+    setup: std::sync::OnceLock<Arc<dyn Setup>>,
+    /// Around a conversation's turn (`hooks::TurnHooks`), set once.
+    hooks: std::sync::OnceLock<Arc<dyn TurnHooks>>,
 }
 
 impl Core {
@@ -104,10 +113,10 @@ impl Core {
         // Worktrees of the removed issue workers (M3). Task worktrees live under `worktree_root`.
         let _ = std::fs::remove_dir_all(data_dir.join("worktrees"));
         let db = Db::open(&data_dir.join("harness.db"))?;
-        let mut core = Self::with_db(db, data_dir, llm, catalog, auth, rt);
-        Arc::get_mut(&mut core).expect("fresh Core").home = std::env::var_os("HOME")
+        let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from);
+        let core = Self::with_db(db, data_dir, home, llm, catalog, auth, rt);
         // The global skills directory exists from the start (the user drops skills there), and the table is
         // brought in line with whatever is on disk.
         skills::init(&core);
@@ -126,6 +135,7 @@ impl Core {
         Ok(Self::with_db(
             Db::open_in_memory()?,
             data_dir,
+            None,
             llm,
             catalog,
             auth,
@@ -133,9 +143,24 @@ impl Core {
         ))
     }
 
+    /// `open_in_memory` with `home` as `$HOME` (tests of the external skill directories).
+    #[cfg(test)]
+    pub(crate) fn open_in_memory_at_home(data_dir: PathBuf, home: PathBuf) -> Arc<Self> {
+        Self::with_db(
+            Db::open_in_memory().unwrap(),
+            data_dir,
+            Some(home),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(Catalog::from_models(vec![])),
+            Arc::new(AuthStore::in_memory()),
+            tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
+        )
+    }
+
     fn with_db(
         db: Db,
         data_dir: PathBuf,
+        home: Option<PathBuf>,
         llm: Arc<dyn Llm>,
         catalog: Arc<Catalog>,
         auth: Arc<AuthStore>,
@@ -143,21 +168,54 @@ impl Core {
     ) -> Arc<Self> {
         let registry = tools::ToolRegistry::default();
         tools::register_base(&registry);
-        tools::register_app(&registry);
-        Arc::new(Self {
+        let core = Arc::new(Self {
             db,
             llm,
             catalog,
             auth,
             events: events::Bus::default(),
             data_dir,
-            home: None,
+            home,
             tools: registry,
             screen: Mutex::default(),
             skill_review: Arc::new(tokio::sync::Semaphore::new(1)),
             rt,
             discord_hook: std::sync::OnceLock::new(),
-        })
+            setup: std::sync::OnceLock::new(),
+            hooks: std::sync::OnceLock::new(),
+        });
+        app::register(&core);
+        core
+    }
+
+    /// Sets what the conversations' turns run with; an error when it is set already.
+    pub fn set_setup(&self, setup: Arc<dyn Setup>) -> anyhow::Result<()> {
+        self.setup
+            .set(setup)
+            .map_err(|_| anyhow::anyhow!("the turn setup is set already"))
+    }
+
+    /// Sets the hooks around the conversations' turns; an error when they are set already.
+    pub fn set_hooks(&self, hooks: Arc<dyn TurnHooks>) -> anyhow::Result<()> {
+        self.hooks
+            .set(hooks)
+            .map_err(|_| anyhow::anyhow!("the turn hooks are set already"))
+    }
+
+    /// What the turns of the conversation on `thread_id` run with.
+    pub fn turn_setup(&self, thread_id: i64) -> anyhow::Result<TurnSetup> {
+        self.setup
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("no turn setup"))?
+            .turn(self, thread_id)
+    }
+
+    /// The hooks around the conversations' turns (none set: they do nothing).
+    pub fn hooks(&self) -> &dyn TurnHooks {
+        match self.hooks.get() {
+            Some(h) => h.as_ref(),
+            None => &hooks::NoHooks,
+        }
     }
 
     /// Spawns on the Core's runtime even when the caller is not inside it: a synchronous Tauri command runs on the

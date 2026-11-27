@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Cron routines: a prompt queued to a bot on schedule, result sent as a notification.
+//! OWNER: CoreBots. Cron routines: a prompt queued to a bot on schedule, its result told as `CoreEvent::RoutineEnded`.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::i18n::{self, Msg};
-use crate::{Core, Notification, NotificationKind, bots, notify, now_ms};
+use crate::{Core, CoreEvent, bots, now_ms};
 
 /// How long a routine waits for the bot's turn before reporting a timeout.
 const RESULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -165,7 +165,7 @@ pub fn start(core: Arc<Core>) {
     });
 }
 
-/// Queues the prompt to the bot, waits for the turn and notifies with a short summary.
+/// Queues the prompt to the bot, waits for the turn and tells a short summary (`CoreEvent::RoutineEnded`).
 pub async fn fire(core: Arc<Core>, r: Routine) {
     let _ = core.db.with(|c| {
         c.execute(
@@ -182,6 +182,7 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
     };
     // The language is read after the wait, so a change during a long turn applies.
     let lang = i18n::lang(&core);
+    let failed = !matches!(body, Ok(Ok(Ok(_))));
     let body = match body {
         Err(error) => Msg::RoutineCouldNotStart { error: &error }.text(lang),
         Ok(Ok(Ok(answer))) if !answer.trim().is_empty() => summarize(&answer),
@@ -196,23 +197,12 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
         )?;
         Ok(())
     });
-    let name = bots::get(&core, r.bot_id)
-        .map(|b| b.name)
-        .unwrap_or_else(|_| Msg::BotFallbackName { id: r.bot_id }.text(lang));
-    let n = Notification {
-        kind: NotificationKind::RoutineResult,
-        title: Msg::RoutineTitle {
-            bot: &name,
-            id: r.id,
-        }
-        .text(lang),
-        body,
-        link: Some(format!("harness://bot/{}", r.bot_id)),
-        bot_id: Some(r.bot_id),
-    };
-    if let Err(e) = notify::send(&core, n).await {
-        tracing::warn!("routine {} notification failed: {e:#}", r.id);
-    }
+    core.emit(CoreEvent::RoutineEnded {
+        routine_id: r.id,
+        thread_id: bots::get(&core, r.bot_id).map_or(0, |b| b.thread_id),
+        text: body,
+        failed,
+    });
 }
 
 /// First 3 non-empty lines, at most 300 chars.
@@ -236,7 +226,7 @@ mod tests {
     use ioti_router::ScriptedLlm;
 
     use super::*;
-    use crate::CoreEvent;
+    use crate::NotificationKind;
     use crate::agent::testutil;
     use crate::bots::BotInput;
 

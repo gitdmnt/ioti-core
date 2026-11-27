@@ -312,12 +312,7 @@ pub fn rename(core: &Core, actor: Actor, skill: &Skill, new: &str) -> anyhow::Re
     let renamed = write::changed(core, &to)?;
 
     let unfixed = fix_references(core, actor, &renamed, &skill.name, &origin)?;
-    if let Err(e) = crate::tasks::skill_renamed(core, &renamed, &skill.name) {
-        tracing::warn!(
-            "skills: waiting tasks keep the old name `{}`: {e:#}",
-            skill.name
-        );
-    }
+    core.hooks().skill_renamed(core, &renamed, &skill.name);
     if !unfixed.is_empty() {
         core.db.with(|c| {
             Ok(c.execute(

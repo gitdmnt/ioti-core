@@ -1272,6 +1272,127 @@ async fn run_turn(
     Ok(())
 }
 
+/// Sub-agent prefix: whom it works for and how to report, USER.md (the report card is written for the user),
+/// the owner's role, and the epoch's summary. No SOUL.md: that is the bot's own.
+fn task_prefix(
+    core: &Core,
+    bot: &bots::Bot,
+    task: &Task,
+    cwd: &std::path::Path,
+) -> anyhow::Result<prefix::Prefix> {
+    prefix::frozen(core, task.thread_id, || {
+        let (summary, _) = thread::load_live(core, task.thread_id)?;
+        let name = &bot.name;
+        let mut s = format!(
+            "You are a sub-agent of {name}, working on task #{} \"{}\". {name} delegated this task to you; \
+             work only on it. Your working directory is {}.\n\
+             Messages in this thread come from {name} or directly from the user; follow the latest instruction.\n\
+             Report progress with `task_progress` at meaningful milestones (a short note, optionally a percent).\n\
+             Your final message is the task result {name} reads: be thorough and careful rather than terse; length is fine when it helps \
+             clarity (outcome, changed files, what is left undone).\n\
+             After your final message the harness asks you for a structured report (`task_report`): outcome, \
+             commits, files, checks, risks, and every decision only the user can make, each with options and your \
+             recommendation. With decisions, the user sees your `explanation` as a report card and the decisions as \
+             its answer form, exactly as you write them, and their answers come back to you as a message (this \
+             task is reopened if it has finished). So write the explanation, the questions, the options and the \
+             reasons for the user, understandable without knowing your work. They MUST be written in the user's \
+             language as USER.md below gives it (for example Japanese), and NEVER in English when USER.md names \
+             another language, even though this prompt, the task and your work are in English; follow the writing \
+             rules in USER.md. Anything that needs the user's answer (a question, a \
+             choice, a confirmation, a request for their opinion) MUST be a decision; NEVER ask it or invite it in \
+             the explanation, the outcome or your final message. No decisions means no question to the user at \
+             all. Do not ask what USER.md or ordinary judgement already settles: decide it yourself and say why. \
+             A decision you need before you can finish goes to `report` instead (the same card and the same rules); \
+             it does not block, so continue with what you can do meanwhile, or end your turn if nothing is left.",
+            task.id,
+            task.title,
+            cwd.display()
+        );
+        if let Some(pid) = task.project_id {
+            s.push_str("\n\n");
+            s.push_str(&project_rules(core, task, &projects::get(core, pid)?));
+        }
+        if !bot.role_prompt.trim().is_empty() {
+            s.push_str(&format!("\n\n# {name}'s role (context)\n\n"));
+            s.push_str(bot.role_prompt.trim());
+        }
+        let (skill_list, listed) = crate::skills::render_section(
+            core,
+            crate::skills::View {
+                bot: Some(bot.id),
+                project: task.project_id,
+            },
+        );
+        let sections = vec![
+            ("system".into(), s),
+            (
+                "user".into(),
+                crate::persona::render_user(&crate::persona::read_user(core)),
+            ),
+            ("skills".into(), skill_list),
+            (
+                "history".into(),
+                summary
+                    .map(|s| format!("# Summary of the work so far\n\n{s}"))
+                    .unwrap_or_default(),
+            ),
+        ];
+        Ok((sections, listed))
+    })
+}
+
+/// What a task in a project must know about its checkout (design-projects 5.2 and 5.3).
+fn project_rules(core: &Core, task: &Task, p: &projects::Project) -> String {
+    let (name, main, default) = (&p.name, &p.path, &p.default_branch);
+    let Some(branch) = task.branch.as_deref().filter(|_| task.worktree.is_some()) else {
+        return format!(
+            "# Project {name}\n\n\
+             Your working directory is the main checkout of project {name}. Other tasks and the user share it: \
+             read it, do not change files in it."
+        );
+    };
+    let sha: String = task
+        .base_sha
+        .iter()
+        .flat_map(|s| s.chars().take(7))
+        .collect();
+    let how = if task.integrate.as_deref().unwrap_or(&p.integrate) == "pr" {
+        format!("pushes it and opens a pull request against `{default}`")
+    } else {
+        format!("fast-forwards `{default}` to it")
+    };
+    let mut s = format!(
+        "# Project {name}\n\n\
+         Your working directory is a git worktree of project {name}, on branch `{branch}`, cut from `{default}` at {sha}.\n\
+         - Commit your work to this branch. Do not switch branches and do not push.\n\
+         - Do not touch the main checkout {main}: other tasks and the user work there. Use relative paths; \
+         `bash` refuses commands that name it.\n\
+         - When your turn ends, the harness rebases this branch onto `{default}` and {how}. To keep a turn's \
+         commits from being integrated, set `hold_merge` to true in `task_report` and say why in the outcome.\n\
+         - Before it integrates, the harness checks the files your branch changes against the scope of your \
+         instruction. A change or deletion outside it holds the merge until the user decides."
+    );
+    let hooks = worktree::pre_merge_hooks(core, p.id);
+    if !hooks.is_empty() {
+        s.push_str(
+            "\n- Before it integrates, the harness runs these pre_merge hooks in the worktree. A failure comes \
+             back to you with the output and nothing is integrated, so run them yourself before you end:",
+        );
+        for (name, command) in hooks {
+            s.push_str(&format!("\n  - {name}: `{command}`"));
+        }
+    }
+    let carried = worktree::carry_paths(p);
+    if !carried.is_empty() {
+        s.push_str(&format!(
+            "\n- Build artifacts ({}) are copy-on-write clones of the main checkout's: the first build only \
+             rebuilds what belongs to this repository.",
+            carried.join(", ")
+        ));
+    }
+    s
+}
+
 /// Context, loop params and whether the history needs a model turn.
 fn prepare(
     core: &Arc<Core>,
@@ -1311,7 +1432,7 @@ fn prepare(
             dir
         }
     };
-    let prefix = prefix::for_task(core, &bot, task, &cwd)?;
+    let prefix = task_prefix(core, &bot, task, &cwd)?;
     let (_, mut messages) = thread::load_live(core, task.thread_id)?;
     let mut tools = task_tools(core, &bot, task.thread_id, task.id, task.project_id);
     if let (Some(p), Some(_)) = (&project, &task.worktree) {
