@@ -2506,8 +2506,8 @@ mod tests {
         testutil::channel(core, b, "c1")
     }
 
-    /// The global memory (`Scope::Bot`) leaves out the speaker memories the bot also owns, so the main
-    /// conversation's prefix and lists stay as they were; each memory knows its scope.
+    /// The bot's scope leaves out the speaker memories, so the main conversation's prefix and lists stay as they
+    /// were; each memory knows its scope.
     #[test]
     fn speaker_memories_stay_out_of_the_global_memory() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
