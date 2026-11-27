@@ -56,10 +56,13 @@ pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dy
     all
 }
 
-/// `web_fetch` that reads public addresses only (`web::guard`), for a conversation with a channel
-/// (design-multi-speaker 5.3).
-pub fn public_web_fetch() -> Arc<dyn Tool> {
-    Arc::new(web_fetch::WebFetch { public_only: true })
+/// `web_search` and the `web_fetch` that reads public addresses only (`web::guard`), which a conversation with a
+/// channel has whatever the bot's tools (design-multi-speaker 5.3, design-thread-unification 4.5).
+pub fn channel_web_tools() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(web_search::WebSearch),
+        Arc::new(web_fetch::WebFetch { public_only: true }),
+    ]
 }
 
 /// read, grep, glob, web_search, web_fetch (inspection-only agents).

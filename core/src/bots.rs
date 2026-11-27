@@ -1147,8 +1147,9 @@ fn bot_tools(core: &Arc<Core>, bot: &Bot) -> Vec<Arc<dyn Tool>> {
 }
 
 /// The tools of a conversation (design-thread-unification 3.4.2): the bot's (`bot_tools`) that its thread's tool
-/// list names, all of them without a list. In a channel the memory tools are `tools::channel_memory_tools`
-/// (design-multi-speaker 4.1) and `web_fetch` reads public addresses only (5.3), whatever the list says.
+/// list names, all of them without a list. A channel's conversation has `tools::channel_memory_tools`
+/// (design-multi-speaker 4.1) for the memory tools and `tools::channel_web_tools` for the web ones, whatever the
+/// bot's tools (design-thread-unification 4.5); its list narrows them as it does the rest.
 fn tools_for(
     core: &Arc<Core>,
     bot: &Bot,
@@ -1158,13 +1159,12 @@ fn tools_for(
     if conv.channel.is_some() {
         let memory = tools::channel_memory_tools(core, bot.id);
         for t in all.iter_mut() {
-            let name = t.def().name;
-            if let Some(m) = memory.iter().find(|m| m.def().name == name) {
+            if let Some(m) = memory.iter().find(|m| m.def().name == t.def().name) {
                 *t = m.clone();
-            } else if name == "web_fetch" {
-                *t = tools::public_web_fetch();
             }
         }
+        all.retain(|t| !matches!(t.def().name.as_str(), "web_search" | "web_fetch"));
+        all.extend(tools::channel_web_tools());
     }
     allow(&thread::tools(core, conv.thread_id)?, &mut all);
     Ok(all)
@@ -3657,16 +3657,6 @@ mod u1_golden {
                 conv["hashes"] = serde_json::json!(keys);
             }
         }
-        // A bot whose coding tools are for its tasks only has no web_search or web_fetch to narrow to in a
-        // channel (design-thread-unification 3.4.2: the list narrows the bot's tools, it adds none); before U1
-        // `chat_tools` gave them anyway.
-        let names = &mut want["tasks_only"]["channel"]["tools"]["names"];
-        names
-            .as_array_mut()
-            .unwrap()
-            .retain(|n| n != "web_search" && n != "web_fetch");
-        want["tasks_only"]["channel"]["tools"]["hash"] =
-            got["tasks_only"]["channel"]["tools"]["hash"].clone();
         assert_eq!(got, want);
     }
 }
