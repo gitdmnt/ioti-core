@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use router::ToolDef;
+use ioti_router::ToolDef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -174,7 +174,7 @@ fn find(core: &Core, to: &Value) -> Result<Bot, String> {
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
 
     use super::*;
     use crate::agent::testutil::{self, eventually};

@@ -1,17 +1,17 @@
 //! `web_search` (omp `web/search/index.ts` `WebSearchTool`): runs the search chain in
-//! [`web::search::chain`].
+//! [`ioti_web::search::chain`].
 
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use router::ToolDef;
+use ioti_router::ToolDef;
 use serde_json::{Value, json};
 
 use super::{parse, web_env};
 use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use web::WebCx;
-use web::search::chain::{SearchQueryParams, execute_search, x_search_available};
+use ioti_web::WebCx;
+use ioti_web::search::chain::{SearchQueryParams, execute_search, x_search_available};
 
 /// Whether the X operators are advertised, fixed at the process's first check so auth changes
 /// do not rewrite the description (and invalidate the prompt cache) mid-session.

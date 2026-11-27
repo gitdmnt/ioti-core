@@ -314,8 +314,8 @@ mod tests {
     fn derives_intervals_from_the_db() {
         let core = Core::open_in_memory(
             std::env::temp_dir().join("harness-calendar-test"),
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap();
         core.db

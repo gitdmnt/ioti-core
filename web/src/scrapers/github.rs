@@ -170,9 +170,9 @@ fn short(sha: &str, n: usize) -> &str {
 
 /// `GITHUB_TOKEN` / `GH_TOKEN`, then the stored `github` credential.
 async fn github_token(cx: &WebCx) -> Option<String> {
-    router::env_var("GITHUB_TOKEN")
+    ioti_router::env_var("GITHUB_TOKEN")
         .filter(|t| !t.is_empty())
-        .or_else(|| router::env_var("GH_TOKEN").filter(|t| !t.is_empty()))
+        .or_else(|| ioti_router::env_var("GH_TOKEN").filter(|t| !t.is_empty()))
         .or(cx.env.credential("github").await)
 }
 

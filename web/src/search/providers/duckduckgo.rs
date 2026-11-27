@@ -6,9 +6,9 @@ use std::sync::LazyLock;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use ioti_router::Model;
 use regex::Regex;
 use reqwest::Method;
-use router::Model;
 
 use super::browser_page::{BrowserFetchOptions, browser_fetch};
 use super::utils::classify_provider_http_error;

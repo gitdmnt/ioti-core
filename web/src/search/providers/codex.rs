@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
+use ioti_router::Model;
 use regex::Regex;
-use router::Model;
 use serde_json::{Value, json};
 
 use crate::WebCx;
@@ -525,7 +525,7 @@ async fn call_codex_search(
         )
     })?;
     let compat = params.cx.env.catalog.compat(model);
-    let endpoint = router::wire_endpoint(model, &compat, &auth).map_err(SearchError::Other)?;
+    let endpoint = ioti_router::wire_endpoint(model, &compat, &auth).map_err(SearchError::Other)?;
     let body = json!({
         "model": model.id,
         "stream": true,

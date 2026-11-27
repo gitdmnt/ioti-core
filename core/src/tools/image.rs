@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
-use router::{ImageRequest, ImageResult, Message, StopReason, ToolDef};
+use ioti_router::{ImageRequest, ImageResult, Message, StopReason, ToolDef};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -152,7 +152,12 @@ impl ImageGenerate {
         Ok(ToolOutput::text(text))
     }
 
-    fn record(&self, model: &router::Model, result: &anyhow::Result<ImageResult>, thread_id: i64) {
+    fn record(
+        &self,
+        model: &ioti_router::Model,
+        result: &anyhow::Result<ImageResult>,
+        thread_id: i64,
+    ) {
         // A call from a task counts for the task's project.
         let project_id = self
             .core
@@ -178,7 +183,7 @@ pub(crate) fn record(
     core: &Core,
     bot_id: i64,
     project_id: Option<i64>,
-    model: &router::Model,
+    model: &ioti_router::Model,
     result: &anyhow::Result<ImageResult>,
 ) {
     let (usage, metrics, stop_reason) = match result {
@@ -270,7 +275,7 @@ pub fn read_output(core: &Core, path: &str) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(inside, "not a tool output: {}", path.display());
     let data = std::fs::read(&path)?;
     anyhow::ensure!(
-        router::sniff_image(&data).is_some(),
+        ioti_router::sniff_image(&data).is_some(),
         "not an image: {}",
         path.display()
     );

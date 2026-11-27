@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use router::{Context, Message, Model, SystemBlock};
+use ioti_router::{Context, Message, Model, SystemBlock};
 
 use crate::agent::{self, Attribution};
 use crate::{Core, now_ms, thread};
@@ -159,7 +159,7 @@ pub async fn apply_user_ops(
     core: &Core,
     bot_id: i64,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
     ops: &[UserOp],
 ) -> anyhow::Result<UserChange> {
     let mut out = UserChange::default();
@@ -213,7 +213,7 @@ pub async fn tidy_if_over(
     core: &Core,
     bot_id: i64,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
 ) -> anyhow::Result<bool> {
     let _g = USER_LOCK.lock().await;
     let cur = read_user(core);
@@ -240,7 +240,7 @@ async fn tidy(
     core: &Core,
     bot_id: i64,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
     text: &str,
     max: usize,
 ) -> anyhow::Result<String> {
@@ -250,7 +250,7 @@ async fn tidy(
             cache: None,
         }],
         messages: vec![Message::User {
-            content: vec![router::Content::Text {
+            content: vec![ioti_router::Content::Text {
                 text: format!(
                     "Limit: {max} characters (now {}).\n\n# USER.md\n\n{text}",
                     chars(text)
@@ -289,7 +289,7 @@ async fn tidy(
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
 
     use super::*;
     use crate::agent::testutil;

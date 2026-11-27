@@ -1,5 +1,5 @@
 use futures::stream;
-use router::{Event, EventStream, RequestMetrics, ScriptedLlm, Usage};
+use ioti_router::{Event, EventStream, RequestMetrics, ScriptedLlm, Usage};
 
 use super::*;
 use crate::agent::testutil::{self, eventually};
@@ -49,7 +49,7 @@ fn create_skill() -> Vec<Content> {
 fn quota(core: &Core, used: f64) {
     stats::record_quota(
         core,
-        &[router::quota::QuotaWindow {
+        &[ioti_router::quota::QuotaWindow {
             provider: "test".into(),
             window: "weekly".into(),
             used_fraction: used,
@@ -543,7 +543,9 @@ async fn a_failing_review_leaves_the_turn_to_end_and_merge() {
         ScriptedLlm::text("Relayed"),
         ScriptedLlm::text(NOOP),
     ]));
-    let catalog = Arc::new(router::Catalog::from_models(vec![testutil::model(200_000)]));
+    let catalog = Arc::new(ioti_router::Catalog::from_models(vec![testutil::model(
+        200_000,
+    )]));
     let core = Core::open_in_memory(
         dir.path().to_path_buf(),
         Arc::new(ReviewFails(inner.clone())),

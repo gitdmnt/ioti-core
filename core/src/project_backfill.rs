@@ -358,8 +358,8 @@ mod tests {
         let sha_b = git(&b, &["rev-parse", "HEAD"]);
         let core = Core::open_in_memory(
             tmp.path().join("data"),
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap();
         let (pa, pb) = (a.display().to_string(), b.display().to_string());
@@ -460,9 +460,9 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let core = Core::open(
             dir.into(),
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
-            Arc::new(router::AuthStore::in_memory()),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::AuthStore::in_memory()),
             rt.handle().clone(),
         )
         .unwrap();

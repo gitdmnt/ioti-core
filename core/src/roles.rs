@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use router::Effort;
+use ioti_router::Effort;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -128,8 +128,8 @@ pub fn model_for(
     core: &Core,
     bot: &Bot,
     role: &str,
-    fallback: &router::Model,
-) -> (router::Model, Option<Effort>) {
+    fallback: &ioti_router::Model,
+) -> (ioti_router::Model, Option<Effort>) {
     for_bot(bot, role)
         .ok()
         .and_then(|r| Some((core.catalog.get(&r.model)?, r.effort)))
@@ -140,9 +140,9 @@ pub fn model_for(
 /// With an effort the thinking allowance (the Anthropic budget for the level) is added on top, so reasoning
 /// never eats the answer. The router adds headroom itself for Anthropic and Gemini; OpenAI-style hosts
 /// count reasoning against the cap and get none, so the allowance stays here.
-pub fn background_opts(answer: u32, effort: Option<Effort>) -> router::StreamOptions {
-    let thinking = effort.map_or(0, |e| router::thinking::anthropic_budget(e) as u32);
-    router::StreamOptions {
+pub fn background_opts(answer: u32, effort: Option<Effort>) -> ioti_router::StreamOptions {
+    let thinking = effort.map_or(0, |e| ioti_router::thinking::anthropic_budget(e) as u32);
+    ioti_router::StreamOptions {
         max_tokens: Some(answer + thinking),
         reasoning: effort,
         ..Default::default()

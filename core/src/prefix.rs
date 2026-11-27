@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use router::{CacheTtl, SystemBlock, ToolDef};
+use ioti_router::{CacheTtl, SystemBlock, ToolDef};
 use rusqlite::{OptionalExtension, params};
 
 use crate::Core;
@@ -133,7 +133,7 @@ pub fn for_thread(
         let query = live
             .iter()
             .rev()
-            .find(|m| matches!(m, router::Message::User { .. }) && !thread::is_note(m))
+            .find(|m| matches!(m, ioti_router::Message::User { .. }) && !thread::is_note(m))
             .map(thread::visible_text)
             .unwrap_or_default();
         let (skill_list, listed) = match skills {

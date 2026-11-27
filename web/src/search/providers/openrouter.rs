@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use router::Model;
+use ioti_router::Model;
 use serde_json::{Value, json};
 
 use crate::WebCx;
@@ -178,7 +178,7 @@ async fn search_openrouter_grounded(
         )
     })?;
     let compat = params.cx.env.catalog.compat(model);
-    let endpoint = router::wire_endpoint(model, &compat, &auth).map_err(SearchError::Other)?;
+    let endpoint = ioti_router::wire_endpoint(model, &compat, &auth).map_err(SearchError::Other)?;
     let base = auth.base_url.as_deref().unwrap_or(&model.base_url);
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let body = json!({

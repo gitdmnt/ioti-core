@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use router::{Content, Context, Event, Message, StopReason, StreamOptions};
+use ioti_router::{Content, Context, Event, Message, StopReason, StreamOptions};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
@@ -1118,7 +1118,8 @@ async fn run_turn(
                     extra = crate::mcp_config::configured(core, task.bot_id, task.project_id) => extra,
                 };
                 if let Some(text) = vault {
-                    ctx.system.push(router::SystemBlock { text, cache: None });
+                    ctx.system
+                        .push(ioti_router::SystemBlock { text, cache: None });
                 }
                 ctx.tools.extend(agent::tool_defs(&extra));
                 params.tools.extend(extra);
@@ -1340,7 +1341,7 @@ fn prepare(
         tools,
         opts: StreamOptions {
             session_id: Some(format!("thread-{}", task.thread_id)),
-            message_cache: Some(router::CacheTtl::Short),
+            message_cache: Some(ioti_router::CacheTtl::Short),
             reasoning: task.effort.as_deref().and_then(roles::parse_effort),
             ..Default::default()
         },
@@ -1738,7 +1739,7 @@ fn user(text: String) -> Message {
 mod tests {
     use std::time::Duration;
 
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
     use serde_json::json;
 
     use super::*;
@@ -1827,7 +1828,7 @@ mod tests {
         let t = make(Some("fast"), None).unwrap();
         assert_eq!(t.effort.as_deref(), Some("low"));
         let (_, params, _) = prepare(&core, &t, &CancellationToken::new()).unwrap();
-        assert_eq!(params.opts.reasoning, Some(router::Effort::Low));
+        assert_eq!(params.opts.reasoning, Some(ioti_router::Effort::Low));
         assert!(make(Some("nope"), None).is_err());
         assert!(make(Some("fast"), Some("test/missing")).is_err());
     }
@@ -3141,12 +3142,12 @@ for line in sys.stdin:
     #[tokio::test(flavor = "multi_thread")]
     async fn task_create_refuses_a_judge_only_model_but_not_a_chat_or_image_one() {
         let dir = tempfile::tempdir().unwrap();
-        let model = |id: &str, kind: Option<&str>| router::Model {
+        let model = |id: &str, kind: Option<&str>| ioti_router::Model {
             id: id.into(),
             kind: kind.map(Into::into),
             ..testutil::model(200_000)
         };
-        let catalog = Arc::new(router::Catalog::from_models(vec![
+        let catalog = Arc::new(ioti_router::Catalog::from_models(vec![
             testutil::model(200_000),
             model("jev", Some("judge")),
             model("flare", Some("image")),

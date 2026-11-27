@@ -1027,7 +1027,7 @@ pub(crate) fn migrate_m12(conn: &Connection) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
     use serde_json::{Value, json};
 
     use super::*;
@@ -1056,7 +1056,7 @@ mod tests {
             .content
             .iter()
             .filter_map(|c| match c {
-                router::Content::Text { text } => Some(text.as_str()),
+                ioti_router::Content::Text { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect();

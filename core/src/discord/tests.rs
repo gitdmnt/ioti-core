@@ -1,4 +1,4 @@
-use router::ScriptedLlm;
+use ioti_router::ScriptedLlm;
 
 use super::*;
 use crate::agent::testutil::{self, eventually};
@@ -115,7 +115,7 @@ fn new_bot(core: &Core) -> Bot {
 }
 
 fn input(core: &Core, bot: &Bot, origin: &str) {
-    let msg = router::Message::User {
+    let msg = ioti_router::Message::User {
         content: vec![Content::Text { text: "x".into() }],
         timestamp: 0,
     };
@@ -165,13 +165,13 @@ async fn a_discord_message_runs_in_the_bots_thread_with_its_origin() {
             .unwrap()
             .1
             .iter()
-            .any(|m| matches!(m, router::Message::Assistant { .. }))
+            .any(|m| matches!(m, ioti_router::Message::Assistant { .. }))
     })
     .await;
     let rows = thread::events(&core, bot.thread_id, None, 10).unwrap();
     assert_eq!(rows[0].origin.as_deref(), Some("discord"));
     let thread::EventItem::Message {
-        message: router::Message::User { content, .. },
+        message: ioti_router::Message::User { content, .. },
     } = &rows[0].item
     else {
         panic!("{:?}", rows[0].item);

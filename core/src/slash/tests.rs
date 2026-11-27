@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use router::{Content, Message, ScriptedLlm};
+use ioti_router::{Content, Message, ScriptedLlm};
 
 use super::*;
 use crate::agent::testutil::{self, eventually};

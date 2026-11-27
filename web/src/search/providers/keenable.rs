@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use router::Model;
+use ioti_router::Model;
 use serde_json::{Value, json};
 
 use super::utils::{

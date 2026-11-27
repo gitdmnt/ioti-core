@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use router::ScriptedLlm;
+use ioti_router::ScriptedLlm;
 use serde_json::json;
 
 use super::*;

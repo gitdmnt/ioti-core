@@ -5,7 +5,7 @@
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use router::Model;
+use ioti_router::Model;
 use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;
@@ -37,7 +37,7 @@ const KIMI_QUERY_SYNTAX: QuerySyntax = QuerySyntax {
 pub struct Provider;
 
 fn env_trimmed(name: &str) -> Option<String> {
-    router::env_var(name)
+    ioti_router::env_var(name)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }

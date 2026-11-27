@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use router::Model;
+use ioti_router::Model;
 use serde_json::{Value, json};
 
 use crate::WebCx;
@@ -361,7 +361,7 @@ async fn search_openai_responses(params: &SearchParams<'_>) -> Result<SearchResp
     let compat = params.cx.env.catalog.compat(model);
     let model_id = compat.request_model_id.as_deref().unwrap_or(&model.id);
     let body = build_request_body(params, model_id);
-    let endpoint = router::wire_endpoint(model, &compat, &auth).map_err(SearchError::Other)?;
+    let endpoint = ioti_router::wire_endpoint(model, &compat, &auth).map_err(SearchError::Other)?;
     let base = auth.base_url.as_deref().unwrap_or(&model.base_url);
     let url = format!("{}/responses", base.trim_end_matches('/'));
 
@@ -405,7 +405,7 @@ impl SearchProvider for Provider {
         let is_oauth = |p: &str| {
             status
                 .iter()
-                .any(|s| s.provider == p && s.source == router::auth::CredentialSource::Oauth)
+                .any(|s| s.provider == p && s.source == ioti_router::auth::CredentialSource::Oauth)
         };
         // `resolve` prefers OAuth, so a provider with an OAuth login is rejected at search time.
         let available = match model {

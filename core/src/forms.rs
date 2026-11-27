@@ -339,7 +339,7 @@ pub fn explain(core: &Arc<Core>, id: i64, asks: &[Ask]) -> anyhow::Result<()> {
     bots::send_user_input(
         core,
         f.bot_id,
-        vec![router::Content::Text { text }],
+        vec![ioti_router::Content::Text { text }],
         "human",
     )
 }
@@ -617,7 +617,7 @@ fn changed(core: &Core, form_id: i64, bot_id: i64, status: &str) {
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
     use serde_json::{Value, json};
 
     use super::*;
@@ -643,7 +643,7 @@ mod tests {
             .content
             .iter()
             .filter_map(|c| match c {
-                router::Content::Text { text } => Some(text.as_str()),
+                ioti_router::Content::Text { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -798,8 +798,8 @@ mod tests {
             "no open report, no note"
         );
         let say = |text: &str, origin: &str| {
-            let msg = router::Message::User {
-                content: vec![router::Content::Text { text: text.into() }],
+            let msg = ioti_router::Message::User {
+                content: vec![ioti_router::Content::Text { text: text.into() }],
                 timestamp: now_ms(),
             };
             crate::thread::append_input(&core, bot.thread_id, &msg, origin).unwrap()
@@ -838,7 +838,7 @@ mod tests {
         bots::send_user_input(
             &core,
             bot.id,
-            vec![router::Content::Text {
+            vec![ioti_router::Content::Text {
                 text: "1はB、2はAとC".into(),
             }],
             "discord",
@@ -973,7 +973,7 @@ mod tests {
         bots::send_user_input(
             &core,
             bot.id,
-            vec![router::Content::Text { text: "B".into() }],
+            vec![ioti_router::Content::Text { text: "B".into() }],
             "discord",
         )
         .unwrap();

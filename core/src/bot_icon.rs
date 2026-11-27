@@ -223,7 +223,7 @@ async fn draw(core: &Core, bot: &bots::Bot, subject: &str) -> anyhow::Result<Str
     let model = core.catalog.get(&model_ref).ok_or_else(|| {
         anyhow::anyhow!("the `image` role's model `{model_ref}` is not in the catalog")
     })?;
-    let req = router::ImageRequest {
+    let req = ioti_router::ImageRequest {
         prompt: prompt(subject, colour(bot.id)),
         size: Some("1024x1024".into()),
         quality: Some("medium".into()),

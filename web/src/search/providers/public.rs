@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use router::Model;
+use ioti_router::Model;
 
 use super::{duckduckgo, ecosia, google, mojeek, startpage};
 use crate::WebCx;

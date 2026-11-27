@@ -269,8 +269,8 @@ mod tests {
     fn reads_requests_and_tool_calls_with_filters() {
         let core = Core::open_in_memory(
             std::env::temp_dir().join("harness-heatmap-test"),
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap();
         core.db

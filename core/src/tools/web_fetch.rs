@@ -1,21 +1,21 @@
 //! `web_fetch`: read a URL as text/markdown (omp's URL reads, `tools/fetch.ts` `executeReadUrl`). A
-//! channel's copy reads public addresses only (`WebFetch::public_only`, `web::guard`).
+//! channel's copy reads public addresses only (`WebFetch::public_only`, `ioti_web::guard`).
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
-use router::{Content, ToolDef};
+use ioti_router::{Content, ToolDef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{parse, web_env};
 use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use web::fetch::page::{page_url_output, render_selector};
-use web::fetch::selector::{ParsedSelector, parse_read_url_target};
-use web::fetch::{FETCH_DEFAULT_MAX_LINES, fetch_read_url};
-use web::{WebCx, guard};
+use ioti_web::fetch::page::{page_url_output, render_selector};
+use ioti_web::fetch::selector::{ParsedSelector, parse_read_url_target};
+use ioti_web::fetch::{FETCH_DEFAULT_MAX_LINES, fetch_read_url};
+use ioti_web::{WebCx, guard};
 
 pub struct WebFetch {
     core: Arc<Core>,

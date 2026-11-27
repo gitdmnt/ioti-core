@@ -1,7 +1,7 @@
 //! Perplexity credential discovery (omp `providers/perplexity-auth.ts`).
 
 use base64::Engine;
-use router::auth::CredentialSource;
+use ioti_router::auth::CredentialSource;
 
 use crate::WebEnv;
 
@@ -49,7 +49,7 @@ async fn get_api_config(env: &WebEnv) -> Option<ApiConfig> {
     let api_key = env.credential("perplexity").await?;
     Some(ApiConfig {
         api_key,
-        use_responses: router::env_var("PI_PERPLEXITY_RESPONSES").as_deref() == Some("1"),
+        use_responses: ioti_router::env_var("PI_PERPLEXITY_RESPONSES").as_deref() == Some("1"),
     })
 }
 
@@ -71,7 +71,7 @@ pub fn jwt_expiry_ms(token: &str) -> Option<i64> {
 pub async fn get_available_auth_methods(env: &WebEnv) -> Vec<PerplexityAuth> {
     let mut methods = Vec::new();
 
-    if let Some(cookies) = router::env_var("PERPLEXITY_COOKIES")
+    if let Some(cookies) = ioti_router::env_var("PERPLEXITY_COOKIES")
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty())
     {

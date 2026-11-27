@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use router::ToolDef;
+use ioti_router::ToolDef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -169,7 +169,7 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         text = "(no output)".into();
     }
     ToolOutput {
-        content: vec![router::Content::Text { text }],
+        content: vec![ioti_router::Content::Text { text }],
         is_error: !ok,
     }
 }

@@ -348,7 +348,7 @@ impl State {
 struct RemoteTool {
     client: Arc<Client>,
     remote_name: String,
-    definition: router::ToolDef,
+    definition: ioti_router::ToolDef,
 }
 
 pub async fn tools(
@@ -387,7 +387,7 @@ pub async fn tools(
         tools.push(Arc::new(RemoteTool {
             client: client.clone(),
             remote_name: name.to_owned(),
-            definition: router::ToolDef {
+            definition: ioti_router::ToolDef {
                 name: qualified,
                 description: description.to_owned(),
                 parameters,
@@ -398,7 +398,7 @@ pub async fn tools(
 }
 
 impl crate::agent::Tool for RemoteTool {
-    fn def(&self) -> router::ToolDef {
+    fn def(&self) -> ioti_router::ToolDef {
         self.definition.clone()
     }
 
@@ -426,7 +426,7 @@ impl crate::agent::Tool for RemoteTool {
                     let content = content
                         .iter()
                         .map(|item| match item.get("type").and_then(Value::as_str) {
-                            Some("text") => router::Content::Text {
+                            Some("text") => ioti_router::Content::Text {
                                 text: item
                                     .get("text")
                                     .and_then(Value::as_str)
@@ -437,12 +437,12 @@ impl crate::agent::Tool for RemoteTool {
                                 if item.get("data").and_then(Value::as_str).is_some()
                                     && item.get("mimeType").and_then(Value::as_str).is_some() =>
                             {
-                                router::Content::Image {
+                                ioti_router::Content::Image {
                                     data: item["data"].as_str().unwrap().to_owned(),
                                     mime_type: item["mimeType"].as_str().unwrap().to_owned(),
                                 }
                             }
-                            _ => router::Content::Text {
+                            _ => ioti_router::Content::Text {
                                 text: format!("Unsupported MCP content: {item}"),
                             },
                         })
@@ -511,7 +511,7 @@ for line in sys.stdin:
         let output = tools[0].call(json!({"text":"through adapter"}), &cx).await;
         assert!(!output.is_error);
         assert!(
-            matches!(&output.content[0], router::Content::Text { text } if text == "through adapter")
+            matches!(&output.content[0], ioti_router::Content::Text { text } if text == "through adapter")
         );
     }
 

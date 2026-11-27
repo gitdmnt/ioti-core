@@ -4,14 +4,14 @@
 use std::path::Path;
 
 use futures::future::BoxFuture;
-use router::{Content, ToolDef};
+use ioti_router::{Content, ToolDef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::hashline::{self, FileText};
 use super::{display, parse, resolve, resolve_readable};
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use web::fetch::selector::{LineRange, parse_line_ranges, parse_tail_count};
+use ioti_web::fetch::selector::{LineRange, parse_line_ranges, parse_tail_count};
 
 /// Line budget of one `read` page.
 const MAX_LINES: usize = 2_000;

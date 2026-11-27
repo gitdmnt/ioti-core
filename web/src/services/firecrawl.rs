@@ -19,8 +19,8 @@ const RETRY_MAX_DELAY_MS: u64 = 2_000;
 /// Firecrawl endpoint URL (`/search` or `/scrape`). A configured base keeps an explicit `/v1` or
 /// `/v2` suffix and otherwise defaults to `/v2`.
 pub fn resolve_firecrawl_url(endpoint: &str) -> Result<String, SearchError> {
-    let configured =
-        router::env_var("FIRECRAWL_BASE_URL").or_else(|| router::env_var("FIRECRAWL_API_URL"));
+    let configured = ioti_router::env_var("FIRECRAWL_BASE_URL")
+        .or_else(|| ioti_router::env_var("FIRECRAWL_API_URL"));
     let Some(configured) = configured.filter(|c| !c.trim().is_empty()) else {
         return Ok(format!("{FIRECRAWL_DEFAULT_BASE_URL}{endpoint}"));
     };

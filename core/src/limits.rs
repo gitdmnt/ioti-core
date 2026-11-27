@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use router::quota::QuotaWindow;
-use router::{Message, RequestMetrics, StopReason};
+use ioti_router::quota::QuotaWindow;
+use ioti_router::{Message, RequestMetrics, StopReason};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -45,7 +45,7 @@ pub(crate) fn hit<'a>(msg: &Message, metrics: &'a RequestMetrics) -> Option<&'a 
         Message::Assistant {
             stop_reason: StopReason::Error,
             ..
-        } if metrics.http_status == Some(429) => router::quota::limit_hit(&metrics.quota),
+        } if metrics.http_status == Some(429) => ioti_router::quota::limit_hit(&metrics.quota),
         _ => None,
     }
 }

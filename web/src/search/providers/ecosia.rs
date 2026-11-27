@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use ioti_router::Model;
 use regex::Regex;
-use router::Model;
 use scraper::Html;
 
 use super::browser_page::{BrowserFetchOptions, LoadedHtmlPage, browser_fetch};

@@ -142,7 +142,7 @@ pub(crate) fn quota_alert(
 ) -> Option<(Notification, String)> {
     let period = q.resets_at.map_or(0, |r| (r + 1_800_000) / 3_600_000);
     let resets = match q.resets_at {
-        Some(r) if r > now => Some((i18n::wait(lang, r - now), router::quota::fmt_iso(r))),
+        Some(r) if r > now => Some((i18n::wait(lang, r - now), ioti_router::quota::fmt_iso(r))),
         _ => None,
     };
     let (provider, window) = (q.provider.as_str(), q.window.as_str());
@@ -181,9 +181,12 @@ pub(crate) fn quota_alert(
 pub(crate) async fn limit_wait(core: &Core, w: &crate::limits::LimitWait) -> anyhow::Result<()> {
     let lang = i18n::lang(core);
     let now = now_ms();
-    let resumes = w
-        .resets_at
-        .map(|r| (i18n::wait(lang, w.until - now), router::quota::fmt_iso(r)));
+    let resumes = w.resets_at.map(|r| {
+        (
+            i18n::wait(lang, w.until - now),
+            ioti_router::quota::fmt_iso(r),
+        )
+    });
     let retry = i18n::wait(lang, crate::limits::RETRY_MS);
     let (provider, window) = (w.provider.as_str(), w.window.as_str());
     let n = Notification {
@@ -475,8 +478,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("harness-notify-{}", std::process::id()));
         Core::open_in_memory(
             dir,
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap()
     }
@@ -704,7 +707,7 @@ mod tests {
         let core = core();
         let mut rx = core.events.subscribe();
         let reset = now_ms() + 2 * 3_600_000;
-        let w = |used: f64, resets_at: i64, limited: bool| router::quota::QuotaWindow {
+        let w = |used: f64, resets_at: i64, limited: bool| ioti_router::quota::QuotaWindow {
             provider: "anthropic".into(),
             window: "5h".into(),
             used_fraction: used,

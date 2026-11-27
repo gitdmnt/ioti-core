@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use router::Model;
+use ioti_router::Model;
 use serde_json::{Value, json};
 
 use crate::WebCx;

@@ -233,7 +233,7 @@ fn summarize(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
 
     use super::*;
     use crate::CoreEvent;

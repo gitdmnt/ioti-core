@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use futures::future::{BoxFuture, join_all};
 use futures::{FutureExt, StreamExt};
+use ioti_router::Model;
+use ioti_router::auth::CredentialSource;
 use regex::Regex;
-use router::Model;
-use router::auth::CredentialSource;
 use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;

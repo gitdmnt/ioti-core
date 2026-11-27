@@ -8,8 +8,8 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use ioti_router::Model;
 use regex::Regex;
-use router::Model;
 
 use super::provider::{SearchParams, SearchProvider};
 use super::providers;

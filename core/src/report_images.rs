@@ -107,7 +107,7 @@ fn check(p: &Path, data_dir: &Path) -> Check {
     let Ok(data) = std::fs::read(&real) else {
         return Check::Bad;
     };
-    let ext = match router::sniff_image(&data) {
+    let ext = match ioti_router::sniff_image(&data) {
         None => return Check::Bad,
         Some("image/jpeg") => "jpg",
         Some("image/gif") => "gif",

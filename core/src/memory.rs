@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use router::{Context, Message, Model, SystemBlock};
+use ioti_router::{Context, Message, Model, SystemBlock};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1507,7 +1507,7 @@ pub async fn update_pass(
     core: &Core,
     bot_id: i64,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
     turn: &[Message],
 ) -> anyhow::Result<UpdateReport> {
     update_pass_in(core, bot_id, false, model, effort, turn).await
@@ -1550,7 +1550,7 @@ pub async fn update_pass_in(
     bot_id: i64,
     in_channel: bool,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
     turn: &[Message],
 ) -> anyhow::Result<UpdateReport> {
     let scopes: Vec<(Scope, String)> = match in_channel {
@@ -1668,7 +1668,7 @@ pub async fn update_pass_in(
             cache: None,
         }],
         messages: vec![Message::User {
-            content: vec![router::Content::Text { text: prompt }],
+            content: vec![ioti_router::Content::Text { text: prompt }],
             timestamp: now_ms(),
         }],
         tools: vec![],
@@ -1868,7 +1868,7 @@ pub fn transcript(messages: &[Message], max_chars: usize) -> String {
             Message::Assistant { content, .. } => {
                 let mut s = thread::visible_text(m);
                 for c in content {
-                    if let router::Content::ToolCall {
+                    if let ioti_router::Content::ToolCall {
                         name, arguments, ..
                     } = c
                     {
@@ -1905,7 +1905,7 @@ fn clip(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
 
     use super::*;
     use crate::agent::testutil;
@@ -2348,7 +2348,7 @@ mod tests {
         }
 
         let turn = vec![Message::User {
-            content: vec![router::Content::Text { text: "hi".into() }],
+            content: vec![ioti_router::Content::Text { text: "hi".into() }],
             timestamp: 0,
         }];
         let report = update_pass(&core, b, &testutil::model(200_000), None, &turn)
@@ -2457,7 +2457,7 @@ mod tests {
         let b = bot(&core);
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
         let turn = vec![Message::User {
-            content: vec![router::Content::Text {
+            content: vec![ioti_router::Content::Text {
                 text: "短く答えて".into(),
             }],
             timestamp: 0,
@@ -2549,7 +2549,7 @@ mod tests {
         channel_and_speakers(&core, b);
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
         let turn = vec![Message::User {
-            content: vec![router::Content::Text {
+            content: vec![ioti_router::Content::Text {
                 text: crate::channel::mark("arx", 7, 0, true, "I like tea, call me arx-chan"),
             }],
             timestamp: 0,

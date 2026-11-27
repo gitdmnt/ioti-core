@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use router::{AuthStore, Catalog, Model};
+use ioti_router::{AuthStore, Catalog, Model};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -57,7 +57,7 @@ impl WebEnv {
 impl fmt::Debug for WebEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebEnv")
-            .field("model", &self.model.as_ref().map(router::model_ref))
+            .field("model", &self.model.as_ref().map(ioti_router::model_ref))
             .finish_non_exhaustive()
     }
 }

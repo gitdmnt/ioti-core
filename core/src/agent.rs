@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use router::{
+use ioti_router::{
     Content, Context, Event, Llm, Message, Model, RequestMetrics, StopReason, StreamOptions,
     ToolDef, Usage,
 };
@@ -725,7 +725,7 @@ pub(crate) mod testutil {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use router::{
+    use ioti_router::{
         Catalog, Content, Context, EventStream, Llm, Model, ModelCost, ScriptedLlm, StreamOptions,
     };
 
@@ -832,13 +832,13 @@ pub(crate) mod testutil {
             }
             let message = super::failed(
                 model,
-                router::StopReason::Error,
+                ioti_router::StopReason::Error,
                 "HTTP 429: usage limit reached (test 5h)",
                 String::new(),
             );
-            let metrics = router::RequestMetrics {
+            let metrics = ioti_router::RequestMetrics {
                 http_status: Some(429),
-                quota: vec![router::quota::QuotaWindow {
+                quota: vec![ioti_router::quota::QuotaWindow {
                     provider: "test".into(),
                     window: "5h".into(),
                     used_fraction: 1.0,
@@ -848,8 +848,8 @@ pub(crate) mod testutil {
                 ..Default::default()
             };
             Box::pin(futures::stream::iter([
-                router::Event::Start,
-                router::Event::Error { message, metrics },
+                ioti_router::Event::Start,
+                ioti_router::Event::Error { message, metrics },
             ]))
         }
     }
@@ -886,7 +886,7 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
 
     use super::*;
     use crate::tools;
@@ -1029,7 +1029,9 @@ mod tests {
             ),
             ScriptedLlm::text("ok"),
         ]));
-        let catalog = Arc::new(router::Catalog::from_models(vec![testutil::model(200_000)]));
+        let catalog = Arc::new(ioti_router::Catalog::from_models(vec![testutil::model(
+            200_000,
+        )]));
         let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
         let (thread_id, stop, ctx) = run_one(&core, work, "x").await;
         assert_eq!((thread_id, stop), (1, StopReason::Stop));
@@ -1216,7 +1218,7 @@ mod tests {
     }
 
     impl Llm for Deltas {
-        fn stream(&self, _: &Model, _: &Context, _: &StreamOptions) -> router::EventStream {
+        fn stream(&self, _: &Model, _: &Context, _: &StreamOptions) -> ioti_router::EventStream {
             let s = futures::stream::iter(self.events.clone());
             if self.hang {
                 Box::pin(s.chain(futures::stream::pending()))

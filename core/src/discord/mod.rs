@@ -38,7 +38,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use router::{Content, StopReason};
+use ioti_router::{Content, StopReason};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -913,10 +913,11 @@ async fn fetch_image(a: &Attachment) -> Option<Content> {
         .error_for_status()
         .ok()?;
     let bytes = resp.bytes().await.ok()?;
-    let img =
-        tokio::task::spawn_blocking(move || web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET))
-            .await
-            .ok()??;
+    let img = tokio::task::spawn_blocking(move || {
+        ioti_web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET)
+    })
+    .await
+    .ok()??;
     Some(Content::Image {
         mime_type: img.mime_type,
         data: base64::engine::general_purpose::STANDARD.encode(img.buffer),
@@ -1093,7 +1094,7 @@ pub fn turn_ended(
     core: &Arc<Core>,
     bot_id: i64,
     result: Option<(&str, StopReason)>,
-    turn: &[router::Message],
+    turn: &[ioti_router::Message],
 ) {
     let Some(live) = live(core, bot_id) else {
         return;

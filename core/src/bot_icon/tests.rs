@@ -16,20 +16,20 @@ fn png(w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-fn setup(dir: &std::path::Path) -> (Arc<Core>, Arc<router::ScriptedLlm>) {
+fn setup(dir: &std::path::Path) -> (Arc<Core>, Arc<ioti_router::ScriptedLlm>) {
     use crate::projects::tests::test_model;
-    let image = router::Model {
+    let image = ioti_router::Model {
         provider: "openai".into(),
         id: "gpt-image-2.5-flare".into(),
         kind: Some("image".into()),
         ..test_model()
     };
-    let llm = Arc::new(router::ScriptedLlm::default());
+    let llm = Arc::new(ioti_router::ScriptedLlm::default());
     *llm.image_data.lock().unwrap() = Some(png(300, 200));
     let core = Core::open_in_memory(
         dir.to_path_buf(),
         llm.clone(),
-        Arc::new(router::Catalog::from_models(vec![test_model(), image])),
+        Arc::new(ioti_router::Catalog::from_models(vec![test_model(), image])),
     )
     .unwrap();
     (core, llm)

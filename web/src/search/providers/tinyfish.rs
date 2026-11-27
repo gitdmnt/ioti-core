@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use ioti_router::Model;
 use regex::Regex;
-use router::Model;
 use serde_json::Value;
 
 use super::utils::{classify_provider_http_error, normalize_search_text, site_hosts};

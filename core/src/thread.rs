@@ -5,7 +5,7 @@
 //! (a task's, a forget job's, a skill review's) is pointed at by the row that uses it. A thread's tools are its
 //! `("thread", id)` row of `tool_lists` (`tools`, `set_tools`); without one nothing is taken away.
 
-use router::{Content, Message};
+use ioti_router::{Content, Message};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -642,7 +642,7 @@ fn summary_text(body: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use router::{Content, Message};
+    use ioti_router::{Content, Message};
 
     /// The default conversation of a new bot.
     fn default_thread(core: &crate::Core) -> i64 {
@@ -732,7 +732,7 @@ mod tests {
             model: "m".into(),
             api: "a".into(),
             usage: Default::default(),
-            stop_reason: router::StopReason::ToolUse,
+            stop_reason: ioti_router::StopReason::ToolUse,
             error: None,
             timestamp: 0,
         };

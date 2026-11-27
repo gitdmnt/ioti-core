@@ -21,8 +21,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use ioti_router::{Content, Message};
 use regex::Regex;
-use router::{Content, Message};
 use sha2::Digest as _;
 
 use super::{embeds, split};
@@ -176,7 +176,7 @@ impl Collect<'_> {
             return None;
         }
         let data = std::fs::read(real).ok()?;
-        router::sniff_image(&data)?;
+        ioti_router::sniff_image(&data)?;
         let hash: [u8; 32] = sha2::Sha256::digest(&data).into();
         if let Some(i) = self.keys.iter().position(|(_, h)| *h == hash) {
             return Some(i);
@@ -367,10 +367,10 @@ pub fn fit(data: Vec<u8>, max: usize) -> Option<(Vec<u8>, &'static str)> {
         _ => "png",
     };
     if data.len() <= max {
-        let mime = router::sniff_image(&data)?;
+        let mime = ioti_router::sniff_image(&data)?;
         return Some((data, ext(mime)));
     }
-    let img = web::fetch::binary::resize_image(&data, max)?;
+    let img = ioti_web::fetch::binary::resize_image(&data, max)?;
     (img.buffer.len() <= max).then(|| (img.buffer, ext(&img.mime_type)))
 }
 
@@ -679,7 +679,7 @@ mod tests {
         let (data, ext) = fit(big, max).unwrap();
         assert!(data.len() <= max, "{} > {max}", data.len());
         assert_eq!(
-            router::sniff_image(&data),
+            ioti_router::sniff_image(&data),
             Some(if ext == "jpg" {
                 "image/jpeg"
             } else {

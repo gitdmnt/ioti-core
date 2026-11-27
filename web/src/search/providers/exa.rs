@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use ioti_router::Model;
 use regex::Regex;
-use router::Model;
 use serde_json::{Map, Value, json};
 
 use super::perplexity::SseEvents;
@@ -431,7 +431,7 @@ async fn call_exa_mcp_search(
     let mut url = url::Url::parse(EXA_MCP_URL).expect("static url");
     {
         let mut q = url.query_pairs_mut();
-        if let Some(key) = router::env_var("EXA_API_KEY").filter(|k| !k.is_empty()) {
+        if let Some(key) = ioti_router::env_var("EXA_API_KEY").filter(|k| !k.is_empty()) {
             q.append_pair("exaApiKey", &key);
         }
         q.append_pair("tools", "web_search_exa");

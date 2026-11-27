@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use router::{Content, Context, Event, Message, StopReason, StreamOptions};
+use ioti_router::{Content, Context, Event, Message, StopReason, StreamOptions};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -1119,7 +1119,7 @@ async fn compact_between_turns(
 fn turn_opts(core: &Core, bot: &Bot) -> StreamOptions {
     StreamOptions {
         session_id: Some(format!("thread-{}", bot.thread_id)),
-        message_cache: Some(router::CacheTtl::Short),
+        message_cache: Some(ioti_router::CacheTtl::Short),
         // The bot's own turns run as its `default` role: `bot.model` plus the role's effort.
         reasoning: roles::default_effort(bot),
         // SOUL.md again at the end of every request: see `persona::render_soul_reminder`.
@@ -1346,7 +1346,7 @@ fn action_check_needed(by_user: bool, stop: StopReason, turn: &[Message]) -> boo
 async fn action_check(
     core: &Core,
     bot: &Bot,
-    model: &router::Model,
+    model: &ioti_router::Model,
     messages: &[Message],
     turn_start: usize,
     cancel: &CancellationToken,
@@ -1700,7 +1700,7 @@ async fn maintain(
     core: Arc<Core>,
     h: Arc<Handle>,
     bot: Bot,
-    model: router::Model,
+    model: ioti_router::Model,
     turn: Option<Vec<Message>>,
     compact: Option<Compact>,
 ) {
@@ -1807,7 +1807,7 @@ fn user(text: String) -> Message {
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
@@ -2073,13 +2073,13 @@ for line in sys.stdin:
 
     struct FailingJudge(Arc<ScriptedLlm>);
 
-    impl router::Llm for FailingJudge {
+    impl ioti_router::Llm for FailingJudge {
         fn stream(
             &self,
-            model: &router::Model,
+            model: &ioti_router::Model,
             ctx: &Context,
             opts: &StreamOptions,
-        ) -> router::EventStream {
+        ) -> ioti_router::EventStream {
             if ctx
                 .system
                 .iter()
@@ -2095,7 +2095,7 @@ for line in sys.stdin:
                     error: Some("judge unavailable".into()),
                     timestamp: 0,
                 };
-                return Box::pin(futures::stream::iter([router::Event::Error {
+                return Box::pin(futures::stream::iter([ioti_router::Event::Error {
                     message,
                     metrics: Default::default(),
                 }]));
@@ -2111,7 +2111,9 @@ for line in sys.stdin:
             ScriptedLlm::text("元の返答"),
             ScriptedLlm::text(NOOP),
         ]));
-        let catalog = Arc::new(router::Catalog::from_models(vec![testutil::model(200_000)]));
+        let catalog = Arc::new(ioti_router::Catalog::from_models(vec![testutil::model(
+            200_000,
+        )]));
         let core = Core::open_in_memory(
             dir.path().to_path_buf(),
             Arc::new(FailingJudge(llm)),
@@ -2148,19 +2150,19 @@ for line in sys.stdin:
         asked: std::sync::Mutex<Vec<judge::JudgeRequest>>,
     }
 
-    impl router::Llm for JevJudge {
+    impl ioti_router::Llm for JevJudge {
         fn stream(
             &self,
-            model: &router::Model,
+            model: &ioti_router::Model,
             ctx: &Context,
             opts: &StreamOptions,
-        ) -> router::EventStream {
+        ) -> ioti_router::EventStream {
             self.chat.stream(model, ctx, opts)
         }
 
         fn judge<'a>(
             &'a self,
-            _model: &'a router::Model,
+            _model: &'a ioti_router::Model,
             req: &'a judge::JudgeRequest,
         ) -> futures::future::BoxFuture<'a, anyhow::Result<judge::JudgeResult>> {
             self.asked.lock().unwrap().push(req.clone());
@@ -2192,13 +2194,13 @@ for line in sys.stdin:
                 p,
                 asked: Default::default(),
             });
-            let jev = router::Model {
+            let jev = ioti_router::Model {
                 id: "jev".into(),
                 api: "typesafe".into(),
                 kind: Some("judge".into()),
                 ..testutil::model(65_536)
             };
-            let catalog = Arc::new(router::Catalog::from_models(vec![
+            let catalog = Arc::new(ioti_router::Catalog::from_models(vec![
                 testutil::model(200_000),
                 jev,
             ]));
@@ -2322,14 +2324,17 @@ for line in sys.stdin:
         // The default role's model is the bot's model, stored once.
         assert_eq!(bot.model, "test/other");
         assert_eq!(bot.model_roles[roles::DEFAULT].model, None);
-        assert_eq!(turn_opts(&core, &bot).reasoning, Some(router::Effort::High));
+        assert_eq!(
+            turn_opts(&core, &bot).reasoning,
+            Some(ioti_router::Effort::High)
+        );
         assert_eq!(turn_opts(&core, &plain).reasoning, None);
         assert_eq!(roles::for_bot(&bot, roles::SMOL).unwrap().model, "test/m");
         assert_eq!(
             roles::for_bot(&bot, "scribe").unwrap(),
             roles::Resolved {
                 model: "test/other".into(),
-                effort: Some(router::Effort::High)
+                effort: Some(ioti_router::Effort::High)
             }
         );
         assert!(roles::for_bot(&plain, "scribe").is_err());
@@ -2873,9 +2878,11 @@ for line in sys.stdin:
         }
     }
 
-    fn core_with(llm: Arc<dyn router::Llm>) -> (Arc<Core>, tempfile::TempDir) {
+    fn core_with(llm: Arc<dyn ioti_router::Llm>) -> (Arc<Core>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = Arc::new(router::Catalog::from_models(vec![testutil::model(200_000)]));
+        let catalog = Arc::new(ioti_router::Catalog::from_models(vec![testutil::model(
+            200_000,
+        )]));
         let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
         (core, dir)
     }
@@ -2932,13 +2939,13 @@ for line in sys.stdin:
         done: Arc<AtomicUsize>,
     }
 
-    impl router::Llm for Gauge {
+    impl ioti_router::Llm for Gauge {
         fn stream(
             &self,
-            model: &router::Model,
+            model: &ioti_router::Model,
             ctx: &Context,
             opts: &StreamOptions,
-        ) -> router::EventStream {
+        ) -> ioti_router::EventStream {
             let events = self.inner.stream(model, ctx, opts);
             let update = ctx
                 .system
@@ -3015,13 +3022,13 @@ for line in sys.stdin:
         open: Arc<tokio::sync::Semaphore>,
     }
 
-    impl router::Llm for Gate {
+    impl ioti_router::Llm for Gate {
         fn stream(
             &self,
-            model: &router::Model,
+            model: &ioti_router::Model,
             ctx: &Context,
             opts: &StreamOptions,
-        ) -> router::EventStream {
+        ) -> ioti_router::EventStream {
             let held = self
                 .held
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -3291,8 +3298,8 @@ for line in sys.stdin:
     fn the_list_narrows_mcp_tools_by_name() {
         struct Named(&'static str);
         impl Tool for Named {
-            fn def(&self) -> router::ToolDef {
-                router::ToolDef {
+            fn def(&self) -> ioti_router::ToolDef {
+                ioti_router::ToolDef {
                     name: self.0.into(),
                     description: String::new(),
                     parameters: serde_json::json!({}),

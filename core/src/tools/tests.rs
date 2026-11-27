@@ -29,7 +29,7 @@ fn text(out: &ToolOutput) -> String {
     out.content
         .iter()
         .map(|c| match c {
-            router::Content::Text { text } => text.as_str(),
+            ioti_router::Content::Text { text } => text.as_str(),
             _ => "",
         })
         .collect()
@@ -732,8 +732,10 @@ async fn bash_runs_in_cwd_and_times_out() {
 #[test]
 fn descriptions_are_short() {
     let dir = tempfile::tempdir().unwrap();
-    let core =
-        crate::projects::tests::core_with(Arc::new(router::ScriptedLlm::default()), dir.path());
+    let core = crate::projects::tests::core_with(
+        Arc::new(ioti_router::ScriptedLlm::default()),
+        dir.path(),
+    );
     for t in coding_tools(&core) {
         assert!(t.def().description.len() < 4_000);
     }
@@ -823,8 +825,10 @@ fn configured_filters_coding_tools() {
             .collect()
     };
     let dir = tempfile::tempdir().unwrap();
-    let core =
-        crate::projects::tests::core_with(Arc::new(router::ScriptedLlm::default()), dir.path());
+    let core = crate::projects::tests::core_with(
+        Arc::new(ioti_router::ScriptedLlm::default()),
+        dir.path(),
+    );
     assert_eq!(names(super::configured(&core, 1, &[])), super::names());
     assert!(super::names().contains(&"image_generate".to_string()));
     assert_eq!(
@@ -837,19 +841,23 @@ fn configured_filters_coding_tools() {
 fn image_setup(
     dir: &Path,
     image_role: Option<&str>,
-) -> (Arc<crate::Core>, Arc<router::ScriptedLlm>, crate::bots::Bot) {
+) -> (
+    Arc<crate::Core>,
+    Arc<ioti_router::ScriptedLlm>,
+    crate::bots::Bot,
+) {
     use crate::projects::tests::test_model;
-    let image = router::Model {
+    let image = ioti_router::Model {
         provider: "openai".into(),
         id: "gpt-image-2.5-flare".into(),
         kind: Some("image".into()),
         ..test_model()
     };
-    let llm = Arc::new(router::ScriptedLlm::default());
+    let llm = Arc::new(ioti_router::ScriptedLlm::default());
     let core = crate::Core::open_in_memory(
         dir.to_path_buf(),
         llm.clone(),
-        Arc::new(router::Catalog::from_models(vec![test_model(), image])),
+        Arc::new(ioti_router::Catalog::from_models(vec![test_model(), image])),
     )
     .unwrap();
     let mut roles = crate::roles::Roles::new();
@@ -899,7 +907,10 @@ async fn image_generate_saves_files_and_records_stats() {
     let paths: Vec<&str> = body.lines().filter(|l| l.ends_with(".png")).collect();
     assert_eq!(paths.len(), 4, "{body}");
     for p in &paths {
-        assert_eq!(std::fs::read(p).unwrap(), router::scripted::SCRIPTED_IMAGE);
+        assert_eq!(
+            std::fs::read(p).unwrap(),
+            ioti_router::scripted::SCRIPTED_IMAGE
+        );
     }
     assert!(paths[0].contains("tool-outputs/1/image-"));
     assert!(paths[2].contains("/work/art/image-"));
@@ -954,7 +965,7 @@ async fn the_shared_user_md_is_writable_from_a_bot_workspace() {
 async fn the_transcript_reads_images_of_tool_outputs_and_bot_folders_only() {
     let dir = tempfile::tempdir().unwrap();
     let (core, _llm, _bot) = image_setup(dir.path(), None);
-    let img = router::scripted::SCRIPTED_IMAGE;
+    let img = ioti_router::scripted::SCRIPTED_IMAGE;
     for d in ["tool-outputs/1", "bots/1", "elsewhere"] {
         std::fs::create_dir_all(dir.path().join(d)).unwrap();
         std::fs::write(dir.path().join(d).join("a.png"), img).unwrap();

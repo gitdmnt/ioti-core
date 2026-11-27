@@ -6,7 +6,7 @@
 //! it reads the whole conversation from the cache: Anthropic misses the message cache without the mark or
 //! when the thinking setting differs, and Codex only hits on the same `prompt_cache_key` (design-skills 9.2).
 
-use router::{Content, Context, Message, Model, StreamOptions};
+use ioti_router::{Content, Context, Message, Model, StreamOptions};
 
 use crate::agent::{self, Attribution};
 use crate::{Core, now_ms, stats, thread};
@@ -169,7 +169,7 @@ fn tail(messages: &[Message]) -> Vec<Message> {
 
 #[cfg(test)]
 mod tests {
-    use router::{CacheTtl, ScriptedLlm};
+    use ioti_router::{CacheTtl, ScriptedLlm};
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(summary_req.messages.len(), n + 2);
         assert_eq!(thread::visible_text(&summary_req.messages[n]), NOOP); // the turn's reply
         let (turn_opts, summary_opts) = (&seen_opts[turn], &seen_opts[summary]);
-        assert_eq!(turn_opts.reasoning, Some(router::Effort::High));
+        assert_eq!(turn_opts.reasoning, Some(ioti_router::Effort::High));
         assert_eq!(summary_opts.reasoning, turn_opts.reasoning);
         assert_eq!(summary_opts.message_cache, Some(CacheTtl::Short));
         assert_eq!(summary_opts.message_cache, turn_opts.message_cache);

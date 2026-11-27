@@ -6,8 +6,8 @@ use std::sync::LazyLock;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use ioti_router::{Model, auth::ResolvedAuth};
 use regex::Regex;
-use router::{Model, auth::ResolvedAuth};
 use serde_json::{Map, Value, json};
 
 use crate::WebCx;
@@ -105,7 +105,7 @@ async fn call_search(
     params: &SearchParams<'_>,
 ) -> Result<Value, SearchError> {
     let compat = params.cx.env.catalog.compat(model);
-    let endpoint = router::wire_endpoint(model, &compat, auth).map_err(SearchError::Other)?;
+    let endpoint = ioti_router::wire_endpoint(model, &compat, auth).map_err(SearchError::Other)?;
 
     let mut tool = json!({"type": WEB_SEARCH_TOOL_TYPE, "name": WEB_SEARCH_TOOL_NAME});
     if let Some(d) = &plan.allowed_domains {
@@ -289,7 +289,7 @@ fn parse_response(response: &Value, tool_prefix: Option<&str>) -> SearchResponse
 
 fn search_api_key(model: &Model) -> Option<String> {
     (model.provider == "anthropic")
-        .then(|| router::env_var("ANTHROPIC_SEARCH_API_KEY"))
+        .then(|| ioti_router::env_var("ANTHROPIC_SEARCH_API_KEY"))
         .flatten()
         .filter(|k| !k.is_empty())
 }
@@ -361,7 +361,7 @@ impl SearchProvider for Provider {
 
     fn is_available<'a>(&'a self, cx: &'a WebCx, model: Option<&'a Model>) -> BoxFuture<'a, bool> {
         let has_search_key =
-            router::env_var("ANTHROPIC_SEARCH_API_KEY").is_some_and(|k| !k.is_empty());
+            ioti_router::env_var("ANTHROPIC_SEARCH_API_KEY").is_some_and(|k| !k.is_empty());
         let available = match model {
             Some(m) => {
                 cx.env.auth.has_credentials(m) || (m.provider == "anthropic" && has_search_key)

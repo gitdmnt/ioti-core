@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use router::Content;
+use ioti_router::Content;
 use serde::Serialize;
 
 use crate::i18n::{Lang, Msg};

@@ -371,8 +371,8 @@ mod tests {
             bot_cost_per_day: 1.0,
         };
         let say = |p: &Conversation, s: Option<i64>| {
-            let m = router::Message::User {
-                content: vec![router::Content::Text { text: "hi".into() }],
+            let m = ioti_router::Message::User {
+                content: vec![ioti_router::Content::Text { text: "hi".into() }],
                 timestamp: 0,
             };
             thread::append_input_as(&core, p.thread_id, &m, "discord", s).unwrap();
@@ -386,8 +386,8 @@ mod tests {
             thread::append_input(
                 &core,
                 bot.thread_id,
-                &router::Message::User {
-                    content: vec![router::Content::Text { text: "hi".into() }],
+                &ioti_router::Message::User {
+                    content: vec![ioti_router::Content::Text { text: "hi".into() }],
                     timestamp: 0,
                 },
                 "human",

@@ -19,8 +19,8 @@ fn env() -> Env {
     std::fs::create_dir_all(&data).unwrap();
     let core = Core::open_in_memory(
         data,
-        Arc::new(router::ScriptedLlm::new([])),
-        Arc::new(router::Catalog::from_models(vec![])),
+        Arc::new(ioti_router::ScriptedLlm::new([])),
+        Arc::new(ioti_router::Catalog::from_models(vec![])),
     )
     .unwrap();
     let external = tmp.path().join("claude-skills");

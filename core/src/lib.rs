@@ -63,7 +63,7 @@ pub mod target_size;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use router::{AuthStore, Catalog, Llm};
+use ioti_router::{AuthStore, Catalog, Llm};
 
 pub use db::Db;
 pub use events::{CoreEvent, Notification, NotificationKind};
@@ -191,8 +191,8 @@ mod spawn_tests {
     fn core() -> Arc<Core> {
         Core::open_in_memory(
             std::env::temp_dir().join(format!("harness-spawn-{}", std::process::id())),
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap()
     }

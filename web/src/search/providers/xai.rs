@@ -8,9 +8,9 @@ use std::time::Duration;
 use base64::Engine;
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use ioti_router::Model;
+use ioti_router::auth::CredentialSource;
 use regex::Regex;
-use router::Model;
-use router::auth::CredentialSource;
 use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;
@@ -260,7 +260,7 @@ fn resolve_xai_base_url(provider: &str, base_url: &str, bearer: Option<&str>) ->
     if provider == "xai-oauth" && bearer.is_none_or(is_xai_access_token) {
         return base_url.to_string();
     }
-    router::env_var("XAI_BASE_URL")
+    ioti_router::env_var("XAI_BASE_URL")
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| base_url.to_string())

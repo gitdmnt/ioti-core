@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use router::{Content, Message};
+use ioti_router::{Content, Message};
 
 use crate::bots::Bot;
 use crate::memory::{self, Memory, Scope};
@@ -309,7 +309,7 @@ fn recalled(messages: &[Message]) -> HashSet<i64> {
 
 #[cfg(test)]
 mod tests {
-    use router::{Context, ScriptedLlm};
+    use ioti_router::{Context, ScriptedLlm};
 
     use super::*;
     use crate::agent::testutil::{self, eventually};

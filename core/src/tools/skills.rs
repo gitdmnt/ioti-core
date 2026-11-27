@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use router::ToolDef;
+use ioti_router::ToolDef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

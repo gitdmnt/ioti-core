@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, ensure};
-use router::{Content, Context, Message, Model, SystemBlock};
+use ioti_router::{Content, Context, Message, Model, SystemBlock};
 use serde::{Deserialize, Serialize};
 
 use super::{Change, Failed, PASS, PutAway, Report, STATUS_KEY, archive, counted, movable, status};
@@ -350,7 +350,7 @@ async fn ask(
     core: &Core,
     bot_id: i64,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
     prompt: String,
 ) -> anyhow::Result<Plan> {
     let ctx = Context {

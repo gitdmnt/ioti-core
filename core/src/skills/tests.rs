@@ -30,8 +30,8 @@ fn env() -> Env {
     std::fs::create_dir_all(&home).unwrap();
     let core = Core::open_in_memory(
         data.clone(),
-        Arc::new(router::ScriptedLlm::new([])),
-        Arc::new(router::Catalog::from_models(vec![])),
+        Arc::new(ioti_router::ScriptedLlm::new([])),
+        Arc::new(ioti_router::Catalog::from_models(vec![])),
     )
     .unwrap();
     Env {
@@ -1030,7 +1030,7 @@ async fn the_tools_read_and_write_for_a_bot() {
     let manage = crate::tools::skill_manage_tool(&e.core, a.id);
     let skill = crate::tools::skill_tool(&e.core, a.id, None);
     let text = |o: &crate::agent::ToolOutput| match &o.content[0] {
-        router::Content::Text { text } => text.clone(),
+        ioti_router::Content::Text { text } => text.clone(),
         _ => unreachable!(),
     };
     let out = manage
@@ -2753,8 +2753,8 @@ fn a_rename_keeps_the_row_rewrites_references_and_leaves_the_old_name_behind() {
             Ok(())
         })
         .unwrap();
-    let first = router::Message::User {
-        content: vec![router::Content::Text {
+    let first = ioti_router::Message::User {
+        content: vec![ioti_router::Content::Text {
             text: "Before you start, read these skills with `skill`: `old-way`, `user`.\n\nDo old-way things.".into(),
         }],
         timestamp: 0,

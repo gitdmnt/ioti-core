@@ -25,7 +25,7 @@ pub enum CoreEvent {
     /// Live model output for a thread.
     Stream {
         thread_id: i64,
-        event: router::Event,
+        event: ioti_router::Event,
     },
     /// A row was appended to (or rewritten in) `events` for this thread.
     ThreadChanged {
@@ -134,9 +134,9 @@ impl CoreEvent {
         matches!(
             self,
             CoreEvent::Stream {
-                event: router::Event::TextDelta { .. }
-                    | router::Event::ThinkingDelta { .. }
-                    | router::Event::ToolCallDelta { .. },
+                event: ioti_router::Event::TextDelta { .. }
+                    | ioti_router::Event::ThinkingDelta { .. }
+                    | ioti_router::Event::ToolCallDelta { .. },
                 ..
             }
         )
@@ -264,7 +264,7 @@ mod tests {
     fn delta(i: usize) -> CoreEvent {
         CoreEvent::Stream {
             thread_id: 1,
-            event: router::Event::TextDelta {
+            event: ioti_router::Event::TextDelta {
                 index: 0,
                 delta: i.to_string(),
             },
@@ -285,7 +285,7 @@ mod tests {
         loop {
             out.push(match rx.try_recv() {
                 Ok(CoreEvent::Stream {
-                    event: router::Event::TextDelta { delta, .. },
+                    event: ioti_router::Event::TextDelta { delta, .. },
                     ..
                 }) => format!("d{delta}"),
                 Ok(CoreEvent::TaskChanged { task_id, .. }) => format!("t{task_id}"),

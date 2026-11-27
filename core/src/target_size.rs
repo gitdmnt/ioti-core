@@ -202,8 +202,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("harness-target-size-{}", std::process::id()));
         let core = Core::open_in_memory(
             dir,
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap();
         let repo = tempfile::tempdir().unwrap();

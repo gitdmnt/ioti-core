@@ -1,5 +1,5 @@
 [package]
-name = "web"
+name = "ioti-web"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
@@ -13,7 +13,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-router.workspace = true
+ioti-router.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 reqwest = { version = "0.13", features = ["cookies", "form", "gzip", "http2", "json", "query", "rustls", "stream"], default-features = false }
 regex = "1.13.2"

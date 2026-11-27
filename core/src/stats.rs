@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use router::{Message, Model, RequestMetrics, StopReason, Usage};
+use ioti_router::{Message, Model, RequestMetrics, StopReason, Usage};
 use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
@@ -161,7 +161,7 @@ fn cost_no_cache(u: &Usage, input_rate_per_m: f64) -> f64 {
 
 /// Tokens the previous request left in the cache but this one did not read, priced as the
 /// difference between what they cost now (cache write or plain input) and a cache read.
-fn cache_miss_cost(u: &Usage, prev_cached: u64, rates: router::ModelCost) -> f64 {
+fn cache_miss_cost(u: &Usage, prev_cached: u64, rates: ioti_router::ModelCost) -> f64 {
     let missed = prev_cached
         .saturating_sub(u.cache_read)
         .min(u.input + u.cache_write);
@@ -256,9 +256,12 @@ pub fn record_memory_op(
     })
 }
 
-/// Stores one snapshot per quota window (src-tauri calls this after `router::quota::fetch_all`)
+/// Stores one snapshot per quota window (src-tauri calls this after `ioti_router::quota::fetch_all`)
 /// and emits `QuotaChanged` per provider.
-pub fn record_quota(core: &Core, windows: &[router::quota::QuotaWindow]) -> anyhow::Result<()> {
+pub fn record_quota(
+    core: &Core,
+    windows: &[ioti_router::quota::QuotaWindow],
+) -> anyhow::Result<()> {
     let ts = now_ms();
     core.db.with(|c| {
         let tx = c.transaction()?;
@@ -280,13 +283,13 @@ const QUOTA_HEADER_INTERVAL_MS: i64 = 5 * 60_000;
 /// windows whose latest snapshot is recent and unchanged. Returns how many were stored.
 pub fn record_quota_headers(
     core: &Core,
-    windows: &[router::quota::QuotaWindow],
+    windows: &[ioti_router::quota::QuotaWindow],
 ) -> anyhow::Result<usize> {
     if windows.is_empty() {
         return Ok(0);
     }
     let ts = now_ms();
-    let stored: Vec<&router::quota::QuotaWindow> = core.db.with(|c| {
+    let stored: Vec<&ioti_router::quota::QuotaWindow> = core.db.with(|c| {
         let tx = c.transaction()?;
         let mut stored = Vec::new();
         for w in windows {
@@ -319,7 +322,7 @@ pub fn record_quota_headers(
 fn insert_quota(
     tx: &rusqlite::Transaction,
     ts: i64,
-    w: &router::quota::QuotaWindow,
+    w: &ioti_router::quota::QuotaWindow,
 ) -> rusqlite::Result<usize> {
     tx.execute(
         "INSERT INTO quota_snapshots (ts, provider, window, used_fraction, resets_at, limited) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -329,7 +332,7 @@ fn insert_quota(
 
 fn emit_quota_changed<'a>(
     core: &Core,
-    windows: impl Iterator<Item = &'a router::quota::QuotaWindow>,
+    windows: impl Iterator<Item = &'a ioti_router::quota::QuotaWindow>,
 ) {
     let mut providers: Vec<&str> = windows.map(|w| w.provider.as_str()).collect();
     providers.sort_unstable();
@@ -1815,7 +1818,7 @@ fn otlp_payload(
 mod tests {
     use std::sync::Arc;
 
-    use router::{Cost, ModelCost};
+    use ioti_router::{Cost, ModelCost};
 
     use super::*;
 
@@ -1823,8 +1826,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("harness-stats-{}", std::process::id()));
         Core::open_in_memory(
             dir,
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap()
     }
@@ -2332,7 +2335,7 @@ mod tests {
         let core = core();
         record_quota(
             &core,
-            &[router::quota::QuotaWindow {
+            &[ioti_router::quota::QuotaWindow {
                 provider: "codex".into(),
                 window: "weekly".into(),
                 used_fraction: 0.3,
@@ -2350,8 +2353,8 @@ mod tests {
         used: f64,
         resets_at: Option<i64>,
         limited: bool,
-    ) -> router::quota::QuotaWindow {
-        router::quota::QuotaWindow {
+    ) -> ioti_router::quota::QuotaWindow {
+        ioti_router::quota::QuotaWindow {
             provider: "anthropic".into(),
             window: window.into(),
             used_fraction: used,
@@ -2758,8 +2761,8 @@ mod bench {
         let dir = std::env::temp_dir().join("harness-stats-bench");
         let core = Core::open_in_memory(
             dir,
-            Arc::new(router::ScriptedLlm::new([])),
-            Arc::new(router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap();
         core.db

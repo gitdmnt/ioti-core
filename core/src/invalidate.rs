@@ -5,7 +5,7 @@
 //! Cheap by design: one call per bot per `memory_invalidate_interval` minutes (default 60, 0 = off),
 //! at most `BATCH` memories per call, least recently checked first.
 
-use router::{Context, Message, Model, SystemBlock};
+use ioti_router::{Context, Message, Model, SystemBlock};
 use rusqlite::params;
 use serde::Deserialize;
 
@@ -121,7 +121,7 @@ pub async fn check(
     core: &Core,
     bot_id: i64,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
     turn: &[Message],
     force: bool,
 ) -> anyhow::Result<Report> {
@@ -176,7 +176,7 @@ pub async fn check(
             cache: None,
         }],
         messages: vec![Message::User {
-            content: vec![router::Content::Text { text: prompt }],
+            content: vec![ioti_router::Content::Text { text: prompt }],
             timestamp: now,
         }],
         tools: vec![],
@@ -240,7 +240,7 @@ pub async fn check_logged(
     core: &Core,
     bot_id: i64,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
     turn: &[Message],
 ) {
     match check(core, bot_id, model, effort, turn, false).await {
@@ -254,7 +254,7 @@ pub async fn check_logged(
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
 
     use super::*;
     use crate::agent::testutil;
@@ -288,7 +288,7 @@ mod tests {
 
     fn turn(text: &str) -> Vec<Message> {
         vec![Message::User {
-            content: vec![router::Content::Text { text: text.into() }],
+            content: vec![ioti_router::Content::Text { text: text.into() }],
             timestamp: 0,
         }]
     }

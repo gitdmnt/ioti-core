@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use router::{Context, Message, Model, SystemBlock};
+use ioti_router::{Context, Message, Model, SystemBlock};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, Attribution};
@@ -52,7 +52,7 @@ pub struct Report {
 
 /// Model and effort for the pass: the bot's `smol` role (which falls back to its `default` role). The
 /// setting `memory_model` ("provider/id") overrides the model only.
-pub fn model(core: &Core, bot_id: i64) -> anyhow::Result<(Model, Option<router::Effort>)> {
+pub fn model(core: &Core, bot_id: i64) -> anyhow::Result<(Model, Option<ioti_router::Effort>)> {
     let bot = crate::bots::get(core, bot_id)?;
     let smol = crate::roles::for_bot(&bot, crate::roles::SMOL)?;
     let model_ref = match core.db.setting::<String>("memory_model")? {
@@ -522,7 +522,7 @@ async fn ask(
     core: &Core,
     bot_id: i64,
     model: &Model,
-    effort: Option<router::Effort>,
+    effort: Option<ioti_router::Effort>,
     system: &str,
     prompt: String,
 ) -> anyhow::Result<Vec<Op>> {
@@ -532,7 +532,7 @@ async fn ask(
             cache: None,
         }],
         messages: vec![Message::User {
-            content: vec![router::Content::Text { text: prompt }],
+            content: vec![ioti_router::Content::Text { text: prompt }],
             timestamp: now_ms(),
         }],
         tools: vec![],
@@ -677,7 +677,7 @@ fn apply(
 
 #[cfg(test)]
 mod tests {
-    use router::ScriptedLlm;
+    use ioti_router::ScriptedLlm;
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
@@ -912,10 +912,13 @@ mod tests {
             .set_setting("memory_model", &serde_json::json!("test/m"))
             .unwrap();
         let (m, effort) = model(&core, b.id).unwrap();
-        assert_eq!((m.id.as_str(), effort), ("m", Some(router::Effort::Low)));
+        assert_eq!(
+            (m.id.as_str(), effort),
+            ("m", Some(ioti_router::Effort::Low))
+        );
         let opts = crate::roles::background_opts(500, effort);
         assert_eq!(opts.max_tokens, Some(500 + 4_096));
-        assert_eq!(opts.reasoning, Some(router::Effort::Low));
+        assert_eq!(opts.reasoning, Some(ioti_router::Effort::Low));
     }
 
     #[tokio::test]
@@ -936,7 +939,7 @@ mod tests {
             &core,
             b.thread_id,
             &Message::User {
-                content: vec![router::Content::Text { text: "hi".into() }],
+                content: vec![ioti_router::Content::Text { text: "hi".into() }],
                 timestamp: 0,
             },
             "human",

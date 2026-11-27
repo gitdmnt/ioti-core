@@ -956,7 +956,7 @@ pub(crate) mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use router::{Catalog, Llm, Model, ModelCost, ScriptedLlm};
+    use ioti_router::{Catalog, Llm, Model, ModelCost, ScriptedLlm};
 
     use super::*;
     use crate::worktree::tests::{sh, temp_repo};

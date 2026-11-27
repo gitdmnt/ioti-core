@@ -18,7 +18,7 @@ mod web_search;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use router::Model;
+use ioti_router::Model;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -55,7 +55,7 @@ pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dy
     all
 }
 
-/// `web_search` and the `web_fetch` that reads public addresses only (`web::guard`), which a conversation with a
+/// `web_search` and the `web_fetch` that reads public addresses only (`ioti_web::guard`), which a conversation with a
 /// channel has whatever the bot's tools (design-multi-speaker 5.3, design-thread-unification 4.5).
 pub fn channel_web_tools(core: &Arc<Core>) -> Vec<Arc<dyn Tool>> {
     vec![
@@ -77,7 +77,7 @@ pub fn read_only_tools(core: &Arc<Core>) -> Vec<Arc<dyn Tool>> {
 
 /// The `web` crate's environment for a call: credentials and catalog of `core`, settings from its DB,
 /// the cache next to the DB file, and the calling thread's model.
-fn web_env(core: &Core, model: Option<Model>) -> web::WebEnv {
+fn web_env(core: &Core, model: Option<Model>) -> ioti_web::WebEnv {
     let db = core.db.clone();
     let db_path = core
         .db
@@ -85,7 +85,7 @@ fn web_env(core: &Core, model: Option<Model>) -> web::WebEnv {
         .ok()
         .flatten()
         .filter(|p| !p.is_empty());
-    web::WebEnv {
+    ioti_web::WebEnv {
         auth: core.auth.clone(),
         catalog: core.catalog.clone(),
         settings: Arc::new(move |key| db.setting(key).ok().flatten()),
@@ -276,7 +276,7 @@ pub struct Refused {
 }
 
 impl Tool for Refused {
-    fn def(&self) -> router::ToolDef {
+    fn def(&self) -> ioti_router::ToolDef {
         self.inner.def()
     }
 

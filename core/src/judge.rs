@@ -7,8 +7,8 @@
 //! object, and its answers carry no probabilities (None: a completion has no distribution). An unreadable
 //! reply is an error, with no second request: the caller decides what no answer means.
 
-pub use router::judge::{Answer, JudgeRequest, JudgeResult, Question};
-use router::{Effort, Message, Model, StopReason, SystemBlock};
+pub use ioti_router::judge::{Answer, JudgeRequest, JudgeResult, Question};
+use ioti_router::{Effort, Message, Model, StopReason, SystemBlock};
 use serde_json::{Map, Value};
 
 use crate::agent::{self, Attribution};
@@ -37,13 +37,13 @@ pub async fn ask(
         return result;
     }
     let (system, user) = render(req);
-    let ctx = router::Context {
+    let ctx = ioti_router::Context {
         system: vec![SystemBlock {
             text: system,
             cache: None,
         }],
         messages: vec![Message::User {
-            content: vec![router::Content::Text { text: user }],
+            content: vec![ioti_router::Content::Text { text: user }],
             timestamp: crate::now_ms(),
         }],
         tools: vec![],
@@ -304,7 +304,7 @@ fn answer(q: &Question, v: &Value) -> Option<Answer> {
 mod tests {
     use std::sync::Arc;
 
-    use router::{AuthStore, Catalog, ModelCost, Router, ScriptedLlm};
+    use ioti_router::{AuthStore, Catalog, ModelCost, Router, ScriptedLlm};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -371,7 +371,7 @@ mod tests {
         }
     }
 
-    fn core_with(llm: Arc<dyn router::Llm>, model: Model) -> (Arc<Core>, tempfile::TempDir) {
+    fn core_with(llm: Arc<dyn ioti_router::Llm>, model: Model) -> (Arc<Core>, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let core = Core::open_in_memory(
             tmp.path().to_path_buf(),
@@ -445,7 +445,7 @@ mod tests {
         let Message::User { content, .. } = &seen[0].messages[0] else {
             panic!("user message")
         };
-        let router::Content::Text { text } = &content[0] else {
+        let ioti_router::Content::Text { text } = &content[0] else {
             panic!("text")
         };
         assert!(text.contains("<message>\nI was charged twice."), "{text}");

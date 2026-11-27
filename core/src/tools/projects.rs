@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use router::ToolDef;
+use ioti_router::ToolDef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -265,7 +265,7 @@ mod tests {
             .content
             .iter()
             .filter_map(|c| match c {
-                router::Content::Text { text } => Some(text.as_str()),
+                ioti_router::Content::Text { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<String>();
@@ -285,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn list_create_update_and_the_notice() {
         let tmp = tempfile::tempdir().unwrap();
-        let core = core_with(Arc::new(router::ScriptedLlm::default()), tmp.path());
+        let core = core_with(Arc::new(ioti_router::ScriptedLlm::default()), tmp.path());
         let home = tmp.path().join("home");
         std::fs::create_dir(&home).unwrap();
         core.db

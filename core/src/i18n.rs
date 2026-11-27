@@ -734,8 +734,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("harness-i18n-{}", std::process::id()));
         let core = Core::open_in_memory(
             dir,
-            std::sync::Arc::new(router::ScriptedLlm::new([])),
-            std::sync::Arc::new(router::Catalog::from_models(vec![])),
+            std::sync::Arc::new(ioti_router::ScriptedLlm::new([])),
+            std::sync::Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap();
         assert_eq!(lang(&core), Lang::En);

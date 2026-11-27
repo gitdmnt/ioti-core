@@ -20,7 +20,7 @@ const QUEUED_INPUTS: &str = "CREATE TABLE IF NOT EXISTS queued_inputs (
   id INTEGER PRIMARY KEY,
   bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
   text TEXT NOT NULL,     -- as typed: shown while it waits, and put back in the box when taken back
-  content TEXT NOT NULL,  -- JSON router::Content list the turn gets (a skill invocation expanded)
+  content TEXT NOT NULL,  -- JSON ioti_router::Content list the turn gets (a skill invocation expanded)
   created_at INTEGER NOT NULL
 );";
 
@@ -1248,8 +1248,8 @@ mod tests {
     fn fts_indexes_become_trigram() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.db");
-        let msg = router::Message::User {
-            content: vec![router::Content::Text {
+        let msg = ioti_router::Message::User {
+            content: vec![ioti_router::Content::Text {
                 text: "ヒートマップの色を直したい".into(),
             }],
             timestamp: 1,

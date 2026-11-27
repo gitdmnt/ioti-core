@@ -9,8 +9,8 @@ use std::sync::LazyLock;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
+use ioti_router::Model;
 use regex::Regex;
-use router::Model;
 use serde_json::{Map, Value, json};
 
 use super::perplexity_auth::{
@@ -627,7 +627,7 @@ async fn call_perplexity_ask(
     filters: &PerplexityNativeFilters,
 ) -> Result<AskResult, SearchError> {
     let anonymous = matches!(auth, AskAuth::Anonymous);
-    let subscription_model = router::env_var("PI_PERPLEXITY_MODEL")
+    let subscription_model = ioti_router::env_var("PI_PERPLEXITY_MODEL")
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| "experimental".into());
@@ -1268,7 +1268,7 @@ async fn search_perplexity(params: &SearchParams<'_>) -> Result<SearchResponse, 
         extra.insert("search_language_filter".into(), json!(l));
     }
     let request = PerplexityRequest {
-        model: router::env_var("PI_PERPLEXITY_API_MODEL")
+        model: ioti_router::env_var("PI_PERPLEXITY_API_MODEL")
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "sonar-pro".into()),
@@ -1347,7 +1347,7 @@ impl SearchProvider for Provider {
     /// session, or API key). OpenRouter keys are never borrowed.
     fn is_available<'a>(&'a self, cx: &'a WebCx, _model: Option<&'a Model>) -> BoxFuture<'a, bool> {
         async move {
-            router::env_var("PERPLEXITY_COOKIES").is_some_and(|c| !c.trim().is_empty())
+            ioti_router::env_var("PERPLEXITY_COOKIES").is_some_and(|c| !c.trim().is_empty())
                 || has_credential_source(&cx.env)
         }
         .boxed()

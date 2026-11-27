@@ -3,7 +3,7 @@
 
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
-use router::Model;
+use ioti_router::Model;
 use serde_json::{Value, json};
 
 use super::utils::{classify_provider_http_error, site_hosts, to_search_sources};

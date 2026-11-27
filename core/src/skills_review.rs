@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use router::{Content, Context, Effort, Llm, Message, Model, StopReason, StreamOptions};
-use router::{SystemBlock, ToolDef};
+use ioti_router::{Content, Context, Effort, Llm, Message, Model, StopReason, StreamOptions};
+use ioti_router::{SystemBlock, ToolDef};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

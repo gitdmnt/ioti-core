@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use base64::Engine;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use router::Model;
+use ioti_router::Model;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -68,7 +68,7 @@ enum Auth {
 
 /// Connection value: env fallback, then the omp setting.
 fn find_setting(cx: &WebCx, env: &str, key: &str) -> Option<String> {
-    router::env_var(env)
+    ioti_router::env_var(env)
         .filter(|v| !v.is_empty())
         .or_else(|| cx.env.setting::<String>(key))
 }

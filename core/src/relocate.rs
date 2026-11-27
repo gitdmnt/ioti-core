@@ -211,7 +211,7 @@ fn rewrite_paths(c: &Connection, from: &str, to: &str) -> anyhow::Result<BTreeMa
             .collect::<Result<_, _>>()?;
         for (thread_id, blocks, hashes) in rows {
             let (Ok(blocks), Ok(mut hashes)) = (
-                serde_json::from_str::<Vec<router::SystemBlock>>(&blocks),
+                serde_json::from_str::<Vec<ioti_router::SystemBlock>>(&blocks),
                 serde_json::from_str::<BTreeMap<String, String>>(&hashes),
             ) else {
                 continue;
@@ -311,8 +311,8 @@ mod tests {
     }
 
     fn message(text: &str) -> String {
-        serde_json::to_string(&router::Message::User {
-            content: vec![router::Content::Text { text: text.into() }],
+        serde_json::to_string(&ioti_router::Message::User {
+            content: vec![ioti_router::Content::Text { text: text.into() }],
             timestamp: 0,
         })
         .unwrap()
@@ -342,11 +342,11 @@ mod tests {
         let o = old.to_str().unwrap().to_string();
         let block = format!("USER.md is at {o}/USER.md");
         let blocks = serde_json::to_string(&vec![
-            router::SystemBlock {
+            ioti_router::SystemBlock {
                 text: "role".into(),
                 cache: None,
             },
-            router::SystemBlock {
+            ioti_router::SystemBlock {
                 text: block.clone(),
                 cache: None,
             },
@@ -498,7 +498,7 @@ mod tests {
             1
         );
         // The snapshot's hashes match its rewritten blocks.
-        let blocks: Vec<router::SystemBlock> =
+        let blocks: Vec<ioti_router::SystemBlock> =
             serde_json::from_str(&text(&db, "SELECT blocks FROM prefix_snapshots")).unwrap();
         assert_eq!(blocks[1].text, format!("USER.md is at {n}/USER.md"));
         let hashes: BTreeMap<String, String> =
@@ -592,7 +592,7 @@ mod tests {
     }
 
     /// Dry run on real data; the source is only read:
-    /// `HARNESS_RELOCATE_FROM=<old data dir> cargo test -p harness-core -- --ignored --nocapture real_data`.
+    /// `HARNESS_RELOCATE_FROM=<old data dir> cargo test -p ioti-core -- --ignored --nocapture real_data`.
     #[test]
     #[ignore]
     fn real_data() {
