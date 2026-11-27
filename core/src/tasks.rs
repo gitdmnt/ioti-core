@@ -1988,6 +1988,16 @@ mod tests {
             feedback,
             vec![("greet".into(), "wrong:says hello".into(), Some(t.id))]
         );
+        // The report wakes the bot, whose relay turn draws on the same script as the task's: let it take its
+        // reply before the next turn starts, or the two race for the scripted turns.
+        eventually(|| {
+            thread::load_live(&core, bot.thread_id)
+                .unwrap()
+                .1
+                .iter()
+                .any(|m| matches!(m, Message::Assistant { .. }))
+        })
+        .await;
 
         // A direct message from the user makes the task hard, and it had read a skill; but it went to review
         // one tool call ago, far fewer than `again_after`.
