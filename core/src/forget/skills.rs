@@ -392,9 +392,15 @@ fn listing_threads(
     threads: &mut BTreeSet<i64>,
 ) -> anyhow::Result<()> {
     let sql = match scope_kind {
-        "bot" => "SELECT id FROM threads WHERE kind != 'forget' AND bot_id = ?1",
+        "bot" => {
+            "SELECT id FROM threads WHERE bot_id = ?1 \
+                  AND id NOT IN (SELECT thread_id FROM forget_jobs WHERE thread_id IS NOT NULL)"
+        }
         "project" => "SELECT thread_id FROM tasks WHERE project_id = ?1",
-        _ => "SELECT id FROM threads WHERE kind != 'forget' AND ?1 IS NULL",
+        _ => {
+            "SELECT id FROM threads WHERE ?1 IS NULL \
+              AND id NOT IN (SELECT thread_id FROM forget_jobs WHERE thread_id IS NOT NULL)"
+        }
     };
     let id = if scope_kind == "all" { None } else { scope_id };
     let mut st = c.prepare(sql)?;

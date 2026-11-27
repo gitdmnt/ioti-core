@@ -160,7 +160,6 @@ fn record_feedback(
     let view = View {
         bot: Some(task.bot_id),
         project: task.project_id,
-        ..Default::default()
     };
     let seen = resolve(&all, view);
     let now = now_ms();

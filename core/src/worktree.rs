@@ -1145,7 +1145,7 @@ pub(crate) mod tests {
 
         /// A task row in the project (no runtime behind it), with its worktree.
         fn task(&self, status: &str) -> (i64, PathBuf) {
-            let thread = crate::thread::create(&self.core, "task", Some(self.bot_id)).unwrap();
+            let thread = crate::thread::create(&self.core, Some(self.bot_id)).unwrap();
             let id = self
                 .core
                 .db

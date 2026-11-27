@@ -406,8 +406,8 @@ fn public(mode: Mode) -> BotConfig {
     }
 }
 
-fn place() -> PlaceKey {
-    PlaceKey {
+fn channel() -> ChannelKey {
+    ChannelKey {
         guild_id: Some(3),
         channel_id: 50,
     }
@@ -418,8 +418,8 @@ fn a_public_server_sorts_messages_by_the_channels_mode() {
     let me = Id::new_checked(ME);
     let hi = message(1, 7, Some(3), "hi", &[]);
     let to_bot = message(1, 7, Some(3), "<@900> hi", &[ME]);
-    let addressed = Route::Place {
-        place: place(),
+    let addressed = Route::Channel {
+        channel: channel(),
         addressed: true,
     };
     let m = public(Mode::Mention);
@@ -429,13 +429,13 @@ fn a_public_server_sorts_messages_by_the_channels_mode() {
     assert_eq!(route(&l, me, &to_bot, 99), addressed);
     assert_eq!(
         route(&l, me, &hi, 30),
-        Route::Ambient(place()),
+        Route::Ambient(channel()),
         "default 30%"
     );
     assert_eq!(
         route(&l, me, &hi, 29),
-        Route::Place {
-            place: place(),
+        Route::Channel {
+            channel: channel(),
             addressed: false
         }
     );
@@ -448,13 +448,12 @@ fn a_public_server_sorts_messages_by_the_channels_mode() {
         ChannelConfig {
             mode: Some(Mode::Listen),
             reply_rate: Some(100),
-            ..Default::default()
         },
     );
     assert_eq!(
         route(&c, me, &hi, 99),
-        Route::Place {
-            place: place(),
+        Route::Channel {
+            channel: channel(),
             addressed: false
         }
     );
@@ -466,12 +465,12 @@ fn a_public_server_sorts_messages_by_the_channels_mode() {
 }
 
 #[test]
-fn the_owner_in_a_public_server_goes_to_the_place_and_calls_count() {
+fn the_owner_in_a_public_server_goes_to_the_channel_and_calls_count() {
     let me = Id::new_checked(ME);
     let mut c = public(Mode::Mention);
     c.call_names = vec!["まなみ".into()];
-    let addressed = Route::Place {
-        place: place(),
+    let addressed = Route::Channel {
+        channel: channel(),
         addressed: true,
     };
     assert_eq!(
@@ -507,8 +506,8 @@ fn others_dms_need_member_dms() {
     c.member_dms = true;
     assert_eq!(
         route(&c, me, &dm, 0),
-        Route::Place {
-            place: PlaceKey {
+        Route::Channel {
+            channel: ChannelKey {
                 guild_id: None,
                 channel_id: 50
             },
@@ -590,5 +589,6 @@ fn an_old_config_without_the_new_fields_reads_as_before() {
     }))
     .unwrap();
     assert_eq!(full.channels["50"].mode, Some(Mode::Off));
-    assert_eq!(full.channels["50"].tier, crate::places::Tier::Full);
+    // `tier` and `image` of before U1 are read and dropped (design-thread-unification 4.2).
+    assert_eq!(full.channels["50"].reply_rate, Some(10));
 }

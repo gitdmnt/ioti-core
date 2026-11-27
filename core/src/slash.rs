@@ -3,8 +3,8 @@
 //! The app and Discord send the same text, so both go through here: the app's candidate list (`entries`), the
 //! parse (`parse`), the skill text the turn gets (`expand`) and the built-in commands (`run`).
 //!
-//! In a place (design-multi-speaker 5.3) only the owner's message is a command or invokes a skill
-//! (`run_in_place`, `expand_in_place`); anyone else's `/compact` or `/skill:x` is a message like any other.
+//! In a channel (design-multi-speaker 5.3) only the owner's message is a command or invokes a skill
+//! (`run_in_channel`, `expand_in_channel`); anyone else's `/compact` or `/skill:x` is a message like any other.
 
 use std::sync::Arc;
 
@@ -268,13 +268,13 @@ pub async fn submit(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Resu
     Ok(None)
 }
 
-/// A message in a place: the owner's built-in command runs there (`/compact` compacts the place's
-/// conversation, `/memory sync` consolidates the bot's memory) and `Some` is its result. None, and the message
+/// A message in a channel to the conversation on `thread_id`: the owner's built-in command runs there
+/// (`/compact` compacts that conversation, `/memory sync` consolidates the bot's memory) and `Some` is its result. None, and the message
 /// goes to the conversation, when it is no built-in command or someone else wrote it: they cannot make the
 /// bot run anything.
-pub async fn run_in_place(
+pub async fn run_in_channel(
     core: &Arc<Core>,
-    place_id: i64,
+    thread_id: i64,
     owner: bool,
     text: &str,
 ) -> Option<anyhow::Result<Done>> {
@@ -284,14 +284,16 @@ pub async fn run_in_place(
             Ok(match b {
                 Builtin::Compact => {
                     let focus = (!args.trim().is_empty()).then(|| args.trim().to_string());
-                    if bots::compact_place(core, place_id, focus).await? {
+                    if bots::compact_thread(core, thread_id, focus).await? {
                         Done::Compacted
                     } else {
                         Done::NothingToCompact
                     }
                 }
                 Builtin::MemorySync => {
-                    let bot_id = crate::places::get(core, place_id)?.bot_id;
+                    let bot_id = crate::thread::conversation(core, thread_id)?
+                        .ok_or_else(|| anyhow::anyhow!("thread {thread_id} is no conversation"))?
+                        .bot_id;
                     Done::Consolidated {
                         report: bots::consolidate(core, bot_id).await?,
                     }
@@ -303,19 +305,19 @@ pub async fn run_in_place(
     )
 }
 
-/// The text one message in a place gives the turn, before its mark (`places::mark`): the owner's skill
-/// invocation gets the skill the place sees (`bots::place_skill_view`, the bot's own only in a `chat` place);
-/// anyone else's text stays as typed. Err: the owner's skill is not there or switched off.
-pub fn expand_in_place(
+/// The text one message in a channel gives the turn, before its mark (`channel::mark`): the owner's skill
+/// invocation gets the skill the bot sees (`bots::skill_view`); anyone else's text stays as typed. Err: the
+/// owner's skill is not there or switched off.
+pub fn expand_in_channel(
     core: &Core,
-    place: &crate::places::Place,
+    conv: &crate::thread::Conversation,
     owner: bool,
     text: &str,
 ) -> Result<String, String> {
-    let view = bots::place_skill_view(place.bot_id, place);
+    let view = bots::skill_view(conv.bot_id);
     match parse_in(core, view, text, false) {
         Some(Command::Skill(name, _)) if owner => {
-            expand(core, view, Some(place.thread_id), name, text)
+            expand(core, view, Some(conv.thread_id), name, text)
         }
         _ => Ok(text.to_string()),
     }

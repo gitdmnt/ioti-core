@@ -323,7 +323,7 @@ mod tests {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'Ada', 'p/m', 0);
                      INSERT INTO projects(id, name, path, default_branch, bot_id, created_at) VALUES (1, 'proj', '/tmp', 'main', 1, 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (10, 'task', 1, 0), (11, 'bot', 1, 0), (12, 'task', 1, 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (10, 1, 0), (11, 1, 0), (12, 1, 0); UPDATE bots SET thread_id = 11 WHERE id = 1;
                      INSERT INTO tasks(id, bot_id, thread_id, project_id, title, model, status, created_at, updated_at, finished_at, started_at)
                        VALUES (1, 1, 10, 1, 'build it', 'p/m', 'done', 1000, 5000, 5000, 1100),
                               (2, 1, 12, NULL, 'still going', 'p/m', 'working', 6000, 6000, NULL, 6100),

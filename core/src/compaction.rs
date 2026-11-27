@@ -21,8 +21,8 @@ the user's goals and open requests, decisions made, facts learned, work in progr
 anything you promised to do, and the names of the skills you read with `skill` (their text leaves with this compaction; \
 read one again when you need it). Omit pleasantries. Reply with the summary only.";
 
-/// Added for a place's conversation (design-multi-speaker 2.4), where several people talk.
-const PLACE_SUMMARY: &str = "Several people talk here: keep who said what (their `from` names and `speaker` ids), \
+/// Added for a conversation with a channel (design-multi-speaker 2.4), where several people talk.
+const CHANNEL_SUMMARY: &str = "Several people talk here: keep who said what (their `from` names and `speaker` ids), \
 what each of them asked for and what you promised each of them.";
 
 /// min(100k, 60% of the context window).
@@ -87,7 +87,7 @@ pub async fn compact(
     let mut req = ctx.clone();
     req.messages.push(Message::User {
         content: vec![Content::Text {
-            text: summary_prompt(focus, is_place(core, thread_id)),
+            text: summary_prompt(focus, in_channel(core, thread_id)),
         }],
         timestamp: now_ms(),
     });
@@ -123,11 +123,11 @@ pub async fn compact(
     Ok(())
 }
 
-fn summary_prompt(focus: Option<&str>, place: bool) -> String {
+fn summary_prompt(focus: Option<&str>, channel: bool) -> String {
     let mut s = SUMMARY_PROMPT.to_string();
-    if place {
+    if channel {
         s.push(' ');
-        s.push_str(PLACE_SUMMARY);
+        s.push_str(CHANNEL_SUMMARY);
     }
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         s.push_str(&format!(
@@ -137,9 +137,9 @@ fn summary_prompt(focus: Option<&str>, place: bool) -> String {
     s
 }
 
-/// Whether `thread_id` is a place's conversation (`places.rs`).
-fn is_place(core: &Core, thread_id: i64) -> bool {
-    crate::places::by_thread(core, thread_id).is_ok_and(|p| p.is_some())
+/// Whether `thread_id` is a conversation with a channel (`thread::Conversation`).
+fn in_channel(core: &Core, thread_id: i64) -> bool {
+    crate::thread::has_channel(core, thread_id).unwrap_or(false)
 }
 
 /// The last `KEEP_MESSAGES` user-facing messages, text only, starting with a user message.
@@ -369,7 +369,7 @@ mod tests {
     #[tokio::test]
     async fn maybe_compact_respects_threshold() {
         let (core, _llm, _dir) = testutil::core(vec![ScriptedLlm::text("short summary")], 1_000);
-        let thread_id = thread::create(&core, "task", None).unwrap();
+        let thread_id = thread::create(&core, None).unwrap();
         let user = |t: &str| Message::User {
             content: vec![Content::Text { text: t.into() }],
             timestamp: 0,

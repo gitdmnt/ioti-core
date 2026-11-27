@@ -343,7 +343,6 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         crate::skills::View {
             bot: Some(bot_id),
             project: input.project_id,
-            ..Default::default()
         },
         &input.skills,
         &input.instruction(crate::scope::checked(core)),
@@ -357,7 +356,7 @@ pub fn create(core: &Arc<Core>, bot_id: i64, input: &TaskInput) -> anyhow::Resul
         let tx = c.transaction()?;
         let now = now_ms();
         tx.execute(
-            "INSERT INTO threads(kind, bot_id, created_at) VALUES ('task', ?1, ?2)",
+            "INSERT INTO threads(bot_id, created_at) VALUES (?1, ?2)",
             params![bot_id, now],
         )?;
         let thread_id = tx.last_insert_rowid();
@@ -503,7 +502,6 @@ fn skill_view(t: &Task) -> crate::skills::View {
     crate::skills::View {
         bot: Some(t.bot_id),
         project: t.project_id,
-        ..Default::default()
     }
 }
 
@@ -2146,7 +2144,7 @@ mod tests {
         core.db.set_setting("max_concurrent_tasks", &1).unwrap();
         let bot = new_bot(&core);
         // Simulate a shutdown while the turn waited for a usage limit.
-        let thread_id = thread::create(&core, "task", Some(bot.id)).unwrap();
+        let thread_id = thread::create(&core, Some(bot.id)).unwrap();
         thread::append_message(&core, thread_id, &user("go".into())).unwrap();
         let until = now_ms() + 500;
         let id = core
@@ -2650,7 +2648,7 @@ for line in sys.stdin:
         let bot = new_bot(&core);
         // Simulate a shutdown: one task with an unanswered instruction, one `working` with nothing to resume.
         let insert = |status: &str, msgs: &[Message]| {
-            let thread_id = thread::create(&core, "task", Some(bot.id)).unwrap();
+            let thread_id = thread::create(&core, Some(bot.id)).unwrap();
             for m in msgs {
                 thread::append_message(&core, thread_id, m).unwrap();
             }

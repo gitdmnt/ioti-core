@@ -387,7 +387,7 @@ mod tests {
                 c.execute_batch(&format!(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'p/m', 0);
                      INSERT INTO projects(id, name, path, default_branch, created_at) VALUES (1, 'alpha', '{pa}', 'main', 0), (2, 'beta', '{pb}', 'main', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (11, 'task', 1, 0), (12, 'task', 1, 0), (13, 'task', 1, 0), (14, 'task', 1, 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (11, 1, 0), (12, 1, 0), (13, 1, 0), (14, 1, 0);
                      INSERT INTO tasks(id, bot_id, thread_id, title, model, status, created_at, updated_at) VALUES
                        (1, 1, 11, 'one', 'p/m', 'done', 0, 0), (2, 1, 12, 'two', 'p/m', 'done', 0, 0),
                        (3, 1, 13, 'three', 'p/m', 'done', 0, 0), (4, 1, 14, 'four', 'p/m', 'done', 0, 0);

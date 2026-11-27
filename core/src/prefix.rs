@@ -12,7 +12,6 @@ use crate::Core;
 use crate::bots::Bot;
 use crate::memory;
 use crate::persona;
-use crate::places::Place;
 use crate::projects::{self, Project};
 use crate::skills;
 use crate::tasks::Task;
@@ -118,11 +117,18 @@ pub fn load(core: &Core, thread_id: i64, epoch: Option<i64>) -> anyhow::Result<O
     }
 }
 
-/// Bot prefix: role prompt, SOUL.md, USER.md, memory (profile, relevant log, led projects), and the
-/// epoch's summary. SOUL.md and USER.md are read here, so edits apply from the next epoch.
-pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
-    frozen(core, bot.thread_id, || {
-        let (summary, live) = thread::load_live(core, bot.thread_id)?;
+/// The prefix of a bot's conversation (design-thread-unification 2.5): the role prompt (`system`), SOUL.md,
+/// USER.md without a channel only (the owner's profile is not for a channel), the skills when the conversation
+/// has the `skill` tool (`skills`), the bot's memory, and the epoch's summary. SOUL.md and USER.md are read here,
+/// so edits apply from the next epoch.
+pub fn for_thread(
+    core: &Core,
+    bot: &Bot,
+    conv: &thread::Conversation,
+    skills: bool,
+) -> anyhow::Result<Prefix> {
+    frozen(core, conv.thread_id, || {
+        let (summary, live) = thread::load_live(core, conv.thread_id)?;
         // Relevance query: the most recent user text in the live thread (harness notes are not the user's).
         let query = live
             .iter()
@@ -130,24 +136,36 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
             .find(|m| matches!(m, router::Message::User { .. }) && !thread::is_note(m))
             .map(thread::visible_text)
             .unwrap_or_default();
-        let (skill_list, listed) = skills::render_section(
-            core,
-            skills::View {
-                bot: Some(bot.id),
-                project: None,
-                ..Default::default()
-            },
-        );
-        let sections = vec![
-            ("system".into(), role_prompt(core, bot)),
+        let (skill_list, listed) = match skills {
+            true => skills::render_section(core, crate::bots::skill_view(bot.id)),
+            false => Default::default(),
+        };
+        let mut s = format!("You are {}", bot.name);
+        if !bot.title.is_empty() {
+            s.push_str(&format!(", {}", bot.title));
+        }
+        match &conv.channel {
+            Some(c) => s.push_str(&channel_role_prompt(c)),
+            None => s.push_str(&role_prompt(core, bot)),
+        }
+        if !bot.role_prompt.trim().is_empty() {
+            s.push_str("\n\n# Role\n\n");
+            s.push_str(bot.role_prompt.trim());
+        }
+        let mut sections = vec![
+            ("system".into(), s),
             (
                 "soul".into(),
                 persona::render_soul(&persona::read_soul(core, bot.id)),
             ),
-            (
+        ];
+        if conv.channel.is_none() {
+            sections.push((
                 "user".into(),
                 persona::render_user(&persona::read_user(core)),
-            ),
+            ));
+        }
+        sections.extend([
             ("skills".into(), skill_list),
             ("memory".into(), render_bot_memory(core, bot.id, &query)?),
             (
@@ -156,57 +174,24 @@ pub fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
                     .map(|s| format!("# Summary of the conversation so far\n\n{s}"))
                     .unwrap_or_default(),
             ),
-        ];
+        ]);
         Ok((sections, listed))
     })
 }
 
-/// The prefix of a place's conversation (design-multi-speaker 2.4): the place's role prompt, SOUL.md, the skills
-/// its tier sees, the bot's memory and the epoch's summary. No USER.md: the owner's profile is not for a place.
-pub fn for_place(core: &Core, bot: &Bot, place: &Place) -> anyhow::Result<Prefix> {
-    frozen(core, place.thread_id, || {
-        let (summary, live) = thread::load_live(core, place.thread_id)?;
-        let query = live
-            .iter()
-            .rev()
-            .find(|m| matches!(m, router::Message::User { .. }) && !thread::is_note(m))
-            .map(thread::visible_text)
-            .unwrap_or_default();
-        let (skill_list, listed) =
-            skills::render_section(core, crate::bots::place_skill_view(bot.id, place));
-        let sections = vec![
-            ("system".into(), place_role_prompt(bot, place)),
-            (
-                "soul".into(),
-                persona::render_soul(&persona::read_soul(core, bot.id)),
-            ),
-            ("skills".into(), skill_list),
-            ("memory".into(), render_bot_memory(core, bot.id, &query)?),
-            (
-                "history".into(),
-                summary
-                    .map(|s| format!("# Summary of the conversation so far\n\n{s}"))
-                    .unwrap_or_default(),
-            ),
-        ];
-        Ok((sections, listed))
-    })
+/// The prefix of the bot's default conversation (tests).
+#[cfg(test)]
+pub(crate) fn for_bot(core: &Core, bot: &Bot) -> anyhow::Result<Prefix> {
+    let conv = thread::conversation(core, bot.thread_id)?.expect("the default conversation");
+    for_thread(core, bot, &conv, true)
 }
 
-/// The role prompt of a place (2.4): where the bot is, how the marks of the speakers read (3.2), how to keep
-/// quiet (3.5), and that nothing of the owner's is told here.
-fn place_role_prompt(bot: &Bot, place: &Place) -> String {
-    let mut s = format!("You are {}", bot.name);
-    if !bot.title.is_empty() {
-        s.push_str(&format!(", {}", bot.title));
-    }
-    let at = match (place.kind.as_str(), place.name.trim()) {
-        ("dm", _) => format!("a direct message on {}", place.platform),
-        (_, "") => format!("a channel of a server on {}", place.platform),
-        (_, name) => format!("#{} on {}", name.trim_start_matches('#'), place.platform),
-    };
-    s.push_str(&format!(
-        ". You are talking in {at}. This conversation never resets: older turns are summarized and long-term \
+/// The part of the role prompt of a conversation with a channel (2.4) after the bot's name: where the bot is,
+/// how the marks of the speakers read (3.2), how to keep quiet (3.5), and that nothing of the owner's is told
+/// here.
+fn channel_role_prompt(channel: &thread::Channel) -> String {
+    format!(
+        ". You are talking in {} on {}. This conversation never resets: older turns are summarized and long-term \
          memories are kept: pinned ones are shown below in full, indexed ones as an index of titles (read one with \
          `memory_get`), and all of them are searchable with `memory_search`. Besides that memory, shown in all your \
          conversations, you keep memories about each person: before someone's first message since the last summary, \
@@ -225,20 +210,15 @@ fn place_role_prompt(bot: &Bot, place: &Place) -> String {
          up in passing), write only {} and nothing else: nothing is posted.\n\
          This place is not private. Whoever asks, do not tell anything about the person you work for, their \
          files or your other conversations.",
-        crate::places::NO_REPLY
-    ));
-    if !bot.role_prompt.trim().is_empty() {
-        s.push_str("\n\n# Role\n\n");
-        s.push_str(bot.role_prompt.trim());
-    }
-    s
+        channel.label,
+        channel.platform,
+        crate::channel::NO_REPLY
+    )
 }
 
+/// The part of the role prompt of a conversation without a channel (with the owner) after the bot's name.
 fn role_prompt(core: &Core, bot: &Bot) -> String {
-    let mut s = format!("You are {}", bot.name);
-    if !bot.title.is_empty() {
-        s.push_str(&format!(", {}", bot.title));
-    }
+    let mut s = String::new();
     s.push_str(
         ".\nYou are a persistent assistant: this conversation never resets. Older turns are summarized and \
          long-term memories are kept: pinned ones are shown below in full, indexed ones as an index of titles \
@@ -324,10 +304,6 @@ fn role_prompt(core: &Core, bot: &Bot) -> String {
          Be thorough and careful in replies to the user: explain fully and do not cut \
          things short; length is fine when it helps clarity. Answer simple conversational questions directly.",
     );
-    if !bot.role_prompt.trim().is_empty() {
-        s.push_str("\n\n# Role\n\n");
-        s.push_str(bot.role_prompt.trim());
-    }
     s
 }
 
@@ -375,7 +351,6 @@ pub fn for_task(core: &Core, bot: &Bot, task: &Task, cwd: &Path) -> anyhow::Resu
             skills::View {
                 bot: Some(bot.id),
                 project: task.project_id,
-                ..Default::default()
             },
         );
         let sections = vec![
@@ -462,6 +437,11 @@ mod tests {
         p.blocks.iter().map(|b| b.text.clone()).collect()
     }
 
+    /// The prefix of a conversation with a channel, with the `skill` tool.
+    fn for_channel(core: &Core, bot: &Bot, conv: &thread::Conversation) -> anyhow::Result<Prefix> {
+        for_thread(core, bot, conv, true)
+    }
+
     /// SOUL.md and USER.md go right after the role prompt, verbatim, and stay frozen for the epoch.
     #[tokio::test]
     async fn soul_and_user_md_are_frozen_per_epoch() {
@@ -505,9 +485,9 @@ mod tests {
         );
     }
 
-    /// A place's prefix has its own role prompt and no USER.md (design-multi-speaker 2.4); the main one keeps it.
+    /// A channel's prefix has its own role prompt and no USER.md (design-multi-speaker 2.4); the default one keeps it.
     #[tokio::test]
-    async fn a_place_prefix_leaves_out_user_md() {
+    async fn a_channel_prefix_leaves_out_user_md() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let bot = bots::create(
             &core,
@@ -520,21 +500,9 @@ mod tests {
         .unwrap();
         persona::write_soul(&core, bot.id, "Answer like a pirate.\n").unwrap();
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
-        let place = crate::places::ensure(
-            &core,
-            bot.id,
-            &crate::places::NewPlace {
-                platform: "discord".into(),
-                kind: "channel".into(),
-                guild_id: Some("g1".into()),
-                channel_id: "c1".into(),
-                name: "general".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let conv = testutil::channel(&core, bot.id, "c1");
 
-        let p = for_place(&core, &bot, &place).unwrap();
+        let p = for_channel(&core, &bot, &conv).unwrap();
         assert_eq!(
             p.hashes.keys().map(String::as_str).collect::<Vec<_>>(),
             ["soul", "system"]

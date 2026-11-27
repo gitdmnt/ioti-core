@@ -357,7 +357,7 @@ mod tests {
         db.with(|c| {
             c.execute_batch(
                 "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'p/m', 0);
-                 INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0);",
+                 INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0); UPDATE bots SET thread_id = 1 WHERE id = 1;",
             )?;
             for (id, body) in [
                 (1, message(&format!("Full output saved to {o}/tool-outputs/7/c1.txt. zebra"))),

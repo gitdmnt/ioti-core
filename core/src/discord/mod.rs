@@ -7,7 +7,7 @@
 //!   filled in when the token is saved), `server_mentions` (also answer an owner's @mention in a server channel;
 //!   DMs always work) and the public-server settings (`guilds`, `default_mode`, `channels`, `call_names`,
 //!   `member_dms`, `blocked_users`; `route` sorts each message, design-multi-speaker 6.2). Read per message, so
-//!   edits apply at once. Only the owner's main-conversation messages are taken so far; places come with P7.
+//!   edits apply at once. Only the owner's main-conversation messages are taken so far; channels come with P7.
 //! - `discord_state` setting (internal, ids only): per bot, the channel the user last wrote from, the newest
 //!   message taken, whether the first DM was sent and the profile last synced.
 //!
@@ -105,10 +105,25 @@ pub struct ChannelConfig {
     /// Percent chance of answering a message not aimed at the bot, in `listen` (default 30).
     #[serde(default)]
     pub reply_rate: Option<u8>,
-    #[serde(default)]
-    pub tier: crate::places::Tier,
-    #[serde(default)]
-    pub image: bool,
+}
+
+/// The tools a conversation in a Discord channel starts with (design-thread-unification 3.4.4): web search,
+/// web_fetch (of public addresses only, as in every channel), memory and skills. No files, shell, tasks, reports,
+/// forms, routines, letters or skill writing: whoever talks there could use them. The owner adds more by name.
+pub const CHANNEL_DEFAULT: &[&str] = &[
+    "memory_add",
+    "memory_get",
+    "memory_remove",
+    "memory_search",
+    "memory_update",
+    "skill",
+    "web_fetch",
+    "web_search",
+];
+
+/// `CHANNEL_DEFAULT` as `thread::ensure_channel` takes it.
+pub fn channel_default() -> Vec<String> {
+    CHANNEL_DEFAULT.iter().map(|s| s.to_string()).collect()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -119,7 +134,7 @@ pub struct BotConfig {
     /// Answer an owner's @mention in a server that is not public (DMs always).
     #[serde(default = "yes")]
     pub server_mentions: bool,
-    /// Servers where everyone talks in places. Empty: no public conversation.
+    /// Servers where everyone talks in channels. Empty: no public conversation.
     #[serde(default)]
     pub guilds: Vec<String>,
     #[serde(default)]
@@ -660,9 +675,9 @@ async fn inbox(core: Weak<Core>, live: Arc<Live>, mut rx: mpsc::UnboundedReceive
     }
 }
 
-/// A place: a server channel, or the DM of a non-owner (design-multi-speaker 2.1).
+/// A channel: a server channel, or the DM of a non-owner (design-multi-speaker 2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlaceKey {
+pub struct ChannelKey {
     pub guild_id: Option<u64>,
     pub channel_id: u64,
 }
@@ -673,13 +688,13 @@ enum Route {
     Ignore,
     /// The main conversation.
     Main,
-    /// Starts a turn in the place's conversation.
-    Place {
-        place: PlaceKey,
+    /// Starts a turn in the channel's conversation.
+    Channel {
+        channel: ChannelKey,
         addressed: bool,
     },
-    /// Only context of the place.
-    Ambient(PlaceKey),
+    /// Only context of the channel.
+    Ambient(ChannelKey),
 }
 
 fn listed(list: &[String], id: u64) -> bool {
@@ -727,15 +742,15 @@ fn route(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage, roll: u8) ->
     }
     let owner = listed(&cfg.owners, m.author.id.get());
     let Some(guild) = m.guild_id else {
-        let place = PlaceKey {
+        let channel = ChannelKey {
             guild_id: None,
             channel_id: m.channel_id.get(),
         };
         return if owner {
             Route::Main
         } else if cfg.member_dms {
-            Route::Place {
-                place,
+            Route::Channel {
+                channel,
                 addressed: true,
             }
         } else {
@@ -750,15 +765,15 @@ fn route(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage, roll: u8) ->
             Route::Ignore
         };
     };
-    let place = PlaceKey {
+    let channel = ChannelKey {
         guild_id: Some(guild.get()),
         channel_id: m.channel_id.get(),
     };
     let to_bot = addressed(cfg, me, m);
     match mode {
         Mode::Off => Route::Ignore,
-        _ if to_bot => Route::Place {
-            place,
+        _ if to_bot => Route::Channel {
+            channel,
             addressed: true,
         },
         Mode::Mention => Route::Ignore,
@@ -769,12 +784,12 @@ fn route(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage, roll: u8) ->
                 .and_then(|c| c.reply_rate)
                 .unwrap_or(DEFAULT_REPLY_RATE);
             if roll < rate {
-                Route::Place {
-                    place,
+                Route::Channel {
+                    channel,
                     addressed: false,
                 }
             } else {
-                Route::Ambient(place)
+                Route::Ambient(channel)
             }
         }
     }
@@ -938,7 +953,7 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
             }
             continue;
         }
-        // Places (`Place`, `Ambient`) are not connected yet (P7, P8).
+        // Channels (`Channel`, `Ambient`) are not connected yet (P7, P8).
         if route(&cfg, me, m, rand::random_range(0..100)) != Route::Main {
             continue;
         }

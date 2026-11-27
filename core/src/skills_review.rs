@@ -285,8 +285,9 @@ pub fn sweep(core: &Core) -> anyhow::Result<()> {
             [],
         )?;
         let mut st = c.prepare(
-            "SELECT id FROM threads t WHERE kind = 'skill' AND (EXISTS (SELECT 1 FROM events WHERE thread_id = t.id)
-               OR EXISTS (SELECT 1 FROM journal WHERE thread_id = t.id))",
+            "SELECT DISTINCT thread_id FROM skill_reviews r WHERE thread_id IS NOT NULL
+               AND (EXISTS (SELECT 1 FROM events WHERE thread_id = r.thread_id)
+                 OR EXISTS (SELECT 1 FROM journal WHERE thread_id = r.thread_id))",
         )?;
         let ids = st
             .query_map([], |r| r.get(0))?
@@ -329,7 +330,6 @@ impl Review {
         View {
             bot: Some(self.bot.id),
             project: self.task.project_id,
-            ..Default::default()
         }
     }
 
@@ -352,7 +352,17 @@ impl Review {
     async fn run(self, row: i64, fork: Option<Fork>) {
         let id = self.task.id;
         let method = if fork.is_some() { "fork" } else { "summary" };
-        let result = match thread::create(&self.core, "skill", Some(self.bot.id)) {
+        let made = thread::create(&self.core, Some(self.bot.id)).and_then(|thread_id| {
+            // The review's row points at its thread (design-thread-unification 2.6), for `sweep`.
+            self.core.db.with(|c| {
+                c.execute(
+                    "UPDATE skill_reviews SET thread_id = ?1 WHERE id = ?2",
+                    params![thread_id, row],
+                )?;
+                Ok(thread_id)
+            })
+        });
+        let result = match made {
             Ok(thread_id) => {
                 let r = self.steps(thread_id, fork).await;
                 clear(&self.core, thread_id);

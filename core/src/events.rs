@@ -35,10 +35,10 @@ pub enum CoreEvent {
         bot_id: i64,
         status: String,
     },
-    /// The status of a place's conversation (`places.rs`), the same values as `BotStatus`. Kept in memory only:
-    /// `bots.status` is the main conversation's.
-    PlaceStatus {
-        place_id: i64,
+    /// The status of a conversation with a channel (`thread::Conversation`), the same values as `BotStatus`.
+    /// Kept in memory only: `bots.status` is the default conversation's.
+    ChannelStatus {
+        thread_id: i64,
         bot_id: i64,
         status: String,
     },

@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS forget_jobs (
   target TEXT NOT NULL,
   state TEXT NOT NULL,
   plan TEXT NOT NULL DEFAULT '{}',
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  thread_id INTEGER REFERENCES threads(id) ON DELETE SET NULL -- the agent's thread while it runs; NULL after
 );
 -- Audit keeps counts only.
 CREATE TABLE IF NOT EXISTS forget_audit (

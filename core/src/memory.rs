@@ -37,7 +37,7 @@ pub enum Scope {
     /// The bot's global memory: read in all its conversations, written from any of them.
     Bot(i64),
     Project(i64),
-    /// What a bot keeps about one speaker (`speakers.id`, shared by all bots): read when they speak in a place.
+    /// What a bot keeps about one speaker (`speakers.id`, shared by all bots): read when they speak in a channel.
     Speaker {
         bot: i64,
         speaker: i64,
@@ -1426,7 +1426,7 @@ enum Op {
         #[serde(default)]
         expires_in: Option<String>,
     },
-    /// In a place: a memory about `speaker` (`s3`), one of the turn's speakers.
+    /// In a channel: a memory about `speaker` (`s3`), one of the turn's speakers.
     SpeakerAdd {
         speaker: Value,
         #[serde(default)]
@@ -1481,8 +1481,8 @@ Items marked [needs review] may be outdated: replace, demote (set visibility) or
 Rules: only replace/set/remove ids listed below; prefer replace over add when a fact changed; \
 skip small talk and anything already stored; reply {\"ops\": []} when nothing is worth remembering.";
 
-/// The update pass of a place's turn (design-multi-speaker 4.4): no USER.md, three kinds of memory.
-const UPDATE_PLACE_PROMPT: &str = "You maintain the long-term memory of a persistent assistant that talks in a place \
+/// The update pass of a channel's turn (design-multi-speaker 4.4): no USER.md, three kinds of memory.
+const UPDATE_CHANNEL_PROMPT: &str = "You maintain the long-term memory of a persistent assistant that talks in a place \
 where several people speak. In the latest turn each message is wrapped in <msg from=\"name\" speaker=\"s3\" ...>: \
 `speaker` is a short id that stays the same for the same person while names change. \
 Read the current memory items and the latest turn, then reply with ONLY a JSON object:\n\
@@ -1513,7 +1513,7 @@ pub async fn update_pass(
     update_pass_in(core, bot_id, false, model, effort, turn).await
 }
 
-/// One memory section the update pass shows: its heading (a place's sections only), its pinned memories and
+/// One memory section the update pass shows: its heading (a channel's sections only), its pinned memories and
 /// the indexed ones relevant to the turn.
 struct Section {
     label: String,
@@ -1521,9 +1521,9 @@ struct Section {
     related: Vec<Memory>,
 }
 
-/// The `s3` a place's prompts show for a speaker, with the name last seen.
+/// The `s3` a channel's prompts show for a speaker, with the name last seen.
 pub(crate) fn speaker_label(core: &Core, speaker: i64) -> String {
-    match crate::places::speaker_name(core, speaker) {
+    match crate::channel::speaker_name(core, speaker) {
         Some(name) if !name.trim().is_empty() => format!("s{speaker} ({})", name.trim()),
         _ => format!("s{speaker}"),
     }
@@ -1541,24 +1541,24 @@ fn parse_speaker(v: &Value) -> Option<i64> {
 /// Post-turn update pass: one LLM call shown the pinned memories, the indexed ones relevant to the turn and the
 /// stale ones (with ids) plus the turn. Replace, set and remove ops may only target the ids that were shown.
 /// In the main conversation it sees the bot's own memory and USER.md, and user_add/user_rewrite ops edit
-/// USER.md (`persona::apply_user_ops`, size capped). After a place's turn (`place`; design-multi-speaker 4.4)
+/// USER.md (`persona::apply_user_ops`, size capped). After the turn of a conversation with a channel (`in_channel`; design-multi-speaker 4.4)
 /// the people talking are not the owner, so it never sees or writes USER.md (user_add/user_rewrite are
 /// rejected); it sees the global memory and what the bot keeps about each speaker of the turn (the marks of
 /// its messages), `add` writes the global memory and `speaker_add` what the bot keeps about a speaker.
 pub async fn update_pass_in(
     core: &Core,
     bot_id: i64,
-    place: bool,
+    in_channel: bool,
     model: &Model,
     effort: Option<router::Effort>,
     turn: &[Message],
 ) -> anyhow::Result<UpdateReport> {
-    let scopes: Vec<(Scope, String)> = match place {
+    let scopes: Vec<(Scope, String)> = match in_channel {
         false => vec![(Scope::Bot(bot_id), String::new())],
         true => {
             let mut speakers: Vec<i64> = Vec::new();
             for m in turn.iter().filter(|m| matches!(m, Message::User { .. })) {
-                for s in crate::places::speakers_in(&thread::visible_text(m)) {
+                for s in crate::channel::speakers_in(&thread::visible_text(m)) {
                     if !speakers.contains(&s) {
                         speakers.push(s);
                     }
@@ -1615,9 +1615,8 @@ pub async fn update_pass_in(
         }
     };
 
-    let in_place = place;
     let mut prompt = String::new();
-    if in_place {
+    if in_channel {
         for s in &sections {
             prompt.push_str(&format!(
                 "# {}\n\n## Pinned\n\n{}\n## Related indexed\n\n{}\n",
@@ -1660,8 +1659,8 @@ pub async fn update_pass_in(
 
     let ctx = Context {
         system: vec![SystemBlock {
-            text: if in_place {
-                UPDATE_PLACE_PROMPT
+            text: if in_channel {
+                UPDATE_CHANNEL_PROMPT
             } else {
                 UPDATE_PROMPT
             }
@@ -1694,14 +1693,14 @@ pub async fn update_pass_in(
 
     let mut report = UpdateReport::default();
     let vis_of = |id: i64| get(core, id).ok().map(|m| m.visibility);
-    // Where an add goes: the bot's own memory; a speaker_add (a place's turn only) what it keeps about a speaker.
+    // Where an add goes: the bot's own memory; a speaker_add (a channel's turn only) what it keeps about a speaker.
     let target = |speaker: Option<&Value>| -> anyhow::Result<Scope> {
         let Some(v) = speaker else {
             return Ok(Scope::Bot(bot_id));
         };
-        anyhow::ensure!(place, "speaker_add is for a place's turn");
+        anyhow::ensure!(in_channel, "speaker_add is for a place's turn");
         let speaker = parse_speaker(v)
-            .filter(|&s| crate::places::speaker_name(core, s).is_some())
+            .filter(|&s| crate::channel::speaker_name(core, s).is_some())
             .ok_or_else(|| anyhow::anyhow!("speaker `{v}` is no known speaker id like s3"))?;
         Ok(Scope::Speaker {
             bot: bot_id,
@@ -1711,7 +1710,7 @@ pub async fn update_pass_in(
     let mut user_ops = Vec::new();
     for op in ops {
         let (name, visibility, result) = match op {
-            Op::UserAdd { .. } | Op::UserRewrite { .. } if in_place => (
+            Op::UserAdd { .. } | Op::UserRewrite { .. } if in_channel => (
                 "rejected",
                 None,
                 Err(anyhow::anyhow!("USER.md is not written from a place")),
@@ -1805,7 +1804,7 @@ pub async fn update_pass_in(
             }
         }
     }
-    if in_place {
+    if in_channel {
         return Ok(report);
     }
     let n = user_ops.len();
@@ -2487,8 +2486,8 @@ mod tests {
         assert_eq!(llm.seen.lock().unwrap().len(), 3, "update, update, tidy");
     }
 
-    /// A place of bot `b` and speakers 7 and 9 (design-multi-speaker 4).
-    fn place_and_speakers(core: &Core, b: i64) -> crate::places::Place {
+    /// A channel of bot `b` and speakers 7 and 9 (design-multi-speaker 4).
+    fn channel_and_speakers(core: &Core, b: i64) -> crate::thread::Conversation {
         core.db
             .with(|c| {
                 c.execute_batch(
@@ -2498,19 +2497,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        crate::places::ensure(
-            core,
-            b,
-            &crate::places::NewPlace {
-                platform: "discord".into(),
-                kind: "channel".into(),
-                guild_id: Some("g".into()),
-                channel_id: "c1".into(),
-                name: "general".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap()
+        testutil::channel(core, b, "c1")
     }
 
     /// The global memory (`Scope::Bot`) leaves out the speaker memories the bot also owns, so the main
@@ -2519,7 +2506,7 @@ mod tests {
     fn speaker_memories_stay_out_of_the_global_memory() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let b = bot(&core);
-        place_and_speakers(&core, b);
+        channel_and_speakers(&core, b);
         let global = put(&core, Scope::Bot(b), "pinned", "the kestrel global fact");
         let about = Scope::Speaker { bot: b, speaker: 7 };
         let arx = put(&core, about, "pinned", "the kestrel likes arx");
@@ -2544,11 +2531,11 @@ mod tests {
         assert_eq!(scopes(&core, b).unwrap(), [Scope::Bot(b), about]);
     }
 
-    /// A place's update pass never reads or writes USER.md: user_add and user_rewrite are rejected. It shows the
+    /// A channel's update pass never reads or writes USER.md: user_add and user_rewrite are rejected. It shows the
     /// global memory and that of the turn's speakers (s7), and writes the global memory and a speaker's; an
     /// unknown speaker id is rejected.
     #[tokio::test]
-    async fn a_place_update_pass_leaves_user_md_alone() {
+    async fn a_channel_update_pass_leaves_user_md_alone() {
         let ops = r##"{"ops":[
             {"op":"user_add","text":"- arx likes tea"},
             {"op":"user_rewrite","text":"- arx"},
@@ -2559,11 +2546,11 @@ mod tests {
             {"op":"speaker_add","speaker":"s42","text":"nobody"}]}"##;
         let (core, llm, _dir) = testutil::core(vec![ScriptedLlm::text(ops)], 200_000);
         let b = bot(&core);
-        place_and_speakers(&core, b);
+        channel_and_speakers(&core, b);
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
         let turn = vec![Message::User {
             content: vec![router::Content::Text {
-                text: crate::places::mark("arx", 7, 0, true, "I like tea, call me arx-chan"),
+                text: crate::channel::mark("arx", 7, 0, true, "I like tea, call me arx-chan"),
             }],
             timestamp: 0,
         }];
@@ -2617,7 +2604,7 @@ mod tests {
     fn forget_speaker_deletes_their_memories_and_cards() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let (b, other) = (bot(&core), bot(&core));
-        let p = place_and_speakers(&core, b);
+        let p = channel_and_speakers(&core, b);
         put(
             &core,
             Scope::Speaker { bot: b, speaker: 7 },

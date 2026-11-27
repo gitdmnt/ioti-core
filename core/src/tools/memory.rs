@@ -57,16 +57,16 @@ fn owned(core: &Core, bot_id: i64, id: i64) -> Result<Memory, ToolOutput> {
     }
 }
 
-/// A memory tool's definition for the main conversation or (`place`) a place's.
+/// A memory tool's definition for the main conversation or (`channel`) a channel's.
 pub(super) trait Describe {
-    fn describe(&self, place: bool) -> ToolDef;
+    fn describe(&self, channel: bool) -> ToolDef;
 }
 
-/// A memory tool as a place's conversation lists it: the same tool, described for a place (`Describe`): no
-/// USER.md, and memory_add takes a `scope`. The call finds the place from `ToolCx::thread_id`.
-pub struct InPlace<T>(pub T);
+/// A memory tool as a channel's conversation lists it: the same tool, described for a channel (`Describe`): no
+/// USER.md, and memory_add takes a `scope`. The call finds the channel from `ToolCx::thread_id`.
+pub struct InChannel<T>(pub T);
 
-impl<T: Tool + Describe> Tool for InPlace<T> {
+impl<T: Tool + Describe> Tool for InChannel<T> {
     fn def(&self) -> ToolDef {
         self.0.describe(true)
     }
@@ -107,10 +107,10 @@ fn search_schema() -> Value {
 }
 
 impl Describe for Search {
-    fn describe(&self, place: bool) -> ToolDef {
+    fn describe(&self, channel: bool) -> ToolDef {
         ToolDef {
             name: SEARCH.into(),
-            description: if place {
+            description: if channel {
                 "Search your long-term memory (every visibility, including `search` memories that are not in \
                 your prompt), the memory of projects you lead and what you keep about people. Returns \
                 `(#id, visibility[, project 2 | about s3]) [title] text` lines."
@@ -195,7 +195,7 @@ fn when(ms: Option<i64>) -> String {
 }
 
 impl Describe for Get {
-    fn describe(&self, _place: bool) -> ToolDef {
+    fn describe(&self, _channel: bool) -> ToolDef {
         ToolDef {
             name: GET.into(),
             description: "Read one memory in full by id (body, title, visibility, expiry, triggers), e.g. an entry \
@@ -252,9 +252,9 @@ impl Tool for Get {
 }
 
 /// Shared by memory_add and memory_update: the visibility, title, expiry, trigger and note fields.
-/// `place`: for a place's conversation, which has no USER.md.
-fn change_properties(place: bool) -> serde_json::Map<String, Value> {
-    let visibility = if place {
+/// `channel`: for a channel's conversation, which has no USER.md.
+fn change_properties(channel: bool) -> serde_json::Map<String, Value> {
+    let visibility = if channel {
         "pinned = full text always in your prompt (durable knowledge needed in most conversations; small budget, keep few and short); \
          indexed = only the title is in your prompt, read the body with memory_get (default); \
          search = found only with memory_search."
@@ -347,31 +347,28 @@ struct AddArgs {
     invalidate_note: Option<String>,
 }
 
-fn add_schema(place: bool) -> Value {
-    let mut p = change_properties(place);
+fn add_schema(channel: bool) -> Value {
+    let mut p = change_properties(channel);
     p.insert(
         "text".into(),
         json!({ "type": "string", "description": "One self-contained fact." }),
     );
     p.insert("project_id".into(), json!({ "type": "integer", "description": "Store in a project you lead instead of your own memory." }));
-    if place {
+    if channel {
         p.insert("scope".into(), json!({ "type": "string", "description": "Where to store it: `global` (default; shown in all your conversations) or `speaker:s3` (what you keep about s3, shown when they speak)." }));
     }
     json!({ "type": "object", "properties": p, "required": ["text"] })
 }
 
-/// Whether `thread_id` is a place's conversation (not the main one nor a task's).
-fn in_place(core: &Core, thread_id: i64) -> bool {
-    crate::places::by_thread(core, thread_id)
-        .ok()
-        .flatten()
-        .is_some()
+/// Whether `thread_id` is a channel's conversation (not the main one nor a task's).
+fn in_channel(core: &Core, thread_id: i64) -> bool {
+    crate::thread::has_channel(core, thread_id).unwrap_or(false)
 }
 
-/// Where memory_add writes: the bot's own memory, or `project_id` a project it leads; in a place `scope` may
+/// Where memory_add writes: the bot's own memory, or `project_id` a project it leads; in a channel `scope` may
 /// name a speaker's instead (design-multi-speaker 4.1).
-fn add_scope(core: &Core, bot_id: i64, place: bool, a: &AddArgs) -> Result<Scope, ToolOutput> {
-    let scope = match (place, a.scope.as_deref().map(str::trim)) {
+fn add_scope(core: &Core, bot_id: i64, channel: bool, a: &AddArgs) -> Result<Scope, ToolOutput> {
+    let scope = match (channel, a.scope.as_deref().map(str::trim)) {
         (false, _) | (true, None | Some("" | "global")) => {
             a.project_id.map_or(Scope::Bot(bot_id), Scope::Project)
         }
@@ -385,7 +382,7 @@ fn add_scope(core: &Core, bot_id: i64, place: bool, a: &AddArgs) -> Result<Scope
                 .trim()
                 .strip_prefix('s')
                 .and_then(|n| n.parse::<i64>().ok())
-                .filter(|&id| crate::places::speaker_name(core, id).is_some());
+                .filter(|&id| crate::channel::speaker_name(core, id).is_some());
             let Some(speaker) = speaker else {
                 return Err(ToolOutput::error(format!(
                     "Unknown scope `{s}`. Use `global`, or `speaker:s3` with the id of someone's messages."
@@ -412,13 +409,13 @@ fn add_scope(core: &Core, bot_id: i64, place: bool, a: &AddArgs) -> Result<Scope
 }
 
 impl Describe for Add {
-    fn describe(&self, place: bool) -> ToolDef {
+    fn describe(&self, channel: bool) -> ToolDef {
         ToolDef {
             name: ADD.into(),
             description: format!(
                 "Add one long-term memory. Memories are permanent unless you set an expiry or a trigger. {FROZEN}"
             ),
-            parameters: add_schema(place),
+            parameters: add_schema(channel),
         }
     }
 }
@@ -430,8 +427,8 @@ impl Tool for Add {
 
     fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let place = in_place(&self.core, cx.thread_id);
-            let a: AddArgs = match parse(ADD, args, &add_schema(place)) {
+            let channel = in_channel(&self.core, cx.thread_id);
+            let a: AddArgs = match parse(ADD, args, &add_schema(channel)) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
@@ -440,7 +437,7 @@ impl Tool for Add {
                 Ok(e) => e,
                 Err(e) => return ToolOutput::error(format!("{e:#}.")),
             };
-            let scope = match add_scope(core, self.bot_id, place, &a) {
+            let scope = match add_scope(core, self.bot_id, channel, &a) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
@@ -478,21 +475,21 @@ struct UpdateArgs {
     invalidate_note: Option<String>,
 }
 
-fn update_schema(place: bool) -> Value {
-    let mut p = change_properties(place);
+fn update_schema(channel: bool) -> Value {
+    let mut p = change_properties(channel);
     p.insert("id".into(), json!({ "type": "integer", "description": "The memory id (#id). Find ids with memory_search." }));
     p.insert("text".into(), json!({ "type": "string", "description": "The new text: one self-contained fact. Omit to keep it." }));
     json!({ "type": "object", "properties": p, "required": ["id"] })
 }
 
 impl Describe for Update {
-    fn describe(&self, place: bool) -> ToolDef {
+    fn describe(&self, channel: bool) -> ToolDef {
         ToolDef {
             name: UPDATE.into(),
             description: format!(
                 "Change one long-term memory by id; fields you omit stay as they are. {FROZEN}"
             ),
-            parameters: update_schema(place),
+            parameters: update_schema(channel),
         }
     }
 }
@@ -504,8 +501,8 @@ impl Tool for Update {
 
     fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let place = in_place(&self.core, cx.thread_id);
-            let a: UpdateArgs = match parse(UPDATE, args, &update_schema(place)) {
+            let channel = in_channel(&self.core, cx.thread_id);
+            let a: UpdateArgs = match parse(UPDATE, args, &update_schema(channel)) {
                 Ok(a) => a,
                 Err(e) => return e,
             };
@@ -553,7 +550,7 @@ fn remove_schema() -> Value {
 }
 
 impl Describe for Remove {
-    fn describe(&self, _place: bool) -> ToolDef {
+    fn describe(&self, _channel: bool) -> ToolDef {
         ToolDef {
             name: REMOVE.into(),
             description: format!("Delete one long-term memory by id. {FROZEN}"),

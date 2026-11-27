@@ -937,12 +937,10 @@ pub fn get(conn: &Connection, id: i64) -> anyhow::Result<Option<Skill>> {
 }
 
 /// Whose skills a resolution is for: a main bot (`project` None, 5.2) or a task of that bot in a project.
-/// `own_only`: the bot's own skills and nothing shared or external (a `chat` place, design-multi-speaker 5.2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct View {
     pub bot: Option<i64>,
     pub project: Option<i64>,
-    pub own_only: bool,
 }
 
 /// A skill the view sees, and the stronger skill of the same name it loses to.
@@ -961,8 +959,8 @@ impl Resolved<'_> {
 
 pub(crate) fn in_view(s: &Skill, view: View) -> bool {
     match s.scope() {
-        Scope::All => !view.own_only,
-        Scope::Project(id) => !view.own_only && view.project == Some(id),
+        Scope::All => true,
+        Scope::Project(id) => view.project == Some(id),
         Scope::Bot(id) => view.bot == Some(id),
     }
 }

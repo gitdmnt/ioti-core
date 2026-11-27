@@ -759,6 +759,24 @@ pub(crate) mod testutil {
         (core, llm, dir)
     }
 
+    /// The bot's conversation in Discord channel `id` (`#general`, on the bot's connection) with the tools a
+    /// Discord channel starts with (`discord::CHANNEL_DEFAULT`).
+    pub fn channel(core: &Core, bot_id: i64, id: &str) -> crate::thread::Conversation {
+        let channel = crate::thread::Channel {
+            platform: "discord".into(),
+            address: format!("{bot_id}/{id}"),
+            label: "#general".into(),
+        };
+        let t = crate::thread::ensure_channel(
+            core,
+            bot_id,
+            &channel,
+            &crate::discord::channel_default(),
+        )
+        .unwrap();
+        crate::thread::conversation(core, t).unwrap().unwrap()
+    }
+
     /// `ScriptedLlm`, except that the first `hang` requests stream nothing until cancelled (not recorded in `seen`).
     pub struct Hanging {
         pub inner: Arc<ScriptedLlm>,
@@ -903,7 +921,7 @@ mod tests {
     }
 
     async fn run_one(core: &Core, cwd: PathBuf, prompt: &str) -> (i64, StopReason, Context) {
-        let thread_id = thread::create(core, "task", None).unwrap();
+        let thread_id = thread::create(core, None).unwrap();
         let msg = user(prompt);
         thread::append_message(core, thread_id, &msg).unwrap();
         let p = params(core, thread_id, cwd);
@@ -1042,7 +1060,7 @@ mod tests {
     async fn interrupted_tool_calls_are_answered_not_rerun() {
         let (core, _llm, dir) = testutil::core(vec![ScriptedLlm::text("resumed")], 200_000);
         // `write` would create the file if it were re-run.
-        let thread_id = thread::create(&core, "task", None).unwrap();
+        let thread_id = thread::create(&core, None).unwrap();
         let p = params(&core, thread_id, dir.path().to_path_buf());
         let call = Message::Assistant {
             content: ScriptedLlm::tool_call(
@@ -1136,7 +1154,7 @@ mod tests {
     #[tokio::test]
     async fn a_wait_left_by_the_last_run_is_served_first() {
         let (core, llm, dir) = testutil::core(vec![ScriptedLlm::text("hi")], 200_000);
-        let thread_id = thread::create(&core, "task", None).unwrap();
+        let thread_id = thread::create(&core, None).unwrap();
         let until = now_ms() + 300;
         core.db
             .with(|c| {
@@ -1168,7 +1186,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_while_waiting_ends_the_wait() {
         let (core, _llm, dir) = testutil::core_limited(vec![], 1, Some(now_ms() + 3_600_000));
-        let thread_id = thread::create(&core, "task", None).unwrap();
+        let thread_id = thread::create(&core, None).unwrap();
         let msg = user("hello");
         thread::append_message(&core, thread_id, &msg).unwrap();
         let p = params(&core, thread_id, dir.path().to_path_buf());

@@ -1,4 +1,9 @@
 //! OWNER: CoreBots. Threads and their append-only event log (+ events_fts).
+//!
+//! A thread is a conversation or a work thread (design-thread-unification 2). A conversation is a bot's default
+//! one (`bots.thread_id`) or has a channel (`Channel`: where outside it talks, `ensure_channel`); a work thread
+//! (a task's, a forget job's, a skill review's) is pointed at by the row that uses it. A thread's tools are its
+//! `("thread", id)` row of `tool_lists` (`tools`, `set_tools`); without one nothing is taken away.
 
 use router::{Content, Message};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -36,16 +41,229 @@ pub enum EventItem {
     Summary { text: String },
 }
 
-/// kind: bot|task|forget|skill (a skill review; emptied when it ends, `skills_review.rs`)|channel (a place's
-/// conversation, `places.rs`)
-pub fn create(core: &Core, kind: &str, bot_id: Option<i64>) -> anyhow::Result<i64> {
+/// A work thread of `bot_id` (a task's, a forget job's, a skill review's): no channel, no tool list.
+pub fn create(core: &Core, bot_id: Option<i64>) -> anyhow::Result<i64> {
     core.db.with(|c| {
         c.execute(
-            "INSERT INTO threads(kind, bot_id, created_at) VALUES (?1, ?2, ?3)",
-            params![kind, bot_id, now_ms()],
+            "INSERT INTO threads(bot_id, created_at) VALUES (?1, ?2)",
+            params![bot_id, now_ms()],
         )?;
         Ok(c.last_insert_rowid())
     })
+}
+
+/// Where a conversation talks outside (design-thread-unification 3.3). Core writes it and hands it back to the
+/// entrance as it is: `address` is the entrance's own, unique per connection (Discord: `<connection>/<channel id>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    /// discord
+    pub platform: String,
+    pub address: String,
+    /// The channel's name in the prefix, as it shows there (`#general`, `a direct message`).
+    pub label: String,
+}
+
+/// A thread a bot talks in (`conversation`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub thread_id: i64,
+    pub bot_id: i64,
+    /// None: only the owner writes here.
+    pub channel: Option<Channel>,
+    /// The bot's default conversation (`bots.thread_id`): what is the bot's (status, unread, reports) goes here.
+    pub default: bool,
+}
+
+const CONVERSATION: &str = "SELECT t.id, t.bot_id, t.platform, t.address, t.label,
+       EXISTS (SELECT 1 FROM bots b WHERE b.thread_id = t.id)
+     FROM threads t";
+
+fn conversation_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Conversation>> {
+    let (thread_id, bot_id, platform, address, label, default): (
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        String,
+        bool,
+    ) = (
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    );
+    let channel = platform.zip(address).map(|(platform, address)| Channel {
+        platform,
+        address,
+        label,
+    });
+    Ok(match bot_id {
+        Some(bot_id) if default || channel.is_some() => Some(Conversation {
+            thread_id,
+            bot_id,
+            channel,
+            default,
+        }),
+        _ => None,
+    })
+}
+
+/// The conversation of `thread_id`; None for a work thread or no thread.
+pub fn conversation(core: &Core, thread_id: i64) -> anyhow::Result<Option<Conversation>> {
+    core.db.with(|c| {
+        Ok(c.query_row(
+            &format!("{CONVERSATION} WHERE t.id = ?1"),
+            [thread_id],
+            conversation_row,
+        )
+        .optional()?
+        .flatten())
+    })
+}
+
+/// Whether `thread_id` is a conversation with a channel.
+pub fn has_channel(core: &Core, thread_id: i64) -> anyhow::Result<bool> {
+    core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) > 0 FROM threads WHERE id = ?1 AND address IS NOT NULL",
+            [thread_id],
+            |r| r.get(0),
+        )?)
+    })
+}
+
+/// The bot's conversations: the default one first, then those with a channel, oldest first.
+pub fn conversations(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Conversation>> {
+    core.db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "{CONVERSATION} WHERE t.bot_id = ?1
+               AND (t.address IS NOT NULL OR t.id IN (SELECT thread_id FROM bots WHERE id = ?1))
+             ORDER BY t.address IS NOT NULL, t.id"
+        ))?;
+        let rows = st.query_map([bot_id], conversation_row)?;
+        let all: Vec<Option<Conversation>> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(all.into_iter().flatten().collect())
+    })
+}
+
+/// The bot's conversation on `channel.platform` at `channel.address`, made when new with `initial` for its tool
+/// list (design-thread-unification 3.4.4; the entrance decides it). An existing one keeps its list and takes the
+/// new label. Returns its thread.
+pub fn ensure_channel(
+    core: &Core,
+    bot_id: i64,
+    channel: &Channel,
+    initial: &[String],
+) -> anyhow::Result<i64> {
+    let list = list_json(initial)?;
+    core.db.with(|c| {
+        let tx = c.transaction()?;
+        let found: Option<(i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, bot_id FROM threads WHERE platform = ?1 AND address = ?2",
+                params![channel.platform, channel.address],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let id = match found {
+            Some((id, owner)) => {
+                anyhow::ensure!(
+                    owner == Some(bot_id),
+                    "{} {} is a conversation of another bot",
+                    channel.platform,
+                    channel.address
+                );
+                tx.execute(
+                    "UPDATE threads SET label = ?1 WHERE id = ?2",
+                    params![channel.label, id],
+                )?;
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO threads(bot_id, platform, address, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        bot_id,
+                        channel.platform,
+                        channel.address,
+                        channel.label,
+                        now_ms()
+                    ],
+                )?;
+                let id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO tool_lists(scope_kind, scope_id, tools) VALUES ('thread', ?1, ?2)",
+                    params![id, list],
+                )?;
+                id
+            }
+        };
+        tx.commit()?;
+        Ok(id)
+    })
+}
+
+/// The tool names the thread allows (`tool_lists`, design-thread-unification 3.4.2); None: no limit.
+pub fn tools(core: &Core, thread_id: i64) -> anyhow::Result<Option<Vec<String>>> {
+    let json: Option<String> = core.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT tools FROM tool_lists WHERE scope_kind = 'thread' AND scope_id = ?1",
+            [thread_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })?;
+    Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+}
+
+/// Writes the thread's tool list (None: no limit). The tools are part of the cache key, so a change starts a
+/// new epoch, which renders the prefix again too (3.4.3); the history stays.
+pub fn set_tools(core: &Core, thread_id: i64, names: Option<&[String]>) -> anyhow::Result<()> {
+    let want = names.map(list_json).transpose()?;
+    let now = tools(core, thread_id)?.map(|t| list_json(&t)).transpose()?;
+    if want == now {
+        return Ok(());
+    }
+    epoch(core, thread_id)?;
+    core.db.with(|c| {
+        match &want {
+            Some(list) => c.execute(
+                "INSERT INTO tool_lists(scope_kind, scope_id, tools) VALUES ('thread', ?1, ?2)
+                 ON CONFLICT(scope_kind, scope_id) DO UPDATE SET tools = excluded.tools",
+                params![thread_id, list],
+            )?,
+            None => c.execute(
+                "DELETE FROM tool_lists WHERE scope_kind = 'thread' AND scope_id = ?1",
+                [thread_id],
+            )?,
+        };
+        Ok(())
+    })?;
+    bump_epoch(core, thread_id)?;
+    Ok(())
+}
+
+/// Deletes the tool lists of the threads `ids_sql` selects (`?1` bound to `arg`), before the threads go: a new
+/// thread may take a deleted one's id, and must not inherit its list (3.4.1).
+pub(crate) fn delete_tools(
+    c: &Connection,
+    ids_sql: &str,
+    arg: impl rusqlite::ToSql,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        &format!("DELETE FROM tool_lists WHERE scope_kind = 'thread' AND scope_id IN ({ids_sql})"),
+        [arg],
+    )
+}
+
+/// The names sorted and once each, as JSON.
+fn list_json(names: &[String]) -> anyhow::Result<String> {
+    let mut names = names.to_vec();
+    names.sort();
+    names.dedup();
+    Ok(serde_json::to_string(&names)?)
 }
 
 /// Appends a message at the thread's current epoch, indexes its text in events_fts, emits ThreadChanged.
@@ -188,10 +406,7 @@ pub fn events(
     limit: usize,
 ) -> anyhow::Result<Vec<EventRow>> {
     core.db.with(|c| {
-        let thread_kind: String =
-            c.query_row("SELECT kind FROM threads WHERE id = ?1", [thread_id], |r| {
-                r.get(0)
-            })?;
+        let source = source_of(c, thread_id)?;
         let mut stmt = c.prepare(
             "SELECT e.id, e.epoch, e.kind, e.body, e.created_at, e.origin, s.id, s.name
              FROM events e LEFT JOIN speakers s ON s.id = e.speaker_id
@@ -228,7 +443,7 @@ pub fn events(
                 message: msg @ Message::User { .. },
             } = &item
             {
-                origin = origin.or_else(|| Some(infer_origin(&thread_kind, msg).into()));
+                origin = origin.or_else(|| Some(infer_origin(&source, msg)));
             }
             let speaker = speaker_id
                 .zip(speaker_name)
@@ -297,21 +512,32 @@ pub fn commit_compaction(
     Ok(epoch)
 }
 
-/// Origin of a user-role row stored without one (older rows, compaction tails).
-fn infer_origin(thread_kind: &str, msg: &Message) -> &'static str {
+/// Who writes the user-role rows of a thread, for `infer_origin`: a task's thread (`bot`), a channel's (its
+/// platform), a default conversation (`human`), anything else (`system`). Design-thread-unification 2.3 (15).
+fn source_of(c: &Connection, thread_id: i64) -> anyhow::Result<String> {
+    c.query_row(
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM tasks WHERE thread_id = t.id) THEN 'bot'
+                     WHEN t.platform IS NOT NULL THEN t.platform
+                     WHEN EXISTS (SELECT 1 FROM bots WHERE thread_id = t.id) THEN 'human'
+                     ELSE 'system' END
+         FROM threads t WHERE t.id = ?1",
+        [thread_id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("thread {thread_id} does not exist"))
+}
+
+/// Origin of a user-role row stored without one (older rows, compaction tails); `source` is the thread's
+/// (`source_of`).
+fn infer_origin(source: &str, msg: &Message) -> String {
     if is_note(msg) {
-        return "note";
+        return "note".into();
     }
     if visible_text(msg).starts_with("<system-input>") {
-        return "system";
+        return "system".into();
     }
-    match thread_kind {
-        "bot" => "human",
-        "task" => "bot",
-        // A place's messages come from its platform (`places.rs`); only Discord is one.
-        "channel" => "discord",
-        _ => "system",
-    }
+    source.into()
 }
 
 /// Plain text used for events_fts (text, thinking, tool args, tool results).
@@ -418,6 +644,16 @@ fn summary_text(body: &str) -> anyhow::Result<String> {
 mod tests {
     use router::{Content, Message};
 
+    /// The default conversation of a new bot.
+    fn default_thread(core: &crate::Core) -> i64 {
+        let input = crate::bots::BotInput {
+            name: "B".into(),
+            model: "test/m".into(),
+            ..Default::default()
+        };
+        crate::bots::create(core, &input).unwrap().thread_id
+    }
+
     fn user(text: &str) -> Message {
         Message::User {
             content: vec![Content::Text { text: text.into() }],
@@ -428,7 +664,7 @@ mod tests {
     #[test]
     fn events_carry_stored_or_inferred_origin() {
         let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
-        let t = super::create(&core, "bot", None).unwrap();
+        let t = default_thread(&core);
         super::append_input(&core, t, &user("hi"), "human").unwrap();
         super::append_message(&core, t, &user("<system-input>\nTask #1\n</system-input>")).unwrap();
         super::append_message(&core, t, &user("legacy")).unwrap();
@@ -443,7 +679,7 @@ mod tests {
     #[test]
     fn speaker_is_stored_and_shown() {
         let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
-        let t = super::create(&core, "bot", None).unwrap();
+        let t = default_thread(&core);
         let sid = core
             .db
             .with(|c| {
@@ -472,7 +708,7 @@ mod tests {
     #[test]
     fn row_without_speaker_json_is_unchanged() {
         let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
-        let t = super::create(&core, "bot", None).unwrap();
+        let t = default_thread(&core);
         super::append_input(&core, t, &user("hi"), "human").unwrap();
         let rows = super::events(&core, t, None, 10).unwrap();
         let v = serde_json::to_value(&rows[0]).unwrap();
@@ -485,7 +721,7 @@ mod tests {
     #[test]
     fn notes_keep_out_of_tool_exchanges_and_need_no_reply() {
         let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
-        let t = super::create(&core, "bot", None).unwrap();
+        let t = default_thread(&core);
         let call = Message::Assistant {
             content: vec![Content::ToolCall {
                 id: "c1".into(),

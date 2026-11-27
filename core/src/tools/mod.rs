@@ -56,7 +56,8 @@ pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dy
     all
 }
 
-/// `web_fetch` that reads public addresses only (`web::guard`), for a `chat` place (design-multi-speaker 5.3).
+/// `web_fetch` that reads public addresses only (`web::guard`), for a conversation with a channel
+/// (design-multi-speaker 5.3).
 pub fn public_web_fetch() -> Arc<dyn Tool> {
     Arc::new(web_fetch::WebFetch { public_only: true })
 }
@@ -98,17 +99,17 @@ pub fn memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-/// `memory_tools` as a place's conversation lists them (design-multi-speaker 4.1): described without USER.md,
-/// and memory_add takes a `scope` to write what the bot keeps about a speaker. Whether a call is in a place
-/// comes from its thread.
-pub fn place_memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
+/// `memory_tools` as a conversation with a channel lists them (design-multi-speaker 4.1): described without
+/// USER.md, and memory_add takes a `scope` to write what the bot keeps about a speaker. Whether a call is in a
+/// channel comes from its thread.
+pub fn channel_memory_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn Tool>> {
     let c = || core.clone();
     vec![
-        Arc::new(memory::InPlace(memory::Search { core: c(), bot_id })),
-        Arc::new(memory::InPlace(memory::Get { core: c(), bot_id })),
-        Arc::new(memory::InPlace(memory::Add { core: c(), bot_id })),
-        Arc::new(memory::InPlace(memory::Update { core: c(), bot_id })),
-        Arc::new(memory::InPlace(memory::Remove { core: c(), bot_id })),
+        Arc::new(memory::InChannel(memory::Search { core: c(), bot_id })),
+        Arc::new(memory::InChannel(memory::Get { core: c(), bot_id })),
+        Arc::new(memory::InChannel(memory::Add { core: c(), bot_id })),
+        Arc::new(memory::InChannel(memory::Update { core: c(), bot_id })),
+        Arc::new(memory::InChannel(memory::Remove { core: c(), bot_id })),
     ]
 }
 
@@ -187,7 +188,6 @@ pub fn skill_tool(core: &Arc<Core>, bot_id: i64, project: Option<i64>) -> Arc<dy
         crate::skills::View {
             bot: Some(bot_id),
             project,
-            ..Default::default()
         },
     )
 }

@@ -14,35 +14,32 @@ CREATE TABLE IF NOT EXISTS bots (
   memory_consolidate_pending INTEGER NOT NULL DEFAULT 0, -- 1 = pinned memory passed 80% of its budget (M10 P2 consolidates)
   status TEXT NOT NULL DEFAULT 'idle', -- idle|thinking|working|waiting|blocked|limited
   unread INTEGER NOT NULL DEFAULT 0,  -- replies that ended while the conversation was not on screen (unread.rs)
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  thread_id INTEGER REFERENCES threads(id) -- the default conversation (design-thread-unification 2.1); set at creation
 );
 
--- kind: 'bot' (the bot's eternal thread, one per bot), 'task' (one per sub-agent task, bot_id = owner), 'forget',
--- 'skill' (one per skill review, bot_id = the task's owner; emptied when the review ends), 'channel' (a place's
--- conversation, one per `places` row)
+-- A thread is a conversation or a work thread (a task's, a forget job's, a skill review's: the row using it points
+-- at it). A conversation is the default one of a bot (`bots.thread_id`) or has a channel (`platform`, `address`,
+-- `label`; design-thread-unification 3.3). `bot_id` (the bot it belongs to) is a column the host adds (db.rs
+-- ADDED_COLUMNS). Content-bearing column (forget scope): label.
 CREATE TABLE IF NOT EXISTS threads (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL,
-  bot_id INTEGER REFERENCES bots(id) ON DELETE CASCADE,
   epoch INTEGER NOT NULL DEFAULT 0,   -- compaction epoch; frozen prefix is keyed by it
-  created_at INTEGER NOT NULL
-);
-
--- A place where the bot talks besides its main conversation (design-multi-speaker 2.2): a server channel (or a
--- Discord thread in one) or a DM with someone other than the owner. One thread of kind 'channel' each.
--- Content-bearing column (forget scope): name.
-CREATE TABLE IF NOT EXISTS places (
-  id INTEGER PRIMARY KEY,
-  bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-  platform TEXT NOT NULL,            -- discord
-  kind TEXT NOT NULL,                -- channel | dm
-  guild_id TEXT,                     -- the server; NULL = a DM
-  channel_id TEXT NOT NULL,          -- for a Discord thread, the thread's id
-  name TEXT NOT NULL DEFAULT '',     -- #channel name (shown in the place's prefix)
-  tier TEXT NOT NULL DEFAULT 'chat', -- chat | full: the tools of its conversation (design-multi-speaker 5.2)
+  platform TEXT,                      -- the channel's entrance (discord); NULL = no channel
+  address TEXT,                       -- where on that entrance, unique per connection (`<connection>/<channel id>`); core never reads it
+  label TEXT NOT NULL DEFAULT '',     -- the channel's name in the prefix (`#general`, `a direct message`)
   created_at INTEGER NOT NULL,
-  UNIQUE (bot_id, platform, channel_id)
+  CHECK ((platform IS NULL) = (address IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS threads_channel ON threads(platform, address) WHERE address IS NOT NULL;
+
+-- The tools a scope allows by name (design-crate-split 5.4.1); U1 writes the `thread` scope only. No row: no limit.
+-- `scope_id` references nothing: a thread's rows go with it (`thread::delete_tools`).
+CREATE TABLE IF NOT EXISTS tool_lists (
+  scope_kind TEXT NOT NULL,
+  scope_id INTEGER NOT NULL,
+  tools TEXT NOT NULL,                -- JSON array of names, sorted; '[]' = nothing allowed
+  PRIMARY KEY (scope_kind, scope_id)
 );
 
 -- Sub-agent tasks delegated by a bot (the orchestrator). The instruction is the first user message of the task

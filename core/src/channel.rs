@@ -1,193 +1,16 @@
-//! OWNER: CoreBots. Places: where a bot talks besides its main conversation (design-multi-speaker 2).
+//! OWNER: CoreBots. What the people of a channel write, as the bot reads it (design-multi-speaker 3, 5.4).
 //!
-//! A place is a server channel (or a Discord thread in one) or a DM with someone other than the owner. Each has
-//! one thread of kind `channel`, run by a queue of its own (`bots::place_handle`). Its tier decides the tools of
-//! its conversation (`Tier`, 5.2). Several people speak there: each message reaches the model in the mark of
-//! `mark` (3.2), and the bot answers `NO_REPLY` when it has nothing to say (3.5). How much the people there
-//! may make it talk is bounded per speaker, per place and per bot (`LIMITS`, `over`, 5.4).
+//! A conversation with a channel (`thread::Conversation::channel`: a server channel, a Discord thread in one, or a
+//! DM with someone other than the owner) runs on a queue of its own (`bots::channel_handle`). Several people
+//! speak there: each message reaches the model in the mark of `mark` (3.2), and the bot answers `NO_REPLY` when
+//! it has nothing to say (3.5). How much the people there may make it talk is bounded per speaker, per channel
+//! and per bot (`LIMITS`, `over`, 5.4).
 
 use chrono::{DateTime, FixedOffset};
-use rusqlite::{OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize};
+use rusqlite::{OptionalExtension, params};
 
-use crate::{Core, now_ms, thread};
-
-/// The tools of a place's conversation (design-multi-speaker 5.2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Tier {
-    /// A public place: web search, memory and the bot's own skills; no files, shell, tasks or reports.
-    #[default]
-    Chat,
-    /// The tools of the main conversation: everyone who can speak there is trusted like the owner.
-    Full,
-}
-
-impl Tier {
-    fn as_str(self) -> &'static str {
-        match self {
-            Tier::Chat => "chat",
-            Tier::Full => "full",
-        }
-    }
-
-    fn parse(s: &str) -> Self {
-        match s {
-            "full" => Tier::Full,
-            _ => Tier::Chat,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Place {
-    pub id: i64,
-    pub bot_id: i64,
-    pub thread_id: i64,
-    /// discord
-    pub platform: String,
-    /// channel | dm
-    pub kind: String,
-    /// The server; None for a DM.
-    pub guild_id: Option<String>,
-    /// For a Discord thread, the thread's id.
-    pub channel_id: String,
-    /// `#channel` name, shown in the place's prefix.
-    pub name: String,
-    pub tier: Tier,
-    pub created_at: i64,
-}
-
-/// A place as its platform names it (`ensure`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct NewPlace {
-    pub platform: String,
-    pub kind: String,
-    #[serde(default)]
-    pub guild_id: Option<String>,
-    pub channel_id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub tier: Tier,
-}
-
-const SELECT: &str = "SELECT id, bot_id, thread_id, platform, kind, guild_id, channel_id, name, tier, created_at FROM places";
-
-fn row(r: &Row) -> rusqlite::Result<Place> {
-    Ok(Place {
-        id: r.get(0)?,
-        bot_id: r.get(1)?,
-        thread_id: r.get(2)?,
-        platform: r.get(3)?,
-        kind: r.get(4)?,
-        guild_id: r.get(5)?,
-        channel_id: r.get(6)?,
-        name: r.get(7)?,
-        tier: Tier::parse(&r.get::<_, String>(8)?),
-        created_at: r.get(9)?,
-    })
-}
-
-/// The bot's place on `new.platform` at `new.channel_id`, made with its `channel` thread when new. An existing
-/// place keeps its tier and takes the new name.
-pub fn ensure(core: &Core, bot_id: i64, new: &NewPlace) -> anyhow::Result<Place> {
-    anyhow::ensure!(
-        matches!(new.kind.as_str(), "channel" | "dm"),
-        "place kind is `channel` or `dm`, not `{}`",
-        new.kind
-    );
-    crate::bots::get(core, bot_id)?;
-    let id = core.db.with(|c| {
-        let tx = c.transaction()?;
-        let found: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM places WHERE bot_id = ?1 AND platform = ?2 AND channel_id = ?3",
-                params![bot_id, new.platform, new.channel_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let id = match found {
-            Some(id) => {
-                tx.execute(
-                    "UPDATE places SET name = ?1 WHERE id = ?2",
-                    params![new.name, id],
-                )?;
-                id
-            }
-            None => {
-                let now = now_ms();
-                tx.execute(
-                    "INSERT INTO threads(kind, bot_id, created_at) VALUES ('channel', ?1, ?2)",
-                    params![bot_id, now],
-                )?;
-                let thread_id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO places(bot_id, thread_id, platform, kind, guild_id, channel_id, name, tier, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        bot_id,
-                        thread_id,
-                        new.platform,
-                        new.kind,
-                        new.guild_id,
-                        new.channel_id,
-                        new.name,
-                        new.tier.as_str(),
-                        now
-                    ],
-                )?;
-                tx.last_insert_rowid()
-            }
-        };
-        tx.commit()?;
-        Ok(id)
-    })?;
-    get(core, id)
-}
-
-pub fn get(core: &Core, id: i64) -> anyhow::Result<Place> {
-    core.db
-        .with(|c| Ok(c.query_row(&format!("{SELECT} WHERE id = ?1"), [id], row)?))
-        .map_err(|e| anyhow::anyhow!("place {id}: {e:#}"))
-}
-
-/// The place whose conversation is `thread_id`; None for any other thread.
-pub fn by_thread(core: &Core, thread_id: i64) -> anyhow::Result<Option<Place>> {
-    core.db.with(|c| {
-        Ok(
-            c.query_row(&format!("{SELECT} WHERE thread_id = ?1"), [thread_id], row)
-                .optional()?,
-        )
-    })
-}
-
-/// The bot's places, oldest first.
-pub fn list(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Place>> {
-    core.db.with(|c| {
-        let mut st = c.prepare(&format!("{SELECT} WHERE bot_id = ?1 ORDER BY id"))?;
-        let rows = st.query_map([bot_id], row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    })
-}
-
-/// Changes the place's tier. The tool list is fixed for an epoch (the cache key), so a change starts a new
-/// epoch, which renders the prefix again too (5.1).
-pub fn set_tier(core: &Core, id: i64, tier: Tier) -> anyhow::Result<Place> {
-    let place = get(core, id)?;
-    if place.tier == tier {
-        return Ok(place);
-    }
-    core.db.with(|c| {
-        c.execute(
-            "UPDATE places SET tier = ?1 WHERE id = ?2",
-            params![tier.as_str(), id],
-        )?;
-        Ok(())
-    })?;
-    thread::bump_epoch(core, place.thread_id)?;
-    get(core, id)
-}
+use crate::Core;
+use crate::thread::Conversation;
 
 /// The speakers who wrote in the thread (`events.speaker_id`), first seen first.
 pub fn thread_speakers(core: &Core, thread_id: i64) -> anyhow::Result<Vec<i64>> {
@@ -247,7 +70,7 @@ pub fn unmark(text: &str) -> String {
         .join("\n")
 }
 
-/// What the bot writes, and nothing else, when a message in a place needs no reply (3.5). It stays in the
+/// What the bot writes, and nothing else, when a message in a channel needs no reply (3.5). It stays in the
 /// thread, so the next turn sees that the bot kept quiet; the platform sends nothing for it.
 pub const NO_REPLY: &str = "<no-reply/>";
 
@@ -256,32 +79,32 @@ pub fn is_no_reply(answer: &str) -> bool {
     answer.trim() == NO_REPLY
 }
 
-/// How much people may make the bot talk in its places (design-multi-speaker 5.4). A speaker gives quantity,
-/// never permission: the limits count messages and money, the tools stay the place's.
+/// How much people may make the bot talk in its channels (design-multi-speaker 5.4). A speaker gives quantity,
+/// never permission: the limits count messages and money, the tools stay the conversation's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
-    /// Messages one speaker may send the bot's places in the last hour; past it the bot ignores them.
+    /// Messages one speaker may send the bot's channels in the last hour; past it the bot ignores them.
     pub speaker_per_hour: u32,
-    /// Messages a place may send the bot in a day (Japan time); past it the place is closed until tomorrow.
-    pub place_per_day: u32,
-    /// Dollars the bot's place conversations may cost in a day (Japan time); past it every place is closed.
+    /// Messages a channel may send the bot in a day (Japan time); past it the channel is closed until tomorrow.
+    pub channel_per_day: u32,
+    /// Dollars the bot's channel conversations may cost in a day (Japan time); past it every channel is closed.
     pub bot_cost_per_day: f64,
 }
 
 /// The limits until the Discord settings name their own (P6).
 pub const LIMITS: Limits = Limits {
     speaker_per_hour: 20,
-    place_per_day: 200,
+    channel_per_day: 200,
     bot_cost_per_day: 5.0,
 };
 
-/// A limit a new message of a place is past (`over`).
+/// A limit a new message in a channel is past (`over`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Over {
     /// The speaker's: the bot keeps quiet to them.
     Speaker,
-    /// The place's or the bot's for the day: the bot says once that it cannot talk any more today, then keeps
-    /// quiet in the place until `until` (the next midnight in Japan, unix ms).
+    /// The channel's or the bot's for the day: the bot says once that it cannot talk any more today, then keeps
+    /// quiet in the channel until `until` (the next midnight in Japan, unix ms).
     Day { until: i64 },
 }
 
@@ -294,41 +117,41 @@ fn day_start(now: i64) -> i64 {
     (now + JST_MS).div_euclid(DAY_MS) * DAY_MS - JST_MS
 }
 
-/// The limit a new message of `speaker` in `place` at `now` is past, if any: the messages already in the bot's
-/// place conversations (`events` with their speaker and origin `discord`) and the cost of their requests
+/// The limit a new message of `speaker` in `conv` at `now` is past, if any: the messages already in the bot's
+/// conversations with a channel (`events` with their speaker and origin `discord`) and the cost of their requests
 /// (`requests` of kind `channel`). Messages still waiting for the turn are not counted yet.
 pub fn over(
     core: &Core,
-    place: &Place,
+    conv: &Conversation,
     speaker: Option<i64>,
     now: i64,
     limits: &Limits,
 ) -> anyhow::Result<Option<Over>> {
     let today = day_start(now);
-    let (by_speaker, by_place, cost) = core.db.with(|c| {
+    let (by_speaker, by_channel, cost) = core.db.with(|c| {
         let by_speaker: u32 = match speaker {
             Some(s) => c.query_row(
                 "SELECT COUNT(*) FROM events WHERE speaker_id = ?1 AND origin = 'discord' AND created_at > ?2
-                   AND thread_id IN (SELECT thread_id FROM places WHERE bot_id = ?3)",
-                params![s, now - HOUR_MS, place.bot_id],
+                   AND thread_id IN (SELECT id FROM threads WHERE bot_id = ?3 AND address IS NOT NULL)",
+                params![s, now - HOUR_MS, conv.bot_id],
                 |r| r.get(0),
             )?,
             None => 0,
         };
-        let by_place: u32 = c.query_row(
+        let by_channel: u32 = c.query_row(
             "SELECT COUNT(*) FROM events WHERE thread_id = ?1 AND origin = 'discord' AND created_at >= ?2",
-            params![place.thread_id, today],
+            params![conv.thread_id, today],
             |r| r.get(0),
         )?;
         let cost: f64 = c.query_row(
             "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE bot_id = ?1 AND thread_kind = 'channel' AND ts >= ?2",
-            params![place.bot_id, today],
+            params![conv.bot_id, today],
             |r| r.get(0),
         )?;
-        Ok((by_speaker, by_place, cost))
+        Ok((by_speaker, by_channel, cost))
     })?;
     Ok(
-        if by_place >= limits.place_per_day || cost >= limits.bot_cost_per_day {
+        if by_channel >= limits.channel_per_day || cost >= limits.bot_cost_per_day {
             Some(Over::Day {
                 until: today + DAY_MS,
             })
@@ -351,7 +174,7 @@ const RESERVED: [&str; 6] = [
     "</harness-note",
 ];
 
-/// One message of a speaker in a place, as the model reads it (3.2):
+/// One message of a speaker in a channel, as the model reads it (3.2):
 /// `<msg from="name" speaker="s3" at="2026-05-02 21:03" to="you">text</msg>`. `from` is the display name at
 /// the time, `speaker` the `speakers.id` (never the platform's own id), `at` Japan time to the minute (`at_ms`),
 /// `to_you` marks a message addressed to the bot. The owner's messages get the same mark (3.3).
@@ -402,20 +225,10 @@ mod tests {
     use super::*;
     use crate::agent::testutil;
     use crate::bots::{self, BotInput};
-
-    fn channel(id: &str) -> NewPlace {
-        NewPlace {
-            platform: "discord".into(),
-            kind: "channel".into(),
-            guild_id: Some("g1".into()),
-            channel_id: id.into(),
-            name: "general".into(),
-            tier: Tier::Chat,
-        }
-    }
+    use crate::{now_ms, thread};
 
     #[test]
-    fn a_place_has_one_channel_thread_and_goes_with_its_bot() {
+    fn a_channel_has_one_thread_and_goes_with_its_bot() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let bot = bots::create(
             &core,
@@ -426,32 +239,74 @@ mod tests {
             },
         )
         .unwrap();
-        let p = ensure(&core, bot.id, &channel("c1")).unwrap();
-        assert_eq!(p.tier, Tier::Chat);
+        let p = testutil::channel(&core, bot.id, "c1");
+        assert_eq!(
+            thread::tools(&core, p.thread_id).unwrap().unwrap(),
+            crate::discord::channel_default()
+        );
         assert_ne!(p.thread_id, bot.thread_id);
-        let renamed = ensure(
+        let renamed = thread::ensure_channel(
             &core,
             bot.id,
-            &NewPlace {
-                name: "lounge".into(),
-                ..channel("c1")
+            &thread::Channel {
+                label: "#lounge".into(),
+                ..p.channel.clone().unwrap()
             },
+            &[],
         )
         .unwrap();
-        assert_eq!((renamed.id, renamed.thread_id), (p.id, p.thread_id));
-        assert_eq!(renamed.name, "lounge");
-        assert_eq!(by_thread(&core, p.thread_id).unwrap().unwrap().id, p.id);
-        assert_eq!(by_thread(&core, bot.thread_id).unwrap(), None);
-        // The bot's own row stays one: its thread is the `bot` one.
+        assert_eq!(renamed, p.thread_id);
+        let conv = thread::conversation(&core, p.thread_id).unwrap().unwrap();
+        assert_eq!(conv.channel.unwrap().label, "#lounge");
+        assert!(!conv.default);
+        let main = thread::conversation(&core, bot.thread_id).unwrap().unwrap();
+        assert!(main.default && main.channel.is_none());
+        assert_eq!(thread::tools(&core, bot.thread_id).unwrap(), None);
+        assert_eq!(
+            thread::conversations(&core, bot.id)
+                .unwrap()
+                .iter()
+                .map(|c| c.thread_id)
+                .collect::<Vec<_>>(),
+            [bot.thread_id, p.thread_id]
+        );
+        // The bot's own row stays one: its thread is the default conversation.
         assert_eq!(bots::list(&core).unwrap().len(), 1);
         assert_eq!(bots::get(&core, bot.id).unwrap().thread_id, bot.thread_id);
 
         let epoch = thread::epoch(&core, p.thread_id).unwrap();
-        assert_eq!(set_tier(&core, p.id, Tier::Full).unwrap().tier, Tier::Full);
+        thread::set_tools(&core, p.thread_id, None).unwrap();
+        assert_eq!(thread::tools(&core, p.thread_id).unwrap(), None);
         assert_eq!(thread::epoch(&core, p.thread_id).unwrap(), epoch + 1);
+        thread::set_tools(&core, p.thread_id, None).unwrap();
+        assert_eq!(
+            thread::epoch(&core, p.thread_id).unwrap(),
+            epoch + 1,
+            "no change, no new epoch"
+        );
+        thread::set_tools(&core, p.thread_id, Some(&["skill".into()])).unwrap();
+
+        // Another connection's channel of the same id is another conversation.
+        let other = thread::ensure_channel(
+            &core,
+            bot.id,
+            &thread::Channel {
+                platform: "discord".into(),
+                address: "2/c1".into(),
+                label: "#general".into(),
+            },
+            &[],
+        )
+        .unwrap();
+        assert_ne!(other, p.thread_id);
 
         bots::delete(&core, bot.id).unwrap();
-        assert!(get(&core, p.id).is_err());
+        assert_eq!(thread::conversation(&core, p.thread_id).unwrap(), None);
+        let lists: i64 = core
+            .db
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM tool_lists", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(lists, 0, "the bot's threads take their tool lists along");
     }
 
     #[test]
@@ -492,10 +347,10 @@ mod tests {
         assert_eq!(day_start(start - 1), start - DAY_MS);
     }
 
-    /// A speaker past the hour's messages is over their own limit; a place past the day's messages, or a bot past
-    /// the day's cost of its places, closes the place for the day. The main conversation counts for none.
+    /// A speaker past the hour's messages is over their own limit; a channel past the day's messages, or a bot past
+    /// the day's cost of its channels, closes the channel for the day. The default conversation counts for none.
     #[test]
-    fn limits_count_speakers_places_and_cost() {
+    fn limits_count_speakers_channels_and_cost() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);
         let bot = bots::create(
             &core,
@@ -507,15 +362,15 @@ mod tests {
         )
         .unwrap();
         let (a, b) = (
-            ensure(&core, bot.id, &channel("c1")).unwrap(),
-            ensure(&core, bot.id, &channel("c2")).unwrap(),
+            testutil::channel(&core, bot.id, "c1"),
+            testutil::channel(&core, bot.id, "c2"),
         );
         let limits = Limits {
             speaker_per_hour: 3,
-            place_per_day: 5,
+            channel_per_day: 5,
             bot_cost_per_day: 1.0,
         };
-        let say = |p: &Place, s: Option<i64>| {
+        let say = |p: &Conversation, s: Option<i64>| {
             let m = router::Message::User {
                 content: vec![router::Content::Text { text: "hi".into() }],
                 timestamp: 0,
@@ -523,10 +378,10 @@ mod tests {
             thread::append_input_as(&core, p.thread_id, &m, "discord", s).unwrap();
         };
         let now = now_ms();
-        let over = |p: &Place, s: Option<i64>| over(&core, p, s, now_ms(), &limits).unwrap();
+        let over = |p: &Conversation, s: Option<i64>| over(&core, p, s, now_ms(), &limits).unwrap();
         say(&a, Some(7));
         say(&b, Some(7));
-        // The owner's app messages in the main conversation are no place's.
+        // The owner's app messages in the main conversation are no channel's.
         for _ in 0..5 {
             thread::append_input(
                 &core,
@@ -544,7 +399,7 @@ mod tests {
         assert_eq!(
             over(&a, Some(7)),
             Some(Over::Speaker),
-            "3 in the bot's places"
+            "3 in the bot's channels"
         );
         assert_eq!(over(&b, Some(7)), Some(Over::Speaker));
         assert_eq!(over(&a, Some(8)), None);
@@ -600,7 +455,7 @@ mod tests {
         assert_eq!(
             over(&b, Some(8)),
             Some(Over::Day { until }),
-            "$1.1 of places today"
+            "$1.1 of channels today"
         );
     }
 

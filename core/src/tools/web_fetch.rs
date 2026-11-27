@@ -1,5 +1,5 @@
-//! `web_fetch`: read a URL as text/markdown (omp's URL reads, `tools/fetch.ts` `executeReadUrl`). A `chat`
-//! place's copy reads public addresses only (`WebFetch::public_only`, `web::guard`).
+//! `web_fetch`: read a URL as text/markdown (omp's URL reads, `tools/fetch.ts` `executeReadUrl`). A
+//! channel's copy reads public addresses only (`WebFetch::public_only`, `web::guard`).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,7 +18,8 @@ use web::{WebCx, guard};
 #[derive(Default)]
 pub struct WebFetch {
     /// Refuse internal addresses (loopback, private, link-local, metadata, ...), redirects to them included:
-    /// the copy of a `chat` place (design-multi-speaker 5.3). The main conversation's reads anything.
+    /// the copy of a conversation with a channel (design-multi-speaker 5.3). The default conversation's reads
+    /// anything.
     pub public_only: bool,
 }
 
@@ -194,7 +195,7 @@ mod tests {
             .collect()
     }
 
-    /// A `chat` place's web_fetch refuses the machine itself, the LAN and the metadata address; the main
+    /// A channel's web_fetch refuses the machine itself, the LAN and the metadata address; the main
     /// conversation's reads them as before.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_public_copy_refuses_internal_addresses() {

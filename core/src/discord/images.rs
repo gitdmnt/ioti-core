@@ -8,7 +8,7 @@
 //! Files the reply embeds (`![[path]]`) are expanded first (`embeds`); a long one is attached like an
 //! image, with a mark where the embed stood.
 //!
-//! A reply in a place (`prepare_public`, design-multi-speaker 5.3) sends neither: whoever talks there could
+//! A reply in a channel (`prepare_public`, design-multi-speaker 5.3) sends neither: whoever talks there could
 //! ask the bot to embed `~/.ssh/id_ed25519` or show a file of its working directory. Its embeds and Markdown
 //! images stay as written, and only the images `image_generate` made in the turn are attached.
 //!
@@ -239,11 +239,11 @@ pub fn prepare(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> 
     build(text, generated, roots, lang, false)
 }
 
-/// `prepare` for a reply in a place: no embed is expanded and no local image attached, only the images
+/// `prepare` for a reply in a channel: no embed is expanded and no local image attached, only the images
 /// `image_generate` saved during the turn (`generated`).
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the place replies of P7 send through it")
+    expect(dead_code, reason = "the channel replies of P7 send through it")
 )]
 pub fn prepare_public(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> Reply {
     build(text, generated, roots, lang, true)
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(names, ["image.png", "cat.png", "cat-2.png"]);
     }
 
-    /// A reply in a place shows no file: `![[/etc/hosts]]` stays as written, a local image is not attached, and
+    /// A reply in a channel shows no file: `![[/etc/hosts]]` stays as written, a local image is not attached, and
     /// only the image `image_generate` made goes out (design-multi-speaker 5.3).
     #[test]
     fn a_public_reply_expands_no_embed_and_attaches_no_local_image() {

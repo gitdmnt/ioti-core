@@ -91,7 +91,7 @@ fn scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
 
 /// The speakers the bot keeps memories about (design-multi-speaker 4.6), each a section of its own. They are
 /// consolidated in a call of their own, without USER.md (`run`).
-fn place_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
+fn channel_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
     let mut out = Vec::new();
     for scope in memory::speaker_scopes(core, bot_id)? {
         let label = match scope {
@@ -108,7 +108,7 @@ fn place_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>
 fn over_budget(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
     for (scope, _) in scopes(core, bot_id)?
         .into_iter()
-        .chain(place_scopes(core, bot_id)?)
+        .chain(channel_scopes(core, bot_id)?)
     {
         let (used, cap) = pinned_usage(core, scope)?;
         if used as f64 > cap as f64 * OVER_AT {
@@ -118,12 +118,13 @@ fn over_budget(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// Last activity in the bot's own thread (ms), if any.
+/// Last activity in the bot's conversations (ms), if any: the default one and those with a channel, since they
+/// all share the memory (design-thread-unification 2.3, 16).
 pub(crate) fn last_activity(core: &Core, bot_id: i64) -> anyhow::Result<Option<i64>> {
     core.db.with(|c| {
         Ok(c.query_row(
             "SELECT MAX(e.created_at) FROM events e JOIN threads t ON t.id = e.thread_id
-             WHERE t.bot_id = ?1 AND t.kind = 'bot'",
+             WHERE t.bot_id = ?1 AND (t.address IS NOT NULL OR t.id IN (SELECT thread_id FROM bots WHERE id = ?1))",
             [bot_id],
             |r| r.get(0),
         )?)
@@ -197,8 +198,8 @@ show it has been met, expire the memory (or rewrite it if only part became false
 Rules: only use ids listed below; never invent facts; bring pinned usage under 80% of its budget when it is over; \
 reply {\"ops\": []} when the memory is already tidy.";
 
-/// `PROMPT` for the memory of the bot's places and the people there: no USER.md (design-multi-speaker 4.3).
-const PLACE_PROMPT: &str = "You consolidate the long-term memory a persistent assistant keeps about the places it \
+/// `PROMPT` for the memory of the bot's channels and the people there: no USER.md (design-multi-speaker 4.3).
+const CHANNEL_PROMPT: &str = "You consolidate the long-term memory a persistent assistant keeps about the places it \
 talks in and the people there. Memories are permanent; \
 their visibility decides what the assistant sees without searching: \
 pinned = full text always in the prompt (a small token budget, shown per section; keep only durable, frequently needed facts, short), \
@@ -443,10 +444,10 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
             }
         }
     }
-    // The places' and the speakers' memory: a call of its own that never sees or writes USER.md, so nothing of
+    // The channels' and the speakers' memory: a call of its own that never sees or writes USER.md, so nothing of
     // theirs reaches the owner's profile; merges stay within a section either way (`apply`).
     let (mut shown, mut clipped, mut prompt) = (HashMap::new(), HashSet::new(), String::new());
-    for (scope, label) in place_scopes(core, bot_id)? {
+    for (scope, label) in channel_scopes(core, bot_id)? {
         section(
             core,
             scope,
@@ -458,7 +459,7 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
         )?;
     }
     if !shown.is_empty() {
-        for op in ask(core, bot_id, &model, effort, PLACE_PROMPT, prompt).await? {
+        for op in ask(core, bot_id, &model, effort, CHANNEL_PROMPT, prompt).await? {
             let applied = match op {
                 Op::UserRewrite { .. } => Err(anyhow::anyhow!("USER.md is not in this pass")),
                 op => apply(core, &shown, &clipped, op, &mut report),

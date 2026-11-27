@@ -636,10 +636,10 @@ pub fn breakdown_series(
 /// (recorded with a project), `unassigned` (a task thread without one) or `bot` (the bots' own work:
 /// conversation, memory passes, compaction of a bot thread, images outside a task, forget).
 const PROJECT_GROUP_SQL: &str = "CASE WHEN r.project_id IS NOT NULL THEN 'project'
-    WHEN r.thread_kind = 'task' OR th.kind = 'task' THEN 'unassigned' ELSE 'bot' END";
+    WHEN r.thread_kind = 'task' OR th.id IN (SELECT thread_id FROM tasks) THEN 'unassigned' ELSE 'bot' END";
 
 /// Whether a request ran on a task thread (its turns and compactions).
-const TASK_THREAD_SQL: &str = "(r.thread_kind = 'task' OR th.kind = 'task')";
+const TASK_THREAD_SQL: &str = "(r.thread_kind = 'task' OR th.id IN (SELECT thread_id FROM tasks))";
 
 /// One row of the project comparison.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1927,8 +1927,8 @@ mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'anthropic/claude', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES
-                       (11, 'task', 1, 0), (12, 'task', 1, 0), (13, 'task', 1, 0), (14, 'task', 1, 0), (15, 'task', 1, 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES
+                       (11, 1, 0), (12, 1, 0), (13, 1, 0), (14, 1, 0), (15, 1, 0);
                      INSERT INTO tasks(id, bot_id, thread_id, title, model, role, effort, status, created_at,
                                        updated_at, started_at, finished_at) VALUES
                        (1, 1, 11, 't', 'anthropic/claude', 'smol', 'high', 'done', 0, 0, 1000, 4000),
@@ -2014,7 +2014,7 @@ mod tests {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'anthropic/claude', 0);
                      INSERT INTO projects(id, name, path, default_branch, created_at) VALUES (1, 'alpha', '/a', 'main', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (11, 'task', 1, 0), (12, 'task', 1, 0), (13, 'bot', 1, 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (11, 1, 0), (12, 1, 0), (13, 1, 0); UPDATE bots SET thread_id = 13 WHERE id = 1;
                      INSERT INTO tasks(id, bot_id, thread_id, project_id, title, model, status, merge_state, created_at, updated_at)
                        VALUES (1, 1, 11, 1, 't', 'anthropic/claude', 'done', 'merged', 0, 0),
                               (2, 1, 12, NULL, 't', 'anthropic/claude', 'done', 'none', 0, 0);

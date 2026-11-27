@@ -1173,7 +1173,7 @@ pub(crate) mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'test/m', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'task', 1, 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0);
                      INSERT INTO memories(project_id, visibility, text, created_at, updated_at) VALUES (1, 'pinned', 'm', 0, 0);
                      INSERT INTO project_hooks(project_id, point, name, command, created_at) VALUES (1, 'pre_merge', 'test', 'true', 0);
                      INSERT INTO tasks(bot_id, thread_id, project_id, title, model, status, worktree, branch, created_at, updated_at) VALUES
@@ -1447,7 +1447,7 @@ pub(crate) mod tests {
                 Ok(())
             })
             .unwrap();
-        let thread = crate::thread::create(&core, "task", Some(1)).unwrap();
+        let thread = crate::thread::create(&core, Some(1)).unwrap();
         let task = core
             .db
             .with(|c| {

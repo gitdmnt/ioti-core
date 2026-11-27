@@ -116,7 +116,8 @@ CREATE TABLE IF NOT EXISTS skill_reviews (
   task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   tool_calls INTEGER NOT NULL DEFAULT 0, -- the task's tool calls when it was sent to the review
   method TEXT NOT NULL CHECK (method IN ('fork','summary')),
-  result TEXT CHECK (result IN ('done','failed'))  -- NULL = waiting or running
+  result TEXT CHECK (result IN ('done','failed')),  -- NULL = waiting or running
+  thread_id INTEGER REFERENCES threads(id) ON DELETE SET NULL -- the review's thread (kept, emptied when it ends)
 );
 CREATE INDEX IF NOT EXISTS skill_reviews_task ON skill_reviews(task_id, id);
 

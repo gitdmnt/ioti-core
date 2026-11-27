@@ -9,7 +9,7 @@
 //! memories the frozen prefix already shows (in full or as an index line) and memories an earlier note of the
 //! live conversation already named. System inputs (routines, task reports, letters) get none.
 //!
-//! In a place the recall also searches what the bot keeps about the people who talked there, and each speaker's
+//! In a channel the recall also searches what the bot keeps about the people who talked there, and each speaker's
 //! first message of an epoch comes after their card (`speaker_card`, design-multi-speaker 4.5): the pinned
 //! memories about them in full and the indexed ones by title.
 
@@ -94,12 +94,12 @@ pub fn attach(core: &Core, bot: &Bot, query: &str, messages: &mut Vec<Message>) 
 }
 
 /// Where the recall of the conversation of `bot.thread_id` searches (design-multi-speaker 4.5): the bot's own
-/// memory and that of the projects it leads (`main_scopes`), and in a place also what the bot keeps about the
+/// memory and that of the projects it leads (`main_scopes`), and in a channel also what the bot keeps about the
 /// people who talked there.
 fn scopes(core: &Core, bot: &Bot) -> anyhow::Result<Vec<Scope>> {
     let mut s = main_scopes(core, bot.id)?;
-    if crate::places::by_thread(core, bot.thread_id)?.is_some() {
-        for speaker in crate::places::thread_speakers(core, bot.thread_id)? {
+    if crate::thread::has_channel(core, bot.thread_id)? {
+        for speaker in crate::channel::thread_speakers(core, bot.thread_id)? {
             s.push(Scope::Speaker {
                 bot: bot.id,
                 speaker,

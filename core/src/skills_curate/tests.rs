@@ -116,7 +116,7 @@ impl Env {
             .db
             .with(|c| {
                 c.execute(
-                    "INSERT INTO threads(kind, bot_id, created_at) VALUES ('task', ?1, 0)",
+                    "INSERT INTO threads(bot_id, created_at) VALUES (?1, 0)",
                     [bot],
                 )?;
                 let thread = c.last_insert_rowid();

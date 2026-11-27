@@ -169,7 +169,6 @@ async fn a_warm_review_forks_the_task_and_writes_a_managed_skill() {
         View {
             bot: Some(bot.id),
             project: None,
-            ..Default::default()
         },
         "deploy-key-rotation",
     )
@@ -236,13 +235,13 @@ async fn a_warm_review_forks_the_task_and_writes_a_managed_skill() {
             .all(|m| !thread::plain_text(m).contains("[skill review]"))
     );
     assert_eq!(
-        count(&core, "SELECT COUNT(*) FROM threads WHERE kind = 'skill'"),
+        count(&core, "SELECT COUNT(DISTINCT thread_id) FROM skill_reviews"),
         1
     );
     assert_eq!(
         count(
             &core,
-            "SELECT COUNT(*) FROM events e JOIN threads t ON t.id = e.thread_id WHERE t.kind = 'skill'"
+            "SELECT COUNT(*) FROM events e JOIN skill_reviews r ON r.thread_id = e.thread_id"
         ),
         0
     );
@@ -367,7 +366,7 @@ async fn low_quota_reviews_from_a_summary_and_very_low_quota_not_at_all() {
 
 /// A task row with a thread that holds its instruction; nothing runs it.
 fn idle_task(core: &Arc<Core>, bot: &Bot) -> Task {
-    let thread_id = thread::create(core, "task", Some(bot.id)).unwrap();
+    let thread_id = thread::create(core, Some(bot.id)).unwrap();
     thread::append_input(
         core,
         thread_id,
@@ -589,14 +588,14 @@ async fn start_clears_what_a_cut_off_review_left() {
     let (core, _llm, _dir) = testutil::core(vec![], 200_000);
     let bot = new_bot(&core);
     let t = idle_task(&core, &bot);
-    let thread_id = thread::create(&core, "skill", Some(bot.id)).unwrap();
+    let thread_id = thread::create(&core, Some(bot.id)).unwrap();
     thread::append_input(&core, thread_id, &user("[skill review]".into()), "system").unwrap();
     core.db
         .with(|c| {
             c.execute("INSERT INTO journal(thread_id, state, updated_at) VALUES (?1, '{}', 0)", [thread_id])?;
             c.execute(
-                "INSERT INTO skill_reviews (ts, task_id, tool_calls, method) VALUES (0, ?1, 7, 'fork')",
-                [t.id],
+                "INSERT INTO skill_reviews (ts, task_id, tool_calls, method, thread_id) VALUES (0, ?1, 7, 'fork', ?2)",
+                [t.id, thread_id],
             )?;
             Ok(())
         })
@@ -605,7 +604,7 @@ async fn start_clears_what_a_cut_off_review_left() {
     assert_eq!(
         count(
             &core,
-            "SELECT COUNT(*) FROM events e JOIN threads t ON t.id = e.thread_id WHERE t.kind = 'skill'"
+            "SELECT COUNT(*) FROM events e JOIN skill_reviews r ON r.thread_id = e.thread_id"
         ),
         0
     );
@@ -706,7 +705,6 @@ async fn a_review_changes_the_projects_copy_of_a_repository_skill() {
     let view = View {
         bot: Some(bot.id),
         project: t.project_id,
-        ..Default::default()
     };
     let copy = skills::find(&core, view, "deploy").unwrap();
     assert_eq!(copy.kind, Kind::Managed);

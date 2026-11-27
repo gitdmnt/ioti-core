@@ -133,7 +133,6 @@ impl Env {
         View {
             bot: Some(self.bot),
             project: None,
-            ..Default::default()
         }
     }
 

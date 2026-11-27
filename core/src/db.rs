@@ -41,6 +41,7 @@ impl Db {
 
     fn init(conn: Connection) -> anyhow::Result<Self> {
         m16_set_aside(&conn)?;
+        u1_set_aside(&conn)?;
         skill_events_v2_set_aside(&conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // Forget is a hard delete: freed pages must not keep plaintext.
@@ -156,6 +157,24 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skill_events", "opened_at", "INTEGER"),
     // SK-P1: a repository's skill is fixed in a copy the project keeps (design-skills 7.7).
     ("skills", "repo_hash", "TEXT"),
+    // U1 (design-thread-unification 3.3): the bot a thread belongs to is the host's column (no CREATE has it);
+    // a bot points at its default conversation, a forget job and a skill review at their work threads.
+    (
+        "threads",
+        "bot_id",
+        "INTEGER REFERENCES bots(id) ON DELETE CASCADE",
+    ),
+    ("bots", "thread_id", "INTEGER REFERENCES threads(id)"),
+    (
+        "forget_jobs",
+        "thread_id",
+        "INTEGER REFERENCES threads(id) ON DELETE SET NULL",
+    ),
+    (
+        "skill_reviews",
+        "thread_id",
+        "INTEGER REFERENCES threads(id) ON DELETE SET NULL",
+    ),
 ];
 
 /// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.
@@ -263,9 +282,9 @@ fn m16_copy(conn: &Connection) -> anyhow::Result<()> {
         )?;
     }
     if has_table(conn, "threads_m15")? {
+        // The threads of before M16 still have `kind`: U1 (`u1_copy`) moves them into the threads of now.
         conn.execute_batch(
-            "INSERT INTO threads(id, kind, bot_id, epoch, created_at)
-               SELECT id, kind, bot_id, epoch, created_at FROM threads_m15 ORDER BY id;
+            "CREATE TABLE threads_u1 AS SELECT id, kind, bot_id, epoch, created_at FROM threads_m15;
              DROP TABLE threads_m15;",
         )?;
     }
@@ -294,6 +313,68 @@ fn m16_drop_issues(conn: &Connection) -> anyhow::Result<()> {
     for key in REMOVED_SETTINGS {
         conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
     }
+    Ok(())
+}
+
+/// U1 (design-thread-unification 4.2): threads lose `kind`, places become the channel columns of threads and a
+/// `chat` place's tools a row of `tool_lists`. The old table is set aside as `threads_u1` like `m16_set_aside`
+/// (foreign keys off, so events, tasks, prefix_snapshots, journal, limit_waits and places keep referencing
+/// `threads`); the schema makes the new one and `u1_copy` moves the rows. `threads_u1` marks a migration a crash
+/// left half done.
+fn u1_set_aside(conn: &Connection) -> anyhow::Result<()> {
+    if !has_column(conn, "threads", "kind")? || has_table(conn, "threads_u1")? {
+        return Ok(());
+    }
+    conn.pragma_update(None, "foreign_keys", false)?;
+    conn.pragma_update(None, "legacy_alter_table", true)?;
+    let renamed = conn.execute_batch("ALTER TABLE threads RENAME TO threads_u1");
+    conn.pragma_update(None, "legacy_alter_table", false)?;
+    Ok(renamed?)
+}
+
+/// Moves the rows of `threads_u1` (ids, epochs, owners kept) with their place into the new threads, writes the
+/// default conversations into `bots.thread_id`, empties skill review threads and drops forget threads (there is
+/// no row pointing at them before U1), then drops `places` and `threads_u1`. Runs after `ADDED_COLUMNS`
+/// (`threads.bot_id`, `bots.thread_id`). A database from before places gets an empty one to join.
+fn u1_copy(conn: &Connection) -> anyhow::Result<()> {
+    if !has_table(conn, "threads_u1")? {
+        return Ok(());
+    }
+    if !has_table(conn, "places")? {
+        conn.execute_batch(
+            "CREATE TABLE places (id INTEGER PRIMARY KEY, bot_id INTEGER, thread_id INTEGER, platform TEXT,
+               kind TEXT, channel_id TEXT, name TEXT, tier TEXT)",
+        )?;
+    }
+    let mut chat: Vec<&str> = crate::discord::CHANNEL_DEFAULT.to_vec();
+    chat.sort_unstable();
+    let chat = serde_json::to_string(&chat)?;
+    conn.execute_batch(
+        "INSERT INTO threads(id, bot_id, epoch, platform, address, label, created_at)
+           SELECT t.id, t.bot_id, t.epoch,
+                  p.platform, p.bot_id || '/' || p.channel_id,
+                  CASE WHEN p.id IS NULL THEN ''
+                       WHEN p.kind = 'dm' THEN 'a direct message'
+                       WHEN trim(p.name) = '' THEN 'a channel of a server'
+                       ELSE '#' || ltrim(trim(p.name), '#') END,
+                  t.created_at
+           FROM threads_u1 t LEFT JOIN places p ON p.thread_id = t.id
+           ORDER BY t.id;
+         UPDATE bots SET thread_id = (SELECT MIN(id) FROM threads_u1 WHERE bot_id = bots.id AND kind = 'bot');
+         DELETE FROM events WHERE thread_id IN (SELECT id FROM threads_u1 WHERE kind = 'skill');
+         DELETE FROM prefix_snapshots WHERE thread_id IN (SELECT id FROM threads_u1 WHERE kind = 'skill');
+         DELETE FROM journal WHERE thread_id IN (SELECT id FROM threads_u1 WHERE kind = 'skill');
+         DELETE FROM limit_waits WHERE thread_id IN (SELECT id FROM threads_u1 WHERE kind = 'skill');
+         DELETE FROM threads WHERE id IN (SELECT id FROM threads_u1 WHERE kind = 'forget');",
+    )?;
+    conn.execute(
+        "INSERT INTO tool_lists(scope_kind, scope_id, tools)
+           SELECT 'thread', t.id, ?1
+           FROM threads_u1 t LEFT JOIN places p ON p.thread_id = t.id
+           WHERE t.kind = 'channel' AND p.tier IS NOT 'full'",
+        [chat],
+    )?;
+    conn.execute_batch("DROP TABLE places; DROP TABLE threads_u1;")?;
     Ok(())
 }
 
@@ -443,6 +524,7 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
     crate::roles::migrate_legacy(conn)?;
     crate::reports::migrate_m12(conn)?;
     m16_drop_issues(conn)?;
+    u1_copy(conn)?;
     Ok(())
 }
 
@@ -661,6 +743,178 @@ mod tests {
         .unwrap();
     }
 
+    /// A database as the app left it before U1 (`testdata/schema_p6.sql`): a thread of every kind and places of
+    /// every shape. Bot 1: default conversation 1, a task 2, a forget pass 3, a skill review 4, a `chat` place
+    /// `#general` on thread 5 and a `full` one on thread 6; bot 2: default conversation 8, a DM place on thread 7
+    /// and a `chat` place without a name on thread 9, of the same channel id as bot 1's.
+    fn p6_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("testdata/schema_p6.sql"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'p/m', 0), (2, 'b', 'p/m', 0);
+             INSERT INTO threads(id, kind, bot_id, epoch, created_at) VALUES
+               (1, 'bot', 1, 2, 10), (2, 'task', 1, 0, 11), (3, 'forget', NULL, 0, 12), (4, 'skill', 1, 1, 13),
+               (5, 'channel', 1, 3, 14), (6, 'channel', 1, 0, 15), (7, 'channel', 2, 0, 16), (8, 'bot', 2, 0, 17),
+               (9, 'channel', 2, 0, 18);
+             INSERT INTO places(bot_id, thread_id, platform, kind, guild_id, channel_id, name, tier, created_at) VALUES
+               (1, 5, 'discord', 'channel', 'g', 'c1', 'general', 'chat', 0),
+               (1, 6, 'discord', 'channel', 'g', 'c2', '#lounge', 'full', 0),
+               (2, 7, 'discord', 'dm', NULL, 'd1', 'arx', 'chat', 0),
+               (2, 9, 'discord', 'channel', 'g', 'c1', ' ', 'chat', 0);
+             INSERT INTO tasks(id, bot_id, thread_id, title, model, created_at, updated_at) VALUES (1, 1, 2, 't', 'p/m', 0, 0);
+             INSERT INTO events(thread_id, epoch, kind, body, created_at) VALUES
+               (1, 2, 'message', '{}', 0), (2, 0, 'message', '{}', 0), (3, 0, 'message', '{}', 0),
+               (4, 1, 'message', '{}', 0), (5, 3, 'message', '{}', 0);
+             INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes) VALUES (1, 2, '[]', '{}'), (4, 1, '[]', '{}');
+             INSERT INTO journal(thread_id, state, updated_at) VALUES (4, '{}', 0);",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// U1 (design-thread-unification 4.4): ids, epochs, owners and events stay; places become channel columns,
+    /// a `chat` place's tools the Discord default list; the default conversations are the `bot` threads; skill
+    /// review threads are emptied and forget threads dropped.
+    #[test]
+    fn u1_folds_places_into_threads() {
+        let db = super::Db::init(p6_db()).unwrap();
+        db.with(|c| {
+            let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+            for gone in ["places", "threads_u1"] {
+                assert!(!super::has_table(c, gone)?, "{gone} is dropped");
+            }
+            assert!(!super::has_column(c, "threads", "kind")?);
+            assert_eq!(
+                n("SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%threads!_u1%' ESCAPE '!'"),
+                0
+            );
+            assert_eq!(n("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+
+            type Row = (i64, Option<i64>, i64, Option<String>, Option<String>, String, i64);
+            let rows: Vec<Row> = c
+                .prepare("SELECT id, bot_id, epoch, platform, address, label, created_at FROM threads ORDER BY id")?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let d = || Some("discord".to_string());
+            let none = || (None, None, String::new());
+            let want: Vec<Row> = [
+                (1, Some(1), 2, none(), 10),
+                (2, Some(1), 0, none(), 11),
+                (4, Some(1), 1, none(), 13),
+                (5, Some(1), 3, (d(), Some("1/c1".into()), "#general".into()), 14),
+                (6, Some(1), 0, (d(), Some("1/c2".into()), "#lounge".into()), 15),
+                (7, Some(2), 0, (d(), Some("2/d1".into()), "a direct message".into()), 16),
+                (8, Some(2), 0, none(), 17),
+                (9, Some(2), 0, (d(), Some("2/c1".into()), "a channel of a server".into()), 18),
+            ]
+            .into_iter()
+            .map(|(id, bot, epoch, (p, a, l), at)| (id, bot, epoch, p, a, l, at))
+            .collect();
+            assert_eq!(rows, want);
+
+            assert_eq!(n("SELECT thread_id FROM bots WHERE id = 1"), 1);
+            assert_eq!(n("SELECT thread_id FROM bots WHERE id = 2"), 8);
+            let lists: Vec<(String, i64, String)> = c
+                .prepare("SELECT scope_kind, scope_id, tools FROM tool_lists ORDER BY scope_id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let chat = serde_json::to_string(&crate::discord::channel_default()).unwrap();
+            assert_eq!(
+                lists,
+                [5, 7, 9].map(|t| ("thread".to_string(), t, chat.clone())),
+                "the `chat` places only: no list for a `full` place, a default conversation or a work thread"
+            );
+
+            // Events stay but in the forget thread (dropped) and the skill review's (emptied).
+            assert_eq!(n("SELECT COUNT(*) FROM events"), 3);
+            assert_eq!(n("SELECT COUNT(*) FROM events WHERE thread_id IN (1, 2, 5)"), 3);
+            assert_eq!(n("SELECT COUNT(*) FROM prefix_snapshots"), 1);
+            assert_eq!(n("SELECT COUNT(*) FROM journal"), 0);
+            assert_eq!(n("SELECT COUNT(*) FROM tasks WHERE thread_id = 2"), 1);
+            for (table, column) in [
+                ("threads", "bot_id"),
+                ("bots", "thread_id"),
+                ("forget_jobs", "thread_id"),
+                ("skill_reviews", "thread_id"),
+            ] {
+                assert!(super::has_column(c, table, column)?, "{table}.{column}");
+            }
+
+            // One conversation per connection and channel: the same channel on another connection is another.
+            assert!(
+                c.execute(
+                    "INSERT INTO threads(bot_id, platform, address, created_at) VALUES (1, 'discord', '1/c1', 0)",
+                    []
+                )
+                .is_err()
+            );
+            assert!(
+                c.execute("INSERT INTO threads(platform, created_at) VALUES ('discord', 0)", [])
+                    .is_err(),
+                "a channel has both its platform and address"
+            );
+            // A bot goes with its threads (the default one points back at it) and their children.
+            c.execute("DELETE FROM bots WHERE id = 1", [])?;
+            assert_eq!(n("SELECT COUNT(*) FROM threads WHERE bot_id = 1"), 0);
+            assert_eq!(n("SELECT COUNT(*) FROM events"), 0);
+            assert_eq!(n("SELECT COUNT(*) FROM tasks"), 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn u1_finishes_after_a_crash_between_rename_and_copy() {
+        let conn = p6_db();
+        super::u1_set_aside(&conn).unwrap();
+        assert!(super::has_table(&conn, "threads_u1").unwrap());
+        // The next start: nothing to set aside, the copy still runs.
+        let db = super::Db::init(conn).unwrap();
+        db.with(|c| {
+            let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+            assert_eq!(n("SELECT COUNT(*) FROM threads"), 8);
+            assert_eq!(n("SELECT COUNT(*) FROM tool_lists"), 3);
+            assert_eq!(n("SELECT COUNT(*) FROM events"), 3);
+            assert!(!super::has_table(c, "threads_u1")? && !super::has_table(c, "places")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn u1_runs_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness.db");
+        p6_db()
+            .execute("VACUUM INTO ?1", [path.to_string_lossy()])
+            .unwrap();
+        let rows = |db: &super::Db| -> Vec<(i64, Option<String>, String)> {
+            db.with(|c| {
+                Ok(
+                    c.prepare("SELECT id, address, label FROM threads ORDER BY id")?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<rusqlite::Result<_>>()?,
+                )
+            })
+            .unwrap()
+        };
+        let first = rows(&super::Db::open(&path).unwrap());
+        let db = super::Db::open(&path).unwrap();
+        assert_eq!(rows(&db), first);
+        db.with(|c| {
+            assert_eq!(
+                c.query_row("SELECT COUNT(*) FROM tool_lists", [], |r| r
+                    .get::<_, i64>(0))?,
+                3
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// Migrates a copy of a real database: `HARNESS_DB_COPY=/tmp/copy.db cargo test --workspace -- --ignored real_copy`.
     /// Make the copy with `sqlite3 'file:<data dir>/harness.db?mode=ro' "VACUUM INTO '/tmp/copy.db'"`.
     #[test]
@@ -684,7 +938,31 @@ mod tests {
         ];
         let before: Vec<i64> = {
             let c = Connection::open(&path).unwrap();
-            KEPT.iter().map(|t| count(&c, t)).collect()
+            // U1 drops forget threads and empties skill review threads (design-thread-unification 4.2).
+            let gone = |c: &Connection, sql: &str| -> i64 {
+                if !super::has_column(c, "threads", "kind").unwrap() {
+                    return 0;
+                }
+                c.query_row(sql, [], |r| r.get(0)).unwrap()
+            };
+            KEPT.iter()
+                .map(|t| {
+                    count(&c, t)
+                        - match *t {
+                            "threads" => {
+                                gone(&c, "SELECT COUNT(*) FROM threads WHERE kind = 'forget'")
+                            }
+                            "events" | "prefix_snapshots" => gone(
+                                &c,
+                                &format!(
+                                    "SELECT COUNT(*) FROM {t} WHERE thread_id IN
+                                       (SELECT id FROM threads WHERE kind IN ('forget', 'skill'))"
+                                ),
+                            ),
+                            _ => 0,
+                        }
+                })
+                .collect()
         };
         for _ in 0..2 {
             let db = super::Db::open(std::path::Path::new(&path)).unwrap();
@@ -694,6 +972,18 @@ mod tests {
                 assert!(
                     !super::has_table(c, "issues")?
                         && !super::has_column(c, "threads", "issue_id")?
+                );
+                // U1: every bot has its default conversation, which has no channel and no tool list.
+                assert!(!super::has_table(c, "places")? && !super::has_column(c, "threads", "kind")?);
+                let n = |sql: &str| -> rusqlite::Result<i64> { c.query_row(sql, [], |r| r.get(0)) };
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM bots b JOIN threads t ON t.id = b.thread_id
+                         WHERE t.bot_id = b.id AND t.address IS NULL")?,
+                    n("SELECT COUNT(*) FROM bots")?
+                );
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM tool_lists WHERE scope_id IN (SELECT thread_id FROM bots)")?,
+                    0
                 );
                 let broken: i64 =
                     c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
@@ -972,7 +1262,7 @@ mod tests {
                  CREATE VIRTUAL TABLE memories_fts USING fts5(text, title, invalidate_note, content='memories', content_rowid='id');
                  CREATE VIRTUAL TABLE events_fts USING fts5(text, content='', contentless_delete=1);
                  INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'p/m', 0);
-                 INSERT INTO threads(id, kind, bot_id, epoch, created_at) VALUES (1, 'bot', 1, 0, 0);
+                 INSERT INTO threads(id, bot_id, epoch, created_at) VALUES (1, 1, 0, 0);
                  INSERT INTO memories(id, bot_id, visibility, title, text, created_at, updated_at)
                    VALUES (4, 1, 'indexed', 'SK の設計', '埋め込みで記憶を探す', 0, 0);
                  INSERT INTO events(id, thread_id, epoch, kind, body, created_at)

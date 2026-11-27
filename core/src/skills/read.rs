@@ -448,7 +448,6 @@ pub fn list_sizes(core: &Core) -> anyhow::Result<Vec<ListSize>> {
                 View {
                     bot: Some(bot_id),
                     project: None,
-                    ..Default::default()
                 },
             )
             .chars()

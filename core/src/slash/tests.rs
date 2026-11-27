@@ -309,58 +309,49 @@ fn discord_answers_are_worded_in_both_languages() {
     );
 }
 
-/// In a place only the owner's message is a command or invokes a skill (design-multi-speaker 5.3): anyone
-/// else's `/compact` runs nothing and their `/skill:` stays text. The owner's `/compact` compacts the place.
+/// In a channel only the owner's message is a command or invokes a skill (design-multi-speaker 5.3): anyone
+/// else's `/compact` runs nothing and their `/skill:` stays text. The owner's `/compact` compacts the channel's
+/// conversation.
 #[tokio::test(flavor = "multi_thread")]
-async fn in_a_place_only_the_owner_runs_commands_and_skills() {
+async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
     let (core, llm, dir) = testutil::core(vec![], 200_000);
     let bot = new_bot(&core);
     put_skill(&skills::bot_dir(dir.path(), bot.id), "quiz", "");
     skills::sync(&core).unwrap();
-    let place = crate::places::ensure(
-        &core,
-        bot.id,
-        &crate::places::NewPlace {
-            platform: "discord".into(),
-            kind: "channel".into(),
-            guild_id: Some("g1".into()),
-            channel_id: "c1".into(),
-            name: "general".into(),
-            tier: crate::places::Tier::Chat,
-        },
-    )
-    .unwrap();
+    let conv = testutil::channel(&core, bot.id, "c1");
 
     for text in ["/compact", "/memory sync", "/settings"] {
         assert!(
-            run_in_place(&core, place.id, false, text).await.is_none(),
+            run_in_channel(&core, conv.thread_id, false, text)
+                .await
+                .is_none(),
             "{text}"
         );
     }
     assert_eq!(
-        expand_in_place(&core, &place, false, "/skill:quiz now").unwrap(),
+        expand_in_channel(&core, &conv, false, "/skill:quiz now").unwrap(),
         "/skill:quiz now"
     );
     assert_eq!(
-        expand_in_place(&core, &place, false, "/quiz").unwrap(),
+        expand_in_channel(&core, &conv, false, "/quiz").unwrap(),
         "/quiz"
     );
     assert!(llm.seen.lock().unwrap().is_empty());
 
-    let done = run_in_place(&core, place.id, true, "/compact").await;
+    let done = run_in_channel(&core, conv.thread_id, true, "/compact").await;
     assert_eq!(done.unwrap().unwrap(), Done::NothingToCompact);
-    assert!(run_in_place(&core, place.id, true, "hello").await.is_none());
-    let owner = expand_in_place(&core, &place, true, "/skill:quiz now").unwrap();
+    assert!(
+        run_in_channel(&core, conv.thread_id, true, "hello")
+            .await
+            .is_none()
+    );
+    let owner = expand_in_channel(&core, &conv, true, "/skill:quiz now").unwrap();
     assert!(
         owner.starts_with("<skill-invocation name=\"quiz\">") && owner.ends_with("/skill:quiz now"),
         "{owner}"
     );
-    // A shared skill is not the bot's own: a `chat` place does not see it, even for the owner.
+    // A shared skill shows in a channel too (design-thread-unification 3.4.6: no `own_only`).
     put_skill(&skills::shared_dir(dir.path()), "greet", "");
     skills::sync(&core).unwrap();
-    assert!(expand_in_place(&core, &place, true, "/skill:greet").is_err());
-    assert_eq!(
-        expand_in_place(&core, &place, true, "/greet").unwrap(),
-        "/greet"
-    );
+    assert!(expand_in_channel(&core, &conv, true, "/skill:greet").is_ok());
 }

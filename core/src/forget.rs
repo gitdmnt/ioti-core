@@ -21,9 +21,16 @@ use crate::{Core, CoreEvent, now_ms, thread};
 
 mod skills;
 
-/// Threads the forget agent may search: never its own `forget` threads.
+/// Threads the forget agent may search: never its own threads (`forget_jobs.thread_id`).
 /// ?1 = bot id (NULL = all): the bot's own thread and the threads of its tasks.
-const THREAD_SCOPE: &str = "t.kind != 'forget' AND (?1 IS NULL OR t.bot_id = ?1)";
+const THREAD_SCOPE: &str = "t.id NOT IN (SELECT thread_id FROM forget_jobs WHERE thread_id IS NOT NULL) \
+     AND (?1 IS NULL OR t.bot_id = ?1)";
+/// What a thread `t` is, as the forget agent reads it: bot (a default conversation), channel, task, skill (a
+/// skill review's), or thread.
+const THREAD_KIND: &str = "CASE WHEN EXISTS (SELECT 1 FROM bots WHERE thread_id = t.id) THEN 'bot' \
+     WHEN t.platform IS NOT NULL THEN 'channel' \
+     WHEN EXISTS (SELECT 1 FROM tasks WHERE thread_id = t.id) THEN 'task' \
+     WHEN EXISTS (SELECT 1 FROM skill_reviews WHERE thread_id = t.id) THEN 'skill' ELSE 'thread' END";
 const MEMORY_SCOPE: &str =
     "(?1 IS NULL OR m.bot_id = ?1 OR m.project_id IN (SELECT id FROM projects WHERE bot_id = ?1))";
 /// Hooks of the projects the bot leads.
@@ -573,7 +580,11 @@ pub fn recover(core: &Core) -> anyhow::Result<()> {
             };
             tx.execute(sql, [id])?;
         }
-        tx.execute("DELETE FROM threads WHERE kind = 'forget'", [])?;
+        // The agents' threads (they hold found content); their rows' column goes NULL with them.
+        tx.execute(
+            "DELETE FROM threads WHERE id IN (SELECT thread_id FROM forget_jobs WHERE thread_id IS NOT NULL)",
+            [],
+        )?;
         tx.commit()?;
         Ok(changed)
     })?;
@@ -1097,7 +1108,8 @@ fn apply_tx(
                 };
                 // Pinned memories live in the frozen prefix of every thread that renders them.
                 let mut st = tx.prepare(
-                    "SELECT id FROM threads WHERE kind != 'forget' AND (bot_id = ?1 OR (?2 IS NOT NULL AND \
+                    "SELECT id FROM threads WHERE id NOT IN (SELECT thread_id FROM forget_jobs WHERE thread_id IS NOT NULL) \
+                     AND (bot_id = ?1 OR (?2 IS NOT NULL AND \
                      (id IN (SELECT thread_id FROM tasks WHERE project_id = ?2) \
                       OR bot_id = (SELECT bot_id FROM projects WHERE id = ?2))))",
                 )?;
@@ -1324,7 +1336,8 @@ fn run_key(core: &Core, job_id: i64) -> (usize, i64) {
 
 // ---------- agent pass ----------
 
-/// Runs one agent pass in a fresh `forget` thread, then deletes that thread (it holds found content).
+/// Runs one agent pass in a fresh thread the job points at (`forget_jobs.thread_id`), then deletes that thread
+/// (it holds found content).
 async fn run_pass(
     core: &Arc<Core>,
     job_id: i64,
@@ -1352,7 +1365,14 @@ async fn run_pass(
         })
         .collect();
 
-    let thread_id = thread::create(core, "forget", None)?;
+    let thread_id = thread::create(core, None)?;
+    core.db.with(|c| {
+        c.execute(
+            "UPDATE forget_jobs SET thread_id = ?1 WHERE id = ?2",
+            params![thread_id, job_id],
+        )?;
+        Ok(())
+    })?;
     let result = async {
         let user = Message::User {
             content: vec![Content::Text {
@@ -1402,8 +1422,10 @@ async fn run_pass(
 /// Events (and their events_fts rows, via trigger) cascade with the thread.
 fn delete_thread(core: &Core, thread_id: i64) -> anyhow::Result<()> {
     core.db.with(|c| {
-        Ok(c.execute("DELETE FROM threads WHERE id = ?1", [thread_id])
-            .map(drop)?)
+        let tx = c.transaction()?;
+        thread::delete_tools(&tx, "?1", thread_id)?;
+        tx.execute("DELETE FROM threads WHERE id = ?1", [thread_id])?;
+        Ok(tx.commit()?)
     })?;
     match std::fs::remove_dir_all(core.data_dir.join(TOOL_OUTPUTS).join(thread_id.to_string())) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -1479,7 +1501,7 @@ impl Sx {
             "search_events" => {
                 let q = FullText::new(arg_str(&args, "query")?).sql("events_fts", "e.id", &["x.text"]);
                 let mut st = c.prepare(&format!(
-                    "{} SELECT e.id, e.thread_id, t.kind, e.kind, e.body FROM events_fts x \
+                    "{} SELECT e.id, e.thread_id, {THREAD_KIND}, e.kind, e.body FROM events_fts x \
                      JOIN events e ON e.id = x.rowid JOIN threads t ON t.id = e.thread_id {} \
                      WHERE {} AND {THREAD_SCOPE} ORDER BY {}, e.id LIMIT ?2",
                     q.with, q.join, q.filter, q.order
@@ -1966,6 +1988,24 @@ mod tests {
         .unwrap()
     }
 
+    /// A thread goes with its tool list: a new thread taking its id must not inherit it
+    /// (design-thread-unification 3.4.1).
+    #[test]
+    fn a_deleted_thread_takes_its_tool_list_along() {
+        let core = core(vec![]);
+        let t = thread::create(&core, None).unwrap();
+        thread::set_tools(&core, t, Some(&["skill".into()])).unwrap();
+        delete_thread(&core, t).unwrap();
+        let n: i64 = core
+            .db
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM tool_lists", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(n, 0);
+        let again = thread::create(&core, None).unwrap();
+        assert_eq!(again, t, "rowids are reused");
+        assert_eq!(thread::tools(&core, again).unwrap(), None);
+    }
+
     fn assistant(content: Vec<Content>) -> Message {
         Message::Assistant {
             content,
@@ -2018,7 +2058,7 @@ mod tests {
             .db
             .with(|c| {
                 c.execute("INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'test/m', 0)", [])?;
-                c.execute("INSERT INTO threads(kind, bot_id, created_at) VALUES ('bot', 1, 0)", [])?;
+                c.execute("INSERT INTO threads(bot_id, created_at) VALUES (1, 0)", [])?;
                 let t = c.last_insert_rowid();
                 c.execute("INSERT INTO prefix_snapshots(thread_id, epoch, blocks, hashes) VALUES (?1, 0, '[]', '{}')", [t])?;
                 c.execute(
@@ -2161,7 +2201,10 @@ mod tests {
             "ready"
         );
         assert_eq!(
-            count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"),
+            count(
+                &core,
+                "SELECT count(*) FROM forget_jobs WHERE thread_id IS NOT NULL"
+            ),
             0
         );
 
@@ -2251,7 +2294,10 @@ mod tests {
         assert_eq!(count(&core, "SELECT count(*) FROM prefix_snapshots"), 0);
         assert!(!core.data_dir.join(TOOL_OUTPUTS).join(&spill).exists());
         assert_eq!(
-            count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"),
+            count(
+                &core,
+                "SELECT count(*) FROM forget_jobs WHERE thread_id IS NOT NULL"
+            ),
             0
         );
 
@@ -2327,11 +2373,18 @@ mod tests {
                         params![state, plan],
                     )?;
                 }
-                c.execute("INSERT INTO threads(kind, created_at) VALUES ('forget', 0)", [])?;
+                c.execute("INSERT INTO threads(created_at) VALUES (0)", [])?;
+                c.execute(
+                    "UPDATE forget_jobs SET thread_id = last_insert_rowid() WHERE state = 'searching'",
+                    [],
+                )?;
                 Ok(())
             })
             .unwrap();
-        let forget_thread = count(&core, "SELECT id FROM threads WHERE kind = 'forget'");
+        let forget_thread = count(
+            &core,
+            "SELECT thread_id FROM forget_jobs WHERE thread_id IS NOT NULL",
+        );
         insert_event(
             &core,
             forget_thread,
@@ -2370,7 +2423,10 @@ mod tests {
             );
         }
         assert_eq!(
-            count(&core, "SELECT count(*) FROM threads WHERE kind = 'forget'"),
+            count(
+                &core,
+                "SELECT count(*) FROM forget_jobs WHERE thread_id IS NOT NULL"
+            ),
             0
         );
         assert_eq!(
@@ -2439,7 +2495,7 @@ mod tests {
                      INSERT INTO project_hooks(id, project_id, point, name, command, created_at) VALUES
                        (1, 1, 'pre_merge', 'zebra tests', 'cargo test --features zebra', 0),
                        (2, 2, 'pre_merge', 'zebra', 'echo zebra', 0);
-                     INSERT INTO threads(kind, bot_id, created_at) VALUES ('task', 1, 0);",
+                     INSERT INTO threads(bot_id, created_at) VALUES (1, 0);",
                 )?;
                 let thread = c.last_insert_rowid();
                 c.execute(
@@ -2548,9 +2604,9 @@ mod tests {
             .db
             .with(|c| {
                 c.execute("INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0)", [])?;
-                c.execute("INSERT INTO threads(kind, bot_id, created_at) VALUES ('task', 1, 0)", [])?;
+                c.execute("INSERT INTO threads(bot_id, created_at) VALUES (1, 0)", [])?;
                 let t1 = c.last_insert_rowid();
-                c.execute("INSERT INTO threads(kind, bot_id, created_at) VALUES ('task', 2, 0)", [])?;
+                c.execute("INSERT INTO threads(bot_id, created_at) VALUES (2, 0)", [])?;
                 let t2 = c.last_insert_rowid();
                 c.execute(
                     "INSERT INTO tasks(bot_id, thread_id, title, model, note, created_at, updated_at) VALUES \
@@ -2639,7 +2695,7 @@ mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0), (2, 'bot', 2, 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0), (2, 2, 0); UPDATE bots SET thread_id = 1 WHERE id = 1; UPDATE bots SET thread_id = 2 WHERE id = 2;
                      INSERT INTO user_forms(id, bot_id, title, questions, answers, created_at)
                        VALUES (1, 1, 'Animals', '[{\"question\":\"horse?\"}]', '[{\"id\":\"1\",\"other\":\"the zebra\"}]', 0),
                               (2, 2, 'Zebra', '[]', '[]', 0);",
@@ -2690,7 +2746,7 @@ mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0), (2, 'bot', 2, 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0), (2, 2, 0); UPDATE bots SET thread_id = 1 WHERE id = 1; UPDATE bots SET thread_id = 2 WHERE id = 2;
                      INSERT INTO memories(id, bot_id, visibility, text, created_at, updated_at)
                        VALUES (1, 1, 'search', '埋め込みの記憶を消す', 0, 0), (2, 2, 'search', '埋め込み', 0, 0);",
                 )?;
@@ -2751,7 +2807,7 @@ mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0), (2, 'bot', 2, 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0), (2, 2, 0); UPDATE bots SET thread_id = 1 WHERE id = 1; UPDATE bots SET thread_id = 2 WHERE id = 2;
                      INSERT INTO task_reports(id, bot_id, body, raw, note, created_at, updated_at)
                        VALUES (1, 1, '{\"outcome\":\"Animals\"}', 'findings', 'horse; the zebra', 0, 0),
                               (2, 2, '{\"outcome\":\"Zebra\"}', 'zebra', 'zebra too', 0, 0);",
@@ -2831,7 +2887,7 @@ mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'bot', 1, 0);",
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0); UPDATE bots SET thread_id = 1 WHERE id = 1;",
                 )?;
                 c.execute(
                     "INSERT INTO task_reports(id, bot_id, body, raw, note, created_at, updated_at)
@@ -3000,7 +3056,7 @@ mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
-                     INSERT INTO threads(kind, bot_id, created_at) VALUES ('bot', 1, 0);",
+                     INSERT INTO threads(bot_id, created_at) VALUES (1, 0);",
                 )?;
                 Ok(c.last_insert_rowid())
             })
@@ -3207,7 +3263,7 @@ mod tests {
             .with(|c| {
                 c.execute_batch(
                     "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'a', 'test/m', 0), (2, 'b', 'test/m', 0);
-                     INSERT INTO threads(id, kind, bot_id, created_at) VALUES (1, 'channel', 1, 0), (2, 'channel', 2, 0);
+                     INSERT INTO threads(id, bot_id, platform, address, created_at) VALUES (1, 1, 'discord', '1/1', 0), (2, 2, 'discord', '2/2', 0);
                      INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at)
                        VALUES (1, 'discord', '11', 'Zebra fan', 0, 0), (2, 'discord', '22', 'zebra two', 0, 0);
                      INSERT INTO events(thread_id, epoch, kind, body, created_at, origin, speaker_id)
