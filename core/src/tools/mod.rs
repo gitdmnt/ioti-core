@@ -36,7 +36,7 @@ pub fn coding_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(search::Grep::default()),
         Arc::new(search::Glob),
         Arc::new(web_search::WebSearch),
-        Arc::new(web_fetch::WebFetch),
+        Arc::new(web_fetch::WebFetch::default()),
     ]
 }
 
@@ -56,6 +56,11 @@ pub fn configured(core: &Arc<Core>, bot_id: i64, names: &[String]) -> Vec<Arc<dy
     all
 }
 
+/// `web_fetch` that reads public addresses only (`web::guard`), for a `chat` place (design-multi-speaker 5.3).
+pub fn public_web_fetch() -> Arc<dyn Tool> {
+    Arc::new(web_fetch::WebFetch { public_only: true })
+}
+
 /// read, grep, glob, web_search, web_fetch (inspection-only agents).
 pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
     vec![
@@ -63,7 +68,7 @@ pub fn read_only_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(search::Grep::default()),
         Arc::new(search::Glob),
         Arc::new(web_search::WebSearch),
-        Arc::new(web_fetch::WebFetch),
+        Arc::new(web_fetch::WebFetch::default()),
     ]
 }
 

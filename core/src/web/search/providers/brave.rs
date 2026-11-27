@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::utils::{classify_provider_http_error, read_limited_text};
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{GOOGLE_QUERY_SYNTAX, QuerySyntax, StructuredQuery, format_query};
 use crate::web::search::types::{
@@ -136,7 +136,7 @@ async fn call_brave_search(
     }
     let cancel = &params.cx.cancel;
     let request = async {
-        let response = CLIENT
+        let response = client()
             .get(url)
             .header("Accept", "application/json")
             .header("X-Subscription-Token", api_key)

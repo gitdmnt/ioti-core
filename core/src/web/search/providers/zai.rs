@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, format_query};
 use crate::web::search::types::{SearchError, SearchProviderError, SearchResponse, SearchSource};
@@ -89,7 +89,7 @@ async fn post_zai_mcp(
     if expect_response {
         body["id"] = json!(super::perplexity_auth::random_uuid());
     }
-    let mut request = CLIENT
+    let mut request = client()
         .post(ZAI_MCP_URL)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Content-Type", "application/json")

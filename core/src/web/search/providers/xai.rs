@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, StructuredQuery, format_query};
 use crate::web::search::types::{
@@ -292,7 +292,7 @@ async fn call_xai_responses(
     headers: &BTreeMap<String, String>,
     body: &Value,
 ) -> Result<Value, SearchError> {
-    let mut req = CLIENT.post(format!("{}/responses", base_url.trim_end_matches('/')));
+    let mut req = client().post(format!("{}/responses", base_url.trim_end_matches('/')));
     for (k, v) in headers {
         req = req.header(k, v);
     }

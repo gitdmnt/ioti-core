@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::web::WebCx;
 use crate::web::http::{
-    Aborted, CLIENT, MAX_BYTES, RenderResult, ResultOpts, build_result, cancellable, now_iso,
+    Aborted, MAX_BYTES, RenderResult, ResultOpts, build_result, cancellable, client, now_iso,
 };
 
 const USER_AGENT: &str = concat!("omp/", env!("CARGO_PKG_VERSION"));
@@ -487,7 +487,7 @@ async fn fetch_rustdoc(
     cx: &WebCx,
 ) -> Result<Option<String>, Aborted> {
     let work = async {
-        let response = CLIENT
+        let response = client()
             .get(json_url)
             .header("user-agent", USER_AGENT)
             .header("accept", "application/gzip")

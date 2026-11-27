@@ -19,7 +19,7 @@ use super::perplexity_auth::{
 };
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable, try_parse_json};
+use crate::web::http::{cancellable, client, try_parse_json};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, StructuredQuery, format_query};
 use crate::web::search::types::{
@@ -720,7 +720,7 @@ async fn call_perplexity_ask(
     let body = json!({ "query_str": effective_query, "params": request_params }).to_string();
 
     let send = || {
-        let mut req = CLIENT.post(PERPLEXITY_OAUTH_ASK_URL);
+        let mut req = client().post(PERPLEXITY_OAUTH_ASK_URL);
         for (k, v) in &headers {
             req = req.header(*k, v);
         }
@@ -1070,7 +1070,7 @@ async fn call_perplexity_api(
     } else {
         format!("{PERPLEXITY_CHAT_BASE_URL}/chat/completions")
     };
-    let response = CLIENT
+    let response = client()
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")

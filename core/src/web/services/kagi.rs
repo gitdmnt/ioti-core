@@ -7,7 +7,7 @@ use chrono::{Datelike, Months, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::types::{
     DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, Recency, SearchError, SearchProviderError,
 };
@@ -207,7 +207,7 @@ pub async fn search_with_kagi(
         .timeout
         .unwrap_or(Duration::from_secs(DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS));
     let request = async {
-        let res = CLIENT
+        let res = client()
             .post(KAGI_SEARCH_URL)
             .bearer_auth(&api_key)
             .header("Content-Type", "application/json")

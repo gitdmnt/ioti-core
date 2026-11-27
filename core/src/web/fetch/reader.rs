@@ -11,7 +11,7 @@ use roxmltree::Node as XmlNode;
 use super::binary::{filename_extension_hint, is_convertible_extension};
 use crate::web::WebCx;
 use crate::web::http::{
-    Aborted, CLIENT, LoadPageOptions, cancellable, load_page, looks_like_html, mime_of,
+    Aborted, LoadPageOptions, cancellable, client, load_page, looks_like_html, mime_of,
 };
 use crate::web::search::types::SearchError;
 use crate::web::services::firecrawl::{find_firecrawl_api_key, scrape_with_firecrawl};
@@ -639,7 +639,7 @@ fn parse_jina_reader_content(body: &str) -> Option<String> {
 
 async fn run_jina(url: &str, budget: Duration, cx: &WebCx) -> Result<Option<String>, Aborted> {
     let api_key = cx.env.credential("jina").await;
-    let mut req = CLIENT
+    let mut req = client()
         .get(format!("https://r.jina.ai/{url}"))
         .header("Accept", "text/markdown")
         .header("X-No-Cache", "true")
@@ -683,13 +683,17 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
     true
 }
 
-/// Run a reader CLI until `deadline`; its stdout on exit status 0.
+/// Run a reader CLI until `deadline`; its stdout on exit status 0. None inside `guard::public_only`: the
+/// CLI fetches the URL itself, past the guard.
 async fn run_command(
     args: &[&str],
     deadline: tokio::time::Instant,
     cx: &WebCx,
 ) -> Result<Option<String>, Aborted> {
-    if !has_command(args[0]) || tokio::time::Instant::now() >= deadline {
+    if crate::web::guard::active()
+        || !has_command(args[0])
+        || tokio::time::Instant::now() >= deadline
+    {
         return Ok(None);
     }
     let mut cmd = tokio::process::Command::new(args[0]);

@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::utils::{classify_provider_http_error, normalize_search_text, read_limited_text};
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable, decode_html_entities};
+use crate::web::http::{cancellable, client, decode_html_entities};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{
     QuerySyntax, QueryTerm, StructuredQuery, format_query, parse_date_ms,
@@ -159,7 +159,10 @@ async fn fetch_hits(params: &SearchParams<'_>, url: &str) -> Result<Vec<Hit>, Se
     let cancel = &params.cx.cancel;
     let response = cancellable(
         cancel,
-        CLIENT.get(url).header("Accept", "application/json").send(),
+        client()
+            .get(url)
+            .header("Accept", "application/json")
+            .send(),
     )
     .await??;
     let status = response.status();

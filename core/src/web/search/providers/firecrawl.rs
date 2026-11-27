@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{GOOGLE_QUERY_SYNTAX, QuerySyntax, StructuredQuery, format_query};
 use crate::web::search::types::{
@@ -62,7 +62,7 @@ async fn call_firecrawl_search(
 ) -> Result<Value, SearchError> {
     let url = resolve_firecrawl_url("/search")?;
     let request = async {
-        let mut req = CLIENT
+        let mut req = client()
             .post(&url)
             .header("Content-Type", "application/json")
             .json(&build_request_body(p));

@@ -318,6 +318,9 @@ struct Handle {
     status: Mutex<String>,
     /// `chain` of the letters that started the current (or last) turn; 0 when a user message or no letter did.
     chain: AtomicU32,
+    /// A place's: the end of the day it was told it is closed for (`Taken::Closed`), so it is told once. Kept in
+    /// memory only: after a restart the place is told once more.
+    told_closed: Mutex<i64>,
 }
 
 /// What the bot's conversations share: their memory work writes the same memory.
@@ -363,6 +366,7 @@ impl Handle {
             last_request: Mutex::new(None),
             status: Mutex::new(status),
             chain: AtomicU32::new(0),
+            told_closed: Mutex::new(0),
         }
     }
 
@@ -613,20 +617,59 @@ fn place_handle(core: &Arc<Core>, place_id: i64) -> anyhow::Result<Arc<Handle>> 
     Ok(thread_handle(core, place.bot_id, place.thread_id))
 }
 
+/// What became of a message sent to a place (`send_place_input`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// It waits for the place's next turn.
+    Queued,
+    /// Its speaker is past their limit (`places::Over::Speaker`): no turn, and nothing is said.
+    Ignored,
+    /// The place or the bot is past the day's limit (`places::Over::Day`): no turn. `tell` is set the first
+    /// time of the day, when the platform says once that the bot cannot talk any more today.
+    Closed { tell: bool },
+}
+
 /// A message in a place (design-multi-speaker 3.4): `content` as the model reads it (each message in its
 /// `places::mark`), `speaker` who wrote it. Unlike `send_user_input` it never cancels the running turn: the
-/// message waits, and the messages that came meanwhile go into the next turn together. No skill is expanded.
+/// message waits, and the messages that came meanwhile go into the next turn together. No skill is expanded
+/// (the owner's are, before: `slash::expand_in_place`). A message past a limit starts nothing (`places::over`, 5.4).
 pub fn send_place_input(
     core: &Arc<Core>,
     place_id: i64,
     content: Vec<Content>,
     speaker: Option<i64>,
-) -> anyhow::Result<()> {
-    place_handle(core, place_id)?.send(Input::User {
+) -> anyhow::Result<Taken> {
+    let place = places::get(core, place_id)?;
+    let h = thread_handle(core, place.bot_id, place.thread_id);
+    match places::over(core, &place, speaker, now_ms(), &places::LIMITS)? {
+        None => {}
+        Some(places::Over::Speaker) => return Ok(Taken::Ignored),
+        Some(places::Over::Day { until }) => {
+            let mut told = h.told_closed.lock().unwrap();
+            let tell = *told != until;
+            *told = until;
+            return Ok(Taken::Closed { tell });
+        }
+    }
+    h.send(Input::User {
         content,
         origin: "discord",
         speaker,
-    })
+    })?;
+    Ok(Taken::Queued)
+}
+
+/// Compacts a place's conversation now (`/compact` of the owner there, `slash::run_in_place`).
+pub async fn compact_place(
+    core: &Arc<Core>,
+    place_id: i64,
+    focus: Option<String>,
+) -> anyhow::Result<bool> {
+    let (tx, rx) = oneshot::channel();
+    place_handle(core, place_id)?.send(Input::Compact { focus, reply: tx })?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("bot runtime stopped"))?
+        .map_err(anyhow::Error::msg)
 }
 
 /// Stops the running turn of a place (`cancel` for a place).
@@ -1092,14 +1135,15 @@ fn tools_for(core: &Arc<Core>, bot: &Bot, place: Option<&Place>) -> Vec<Arc<dyn 
     }
 }
 
-/// A public place's tools: web search, memory and the bot's own skills. No files, shell, tasks, reports, forms,
-/// routines, letters or skill writing: whoever talks there could use them. web_fetch waits for a guard against
-/// private addresses and image_generate for a per-place switch (5.3).
+/// A public place's tools: web search, web_fetch of public addresses only (5.3), memory and the bot's own skills.
+/// No files, shell, tasks, reports, forms, routines, letters or skill writing: whoever talks there could use
+/// them. image_generate waits for a per-place switch.
 fn chat_tools(core: &Arc<Core>, bot: &Bot, place: &Place) -> Vec<Arc<dyn Tool>> {
     let mut all: Vec<Arc<dyn Tool>> = tools::configured(core, bot.id, &[])
         .into_iter()
         .filter(|t| t.def().name == "web_search")
         .collect();
+    all.push(tools::public_web_fetch());
     all.extend(tools::memory_tools(core, bot.id));
     all.push(tools::skill_view_tool(
         core,
@@ -3123,6 +3167,7 @@ for line in sys.stdin:
                 "memory_search",
                 "memory_update",
                 "skill",
+                "web_fetch",
                 "web_search"
             ]
         );
@@ -3145,5 +3190,74 @@ for line in sys.stdin:
         );
         assert!(place_skill_view(bot.id, &chat).own_only);
         assert!(!place_skill_view(bot.id, &full).own_only);
+    }
+
+    /// A speaker past the hour's messages starts no turn and is not answered; another speaker still is. A bot past
+    /// the day's cost of its places closes them, saying so once (design-multi-speaker 5.4).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_speaker_past_the_limit_starts_no_turn() {
+        let (core, llm, _dir) = testutil::core(
+            vec![ScriptedLlm::text("hi arx"), ScriptedLlm::text(NOOP)],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let p = place(&core, &bot, "c1", Tier::Chat);
+        let other = place(&core, &bot, "c2", Tier::Chat);
+        // The speaker's messages of the last hour, in another place of the bot.
+        for _ in 0..places::LIMITS.speaker_per_hour {
+            thread::append_input_as(
+                &core,
+                other.thread_id,
+                &user("spam".into()),
+                "discord",
+                Some(7),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            send_place_input(&core, p.id, said("one more"), Some(7)).unwrap(),
+            Taken::Ignored
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(llm.seen.lock().unwrap().is_empty(), "no turn started");
+        assert!(texts(&core, p.thread_id).is_empty());
+        assert_eq!(place_status(&core, p.id).unwrap(), "idle");
+
+        let someone_else = vec![Content::Text {
+            text: places::mark("mei", 8, crate::now_ms(), true, "hello"),
+        }];
+        assert_eq!(
+            send_place_input(&core, p.id, someone_else, Some(8)).unwrap(),
+            Taken::Queued
+        );
+        // The turn and its update pass.
+        eventually(|| llm.seen.lock().unwrap().len() == 2).await;
+        eventually(|| place_status(&core, p.id).unwrap() == "idle").await;
+        assert_eq!(texts(&core, p.thread_id).len(), 2);
+
+        core.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
+                     VALUES (?1, ?2, 'channel', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?4, 0, 0)",
+                    params![crate::now_ms(), other.thread_id, bot.id, places::LIMITS.bot_cost_per_day],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            send_place_input(&core, p.id, said("hey"), Some(9)).unwrap(),
+            Taken::Closed { tell: true }
+        );
+        assert_eq!(
+            send_place_input(&core, p.id, said("hey?"), Some(9)).unwrap(),
+            Taken::Closed { tell: false },
+            "told once"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(llm.seen.lock().unwrap().len(), 2);
+        assert_eq!(texts(&core, p.thread_id).len(), 2);
     }
 }

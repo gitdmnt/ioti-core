@@ -6,7 +6,7 @@
 use reqwest::Method;
 
 use super::browser_headers::build_browser_navigation_headers;
-use crate::web::http::{CLIENT, cancellable, decode_body};
+use crate::web::http::{cancellable, client, decode_body};
 use crate::web::search::types::SearchError;
 use tokio_util::sync::CancellationToken;
 
@@ -64,7 +64,7 @@ pub async fn browser_fetch(
     for (k, v) in options.headers {
         set(k, v);
     }
-    let mut request = CLIENT.request(options.method, url);
+    let mut request = client().request(options.method, url);
     for (k, v) in &headers {
         request = request.header(k.as_str(), v.as_str());
     }

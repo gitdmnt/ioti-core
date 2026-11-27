@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, format_query};
 use crate::web::search::types::{SearchError, SearchProviderError, SearchResponse, SearchSource};
@@ -23,7 +23,7 @@ async fn call_synthetic_search(
     params: &SearchParams<'_>,
 ) -> Result<Value, SearchError> {
     let request = async {
-        let response = CLIENT
+        let response = client()
             .post(SYNTHETIC_SEARCH_URL)
             .header("Content-Type", "application/json")
             .bearer_auth(api_key)

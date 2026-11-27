@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable, sleep};
+use crate::web::http::{cancellable, client, sleep};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{GOOGLE_QUERY_SYNTAX, format_query};
 use crate::web::search::types::{
@@ -534,7 +534,7 @@ async fn call_cloud_code_search(
     let url = format!("{endpoint}/v1internal:streamGenerateContent?alt=sse");
     let run = async {
         let build = || {
-            let mut req = CLIENT.post(&url);
+            let mut req = client().post(&url);
             for (k, v) in &headers {
                 req = req.header(k, v);
             }
@@ -620,7 +620,7 @@ async fn call_developer_search(
     );
     let run = async {
         let build = || {
-            let mut req = CLIENT.post(&url);
+            let mut req = client().post(&url);
             for (k, v) in &headers {
                 req = req.header(k, v);
             }

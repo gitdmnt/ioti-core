@@ -11,7 +11,7 @@ use router::{Model, auth::ResolvedAuth};
 use serde_json::{Map, Value, json};
 
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::providers::utils::classify_provider_http_error;
 use crate::web::search::query::{QuerySyntax, StructuredQuery, format_query};
@@ -141,7 +141,7 @@ async fn call_search(
         body.insert("anthropic_version".into(), json!(VERTEX_ANTHROPIC_VERSION));
     }
 
-    let mut req = CLIENT.post(&endpoint.url);
+    let mut req = client().post(&endpoint.url);
     for (k, v) in &endpoint.headers {
         req = req.header(k, v);
     }

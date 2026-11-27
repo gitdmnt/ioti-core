@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::types::{
     DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, SearchError, SearchProviderError,
 };
@@ -317,7 +317,7 @@ pub async fn post_parallel(
     cx: &WebCx,
 ) -> Result<Value, SearchError> {
     let request = async {
-        let res = CLIENT
+        let res = client()
             .post(url)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")

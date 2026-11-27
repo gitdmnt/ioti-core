@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, format_query};
 use crate::web::search::types::{SearchError, SearchProviderError, SearchResponse, SearchSource};
@@ -67,7 +67,7 @@ async fn call_kimi_search(
     params: &SearchParams<'_>,
 ) -> Result<(Value, Option<String>), SearchError> {
     let request = async {
-        let response = CLIENT
+        let response = client()
             .post(resolve_base_url())
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")

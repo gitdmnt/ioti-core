@@ -3,7 +3,8 @@
 //! A place is a server channel (or a Discord thread in one) or a DM with someone other than the owner. Each has
 //! one thread of kind `channel`, run by a queue of its own (`bots::place_handle`). Its tier decides the tools of
 //! its conversation (`Tier`, 5.2). Several people speak there: each message reaches the model in the mark of
-//! `mark` (3.2), and the bot answers `NO_REPLY` when it has nothing to say (3.5).
+//! `mark` (3.2), and the bot answers `NO_REPLY` when it has nothing to say (3.5). How much the people there
+//! may make it talk is bounded per speaker, per place and per bot (`LIMITS`, `over`, 5.4).
 
 use chrono::{DateTime, FixedOffset};
 use rusqlite::{OptionalExtension, Row, params};
@@ -197,6 +198,90 @@ pub fn is_no_reply(answer: &str) -> bool {
     answer.trim() == NO_REPLY
 }
 
+/// How much people may make the bot talk in its places (design-multi-speaker 5.4). A speaker gives quantity,
+/// never permission: the limits count messages and money, the tools stay the place's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// Messages one speaker may send the bot's places in the last hour; past it the bot ignores them.
+    pub speaker_per_hour: u32,
+    /// Messages a place may send the bot in a day (Japan time); past it the place is closed until tomorrow.
+    pub place_per_day: u32,
+    /// Dollars the bot's place conversations may cost in a day (Japan time); past it every place is closed.
+    pub bot_cost_per_day: f64,
+}
+
+/// The limits until the Discord settings name their own (P6).
+pub const LIMITS: Limits = Limits {
+    speaker_per_hour: 20,
+    place_per_day: 200,
+    bot_cost_per_day: 5.0,
+};
+
+/// A limit a new message of a place is past (`over`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    /// The speaker's: the bot keeps quiet to them.
+    Speaker,
+    /// The place's or the bot's for the day: the bot says once that it cannot talk any more today, then keeps
+    /// quiet in the place until `until` (the next midnight in Japan, unix ms).
+    Day { until: i64 },
+}
+
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+const JST_MS: i64 = 9 * HOUR_MS;
+
+/// The midnight in Japan that starts the day of `now` (unix ms).
+fn day_start(now: i64) -> i64 {
+    (now + JST_MS).div_euclid(DAY_MS) * DAY_MS - JST_MS
+}
+
+/// The limit a new message of `speaker` in `place` at `now` is past, if any: the messages already in the bot's
+/// place conversations (`events` with their speaker and origin `discord`) and the cost of their requests
+/// (`requests` of kind `channel`). Messages still waiting for the turn are not counted yet.
+pub fn over(
+    core: &Core,
+    place: &Place,
+    speaker: Option<i64>,
+    now: i64,
+    limits: &Limits,
+) -> anyhow::Result<Option<Over>> {
+    let today = day_start(now);
+    let (by_speaker, by_place, cost) = core.db.with(|c| {
+        let by_speaker: u32 = match speaker {
+            Some(s) => c.query_row(
+                "SELECT COUNT(*) FROM events WHERE speaker_id = ?1 AND origin = 'discord' AND created_at > ?2
+                   AND thread_id IN (SELECT thread_id FROM places WHERE bot_id = ?3)",
+                params![s, now - HOUR_MS, place.bot_id],
+                |r| r.get(0),
+            )?,
+            None => 0,
+        };
+        let by_place: u32 = c.query_row(
+            "SELECT COUNT(*) FROM events WHERE thread_id = ?1 AND origin = 'discord' AND created_at >= ?2",
+            params![place.thread_id, today],
+            |r| r.get(0),
+        )?;
+        let cost: f64 = c.query_row(
+            "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE bot_id = ?1 AND thread_kind = 'channel' AND ts >= ?2",
+            params![place.bot_id, today],
+            |r| r.get(0),
+        )?;
+        Ok((by_speaker, by_place, cost))
+    })?;
+    Ok(
+        if by_place >= limits.place_per_day || cost >= limits.bot_cost_per_day {
+            Some(Over::Day {
+                until: today + DAY_MS,
+            })
+        } else if by_speaker >= limits.speaker_per_hour {
+            Some(Over::Speaker)
+        } else {
+            None
+        },
+    )
+}
+
 /// Tags only the harness writes. A speaker's text has their `<` turned full-width, so it cannot close its own
 /// mark and pass as another speaker or the harness (3.2).
 const RESERVED: [&str; 6] = [
@@ -337,6 +422,128 @@ mod tests {
         // Other `<` stay as written.
         assert!(m.contains("a<b"));
         assert!(mark("n", 1, at, true, "yo").contains(r#"at="2026-05-02 21:03" to="you">"#));
+    }
+
+    #[test]
+    fn days_start_at_midnight_in_japan() {
+        // 2026-05-02 21:03 in Japan.
+        let at = 1_777_723_380_000;
+        let start = day_start(at);
+        assert_eq!(start, 1_777_647_600_000, "2026-05-02 00:00 in Japan");
+        assert_eq!(day_start(start), start);
+        assert_eq!(day_start(start - 1), start - DAY_MS);
+    }
+
+    /// A speaker past the hour's messages is over their own limit; a place past the day's messages, or a bot past
+    /// the day's cost of its places, closes the place for the day. The main conversation counts for none.
+    #[test]
+    fn limits_count_speakers_places_and_cost() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = bots::create(
+            &core,
+            &BotInput {
+                name: "B".into(),
+                model: "test/m".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (a, b) = (
+            ensure(&core, bot.id, &channel("c1")).unwrap(),
+            ensure(&core, bot.id, &channel("c2")).unwrap(),
+        );
+        let limits = Limits {
+            speaker_per_hour: 3,
+            place_per_day: 5,
+            bot_cost_per_day: 1.0,
+        };
+        let say = |p: &Place, s: Option<i64>| {
+            let m = router::Message::User {
+                content: vec![router::Content::Text { text: "hi".into() }],
+                timestamp: 0,
+            };
+            thread::append_input_as(&core, p.thread_id, &m, "discord", s).unwrap();
+        };
+        let now = now_ms();
+        let over = |p: &Place, s: Option<i64>| over(&core, p, s, now_ms(), &limits).unwrap();
+        say(&a, Some(7));
+        say(&b, Some(7));
+        // The owner's app messages in the main conversation are no place's.
+        for _ in 0..5 {
+            thread::append_input(
+                &core,
+                bot.thread_id,
+                &router::Message::User {
+                    content: vec![router::Content::Text { text: "hi".into() }],
+                    timestamp: 0,
+                },
+                "human",
+            )
+            .unwrap();
+        }
+        assert_eq!(over(&a, Some(7)), None);
+        say(&a, Some(7));
+        assert_eq!(
+            over(&a, Some(7)),
+            Some(Over::Speaker),
+            "3 in the bot's places"
+        );
+        assert_eq!(over(&b, Some(7)), Some(Over::Speaker));
+        assert_eq!(over(&a, Some(8)), None);
+        assert_eq!(over(&a, None), None);
+        say(&a, Some(8));
+        say(&a, Some(9));
+        assert_eq!(over(&a, Some(8)), None);
+        say(&a, None);
+        let until = day_start(now) + DAY_MS;
+        assert_eq!(
+            over(&a, Some(8)),
+            Some(Over::Day { until }),
+            "5 in c1 today"
+        );
+        assert_eq!(over(&b, Some(8)), None);
+
+        core.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
+                     VALUES (?1, ?2, ?3, ?4, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
+                    params![now, bot.thread_id, "bot", bot.id],
+                )?;
+                c.execute(
+                    "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
+                     VALUES (?1, ?2, 'channel', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
+                    params![now, b.thread_id, bot.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            over(&b, Some(8)),
+            None,
+            "the main conversation's cost is not counted"
+        );
+        core.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO requests(ts, thread_id, thread_kind, bot_id, provider, model, api, stop_reason, duration_ms,
+                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
+                     VALUES (?1, ?2, 'channel', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0)",
+                    params![now, a.thread_id, bot.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            over(&b, Some(8)),
+            Some(Over::Day { until }),
+            "$1.1 of places today"
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use router::Model;
 use serde_json::{Value, json};
 
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::providers::utils::classify_provider_http_error;
 use crate::web::search::query::{GOOGLE_QUERY_SYNTAX, format_query};
@@ -542,7 +542,7 @@ async fn call_codex_search(
         "instructions": if params.system_prompt.is_empty() { DEFAULT_INSTRUCTIONS } else { params.system_prompt },
     });
 
-    let mut req = CLIENT.post(&endpoint.url);
+    let mut req = client().post(&endpoint.url);
     // Router headers: model + credential headers (account id, residency, originator, version,
     // user agent), `Authorization: Bearer`, `content-type`.
     for (k, v) in endpoint.headers.iter().filter(|(k, _)| *k != "x-api-key") {

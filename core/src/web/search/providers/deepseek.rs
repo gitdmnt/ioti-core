@@ -11,7 +11,7 @@ use super::utils::{
     site_hosts,
 };
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, StructuredQuery, format_query};
 use crate::web::search::types::{
@@ -101,7 +101,7 @@ async fn call_deepseek_search(
 ) -> Result<Value, SearchError> {
     let cancel = &params.cx.cancel;
     let request = async {
-        let response = CLIENT
+        let response = client()
             .post(DEEPSEEK_SEARCH_URL)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")

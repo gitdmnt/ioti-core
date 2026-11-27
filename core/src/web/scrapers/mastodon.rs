@@ -38,7 +38,7 @@ async fn is_mastodon_instance(
     cancel: &CancellationToken,
 ) -> Result<Option<bool>, Aborted> {
     let host = hostname.to_string();
-    let probe = tokio::spawn(async move {
+    let probe = crate::web::guard::spawn(async move {
         let probe_host = host.clone();
         MASTODON_PROBES
             .resolve(&host, async move {

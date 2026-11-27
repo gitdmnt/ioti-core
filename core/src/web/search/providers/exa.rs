@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use super::perplexity::SseEvents;
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable, sleep, try_parse_json};
+use crate::web::http::{cancellable, client, sleep, try_parse_json};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, StructuredQuery, format_query};
 use crate::web::search::types::{SearchError, SearchProviderError, SearchResponse, SearchSource};
@@ -267,7 +267,7 @@ async fn call_exa_search(
     let body = build_exa_request_body(params);
     wait_for_exa_search_slot(p.cx).await?;
     with_timeout(p, async {
-        let response = CLIENT
+        let response = client()
             .post(EXA_API_URL)
             .header("Content-Type", "application/json")
             .header("x-api-key", api_key)
@@ -445,7 +445,7 @@ async fn call_exa_mcp_search(
         "params": { "name": "web_search_exa", "arguments": build_exa_mcp_args(params) },
     });
     let mcp_response = with_timeout(p, async {
-        let response = CLIENT
+        let response = client()
             .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")

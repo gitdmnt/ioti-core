@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{GOOGLE_QUERY_SYNTAX, format_scraper_query};
 use crate::web::search::types::{
@@ -104,7 +104,7 @@ fn find_auth(cx: &WebCx) -> Result<Option<Auth>, SearchError> {
 }
 
 fn request(url: &str, auth: Option<&Auth>) -> reqwest::RequestBuilder {
-    let builder = CLIENT.get(url).header("Accept", "application/json");
+    let builder = client().get(url).header("Accept", "application/json");
     match auth {
         Some(Auth::Basic(v)) => builder.header("Authorization", format!("Basic {v}")),
         Some(Auth::Bearer(v)) => builder.header("Authorization", format!("Bearer {v}")),

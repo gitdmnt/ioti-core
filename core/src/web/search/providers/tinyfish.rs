@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::utils::{classify_provider_http_error, normalize_search_text, site_hosts};
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, format_query};
 use crate::web::search::types::{
@@ -91,7 +91,7 @@ async fn call_tinyfish_search(
         q.append_pair("page", &page.to_string());
     }
 
-    let response = CLIENT
+    let response = client()
         .get(url)
         .header("Accept", "application/json")
         .header("X-API-Key", api_key)

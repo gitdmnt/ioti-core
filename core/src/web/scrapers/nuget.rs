@@ -62,7 +62,7 @@ async fn run(url: &str, timeout: f64, cx: &WebCx) -> Result<Option<RenderResult>
         urlencoding::encode(&package_name)
     );
     let search_cancel = cx.cancel.clone();
-    let search = tokio::spawn(async move {
+    let search = crate::web::guard::spawn(async move {
         let opts = LoadPageOptions::timeout(timeout.min(5.0));
         load_page(&search_url, &opts, &search_cancel).await
     });

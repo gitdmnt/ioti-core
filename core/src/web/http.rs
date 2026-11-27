@@ -28,12 +28,22 @@ impl std::error::Error for Aborted {}
 pub const MAX_BYTES: usize = 50 * 1024 * 1024;
 
 /// Shared client: follows redirects, no default user agent (callers and `load_page` set one).
-pub static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .expect("reqwest client")
 });
+
+/// The client of every web request: the shared one, or inside `guard::public_only` one that reaches public
+/// addresses only.
+pub fn client() -> &'static reqwest::Client {
+    if super::guard::active() {
+        &super::guard::CLIENT
+    } else {
+        &CLIENT
+    }
+}
 
 /// Runs `fut`, returning `Err(Aborted)` as soon as `cancel` fires.
 pub async fn cancellable<T>(
@@ -434,12 +444,22 @@ pub fn mime_of(content_type: &str) -> String {
 }
 
 /// Fetch a page with timeout, size limit, user-agent rotation on refusals, one 429 retry and
-/// bot-wall detection. Errors only on cancellation; transport failures come back as `ok: false`.
+/// bot-wall detection. Errors only on cancellation; transport failures come back as `ok: false`, as does a
+/// URL the guard refuses (`guard::check_str`, inside `guard::public_only`).
 pub async fn load_page(
     url: &str,
     opts: &LoadPageOptions,
     cancel: &CancellationToken,
 ) -> Result<LoadPageResult, Aborted> {
+    if super::guard::active()
+        && let Err(e) = super::guard::check_str(url)
+    {
+        return Ok(LoadPageResult {
+            final_url: url.to_string(),
+            error: Some(e.to_string()),
+            ..Default::default()
+        });
+    }
     let mut last_error: Option<String> = None;
     let mut last_blocked: Option<LoadPageResult> = None;
     let mut retried_429 = false;
@@ -474,7 +494,7 @@ pub async fn load_page(
                 headers.insert(name, value);
             }
         }
-        let mut req = CLIENT
+        let mut req = client()
             .request(opts.method.clone(), url)
             .headers(headers)
             .timeout(Duration::from_secs_f64(opts.timeout.max(0.001)));

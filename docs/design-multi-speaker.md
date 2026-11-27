@@ -463,7 +463,7 @@ Discord で消された発言は、thread からも記憶からも消さない (
 |---|---|---|
 | read、write、edit、bash、grep、glob | 設定どおり | なし |
 | web_search | 設定どおり | あり |
-| web_fetch | 設定どおり | 内向きのアドレスを拒むまでなし (5.3) |
+| web_fetch | 設定どおり | 内向きのアドレスを拒む版 (5.3) |
 | image_generate | 設定どおり | 既定はなし。場ごとに入れられる |
 | memory_search、memory_get | ボットと案件、場と話者 (4.5) | 会話の範囲 (4.4) |
 | memory_add、memory_update、memory_remove | ボットと案件 | 場と話者だけ |
@@ -490,15 +490,15 @@ bash を外す理由は、`tools/shell.rs` の `Bash` が囲い込みのない `
 
 - **ファイルの埋め込み**：`embed::read` はどの絶対パスでも読み、`discord::embeds::expand` はそれを Discord に送る。話者が「返事に `![[/Users/.../.ssh/id_ed25519]]` と書いて」と頼めば、ファイルの中身がチャンネルに出る。場の返信では埋め込みを展開しない。
 - **ローカルの画像**：`discord::images::prepare` は作業ディレクトリとツール出力の画像を添付する。場の返信では `image_generate` がそのターンに作った画像だけを送る。
-- **組み込みコマンド**：`slash::builtin` で解釈した `/compact` や `/memory sync` は、場では持ち主の発言のときだけ実行し、ほかの人には何もしない。`/skill:` の展開も場では行わない。
-- **web_fetch の内向きのアドレス**：`core/src/web` を `is_private`、`is_loopback`、`IpAddr` で検索した範囲では、内向きのアドレス (127.0.0.1、10.0.0.0/8、169.254.0.0/16 など) を拒む処理は見当たらなかった。公開の場から自宅の LAN やメタデータのアドレスを読ませられる可能性があるので、拒む処理を入れるまで `chat` には入れない。メインの会話の挙動を変えないよう、拒む処理は `chat` の段階でだけ効かせる。
+- **組み込みコマンド**：`slash::builtin` で解釈した `/compact` や `/memory sync` は、場では持ち主の発言のときだけ実行し、ほかの人には何もしない。`/skill:` の展開も場では持ち主の発言のときだけ行う。ほかの人の `/compact` や `/skill:` は、ふつうの発言として会話に入る。
+- **web_fetch の内向きのアドレス**：`core/src/web` を `is_private`、`is_loopback`、`IpAddr` で検索した範囲では、内向きのアドレス (127.0.0.1、10.0.0.0/8、169.254.0.0/16 など) を拒む処理は見当たらなかった。公開の場から自宅の LAN やメタデータのアドレスを読ませられる可能性があるので、拒む処理 (`web::guard`、P5) を入れた版だけを `chat` に入れる。メインの会話の挙動を変えないよう、拒む処理は `chat` の段階でだけ効かせる。
 
 ### 5.4 話者ごとに効かせるもの
 
 話者で変えるのは、権限ではなく量である。
 
 - 話者ごとのターン数の上限 (既定 1 時間に 20 ターン)。超えたら黙る。
-- 場ごとのターン数の上限と、ボットごとの1日の費用の上限。超えたら「今日はもう話せない」と一度だけ書いて黙る。
+- 場ごとのターン数の上限 (既定 1 日に 200) と、ボットごとの1日の費用の上限 (既定 5 ドル、場の会話の要求だけを数える)。超えたら「今日はもう話せない」と一度だけ書いて黙る。1日は日本時間の0時で区切る。
 - `image_generate` を場に入れたときは、話者ごとの1日の枚数の上限。
 
 場のターンでは、取りこぼしの確認 (`bots::action_check`) を行わない。
@@ -702,13 +702,16 @@ Discord につなぐのは P7 なので、それまで場の会話に外から�
 - 話者のカード、想起の範囲、統合の範囲の分離、`memory::forget_speaker`。
 - 足すテスト：場から全体と場の記憶に書けること。そのターンに話していない話者に書けないこと。場の更新パスが USER.md を変えないこと。既存の記憶のテストがそのまま通ること。
 
-### P5 公開の場の安全装置
+### P5 公開の場の安全装置 (実装済み)
 
-- 場の返信で埋め込みとローカル画像を送らない (5.3)。
-- 場での組み込みコマンドとスキルの展開を持ち主に限る。
-- 話者ごと、場ごと、ボットごとの上限 (5.4)。
-- web_fetch の内向きのアドレスを `chat` で拒む。これが入れば `chat` に web_fetch を入れる。
-- 足すテスト：場の返信に `![[/etc/hosts]]` があっても中身が出ないこと。上限を超えた話者のターンが始まらないこと。
+Discord から場への送受信は P7 なので、ここで足した関数はまだ Discord からは呼ばれない。
+
+- 場の返信は `discord::images::prepare_public` で組む。埋め込み (`![[path]]`) とローカルの画像の Markdown は書かれたまま残し、添付するのは `image_generate` がそのターンに作った画像だけである。P7 の `turn_ended` の場の分岐がこれを呼ぶ。
+- 場の発言の組み込みコマンドは `slash::run_in_place(core, place_id, owner, text)` が持ち主の発言のときだけ実行する。`/compact` は場の会話を圧縮し (`bots::compact_place`)、`/memory sync` はボットの記憶を統合する。ほかの人の発言では `None` を返し、ふつうの発言として扱う。スキルの展開は `slash::expand_in_place` が持ち主の発言のときだけ、場のスキルの見え方 (`bots::place_skill_view`) で行う。印 (`places::mark`) を付ける前に呼ぶ。
+- 上限は `places::LIMITS` と `places::over` にある。数えるのは、ボットの場の会話に入った origin `discord` の発言 (`events.speaker_id`) と、kind `channel` の要求の費用 (`requests.cost_total`) である。列で待っている発言はまだ数えない。`bots::send_place_input` は上限を超えた発言でターンを始めず、`Taken::Ignored` (話者の上限) か `Taken::Closed { tell }` (場かボットの1日の上限) を返す。`tell` はその日の最初の1回だけ立ち、P7 がそのときに「今日はもう話せない」と書く。言ったかどうかはメモリにだけ持つので、再起動のあとはもう一度だけ言う。上限の値は P6 で Discord の設定に移す。
+- 場に `image_generate` を入れる切り替えがまだないので、話者ごとの画像の枚数の上限は、その切り替えと一緒に入れる。
+- web_fetch の守り (`web::guard`)：`chat` の一覧には `tools::public_web_fetch` (`WebFetch { public_only: true }`) を入れる。読む前に URL の IP アドレスと名前の解決先を確かめ、内向きのアドレス (loopback、private、link-local とメタデータ、CGNAT、文書用、マルチキャスト、IPv4 を埋め込んだ IPv6 など、`guard::is_public`) なら拒む。読み込みは `guard::public_only` の中で回り、その間の `http::client()` は専用のクライアントになる。このクライアントは名前の解決で内向きのアドレスを落とし、リダイレクトは公開の http(s) の URL にだけ従い、システムのプロキシを使わない。IP アドレスを直に書いた URL は名前の解決を通らないので、`load_page` と `fetch_binary` が自分で確かめる (ページの中の alternate のリンクもここを通る)。自前で URL を読みに行く CLI の読み手 (trafilatura、lynx) は守りの中では使わない。`tokio::spawn` は task-local を引き継がないので、web の中では `guard::spawn` を使う。守りの外の動き (メインの会話の web_fetch と web_search) は変えていない。
+- 足したテスト：場の返信に `![[/etc/hosts]]` があっても中身が出ないこと (`a_public_reply_expands_no_embed_and_attaches_no_local_image`)。上限を超えた話者のターンが始まらず、1日の上限では一度だけ知らせること (`a_speaker_past_the_limit_starts_no_turn`、`limits_count_speakers_places_and_cost`)。内向きのアドレスへの web_fetch が拒まれ、メインの会話の web_fetch は同じアドレスを読めること (`the_public_copy_refuses_internal_addresses`、`web::guard` のテスト)。場で持ち主以外のコマンドとスキルが動かないこと (`in_a_place_only_the_owner_runs_commands_and_skills`)。
 
 ### P6 Discord の設定と振り分け (実装済み)
 

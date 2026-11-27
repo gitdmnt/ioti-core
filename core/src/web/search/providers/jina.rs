@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::utils::classify_provider_http_error;
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, format_query};
 use crate::web::search::types::{SearchError, SearchProviderError, SearchResponse, SearchSource};
@@ -34,7 +34,7 @@ async fn call_jina_search(
     url.query_pairs_mut()
         .append_pair("count", &num_results.to_string());
 
-    let mut request = CLIENT
+    let mut request = client()
         .get(url)
         .header("Accept", "application/json")
         .header("Authorization", format!("Bearer {api_key}"));

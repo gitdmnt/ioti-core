@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::utils::{classify_provider_http_error, site_hosts, to_search_sources};
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, StructuredQuery, format_query};
 use crate::web::search::types::{
@@ -113,7 +113,7 @@ async fn call_mcp(arguments: Value) -> Result<Value, SearchError> {
         "method": "tools/call",
         "params": { "name": "web_search", "arguments": arguments },
     });
-    let response = CLIENT
+    let response = client()
         .post(PARALLEL_MCP_URL)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")

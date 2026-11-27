@@ -2,6 +2,9 @@
 //! loads a skill into the turn, and a few built-in commands run an IOTI function instead of starting a turn.
 //! The app and Discord send the same text, so both go through here: the app's candidate list (`entries`), the
 //! parse (`parse`), the skill text the turn gets (`expand`) and the built-in commands (`run`).
+//!
+//! In a place (design-multi-speaker 5.3) only the owner's message is a command or invokes a skill
+//! (`run_in_place`, `expand_in_place`); anyone else's `/compact` or `/skill:x` is a message like any other.
 
 use std::sync::Arc;
 
@@ -263,6 +266,59 @@ pub async fn submit(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Resu
     }
     bots::send_user_message(core, bot_id, text)?;
     Ok(None)
+}
+
+/// A message in a place: the owner's built-in command runs there (`/compact` compacts the place's
+/// conversation, `/memory sync` consolidates the bot's memory) and `Some` is its result. None, and the message
+/// goes to the conversation, when it is no built-in command or someone else wrote it: they cannot make the
+/// bot run anything.
+pub async fn run_in_place(
+    core: &Arc<Core>,
+    place_id: i64,
+    owner: bool,
+    text: &str,
+) -> Option<anyhow::Result<Done>> {
+    let (b, args) = builtin(text).filter(|_| owner)?;
+    Some(
+        async {
+            Ok(match b {
+                Builtin::Compact => {
+                    let focus = (!args.trim().is_empty()).then(|| args.trim().to_string());
+                    if bots::compact_place(core, place_id, focus).await? {
+                        Done::Compacted
+                    } else {
+                        Done::NothingToCompact
+                    }
+                }
+                Builtin::MemorySync => {
+                    let bot_id = crate::places::get(core, place_id)?.bot_id;
+                    Done::Consolidated {
+                        report: bots::consolidate(core, bot_id).await?,
+                    }
+                }
+                Builtin::Settings | Builtin::Stats | Builtin::Usage => Done::Open { builtin: b },
+            })
+        }
+        .await,
+    )
+}
+
+/// The text one message in a place gives the turn, before its mark (`places::mark`): the owner's skill
+/// invocation gets the skill the place sees (`bots::place_skill_view`, the bot's own only in a `chat` place);
+/// anyone else's text stays as typed. Err: the owner's skill is not there or switched off.
+pub fn expand_in_place(
+    core: &Core,
+    place: &crate::places::Place,
+    owner: bool,
+    text: &str,
+) -> Result<String, String> {
+    let view = bots::place_skill_view(place.bot_id, place);
+    match parse_in(core, view, text, false) {
+        Some(Command::Skill(name, _)) if owner => {
+            expand(core, view, Some(place.thread_id), name, text)
+        }
+        _ => Ok(text.to_string()),
+    }
 }
 
 /// The answer to a built-in command in Discord.

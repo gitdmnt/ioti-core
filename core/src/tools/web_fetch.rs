@@ -1,4 +1,5 @@
-//! `web_fetch`: read a URL as text/markdown (omp's URL reads, `tools/fetch.ts` `executeReadUrl`).
+//! `web_fetch`: read a URL as text/markdown (omp's URL reads, `tools/fetch.ts` `executeReadUrl`). A `chat`
+//! place's copy reads public addresses only (`WebFetch::public_only`, `web::guard`).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,12 +10,17 @@ use serde_json::{Value, json};
 
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
-use crate::web::WebCx;
 use crate::web::fetch::page::{page_url_output, render_selector};
 use crate::web::fetch::selector::{ParsedSelector, parse_read_url_target};
 use crate::web::fetch::{FETCH_DEFAULT_MAX_LINES, fetch_read_url};
+use crate::web::{WebCx, guard};
 
-pub struct WebFetch;
+#[derive(Default)]
+pub struct WebFetch {
+    /// Refuse internal addresses (loopback, private, link-local, metadata, ...), redirects to them included:
+    /// the copy of a `chat` place (design-multi-speaker 5.3). The main conversation's reads anything.
+    pub public_only: bool,
+}
 
 #[derive(Deserialize)]
 struct WebFetchArgs {
@@ -106,7 +112,16 @@ impl Tool for WebFetch {
                 env,
                 cancel: cx.cancel.clone(),
             };
-            let entry = match fetch_read_url(&target.path, raw, &web).await {
+            let read = fetch_read_url(&target.path, raw, &web);
+            let read = if self.public_only {
+                if let Err(e) = guard::check(&target.path).await {
+                    return ToolOutput::error(e.to_string());
+                }
+                guard::public_only(read).await
+            } else {
+                read.await
+            };
+            let entry = match read {
                 Ok(e) => e,
                 Err(e) => return ToolOutput::error(e.to_string()),
             };
@@ -138,5 +153,81 @@ impl Tool for WebFetch {
             }
             out
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::agent::testutil;
+
+    /// A server on the machine itself, answering every request with a plain-text secret.
+    async fn local_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = "router admin password: hunter2\n";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(format!("{head}{body}").as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    fn text(out: &ToolOutput) -> String {
+        out.content
+            .iter()
+            .filter_map(|c| match c {
+                Content::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A `chat` place's web_fetch refuses the machine itself, the LAN and the metadata address; the main
+    /// conversation's reads them as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_public_copy_refuses_internal_addresses() {
+        let (core, _llm, dir) = testutil::core(vec![], 200_000);
+        let port = local_server().await;
+        let cx = ToolCx {
+            thread_id: 1,
+            cwd: dir.path().to_path_buf(),
+            cancel: Default::default(),
+            spill_dir: None,
+            web: Some(crate::web::WebEnv::new(&core, None)),
+        };
+        let open = WebFetch::default()
+            .call(json!({"url": format!("http://127.0.0.1:{port}/")}), &cx)
+            .await;
+        assert!(
+            !open.is_error && text(&open).contains("hunter2"),
+            "{open:?}"
+        );
+
+        let public = WebFetch { public_only: true };
+        for url in [
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://localhost:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+            "http://169.254.169.254/latest/meta-data/".into(),
+            "http://192.168.0.1/".into(),
+            "http://10.0.0.1:8080/".into(),
+        ] {
+            let out = public.call(json!({ "url": url }), &cx).await;
+            assert!(out.is_error, "{url}: {out:?}");
+            assert!(text(&out).contains("refused"), "{url}: {out:?}");
+            assert!(!text(&out).contains("hunter2"));
+        }
     }
 }

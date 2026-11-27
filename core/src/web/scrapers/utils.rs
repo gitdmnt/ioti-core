@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::web::http::{Aborted, CLIENT, LoadPageResult, MAX_BYTES, cancellable};
+use crate::web::http::{Aborted, LoadPageResult, MAX_BYTES, cancellable, client};
 use crate::web::markit;
 
 /// Whether an HTTP status settles "is this origin platform X?". Transport failures, auth/bot
@@ -111,8 +111,13 @@ pub async fn fetch_binary(
     cancel: &CancellationToken,
 ) -> Result<Result<BinaryFetch, String>, Aborted> {
     let deadline = Duration::from_secs_f64(timeout.max(0.001));
+    if crate::web::guard::active()
+        && let Err(e) = crate::web::guard::check_str(url)
+    {
+        return Ok(Err(e.to_string()));
+    }
     let work = async {
-        let response = CLIENT
+        let response = client()
             .get(url)
             .header("user-agent", "Mozilla/5.0 (compatible; TextBot/1.0)")
             .send()

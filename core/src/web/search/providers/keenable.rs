@@ -14,7 +14,7 @@ use super::utils::{
     read_limited_text, site_hosts,
 };
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, StructuredQuery};
 use crate::web::search::types::{
@@ -82,7 +82,7 @@ async fn call_keenable_search(
     params: &SearchParams<'_>,
 ) -> Result<Value, SearchError> {
     let cancel = &params.cx.cancel;
-    let mut request = CLIENT
+    let mut request = client()
         .post(if api_key.is_some() {
             KEENABLE_SEARCH_URL
         } else {

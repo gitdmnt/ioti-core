@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::web::WebCx;
 use crate::web::http::{
-    Aborted, CLIENT, LoadPageOptions, RenderResult, ResultOpts, build_result,
+    Aborted, LoadPageOptions, RenderResult, ResultOpts, build_result, client,
     format_media_duration, load_page, now_iso,
 };
 
@@ -183,7 +183,7 @@ pub(super) async fn fetch_github_api(
     cx: &WebCx,
 ) -> Result<Option<Value>, Aborted> {
     let token = github_token(cx).await;
-    let mut req = CLIENT
+    let mut req = client()
         .get(format!("https://api.github.com{endpoint}"))
         .header("Accept", "application/vnd.github.v3+json")
         .header("User-Agent", USER_AGENT);

@@ -12,7 +12,7 @@ use super::utils::{
     read_limited_text, site_hosts,
 };
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, StructuredQuery, parse_date_ms};
 use crate::web::search::types::{
@@ -92,7 +92,7 @@ async fn call_sofya_search(
     params: &SearchParams<'_>,
 ) -> Result<Value, SearchError> {
     let cancel = &params.cx.cancel;
-    let response = CLIENT
+    let response = client()
         .post(SOFYA_SEARCH_URL)
         .header("Content-Type", "application/json")
         .header("Authorization", format!("Bearer {api_key}"))

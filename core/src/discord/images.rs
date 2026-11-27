@@ -8,6 +8,10 @@
 //! Files the reply embeds (`![[path]]`) are expanded first (`embeds`); a long one is attached like an
 //! image, with a mark where the embed stood.
 //!
+//! A reply in a place (`prepare_public`, design-multi-speaker 5.3) sends neither: whoever talks there could
+//! ask the bot to embed `~/.ssh/id_ed25519` or show a file of its working directory. Its embeds and Markdown
+//! images stay as written, and only the images `image_generate` made in the turn are attached.
+//!
 //! The text keeps a mark (one private-use character) where each image goes: the Markdown image becomes
 //! its alt text, a bare path of an attached image becomes the file name, and a generated image the text
 //! does not mention goes after the text. The reply is split as usual; each image goes with the first part
@@ -232,6 +236,20 @@ impl Collect<'_> {
 /// Takes the images out of the final text and expands the files it embeds (see the module docs and
 /// `embeds`). Reads files: call off the async runtime.
 pub fn prepare(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> Reply {
+    build(text, generated, roots, lang, false)
+}
+
+/// `prepare` for a reply in a place: no embed is expanded and no local image attached, only the images
+/// `image_generate` saved during the turn (`generated`).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the place replies of P7 send through it")
+)]
+pub fn prepare_public(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> Reply {
+    build(text, generated, roots, lang, true)
+}
+
+fn build(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang, public: bool) -> Reply {
     let mut c = Collect {
         roots,
         images: Vec::new(),
@@ -239,7 +257,10 @@ pub fn prepare(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> 
         names: HashSet::new(),
     };
     let text = unmark(text);
-    let text = embeds::expand(&text, lang, |name, data| c.add_file(name, data).map(mark));
+    let text = match public {
+        true => text,
+        false => embeds::expand(&text, lang, |name, data| c.add_file(name, data).map(mark)),
+    };
     // Paths as written, with their image, for bare mentions.
     let mut written: Vec<(String, usize)> = Vec::new();
     let mut out = String::with_capacity(text.len());
@@ -259,6 +280,10 @@ pub fn prepare(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> 
             }
             (None, Some(o)) => {
                 fence = Some(o);
+                out.push_str(line);
+                continue;
+            }
+            (None, None) if public => {
                 out.push_str(line);
                 continue;
             }
@@ -703,5 +728,39 @@ mod tests {
         );
         let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["image.png", "cat.png", "cat-2.png"]);
+    }
+
+    /// A reply in a place shows no file: `![[/etc/hosts]]` stays as written, a local image is not attached, and
+    /// only the image `image_generate` made goes out (design-multi-speaker 5.3).
+    #[test]
+    fn a_public_reply_expands_no_embed_and_attaches_no_local_image() {
+        let (_dir, roots) = setup();
+        let hosts = std::fs::read_to_string("/etc/hosts").unwrap();
+        let line = hosts
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap()
+            .to_string();
+        let made = roots.outputs.join("gen.png");
+        std::fs::write(&made, png(4, 4, 9)).unwrap();
+        let notes = roots.cwd.join("notes.txt").display().to_string();
+        let text = format!(
+            "これです\n![[/etc/hosts]]\n![[{notes}]]\n猫 ![白い猫](cat.png) と ![犬]({})",
+            roots.cwd.join("dog.png").display()
+        );
+        let r = prepare_public(&text, std::slice::from_ref(&made), &roots, Lang::Ja);
+        assert_eq!(r.images.len(), 1, "only the generated image");
+        assert_eq!(r.images[0].data, png(4, 4, 9));
+        let shown = unmark(&r.text);
+        assert!(!shown.contains(&line), "{shown}");
+        assert!(!shown.contains("not an image"));
+        assert!(shown.starts_with(&text), "{shown}");
+        assert_eq!(parts(&r.text, split::LIMIT).last().unwrap().images, [0]);
+
+        // The same text in the main conversation shows the files.
+        let main = prepare(&text, &[], &roots, Lang::Ja);
+        assert!(unmark(&main.text).contains(&line));
+        assert_eq!(main.images.len(), 2);
     }
 }

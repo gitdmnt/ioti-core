@@ -8,7 +8,7 @@ use reqwest::Response;
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
-use crate::web::http::{CLIENT, cancellable, sleep};
+use crate::web::http::{cancellable, client, sleep};
 use crate::web::search::types::{
     DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, SearchError, SearchProviderError,
 };
@@ -114,7 +114,7 @@ async fn post_with_retry(
     loop {
         let sent = cancellable(
             &cx.cancel,
-            CLIENT
+            client()
                 .post(url)
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")

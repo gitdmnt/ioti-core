@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::utils::{classify_provider_http_error, normalize_search_text, read_limited_text};
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{QuerySyntax, format_query};
 use crate::web::search::types::{SearchError, SearchProviderError, SearchResponse, SearchSource};
@@ -30,7 +30,7 @@ async fn call_ollama_search(
 ) -> Result<Value, SearchError> {
     let cancel = &params.cx.cancel;
     let request = async {
-        let response = CLIENT
+        let response = client()
             .post(OLLAMA_SEARCH_URL)
             .header("Content-Type", "application/json")
             .bearer_auth(api_key)

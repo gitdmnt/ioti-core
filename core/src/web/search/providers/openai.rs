@@ -9,7 +9,7 @@ use router::Model;
 use serde_json::{Value, json};
 
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::query::{GOOGLE_QUERY_SYNTAX, format_query};
 use crate::web::search::types::{
@@ -365,7 +365,7 @@ async fn search_openai_responses(params: &SearchParams<'_>) -> Result<SearchResp
     let base = auth.base_url.as_deref().unwrap_or(&model.base_url);
     let url = format!("{}/responses", base.trim_end_matches('/'));
 
-    let mut req = CLIENT.post(url);
+    let mut req = client().post(url);
     for (k, v) in &endpoint.headers {
         req = req.header(k, v);
     }

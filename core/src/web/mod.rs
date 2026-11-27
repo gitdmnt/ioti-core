@@ -4,6 +4,7 @@
 //! site-specific `scrapers`, then generic content negotiation and reader backends.
 
 pub mod fetch;
+pub mod guard;
 pub mod http;
 pub mod markit;
 pub mod scrapers;

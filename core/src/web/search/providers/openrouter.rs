@@ -8,7 +8,7 @@ use router::Model;
 use serde_json::{Value, json};
 
 use crate::web::WebCx;
-use crate::web::http::{CLIENT, cancellable};
+use crate::web::http::{cancellable, client};
 use crate::web::search::provider::{SearchParams, SearchProvider};
 use crate::web::search::providers::utils::classify_provider_http_error;
 use crate::web::search::types::{
@@ -187,7 +187,7 @@ async fn search_openrouter_grounded(
         "messages": [{"role": "user", "content": params.query}],
     });
 
-    let mut req = CLIENT.post(url);
+    let mut req = client().post(url);
     // Model headers, credential headers, `Authorization: Bearer`, `content-type`.
     for (k, v) in &endpoint.headers {
         req = req.header(k, v);
