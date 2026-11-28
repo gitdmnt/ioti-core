@@ -1,4 +1,4 @@
-//! `image_generate`: generate images with the bot's `image` role model (M8) and save them as files.
+//! `image_generate`: generate images with the `image` role's model (M8) and save them as files.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use super::{parse, resolve};
 use crate::Core;
 use crate::agent::{Attribution, Tool, ToolCx, ToolOutput, spill_dir};
-use crate::{bots, stats};
+use crate::roles::Roles;
+use crate::scopes::ScopeRef;
+use crate::stats;
 
 pub const NAME: &str = "image_generate";
 /// The role whose model this tool uses (built in, see `roles::BUILTIN`); it never falls back to a chat model.
@@ -21,7 +23,11 @@ const MAX_IMAGES: u32 = 4;
 
 pub struct ImageGenerate {
     pub core: Arc<Core>,
-    pub bot_id: i64,
+    /// What the stats row of a drawing counts for (the ioti app: the bot, also when its task draws).
+    pub scope: Option<ScopeRef>,
+    /// The model roles the `image` role is read from, when the tool is called (core: the conversation's
+    /// `TurnSetup::roles`; the ioti app: the bot's).
+    pub roles: Box<dyn Fn(&Core) -> anyhow::Result<Roles> + Send + Sync>,
 }
 
 #[derive(Deserialize)]
@@ -100,9 +106,8 @@ impl ImageGenerate {
                 "`prompt` is empty. Describe the image to generate.",
             ));
         }
-        let bot =
-            bots::get(&self.core, self.bot_id).map_err(|e| ToolOutput::error(format!("{e:#}")))?;
-        let model_ref_ = image_model(&bot).ok_or_else(|| {
+        let roles = (self.roles)(&self.core).map_err(|e| ToolOutput::error(format!("{e:#}")))?;
+        let model_ref_ = image_model(&roles).ok_or_else(|| {
             ToolOutput::error(
                 "No image model is set for this bot. Ask the user to pick one for the `image` role \
                  (bot editor, Model roles), then call again.",
@@ -125,7 +130,7 @@ impl ImageGenerate {
             cancel: Some(cx.cancel.clone()),
         };
         let result = self.core.llm.generate_image(&model, &req).await;
-        record(&self.core, self.bot_id, &model, &result);
+        record(&self.core, self.scope, &model, &result);
         let out = result.map_err(|e| {
             ToolOutput::error(format!("Image generation with {model_ref_} failed: {e:#}"))
         })?;
@@ -154,10 +159,10 @@ impl ImageGenerate {
 
 /// One stats row per image request: provider, model, tokens, cost and errors (never the prompt). The row
 /// has no thread, so it never becomes the previous request that a thread's next one is compared with for
-/// cache breaks. It counts for the bot, also when a task drew it (design-crate-split 6.3).
-pub(crate) fn record(
+/// cache breaks. It counts for `scope` (the ioti app: the bot, also when a task drew it, design-crate-split 6.3).
+pub fn record(
     core: &Core,
-    bot_id: i64,
+    scope: Option<ScopeRef>,
     model: &ioti_router::Model,
     result: &anyhow::Result<ImageResult>,
 ) {
@@ -177,7 +182,7 @@ pub(crate) fn record(
     };
     let attribution = Attribution {
         thread_kind: "image".into(),
-        scope: Some(crate::bots::scope(bot_id)),
+        scope,
     };
     let r = stats::record_request(
         core,
@@ -196,10 +201,10 @@ pub(crate) fn record(
     }
 }
 
-/// `provider/id` of the bot's `image` role. Unlike other roles it never falls back to the bot's chat
-/// model, so it is read from the table directly instead of through `roles::for_bot`.
-pub fn image_model(bot: &bots::Bot) -> Option<String> {
-    bot.model_roles.get(ROLE).and_then(|s| s.model.clone())
+/// `provider/id` of the `image` role of `roles`. Unlike other roles it never falls back to the chat model, so it
+/// is read from the table directly instead of through `roles::resolve_in`.
+pub fn image_model(roles: &Roles) -> Option<String> {
+    roles.get(ROLE).and_then(|s| s.model.clone())
 }
 
 /// Writes the images under `dir` (the thread's tool outputs, which forget cleans up with the message

@@ -136,7 +136,7 @@ pub async fn compact(
         core,
         attribution
             .scope
-            .and_then(crate::bots::scope_bot)
+            .and_then(crate::stats::scope_bot)
             .or_else(|| crate::memory::own_bot(core, &crate::turns::turn_of(thread_id, None))),
         "compaction",
         None,

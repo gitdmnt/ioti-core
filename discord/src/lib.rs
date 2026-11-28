@@ -1,8 +1,8 @@
 //! OWNER: Discord. Discord's entrance (`ioti_core::platform::Platform`, design-platform-abstraction): a bot with its
 //! own Discord bot token talks in Discord under its own name and avatar. Core knows no Discord type.
 //!
-//! A host opens its Core with `SCHEMA` (the speaker table), calls `register` before any turn runs (the entrance and
-//! the scope kinds `speaker` and `discord_role`), then `start` (the connections).
+//! A host opens its Core with `SCHEMA` (the speaker table), calls `register` before any turn runs (the entrance, the
+//! scope kinds `speaker` and `discord_role`, and the host's `Connections`), then `start` (the connections).
 //!
 //! - Token: in the credential store (`AuthStore`: Keychain in release builds, auth.json in debug) as the
 //!   API key of provider `discord-bot-<bot id>`. Checked with Discord before it is stored.
@@ -60,7 +60,7 @@ use ioti_core::i18n::{self, Lang, Msg};
 use ioti_core::platform::{
     self, Address, Audience, ChannelRule, Incoming, Mode, Outgoing, Platform,
 };
-use ioti_core::{Core, CoreEvent, bots, now_ms, reply};
+use ioti_core::{Core, CoreEvent, now_ms, reply};
 
 /// The entrance's name: `threads.platform`, `speakers.platform` and the origin of what it passes.
 pub const NAME: &str = "discord";
@@ -313,9 +313,39 @@ pub fn status(core: &Core, bot_id: i64) -> Status {
     }
 }
 
-/// Registers Discord's entrance and its scope kinds (`speaker`, `discord_role`) on a new Core, before any turn runs;
-/// moves the reply channel of the main conversations into core's keeping once. `start` connects.
-pub fn register(core: &Arc<Core>) {
+/// What the host tells Discord about its connections (the ioti app: its bots): connection `id` is the
+/// `bot_id` of `platform::Platform`, its main conversation is `Core::main_thread`.
+pub trait Connections: Send + Sync {
+    /// Every connection, in order.
+    fn ids(&self, core: &Core) -> anyhow::Result<Vec<i64>>;
+    /// The name and image of connection `id` on Discord; Err when there is no such connection.
+    fn profile(&self, core: &Core, id: i64) -> anyhow::Result<Profile>;
+}
+
+/// A connection's name and image (a `data:` URI; empty: initials).
+pub struct Profile {
+    pub name: String,
+    pub avatar: String,
+}
+
+/// The host's `Connections` on a Core (`Core::state`), set by `register`.
+#[derive(Default)]
+struct Host(std::sync::OnceLock<Arc<dyn Connections>>);
+
+fn connections(core: &Core) -> anyhow::Result<Arc<dyn Connections>> {
+    (core.state::<Host>().0.get().cloned())
+        .ok_or_else(|| anyhow::anyhow!("discord: no connections registered"))
+}
+
+fn profile(core: &Core, id: i64) -> anyhow::Result<Profile> {
+    connections(core)?.profile(core, id)
+}
+
+/// Registers Discord's entrance and its scope kinds (`speaker`, `discord_role`) and the host's `connections` on a
+/// new Core, before any turn runs; moves the reply channel of the main conversations into core's keeping once.
+/// `start` connects.
+pub fn register(core: &Arc<Core>, connections: Arc<dyn Connections>) {
+    let _ = core.state::<Host>().0.set(connections);
     platform::register(
         core,
         Arc::new(Discord {
@@ -364,8 +394,9 @@ fn channel_of(to: &Address) -> anyhow::Result<Id<ChannelMarker>> {
 /// Connects every bot that has a token.
 pub fn start(core: Arc<Core>) {
     core.clone().spawn(async move {
-        for bot in bots::list(&core).unwrap_or_default() {
-            connect(&core, bot.id).await;
+        let ids = connections(&core).and_then(|c| c.ids(&core));
+        for id in ids.unwrap_or_default() {
+            connect(&core, id).await;
         }
     });
 }
@@ -412,7 +443,7 @@ fn disconnect(core: &Core, bot_id: i64) {
 /// Checks `token` with Discord, stores it, lets the application owner in when nobody is allowed yet, and
 /// connects. A token Discord refuses is not stored.
 pub async fn set_token(core: &Arc<Core>, bot_id: i64, token: &str) -> anyhow::Result<Status> {
-    bots::get(core, bot_id)?;
+    profile(core, bot_id)?;
     let token = token.trim();
     let token = token
         .strip_prefix("Bot ")
@@ -592,7 +623,7 @@ async fn after_ready(core: &Arc<Core>, live: &Arc<Live>) {
 
 /// Sets the bot's name and image avatar on the Discord bot user, once per change.
 async fn sync_profile(core: &Arc<Core>, live: &Live) {
-    let Ok(bot) = bots::get(core, live.bot_id) else {
+    let Ok(bot) = profile(core, live.bot_id) else {
         return;
     };
     let hash = sha2::Sha256::digest(format!("{}\0{}", bot.name, bot.avatar));
@@ -654,7 +685,7 @@ async fn greet(core: &Arc<Core>, live: &Live) {
     else {
         return;
     };
-    let Ok(bot) = bots::get(core, live.bot_id) else {
+    let Ok(bot) = profile(core, live.bot_id) else {
         return;
     };
     let lang = i18n::lang(core);

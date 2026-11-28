@@ -94,8 +94,8 @@ pub enum Scope {
 impl Scope {
     pub fn as_ref(self) -> ScopeRef {
         match self {
-            Scope::Project(id) => crate::projects::scope(id),
-            Scope::Bot(id) => crate::bots::scope(id),
+            Scope::Project(id) => ScopeRef::new(crate::scopes::PROJECT, id),
+            Scope::Bot(id) => ScopeRef::new(crate::scopes::BOT, id),
             Scope::All => ScopeRef::ALL,
         }
     }
@@ -107,8 +107,8 @@ impl Scope {
 
     pub(crate) fn from_columns(kind: &str, id: i64) -> Self {
         match kind {
-            crate::projects::KIND => Scope::Project(id),
-            crate::bots::KIND => Scope::Bot(id),
+            crate::scopes::PROJECT => Scope::Project(id),
+            crate::scopes::BOT => Scope::Bot(id),
             _ => Scope::All,
         }
     }
@@ -1061,40 +1061,17 @@ impl Tree {
     }
 }
 
-/// The worktree of the task whose conversation is `thread_id`, when it has one on disk.
-pub fn thread_tree(conn: &Connection, thread_id: i64) -> anyhow::Result<Option<Tree>> {
-    let found = conn
-        .query_row(
-            "SELECT t.project_id, p.path, t.worktree FROM tasks t JOIN projects p ON p.id = t.project_id
-              WHERE t.thread_id = ?1 AND t.isolation = 'worktree' AND t.worktree IS NOT NULL",
-            [thread_id],
-            |r| {
-                Ok(Tree {
-                    project: r.get(0)?,
-                    repo: PathBuf::from(r.get::<_, String>(1)?),
-                    dir: PathBuf::from(r.get::<_, String>(2)?),
-                })
-            },
-        )
-        .optional()?;
-    Ok(found.filter(|t| t.dir.join(".git").exists()))
-}
-
 mod history;
-mod judge;
 mod notice;
 mod read;
 mod rename;
-mod settings;
 mod stash;
 mod write;
 
 pub use history::*;
-pub use judge::*;
 pub use notice::*;
 pub use read::*;
 pub use rename::*;
-pub use settings::*;
 pub use stash::*;
 pub use write::*;
 

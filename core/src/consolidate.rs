@@ -532,7 +532,7 @@ pub async fn run(core: &Core, thread_id: i64, setup: &TurnSetup) -> anyhow::Resu
         + usize::from(report.user_md);
     if let Err(e) = stats::record_memory_op(
         core,
-        crate::bots::scope_bot(own),
+        crate::stats::scope_bot(own),
         "consolidate",
         None,
         applied as i64,

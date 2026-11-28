@@ -45,6 +45,9 @@ pub trait Setup: Send + Sync {
     /// bot's default conversation, then those with a channel). `turns::start` resumes them and the idle check
     /// looks at them.
     fn conversations(&self, core: &Core) -> anyhow::Result<Vec<i64>>;
+    /// The thread of the main conversation of connection `connection` of the entrances (`platform::Platform`'s
+    /// `bot_id`; the ioti app: the bot's default conversation).
+    fn main_thread(&self, core: &Core, connection: i64) -> anyhow::Result<i64>;
 }
 
 /// A conversation's turn as it ended, for `TurnHooks::after_turn`.

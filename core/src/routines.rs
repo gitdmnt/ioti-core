@@ -1,7 +1,6 @@
 //! OWNER: CoreBots. Cron routines: a prompt queued to a conversation's thread on schedule (design-crate-split 5.5,
-//! `create_in`, `list_in`, `update_in`), its result told as `CoreEvent::RoutineEnded`. The ioti app names a routine by
-//! its bot (`create`, `list`, `update`: the bot's default conversation, `RoutineInput::bot_id`) until S8 moves those
-//! to the app; `Routine::bot_id` is the bot of the thread's own memory (`memory::own_bot`).
+//! `create_in`, `list_in`, `update_in`), its result told as `CoreEvent::RoutineEnded`. `Routine::bot_id` is the bot of
+//! the thread's own memory (`memory::own_bot`); the ioti app names a routine by its bot (`RoutineInput::bot_id`).
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -13,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::i18n::{self, Msg};
-use crate::{Core, CoreEvent, bots, memory, now_ms};
+use crate::{Core, CoreEvent, memory, now_ms};
 
 /// How long a routine waits for the bot's turn before reporting a timeout.
 const RESULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -85,20 +84,10 @@ fn with_bot(core: &Core, mut routine: Routine) -> Routine {
     routine
 }
 
-/// The default conversation of the input's bot. ponytail: the app's, until S8.
-fn thread_of(core: &Core, input: &RoutineInput) -> anyhow::Result<i64> {
-    Ok(bots::get(core, input.bot_id)?.thread_id)
-}
-
 fn validate(input: &RoutineInput) -> anyhow::Result<()> {
     schedule(&input.cron)?;
     anyhow::ensure!(!input.prompt.trim().is_empty(), "routine prompt is empty");
     Ok(())
-}
-
-/// A routine of the bot's default conversation.
-pub fn create(core: &Core, input: &RoutineInput) -> anyhow::Result<Routine> {
-    create_in(core, thread_of(core, input)?, input)
 }
 
 /// A routine of the conversation on `thread_id` (`input.bot_id` is not read).
@@ -125,16 +114,6 @@ pub fn get(core: &Core, id: i64) -> anyhow::Result<Routine> {
     Ok(with_bot(core, r))
 }
 
-/// The routines of the bot's default conversation; every routine for None.
-pub fn list(core: &Core, bot_id: Option<i64>) -> anyhow::Result<Vec<Routine>> {
-    let thread = bot_id.map(|b| bots::get(core, b).map(|b| b.thread_id));
-    match thread.transpose() {
-        Ok(thread) => list_in(core, thread),
-        // An unknown bot has none.
-        Err(_) => Ok(Vec::new()),
-    }
-}
-
 /// The routines of the conversation on `thread_id`; every routine for None.
 pub fn list_in(core: &Core, thread_id: Option<i64>) -> anyhow::Result<Vec<Routine>> {
     let all: Vec<Routine> = core.db.with(|c| {
@@ -146,11 +125,6 @@ pub fn list_in(core: &Core, thread_id: Option<i64>) -> anyhow::Result<Vec<Routin
             .collect::<rusqlite::Result<_>>()?)
     })?;
     Ok(all.into_iter().map(|r| with_bot(core, r)).collect())
-}
-
-/// Moves the routine to the bot's default conversation with `input`.
-pub fn update(core: &Core, id: i64, input: &RoutineInput) -> anyhow::Result<Routine> {
-    update_in(core, id, thread_of(core, input)?, input)
 }
 
 /// The routine with `input`, of the conversation on `thread_id` (`input.bot_id` is not read).

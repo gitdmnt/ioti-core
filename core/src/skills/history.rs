@@ -705,7 +705,7 @@ fn revert_one(core: &Core, row: &Row, force: bool, group: Option<String>) -> any
             "`{}` is not kept aside any more",
             skill.name
         );
-        return crate::skills_curate::restore(core, skill.id);
+        return restore(core, skill.id);
     }
     ensure!(
         skill.kind != Kind::Repo,

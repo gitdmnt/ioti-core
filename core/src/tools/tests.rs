@@ -732,11 +732,13 @@ async fn bash_runs_in_cwd_and_times_out() {
 #[test]
 fn descriptions_are_short() {
     let dir = tempfile::tempdir().unwrap();
-    let core = crate::projects::tests::core_with(
+    let core = crate::Core::open_in_memory(
+        dir.path().to_path_buf(),
         Arc::new(ioti_router::ScriptedLlm::default()),
-        dir.path(),
-    );
-    for t in crate::agent::testutil::tools(&core, 1) {
+        Arc::new(ioti_router::Catalog::from_models(vec![])),
+    )
+    .unwrap();
+    for t in crate::agent::testutil::thread_tools(&core, 1) {
         assert!(t.def().description.len() < 4_000);
     }
     assert!(image::schema().to_string().len() + image::DESCRIPTION.len() < 4_000);
@@ -821,11 +823,12 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
 #[tokio::test]
 async fn selectable_names_are_registered() {
     let dir = tempfile::tempdir().unwrap();
-    let core = crate::Core::open_core_only(
+    let core = crate::Core::open_in_memory(
         dir.path().to_path_buf(),
         Arc::new(ioti_router::ScriptedLlm::default()),
         Arc::new(ioti_router::Catalog::from_models(vec![])),
-    );
+    )
+    .unwrap();
     let channel = crate::thread::Channel {
         platform: "discord".into(),
         address: "1/c".into(),
@@ -857,11 +860,12 @@ async fn selectable_names_are_registered() {
 #[test]
 fn a_registered_tool_replaces_one_of_the_same_name() {
     let dir = tempfile::tempdir().unwrap();
-    let core = crate::Core::open_core_only(
+    let core = crate::Core::open_in_memory(
         dir.path().to_path_buf(),
         Arc::new(ioti_router::ScriptedLlm::default()),
         Arc::new(ioti_router::Catalog::from_models(vec![])),
-    );
+    )
+    .unwrap();
     let turn = Turn {
         thread_id: 1,
         channel: None,
@@ -880,27 +884,30 @@ fn a_registered_tool_replaces_one_of_the_same_name() {
     assert_eq!(made, ["grep"]);
 }
 
-/// A core whose catalog has the chat test model and one image model, plus a bot.
+/// A core whose catalog has the chat test model and one image model, and the model roles with `image_role`.
 fn image_setup(
     dir: &Path,
     image_role: Option<&str>,
 ) -> (
     Arc<crate::Core>,
     Arc<ioti_router::ScriptedLlm>,
-    crate::bots::Bot,
+    crate::roles::Roles,
 ) {
-    use crate::projects::tests::test_model;
+    use crate::agent::testutil::model;
     let image = ioti_router::Model {
         provider: "openai".into(),
         id: "gpt-image-2.5-flare".into(),
         kind: Some("image".into()),
-        ..test_model()
+        ..model(200_000)
     };
     let llm = Arc::new(ioti_router::ScriptedLlm::default());
     let core = crate::Core::open_in_memory(
         dir.to_path_buf(),
         llm.clone(),
-        Arc::new(ioti_router::Catalog::from_models(vec![test_model(), image])),
+        Arc::new(ioti_router::Catalog::from_models(vec![
+            model(200_000),
+            image,
+        ])),
     )
     .unwrap();
     let mut roles = crate::roles::Roles::new();
@@ -913,30 +920,21 @@ fn image_setup(
             },
         );
     }
-    let bot = crate::bots::create(
-        &core,
-        &crate::bots::BotInput {
-            name: "b".into(),
-            model: "test/m".into(),
-            model_roles: roles,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    (core, llm, bot)
+    (core, llm, roles)
 }
 
 #[tokio::test]
 async fn image_generate_saves_files_and_records_stats() {
     let dir = tempfile::tempdir().unwrap();
-    let (core, llm, bot) = image_setup(dir.path(), Some("openai/gpt-image-2.5-flare"));
+    let (core, llm, roles) = image_setup(dir.path(), Some("openai/gpt-image-2.5-flare"));
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let mut c = cx(&work);
     c.spill_dir = Some(dir.path().join("tool-outputs/1"));
     let t = image::ImageGenerate {
         core: core.clone(),
-        bot_id: bot.id,
+        scope: None,
+        roles: Box::new(move |_| Ok(roles.clone())),
     };
     let out = t
         .call(json!({"prompt": "a red fox", "n": 2, "dir": "art"}), &c)
@@ -968,10 +966,11 @@ async fn image_generate_saves_files_and_records_stats() {
 #[tokio::test]
 async fn image_generate_needs_an_image_role_model() {
     let dir = tempfile::tempdir().unwrap();
-    let (core, llm, bot) = image_setup(dir.path(), None);
+    let (core, llm, roles) = image_setup(dir.path(), None);
     let t = image::ImageGenerate {
         core,
-        bot_id: bot.id,
+        scope: None,
+        roles: Box::new(move |_| Ok(roles.clone())),
     };
     let out = t.call(json!({"prompt": "a fox"}), &cx(dir.path())).await;
     assert!(out.is_error);

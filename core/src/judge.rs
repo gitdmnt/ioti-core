@@ -373,11 +373,12 @@ mod tests {
 
     fn core_with(llm: Arc<dyn ioti_router::Llm>, model: Model) -> (Arc<Core>, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
-        let core = Core::open_core_only(
+        let core = Core::open_in_memory(
             tmp.path().to_path_buf(),
             llm,
             Arc::new(Catalog::from_models(vec![model])),
-        );
+        )
+        .unwrap();
         (core, tmp)
     }
 

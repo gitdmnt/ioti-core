@@ -20,36 +20,46 @@ struct Env {
     data: PathBuf,
     home: PathBuf,
     core: Arc<Core>,
+    /// The stand-ins of the ioti app's bots and projects (`testutil::App`).
+    app: Arc<crate::agent::testutil::App>,
 }
 
-/// With the ioti app (its schema and registrations): the tests of what is still the bots' or the projects' (S8).
+/// With the stand-ins of the ioti app's bots and projects registered (`testutil::app`).
 fn env() -> Env {
-    env_of(|data, llm, catalog| Core::open_in_memory(data, llm, catalog).unwrap())
+    env_with(true)
 }
 
-/// With core's schema only (`Core::open_core_only`).
+/// With core's schema only and nothing registered.
 fn env_core_only() -> Env {
-    env_of(Core::open_core_only)
+    env_with(false)
 }
 
-fn env_of(
-    open: impl FnOnce(PathBuf, Arc<dyn ioti_router::Llm>, Arc<ioti_router::Catalog>) -> Arc<Core>,
-) -> Env {
+fn env_with(app: bool) -> Env {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    let core = open(
+    let core = Core::open_in_memory(
         data.clone(),
         Arc::new(ioti_router::ScriptedLlm::new([])),
         Arc::new(ioti_router::Catalog::from_models(vec![])),
-    );
+    )
+    .unwrap();
+    let app = if app {
+        let setup = crate::agent::testutil::turn_setup(&data);
+        core.set_setup(Arc::new(crate::agent::testutil::Fixed(setup)))
+            .unwrap();
+        crate::agent::testutil::app(&core)
+    } else {
+        Default::default()
+    };
     Env {
         _tmp: tmp,
         data,
         home,
         core,
+        app,
     }
 }
 
@@ -302,16 +312,7 @@ fn collisions_follow_the_location_order() {
         "w",
         &skill_text("w", "repo omp w"),
     );
-    e.core
-        .db
-        .with(|c| {
-            c.execute(
-                "INSERT INTO projects(id, name, path, default_branch, created_at) VALUES (5, 'p', ?1, 'main', 0)",
-                [repo.to_string_lossy()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    e.app.project(5, &repo);
     e.sync();
     let rows = e.rows();
     let summary = |view: View| -> Vec<(String, String, bool)> {
@@ -574,16 +575,18 @@ fn sync_does_not_touch_skill_directories() {
 // ---------------------------------------------------------------------------------------------------------------
 // Global skills end to end: the directory, the prompt list, reads, writes, precedence.
 
-fn new_bot(e: &Env, name: &str) -> crate::bots::Bot {
-    crate::bots::create(
-        &e.core,
-        &crate::bots::BotInput {
-            name: name.into(),
-            model: "test/m".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap()
+/// A bot of the stand-in (`testutil::App::bot`); the name is for the reader.
+fn new_bot(e: &Env, _name: &str) -> crate::agent::testutil::AppBot {
+    e.app.bot(&e.core)
+}
+
+/// The prefix of the default conversation of `bot`.
+fn prefix_of(
+    e: &Env,
+    bot: &crate::agent::testutil::AppBot,
+) -> anyhow::Result<crate::prefix::Prefix> {
+    let t = bot.thread_id;
+    crate::prefix::for_thread(&e.core, &e.core.turn_setup(t)?, t, None, true)
 }
 
 fn view(bot: i64) -> View {
@@ -1091,7 +1094,7 @@ fn bot_and_sub_agent_prefixes_carry_the_list_in_its_place() {
         "writing",
         &skill_text("writing", "How to write"),
     );
-    let p = crate::prefix::for_bot(&e.core, &a).unwrap();
+    let p = prefix_of(&e, &a).unwrap();
     let names: Vec<_> = p.hashes.keys().cloned().collect();
     assert!(names.contains(&"skills".to_string()), "{names:?}");
     let at = |name: &str| p.blocks.iter().position(|b| b.text.contains(name));
@@ -1396,7 +1399,7 @@ fn changes_mid_epoch_are_told_once() {
     write_skill(&shared, "drop", &skill_text("drop", "Dropped"));
     let tell = || notice(&e.core, a.thread_id, view(a.id)).unwrap();
     assert_eq!(tell(), None, "no snapshot yet: the next prompt lists all");
-    let p = crate::prefix::for_bot(&e.core, &a).unwrap();
+    let p = prefix_of(&e, &a).unwrap();
     assert_eq!(tell(), None);
 
     write_skill(&shared, "edit", &skill_text("edit", "New words"));
@@ -1421,14 +1424,10 @@ fn changes_mid_epoch_are_told_once() {
             .unwrap()
             .contains("\n- gone (no longer available): keep\n")
     );
-    assert_eq!(
-        crate::prefix::for_bot(&e.core, &a).unwrap(),
-        p,
-        "prefix untouched"
-    );
+    assert_eq!(prefix_of(&e, &a).unwrap(), p, "prefix untouched");
 
     crate::thread::bump_epoch(&e.core, a.thread_id).unwrap();
-    let p = crate::prefix::for_bot(&e.core, &a).unwrap();
+    let p = prefix_of(&e, &a).unwrap();
     assert!(p.blocks.iter().any(|b| b.text.contains("- add: Added")));
     assert_eq!(tell(), None);
 
@@ -1498,7 +1497,7 @@ fn undoing_a_creation_archives_it_and_it_comes_back_or_goes_for_good() {
     // Archived again, then something else takes its place: it is not brought back over that.
     let out = stash(&e.core, &back, "unused", "archived", &Origin::user(), "x").unwrap();
     write_skill(&shared_dir(&e.data), "g", &skill_text("g", "by hand"));
-    let err = crate::skills_curate::restore(&e.core, out.id)
+    let err = crate::skills::restore(&e.core, out.id)
         .unwrap_err()
         .to_string();
     assert!(err.contains("already exists"), "{err}");
@@ -1767,60 +1766,23 @@ fn an_external_skill_is_undone_in_place_and_soon_archived_lines_are_not_changes(
     assert!(!events(&e.core, x.id).unwrap()[0].unread);
 }
 
-#[test]
-fn review_numbers_say_when_there_is_nothing_to_report_and_projects_have_a_switch() {
-    let e = env();
-    let s = review_stats(&e.core, 30).unwrap();
-    assert_eq!((s.reviews, s.cost_usd), (None, None));
-    let task = review(&e, new_bot(&e, "A").id).task().unwrap();
-    e.core
-        .db
-        .with(|c| {
-            c.execute_batch(&format!(
-                "INSERT INTO requests(ts, thread_id, thread_kind, provider, model, api, stop_reason, duration_ms,
-                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                   cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                 VALUES ({0}, 7, 'skill', 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.25, 0.25, 1),
-                        ({0}, 7, 'skill', 'p', 'm', 'a', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0.5, 1);
-                 INSERT INTO skill_reviews(ts, task_id, tool_calls, method, result) VALUES ({0}, {1}, 9, 'fork', 'done');
-                 INSERT INTO projects(id, name, path, default_branch, created_at) VALUES (1, 'web', '/r/web', 'main', 0);",
-                now_ms(),
-                task
-            ))?;
-            Ok(())
-        })
-        .unwrap();
-    let s = review_stats(&e.core, 30).unwrap();
-    assert_eq!((s.reviews, s.cost_usd), (Some(1), Some(0.75)));
-    assert!(
-        project_switches(&e.core).unwrap()[0].repo_autofix,
-        "on by default"
-    );
-    set_repo_autofix(&e.core, 1, false).unwrap();
-    assert!(!e.core.db.with(|c| repo_autofix(c, 1)).unwrap());
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Managed skills and the 4.3 / 6.7 checks (SK-M1).
 
-/// The review of a task of `bot` (a task row, so the history can point at it): task id 700 + bot id.
+/// The review of a task of `bot`: task id 700 + bot id, on the thread of that id.
 fn review(e: &Env, bot: i64) -> Actor {
     let task = 700 + bot;
     e.core
         .db
         .with(|c| {
             c.execute(
-                "INSERT OR IGNORE INTO threads(id, bot_id, created_at) VALUES (?1, ?2, 0)",
-                [task, bot],
-            )?;
-            c.execute(
-                "INSERT OR IGNORE INTO tasks(id, bot_id, thread_id, title, model, status, created_at, updated_at)
-                 VALUES (?1, ?2, ?1, 't', 'test/m', 'done', 0, 0)",
-                [task, bot],
+                "INSERT OR IGNORE INTO threads(id, created_at) VALUES (?1, 0)",
+                [task],
             )?;
             Ok(())
         })
         .unwrap();
+    e.app.task(task, bot, None);
     Actor::Review {
         bot,
         task,
@@ -2145,7 +2107,7 @@ fn each_bots_list_size_is_counted() {
     let a = new_bot(&e, "A");
     write_skill(&shared_dir(&e.data), "w", &skill_text("w", "Write"));
     sync(&e.core).unwrap();
-    let sizes = list_sizes(&e.core).unwrap();
+    let sizes = list_sizes(&e.core, &[a.id]).unwrap();
     assert_eq!(sizes.len(), 1);
     assert_eq!(sizes[0].bot_id, a.id);
     assert_eq!(sizes[0].chars, section(&e, a.id).chars().count());
@@ -2164,15 +2126,7 @@ fn repo_skill(e: &Env, repo: &Path, name: &str) -> Skill {
         name,
         &skill_text(name, "From the repository"),
     );
-    e.core
-        .db
-        .with(|c| {
-            Ok(c.execute(
-                "INSERT OR IGNORE INTO projects(id, name, path, default_branch, created_at) VALUES (1, 'web', ?1, 'main', 0)",
-                [dir_str(repo)],
-            )?)
-        })
-        .unwrap();
+    e.app.project(1, repo);
     e.sync();
     e.row(name, Kind::Repo)
 }
@@ -2458,15 +2412,7 @@ fn task_in_worktree(e: &Env, bot: i64, repo: &Path) -> (Actor, PathBuf) {
     let Actor::Review { task, .. } = review(e, bot) else {
         unreachable!()
     };
-    e.core
-        .db
-        .with(|c| {
-            Ok(c.execute(
-                "UPDATE tasks SET project_id = 1, isolation = 'worktree', worktree = ?2 WHERE id = ?1",
-                params![task, dir_str(&tree)],
-            )?)
-        })
-        .unwrap();
+    e.app.worktree(1, task, &tree);
     let actor = Actor::Review {
         bot,
         task,
@@ -2545,10 +2491,10 @@ fn the_review_changes_the_projects_copy_of_a_repository_skill() {
     };
     assert!(patch(&e.core, elsewhere, &r, None, "Body.", "x").is_err());
     // The project's switch is off: read only.
-    set_repo_autofix(&e.core, 1, false).unwrap();
+    e.app.set_autofix(1, false);
     let err = patch(&e.core, actor, &r, None, "Body.", "x").unwrap_err();
     assert!(err.to_string().contains("switched off"), "{err}");
-    set_repo_autofix(&e.core, 1, true).unwrap();
+    e.app.set_autofix(1, true);
     // Locked: no copy either.
     e.lock(r.id);
     let err = patch(&e.core, actor, &e.row("r", Kind::Repo), None, "Body.", "x").unwrap_err();
@@ -2755,25 +2701,19 @@ fn a_rename_keeps_the_row_rewrites_references_and_leaves_the_old_name_behind() {
         "ext",
         &skill_text("ext", "External").replace("Body.", "Run old-way first."),
     );
-    // A task that waits to start was told to read the skill.
-    e.core
-        .db
-        .with(|c| {
-            c.execute_batch(
-                "INSERT INTO threads(id, bot_id, created_at) VALUES (900, 1, 0);
-                 INSERT INTO tasks(id, bot_id, thread_id, title, model, status, created_at, updated_at)
-                   VALUES (900, 1, 900, 't', 'test/m', 'queued', 0, 0);",
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let first = ioti_router::Message::User {
-        content: vec![ioti_router::Content::Text {
-            text: "Before you start, read these skills with `skill`: `old-way`, `user`.\n\nDo old-way things.".into(),
-        }],
-        timestamp: 0,
-    };
-    crate::thread::append_input(&e.core, 900, &first, "bot").unwrap();
+    // The host hears of the rename (the ioti app tells its waiting tasks the new name).
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<(String, String)>>);
+    impl crate::TurnHooks for Told {
+        fn skill_renamed(&self, _: &Core, skill: &Skill, old: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((old.to_string(), skill.name.clone()));
+        }
+    }
+    let told = Arc::new(Told::default());
+    e.core.set_hooks(told.clone()).unwrap();
 
     // Refused: a bad name, a name in use, the same name.
     for bad in ["Old Way", "user", "old-way", "../x"] {
@@ -2839,11 +2779,9 @@ fn a_rename_keeps_the_row_rewrites_references_and_leaves_the_old_name_behind() {
         .filter(|l| l.group_id.as_deref() == Some(&group))
         .count();
     assert_eq!(grouped, 4, "the rename, two files of `user`, `ext`");
-    // The waiting task is told the new name; the rest of its instruction is as it was.
-    let told = crate::tasks::get(&e.core, 900).unwrap().instruction;
     assert_eq!(
-        told,
-        "Before you start, read these skills with `skill`: `new-way`, `user`.\n\nDo old-way things."
+        *told.0.lock().unwrap(),
+        [("old-way".to_string(), "new-way".to_string())]
     );
 
     // The old name leads to the skill and the read counts for it; the list has the new name only.

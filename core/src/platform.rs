@@ -243,9 +243,9 @@ pub fn bot_removed(core: &Core, bot_id: i64) {
     set_main_reply_to(core, bot_id, None);
 }
 
-/// The main conversation's thread of the bot. ponytail: the bot's row until S8, when the host passes it.
+/// The main conversation's thread of the bot (`Core::main_thread`).
 fn main_thread(core: &Core, bot_id: i64) -> anyhow::Result<i64> {
-    Ok(crate::bots::get(core, bot_id)?.thread_id)
+    core.main_thread(bot_id)
 }
 
 // ---- the main conversation's reply channel ------------------------------------------------------------------
@@ -669,7 +669,7 @@ pub(crate) fn status_changed(core: &Core, thread_id: i64, status: &str) {
 /// A turn of the bot's main conversation ended (`None`: it failed before running; `turn` = its messages, for the
 /// images `image_generate` saved). Sends its final text, with the images it shows, where the conversation is
 /// when it is on an entrance; an aborted turn sends nothing (the next one answers).
-pub(crate) fn turn_ended(
+pub fn turn_ended(
     core: &Arc<Core>,
     bot_id: i64,
     result: Option<(&str, StopReason)>,

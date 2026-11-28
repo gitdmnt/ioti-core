@@ -164,7 +164,7 @@ pub fn set_tools(core: &Core, thread_id: i64, names: Option<&[String]>) -> anyho
 
 /// Deletes the tool lists of the threads `ids_sql` selects (`?1` bound to `arg`), before the threads go: a new
 /// thread may take a deleted one's id, and must not inherit its list (3.4.1).
-pub(crate) fn delete_tools(
+pub fn delete_tools(
     c: &Connection,
     ids_sql: &str,
     arg: impl rusqlite::ToSql,
@@ -545,6 +545,18 @@ fn summary_text(body: &str) -> anyhow::Result<String> {
         text: String,
     }
     Ok(serde_json::from_str::<Body>(body)?.text)
+}
+
+/// The text `events_fts` holds for an event body.
+pub fn index_text(kind: &str, body: &str) -> anyhow::Result<String> {
+    Ok(match kind {
+        "message" => plain_text(&serde_json::from_str(body)?),
+        "summary" => serde_json::from_str::<serde_json::Value>(body)?["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        _ => String::new(),
+    })
 }
 
 #[cfg(test)]

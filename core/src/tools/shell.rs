@@ -11,6 +11,17 @@ use serde_json::{Value, json};
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 
+/// What a host gives every command `bash` runs on the host (the ioti app's build jobserver, `build_env`): the
+/// variables, and a value held until the command is gone. Set once, at start (`set_command_env`).
+pub type CommandEnv = fn() -> (Vec<(&'static str, std::ffi::OsString)>, Box<dyn Send>);
+
+static COMMAND_ENV: std::sync::OnceLock<CommandEnv> = std::sync::OnceLock::new();
+
+/// Sets the host's `CommandEnv`; a second call changes nothing.
+pub fn set_command_env(env: CommandEnv) {
+    let _ = COMMAND_ENV.set(env);
+}
+
 const DEFAULT_TIMEOUT_S: u64 = 120;
 const MAX_TIMEOUT_S: u64 = 1_200;
 
@@ -75,7 +86,10 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         .unwrap_or(DEFAULT_TIMEOUT_S)
         .clamp(1, MAX_TIMEOUT_S);
     // Held until the command is gone, whichever way this future ends.
-    let build = crate::build_env::enter();
+    let (vars, _held) = match COMMAND_ENV.get() {
+        Some(env) => env(),
+        None => (Vec::new(), Box::new(()) as Box<dyn Send>),
+    };
     let sb = match core {
         Some(core) => crate::sandbox::Config::load(core),
         None => Default::default(),
@@ -101,7 +115,7 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         c
     } else {
         let mut c = tokio::process::Command::new("bash");
-        c.envs(build.vars.iter().map(|(k, v)| (k, v)))
+        c.envs(vars.iter().map(|(k, v)| (k, v)))
             .arg("-c")
             .arg(&a.command)
             .current_dir(&cx.cwd);

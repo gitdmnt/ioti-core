@@ -4,7 +4,6 @@ use ioti_router::{Content, Message, ScriptedLlm};
 
 use super::*;
 use crate::agent::testutil::{self, eventually};
-use crate::bots::BotInput;
 use crate::thread;
 
 const NOOP: &str = r#"{"ops":[]}"#;
@@ -19,16 +18,12 @@ fn put_skill(root: &Path, name: &str, extra: &str) {
     .unwrap();
 }
 
-fn new_bot(core: &Core) -> bots::Bot {
-    bots::create(
-        core,
-        &BotInput {
-            name: "Ann".into(),
-            model: "test/m".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap()
+/// What a bot's conversations see (no project's).
+fn bot_view(bot: i64) -> View {
+    View {
+        bot: Some(bot),
+        project: None,
+    }
 }
 
 /// A conversation of a core-only test: `id` and `thread_id` are its thread.
@@ -95,7 +90,7 @@ fn skills_by_prefix_or_bare_name_and_builtins_win_a_bare_name() {
     put_skill(&shared, "compact", "");
     skills::sync(&core).unwrap();
     let all = rows(&core);
-    let view = bots::skill_view(1);
+    let view = bot_view(1);
 
     assert_eq!(
         parse(&all, view, "/skill:greet Taro  san", true),
@@ -131,9 +126,10 @@ fn skills_by_prefix_or_bare_name_and_builtins_win_a_bare_name() {
 
 #[test]
 fn candidates_are_the_builtins_then_the_skills_the_view_can_call() {
-    let (core, _llm, dir) = testutil::core(vec![], 200_000);
-    let bot = new_bot(&core);
-    let other = new_bot(&core);
+    let (core, _llm, dir) = testutil::core_only(vec![], 200_000);
+    let app = testutil::app(&core);
+    let bot = app.bot(&core);
+    let other = app.bot(&core);
     let shared = skills::shared_dir(dir.path());
     put_skill(&shared, "alpha", "");
     put_skill(&shared, "hidden-one", "hide: true\n");
@@ -146,7 +142,7 @@ fn candidates_are_the_builtins_then_the_skills_the_view_can_call() {
     skills::set_disabled(&core, off.id, true).unwrap();
     let all = rows(&core);
 
-    let list = entries(&all, bots::skill_view(bot.id), true);
+    let list = entries(&all, bot_view(bot.id), true);
     let names: Vec<&str> = list.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
         names,
@@ -169,7 +165,7 @@ fn candidates_are_the_builtins_then_the_skills_the_view_can_call() {
     assert_eq!(compact.builtin, Some(Builtin::Compact));
     assert!(compact.takes_args && !list[1].takes_args);
     assert!(
-        entries(&all, bots::skill_view(bot.id), false)
+        entries(&all, bot_view(bot.id), false)
             .iter()
             .all(|e| e.builtin.is_none()),
         "a task's list has the skills only"

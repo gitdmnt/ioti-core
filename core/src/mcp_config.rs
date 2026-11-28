@@ -105,7 +105,7 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
         );
         ensure!(names.insert(&server.name), "duplicate MCP server name");
         for id in &server.bot_ids {
-            crate::bots::get(core, *id)?;
+            crate::scopes::check(core, crate::scopes::ScopeRef::new(crate::scopes::BOT, *id))?;
         }
         match &server.connection {
             Connection::Http { url, token } => {
@@ -124,7 +124,10 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
     }
     let mut projects = HashSet::new();
     for link in &config.projects {
-        crate::projects::get(core, link.project_id)?;
+        crate::scopes::check(
+            core,
+            crate::scopes::ScopeRef::new(crate::scopes::PROJECT, link.project_id),
+        )?;
         ensure!(
             projects.insert(link.project_id),
             "duplicate project vault link"
@@ -333,8 +336,8 @@ impl crate::tools::ToolSource for Servers {
         core: &'a Arc<Core>,
         turn: &'a crate::tools::Turn<'a>,
     ) -> futures::future::BoxFuture<'a, crate::tools::Sourced> {
-        // The servers are assigned to bots (the app's); a thread of no bot has none. ponytail: scopes in S8.
-        let bot = crate::bots::of_thread(core, turn.thread_id).unwrap_or(0);
+        // The servers are assigned to bots (the app's `bot` scopes); a thread of no bot has none.
+        let bot = crate::scopes::turn_bot(core, turn).unwrap_or(0);
         Box::pin(configured(core, bot, None))
     }
 }
@@ -450,7 +453,6 @@ impl Tool for VaultRead {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::projects::tests::core_with;
     use ioti_router::ScriptedLlm;
 
     #[cfg(unix)]
@@ -553,11 +555,12 @@ mod tests {
     #[tokio::test]
     async fn credentials_do_not_enter_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let core = crate::Core::open_core_only(
+        let core = crate::Core::open_in_memory(
             dir.path().to_path_buf(),
             Arc::new(ScriptedLlm::default()),
             Arc::new(ioti_router::Catalog::from_models(vec![])),
-        );
+        )
+        .unwrap();
         let config = Config {
             servers: vec![ServerConfig {
                 name: "test".into(),
@@ -626,11 +629,13 @@ mod tests {
     #[tokio::test]
     async fn linked_project_gets_server_and_read_only_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let core = core_with(Arc::new(ScriptedLlm::default()), dir.path());
-        core.db.with(|db| {
-            db.execute("INSERT INTO projects(id,name,path,default_branch,created_at) VALUES (1,'p','/repo','main',0)", [])?;
-            Ok(())
-        }).unwrap();
+        let core = crate::Core::open_in_memory(
+            dir.path().to_path_buf(),
+            Arc::new(ScriptedLlm::default()),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
+        )
+        .unwrap();
+        crate::agent::testutil::app(&core).project(1, Path::new("/repo"));
         std::fs::create_dir(dir.path().join("vault")).unwrap();
         std::fs::write(dir.path().join("vault/brief.md"), "private note").unwrap();
         let script = r#"import sys,json

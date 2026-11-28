@@ -105,15 +105,15 @@ fn target_dir(core: &Core, target: Target) -> anyhow::Result<PathBuf> {
     Ok(match target {
         Target::Shared => shared_dir(&core.data_dir),
         Target::Bot(id) => {
-            crate::bots::get(core, id)?;
+            crate::scopes::check(core, Scope::Bot(id).as_ref())?;
             bot_dir(&core.data_dir, id)
         }
         Target::Managed(Scope::Project(id)) => {
-            crate::projects::get(core, id)?;
+            crate::scopes::check(core, Scope::Project(id).as_ref())?;
             managed_dir(&core.data_dir).join(format!("project-{id}"))
         }
         Target::Managed(Scope::Bot(id)) => {
-            crate::bots::get(core, id)?;
+            crate::scopes::check(core, Scope::Bot(id).as_ref())?;
             managed_dir(&core.data_dir).join(format!("bot-{id}"))
         }
         Target::Managed(Scope::All) => bail!("a managed skill belongs to a project or a bot"),
@@ -304,7 +304,9 @@ fn repo_copy(core: &Core, skill: &Skill, actor: Actor) -> anyhow::Result<(Skill,
         "`{name}` is locked by the user; nothing is written to it or copied from it (only the user unlocks it, in Settings > Skills)"
     );
     ensure!(
-        core.db.with(|c| repo_autofix(c, project))?,
+        core.scopes
+            .get(crate::scopes::PROJECT)
+            .map_or(Ok(false), |k| k.repo_autofix(core, project))?,
         "`{name}` is a repository skill, and the user switched off fixing this project's repository skills (Settings > Skills); it is read only"
     );
     let root = target_dir(core, Target::Managed(Scope::Project(project)))?;

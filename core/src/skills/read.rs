@@ -231,7 +231,10 @@ pub fn read(
     name: &str,
     file: Option<&str>,
 ) -> Result<String, String> {
-    let tree = thread_id.and_then(|t| core.db.with(|c| thread_tree(c, t)).ok().flatten());
+    let tree = thread_id.and_then(|t| {
+        let kind = core.scopes.get(crate::scopes::PROJECT)?;
+        kind.worktree(core, t).ok().flatten()
+    });
     read_in(core, view, thread_id, name, file, tree.as_ref())
 }
 
@@ -430,18 +433,12 @@ pub struct ListSize {
     pub chars: usize,
 }
 
-pub fn list_sizes(core: &Core) -> anyhow::Result<Vec<ListSize>> {
-    let bots: Vec<i64> = core.db.with(|c| {
-        let mut st = c.prepare("SELECT id FROM bots ORDER BY sort_order, id")?;
-        let ids = st
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(ids)
-    })?;
+/// `bots`: the bots, in the order the screen lists them.
+pub fn list_sizes(core: &Core, bots: &[i64]) -> anyhow::Result<Vec<ListSize>> {
     let all = core.db.with(|c| list(c))?;
     Ok(bots
-        .into_iter()
-        .map(|bot_id| ListSize {
+        .iter()
+        .map(|&bot_id| ListSize {
             bot_id,
             chars: list_section(
                 &all,

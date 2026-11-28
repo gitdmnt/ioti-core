@@ -599,7 +599,7 @@ pub fn search_scored(
     if found.is_empty() && scope == Scope::ALL {
         return Ok(found);
     }
-    if let Err(e) = stats::record_memory_op(core, crate::bots::scope_bot(scope), op, visibility, 1)
+    if let Err(e) = stats::record_memory_op(core, crate::stats::scope_bot(scope), op, visibility, 1)
     {
         tracing::warn!("record_memory_op failed: {e:#}");
     }
@@ -648,7 +648,7 @@ impl FullText {
     }
 
     /// Lowercased terms, for finding where a match is in a text.
-    pub(crate) fn terms(&self) -> impl Iterator<Item = &str> {
+    pub fn terms(&self) -> impl Iterator<Item = &str> {
         self.long.iter().chain(&self.short).map(String::as_str)
     }
 
@@ -1068,7 +1068,7 @@ pub(crate) fn own_bot(core: &Core, turn: &Turn<'_>) -> Option<i64> {
     own_scope(core, turn)
         .ok()
         .flatten()
-        .and_then(crate::bots::scope_bot)
+        .and_then(crate::stats::scope_bot)
 }
 
 /// One section of the memory prompt: estimated tokens rendered, its budget, and what showing every
@@ -1694,7 +1694,7 @@ pub async fn update_pass_in(
                 }
                 if let Err(e) = stats::record_memory_op(
                     core,
-                    crate::bots::scope_bot(own),
+                    crate::stats::scope_bot(own),
                     name,
                     visibility.as_deref(),
                     1,
@@ -1718,7 +1718,7 @@ pub async fn update_pass_in(
     if change.changed
         && let Err(e) = stats::record_memory_op(
             core,
-            crate::bots::scope_bot(own),
+            crate::stats::scope_bot(own),
             "user_md",
             None,
             (n - change.rejected) as i64,

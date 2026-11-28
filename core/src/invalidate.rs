@@ -222,7 +222,7 @@ pub async fn check(
         } else {
             "invalidate_stale"
         };
-        let bot = crate::bots::scope_bot(own);
+        let bot = crate::stats::scope_bot(own);
         if let Err(e) = stats::record_memory_op(core, bot, op, Some(&m.visibility), 1) {
             tracing::warn!("record_memory_op failed: {e:#}");
         }

@@ -3,23 +3,15 @@
 pub mod db;
 pub mod events;
 pub mod hooks;
-pub mod relocate;
-
-// The ioti app's hooks, turn setup and event handlers, registered from here until S8 (design-crate-split 7).
-mod app;
 
 // CoreBots
 pub mod agent;
-pub mod bot_icon;
-pub mod bots;
 pub mod channel;
 pub mod compaction;
 pub mod consolidate;
 pub mod embed;
-pub mod forms;
 pub mod invalidate;
 pub mod judge;
-pub mod legwork;
 pub mod limits;
 pub mod mcp;
 pub mod mcp_config;
@@ -27,47 +19,29 @@ pub mod memory;
 pub mod persona;
 pub mod prefix;
 pub mod recall;
-pub mod report_images;
-pub mod reports;
 pub mod roles;
 pub mod routines;
 pub mod sandbox;
-pub mod scope;
 pub mod scopes;
 pub mod slots;
-pub mod tasks;
 pub mod thread;
 pub mod tools;
 pub mod turns;
-pub mod unread;
-
-// CoreProjects
-pub mod build_env;
-pub mod project_backfill;
-pub mod projects;
-pub mod worktree;
 
 // Discord
 pub mod platform;
 pub mod reply;
 
-// Forget
-pub mod forget;
-
 // Skills
 pub mod skills;
-pub mod skills_curate;
-pub mod skills_review;
 pub mod slash;
 
 // StatsNotify
-pub mod calendar;
-pub mod heatmap;
 pub mod i18n;
-pub mod notify;
 pub mod stats;
-pub mod target_size;
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -94,10 +68,8 @@ pub struct Core {
     /// What memories, skills and tool lists belong to (`scopes::ScopeKinds`): core's kinds from the start; a host
     /// adds its own.
     pub scopes: scopes::ScopeKinds,
-    /// Which bot conversation is on screen (`unread.rs`).
-    pub(crate) screen: Mutex<unread::Screen>,
-    /// One skill review runs at a time (`skills_review.rs`, design-skills 6.5).
-    pub(crate) skill_review: Arc<tokio::sync::Semaphore>,
+    /// What the host keeps per Core (`Core::state`), one value per type.
+    state: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     /// The tokio runtime the background work runs on. Always present, handed in when the Core is built (see `Core::spawn`).
     rt: tokio::runtime::Handle,
     /// The channel entrances, the hook that sees their messages first, and the typing indicators (`platform.rs`).
@@ -109,8 +81,9 @@ pub struct Core {
 }
 
 impl Core {
-    /// `hosts`: the schemas of the other crates the host uses (`ioti_discord::SCHEMA`), applied after core's and
-    /// before the app's (design-crate-split 6.2).
+    /// `hosts`: the schemas of the crates the host uses (`ioti_discord::SCHEMA`, then the ioti app's), applied after
+    /// core's in that order (design-crate-split 6.2). `register` puts the host's scope kinds, tools, turn setup and
+    /// hooks on the new Core before its first look at the skill directories, which asks the scope kinds for theirs.
     pub fn open(
         data_dir: PathBuf,
         llm: Arc<dyn Llm>,
@@ -118,25 +91,26 @@ impl Core {
         auth: Arc<AuthStore>,
         rt: tokio::runtime::Handle,
         hosts: &[&db::Schema],
+        register: impl FnOnce(&Arc<Self>),
     ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
         // Worktrees of the removed issue workers (M3). Task worktrees live under `worktree_root`.
         let _ = std::fs::remove_dir_all(data_dir.join("worktrees"));
-        let db = Db::open_with(&data_dir.join("harness.db"), &with_app(hosts))?;
+        let db = Db::open_with(&data_dir.join("harness.db"), hosts)?;
         let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from);
         let core = Self::with_db(db, data_dir, home, llm, catalog, auth, rt);
-        app::register(&core);
+        register(&core);
         // The global skills directory exists from the start (the user drops skills there), and the table is
         // brought in line with whatever is on disk.
         skills::init(&core);
         Ok(core)
     }
 
-    /// In-memory DB and credential store, for tests. The runtime is the current one, or a shared one when the
-    /// test is not inside tokio, so `spawn` always has somewhere to run.
-    ///
+    /// In-memory DB with core's schema only and credential store, for tests; nothing of a host is registered. The
+    /// runtime is the current one, or a shared one when the test is not inside tokio, so `spawn` always has
+    /// somewhere to run.
     pub fn open_in_memory(
         data_dir: PathBuf,
         llm: Arc<dyn Llm>,
@@ -145,7 +119,7 @@ impl Core {
         Self::open_in_memory_with(data_dir, llm, catalog, &[])
     }
 
-    /// `open_in_memory` with the schemas of other crates, as `open` takes them.
+    /// `open_in_memory` with the schemas of other crates, as `open` takes them; the caller registers the host's.
     pub fn open_in_memory_with(
         data_dir: PathBuf,
         llm: Arc<dyn Llm>,
@@ -154,7 +128,7 @@ impl Core {
     ) -> anyhow::Result<Arc<Self>> {
         let auth = Arc::new(AuthStore::in_memory());
         let core = Self::with_db(
-            Db::open_in_memory_with(&with_app(hosts))?,
+            Db::open_in_memory_with(hosts)?,
             data_dir,
             None,
             llm,
@@ -162,7 +136,6 @@ impl Core {
             auth,
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
         );
-        app::register(&core);
         Ok(core)
     }
 
@@ -178,27 +151,7 @@ impl Core {
             Arc::new(AuthStore::in_memory()),
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
         );
-        app::register(&core);
         core
-    }
-
-    /// A Core with core's schema only and nothing of the ioti app registered (design-crate-split 6.2): core's tests
-    /// run on it, so a core table pointing at the app's, or core code reading them, fails there.
-    #[cfg(test)]
-    pub(crate) fn open_core_only(
-        data_dir: PathBuf,
-        llm: Arc<dyn Llm>,
-        catalog: Arc<Catalog>,
-    ) -> Arc<Self> {
-        Self::with_db(
-            Db::open_in_memory_with(&[]).unwrap(),
-            data_dir,
-            None,
-            llm,
-            catalog,
-            Arc::new(AuthStore::in_memory()),
-            tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
-        )
     }
 
     fn with_db(
@@ -224,8 +177,7 @@ impl Core {
             home,
             tools: registry,
             scopes: kinds,
-            screen: Mutex::default(),
-            skill_review: Arc::new(tokio::sync::Semaphore::new(1)),
+            state: Mutex::default(),
             rt,
             platforms: platform::Platforms::default(),
             setup: std::sync::OnceLock::new(),
@@ -263,6 +215,14 @@ impl Core {
         }
     }
 
+    /// The main conversation's thread of the entrances' connection `connection` (`Setup::main_thread`).
+    pub fn main_thread(&self, connection: i64) -> anyhow::Result<i64> {
+        self.setup
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("no turn setup"))?
+            .main_thread(self, connection)
+    }
+
     /// The hooks around the conversations' turns (none set: they do nothing).
     pub fn hooks(&self) -> &dyn TurnHooks {
         match self.hooks.get() {
@@ -281,16 +241,20 @@ impl Core {
         self.rt.spawn(fut)
     }
 
+    /// The host's value of type `T` on this Core, made with `T::default()` the first time it is asked for (the
+    /// ioti app keeps the conversation on screen and its one skill review at a time here).
+    pub fn state<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
+        let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()))
+            .clone()
+            .downcast()
+            .expect("stored under its own type")
+    }
+
     pub fn emit(&self, event: CoreEvent) {
         self.events.send(event);
     }
-}
-
-/// `hosts`, then the app's schema (in core until S8).
-fn with_app<'a>(hosts: &[&'a db::Schema]) -> Vec<&'a db::Schema> {
-    let mut all = hosts.to_vec();
-    all.push(&app::SCHEMA);
-    all
 }
 
 /// A runtime shared by in-memory Cores built outside tokio (tests on plain threads).

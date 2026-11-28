@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::i18n::{Lang, Msg};
 use crate::scopes::ScopeRef;
 use crate::skills::{self, Resolved, View};
-use crate::{Core, bots, consolidate};
+use crate::{Core, consolidate};
 
 /// `/skill:<name>`, the form the candidate list inserts (omp). A bare `/<name>` works too when no built-in
 /// command has that name (Claude Code).
@@ -292,20 +292,6 @@ pub async fn run(core: &Arc<Core>, cx: &CommandCx, b: Builtin, args: &str) -> an
             text: tool::run(core, cx, args, crate::i18n::lang(core)).await?,
         },
     })
-}
-
-/// A message typed to the bot in the app: a built-in command runs (`Some`) in the bot's default conversation, `/tool`
-/// going to its thread, and anything else goes to the conversation, with the skill it invokes
-/// (`bots::send_user_message`). An entrance does the same in `platform::receive`.
-pub async fn submit(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<Option<Done>> {
-    if let Some((b, args)) = builtin(&text) {
-        let bot = bots::get(core, bot_id)?;
-        return run(core, &CommandCx::owner_in(bot.thread_id), b, args)
-            .await
-            .map(Some);
-    }
-    bots::send_user_message(core, bot_id, text)?;
-    Ok(None)
 }
 
 /// A message in a channel to the conversation `cx.thread_id`: the owner's built-in command runs there (`/compact`

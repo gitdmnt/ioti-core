@@ -28,4 +28,5 @@ twilight-http = { version = "0.18", default-features = false, features = ["rustl
 twilight-model = "0.18"
 
 [dev-dependencies]
+ioti-core = { workspace = true, features = ["testutil"] }
 tempfile = "3.27.0"

@@ -724,8 +724,9 @@ pub async fn complete(
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testutil {
+/// What tests build Cores with: core's own tests, and a host's through the `testutil` feature.
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -766,7 +767,7 @@ pub(crate) mod testutil {
 
     /// A stand-in for ioti-discord's `speaker` kind (`ioti_discord::speakers::SpeakerScope`): the same name,
     /// section and rules, read from the speaker table of `SPEAKERS`.
-    struct SpeakerTable;
+    pub struct SpeakerTable;
 
     impl crate::scopes::ScopeKind for SpeakerTable {
         fn name(&self) -> &'static str {
@@ -827,24 +828,8 @@ pub(crate) mod testutil {
         }
     }
 
-    /// A Core of the ioti app with Discord as ioti app opens it: its database has the speaker table (`SPEAKERS`)
-    /// and the `speaker` kind is registered (`SpeakerTable`).
-    pub fn core(
-        turns: Vec<Vec<Content>>,
-        context_window: u64,
-    ) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let llm = Arc::new(ScriptedLlm::new(turns));
-        let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
-        let core =
-            Core::open_in_memory_with(dir.path().to_path_buf(), llm.clone(), catalog, &[&SPEAKERS])
-                .unwrap();
-        core.scopes.register(Arc::new(SpeakerTable)).unwrap();
-        (core, llm, dir)
-    }
-
-    /// `core` with core's schema only and nothing of the ioti app registered (`Core::open_core_only`); its
-    /// conversations run with `turn_setup`.
+    /// A Core with core's schema only and nothing of a host registered (`Core::open_in_memory`), on a
+    /// `ScriptedLlm` of `turns` and a catalog of `model(context_window)`; its conversations run with `turn_setup`.
     pub fn core_only(
         turns: Vec<Vec<Content>>,
         context_window: u64,
@@ -861,7 +846,7 @@ pub(crate) mod testutil {
         let dir = tempfile::tempdir().unwrap();
         let llm = Arc::new(ScriptedLlm::new(turns));
         let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
-        let core = Core::open_core_only(dir.path().to_path_buf(), llm.clone(), catalog);
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm.clone(), catalog).unwrap();
         let mut setup = turn_setup(dir.path());
         change(&mut setup);
         core.set_setup(Arc::new(Fixed(setup))).unwrap();
@@ -872,7 +857,7 @@ pub(crate) mod testutil {
     pub fn core_only_on(llm: Arc<dyn Llm>) -> (Arc<Core>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Arc::new(Catalog::from_models(vec![model(200_000)]));
-        let core = Core::open_core_only(dir.path().to_path_buf(), llm, catalog);
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
         core.set_setup(Arc::new(Fixed(turn_setup(dir.path()))))
             .unwrap();
         (core, dir)
@@ -909,6 +894,11 @@ pub(crate) mod testutil {
                     .query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?)
             })
+        }
+
+        /// Connection `n`'s main conversation is thread `n`.
+        fn main_thread(&self, _: &Core, connection: i64) -> anyhow::Result<i64> {
+            Ok(connection)
         }
     }
 
@@ -1013,10 +1003,10 @@ pub(crate) mod testutil {
         }
     }
 
-    /// All the registered tools of the default conversation of bot `bot_id` (thread 0 for no bot).
-    pub fn tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn crate::agent::Tool>> {
+    /// All the registered tools of the thread `thread_id`, without a channel.
+    pub fn thread_tools(core: &Arc<Core>, thread_id: i64) -> Vec<Arc<dyn crate::agent::Tool>> {
         let turn = crate::tools::Turn {
-            thread_id: crate::bots::get(core, bot_id).map_or(0, |b| b.thread_id),
+            thread_id,
             channel: None,
             speakers: &[],
         };
@@ -1062,19 +1052,6 @@ pub(crate) mod testutil {
         CHANNEL_TOOLS.iter().map(|s| s.to_string()).collect()
     }
 
-    /// The bot's conversation in Discord channel `id` (`#general`, on the bot's connection) with the tools a
-    /// Discord channel starts with (`CHANNEL_TOOLS`).
-    pub fn channel(core: &Core, bot_id: i64, id: &str) -> crate::bots::Conversation {
-        let t = crate::bots::ensure_channel(
-            core,
-            bot_id,
-            &discord_channel(&format!("{bot_id}/{id}")),
-            &channel_tools(),
-        )
-        .unwrap();
-        crate::bots::conversation(core, t).unwrap().unwrap()
-    }
-
     /// `#general` on Discord at `address`.
     pub fn discord_channel(address: &str) -> crate::thread::Channel {
         crate::thread::Channel {
@@ -1087,6 +1064,209 @@ pub(crate) mod testutil {
     /// A conversation of a core-only test in Discord channel `address` with the tools a Discord channel starts with.
     pub fn channel_thread(core: &Core, address: &str) -> i64 {
         crate::thread::ensure_channel(core, &discord_channel(address), &channel_tools()).unwrap()
+    }
+
+    /// Stand-ins for the ioti app's `bot` and `project` kinds (`scopes::BOT`, `scopes::PROJECT`), which core's tests
+    /// cannot name, with the same names, sections and skill directories: a bot owns its threads (`bot`, `task`), a
+    /// project is a repository checkout with the switch of its repository skills (`project`) whose tasks are threads
+    /// of a bot in it (`task` with a project).
+    #[derive(Default)]
+    pub struct App {
+        /// thread -> (bot, project of the task)
+        threads: std::sync::Mutex<std::collections::BTreeMap<i64, (i64, Option<i64>)>>,
+        bots: std::sync::Mutex<Vec<i64>>,
+        /// id -> (main checkout, the switch, the worktree of each task thread)
+        projects: std::sync::Mutex<std::collections::BTreeMap<i64, AppProject>>,
+    }
+
+    struct AppProject {
+        path: std::path::PathBuf,
+        autofix: bool,
+        trees: std::collections::BTreeMap<i64, std::path::PathBuf>,
+    }
+
+    /// A bot of `App`: its id and its default conversation's thread.
+    #[derive(Clone, Copy, Debug)]
+    pub struct AppBot {
+        pub id: i64,
+        pub thread_id: i64,
+    }
+
+    /// Registers `App`'s kinds on `core` (a Core of `core_only` or `Core::open_in_memory`) and returns it.
+    pub fn app(core: &Core) -> Arc<App> {
+        let app = Arc::new(App::default());
+        core.scopes
+            .register(Arc::new(AppBots(app.clone())))
+            .unwrap();
+        core.scopes
+            .register(Arc::new(AppProjects(app.clone())))
+            .unwrap();
+        app
+    }
+
+    impl App {
+        /// A new bot, numbered from 1, with a thread of its own.
+        pub fn bot(&self, core: &Core) -> AppBot {
+            let mut bots = self.bots.lock().unwrap();
+            let id = bots.len() as i64 + 1;
+            bots.push(id);
+            let thread_id = crate::thread::create(core, None).unwrap();
+            self.threads.lock().unwrap().insert(thread_id, (id, None));
+            AppBot { id, thread_id }
+        }
+
+        /// Thread `thread_id` is a task of bot `bot`, in `project` if any.
+        pub fn task(&self, thread_id: i64, bot: i64, project: Option<i64>) {
+            self.threads
+                .lock()
+                .unwrap()
+                .insert(thread_id, (bot, project));
+        }
+
+        /// Project `id` with its main checkout at `path`, the switch on.
+        pub fn project(&self, id: i64, path: &std::path::Path) {
+            self.projects
+                .lock()
+                .unwrap()
+                .entry(id)
+                .or_insert(AppProject {
+                    path: path.to_path_buf(),
+                    autofix: true,
+                    trees: Default::default(),
+                });
+        }
+
+        /// The switch of project `id`'s repository skills.
+        pub fn set_autofix(&self, id: i64, on: bool) {
+            if let Some(p) = self.projects.lock().unwrap().get_mut(&id) {
+                p.autofix = on;
+            }
+        }
+
+        /// The task on `thread_id` works in project `id`'s worktree `dir`.
+        pub fn worktree(&self, id: i64, thread_id: i64, dir: &std::path::Path) {
+            if let Some(p) = self.projects.lock().unwrap().get_mut(&id) {
+                p.trees.insert(thread_id, dir.to_path_buf());
+            }
+            if let Some(t) = self.threads.lock().unwrap().get_mut(&thread_id) {
+                t.1 = Some(id);
+            }
+        }
+
+        fn of_thread(&self, thread_id: i64) -> Option<(i64, Option<i64>)> {
+            self.threads.lock().unwrap().get(&thread_id).copied()
+        }
+    }
+
+    struct AppBots(Arc<App>);
+
+    impl crate::scopes::ScopeKind for AppBots {
+        fn name(&self) -> &'static str {
+            crate::scopes::BOT
+        }
+        fn visible(
+            &self,
+            _: &Core,
+            turn: &crate::tools::Turn<'_>,
+            _: crate::scopes::Use,
+        ) -> anyhow::Result<Vec<crate::scopes::Visible>> {
+            Ok(self
+                .0
+                .of_thread(turn.thread_id)
+                .map(|(bot, _)| crate::scopes::Visible::new(bot, ""))
+                .into_iter()
+                .collect())
+        }
+        fn section(&self) -> crate::scopes::Section {
+            crate::scopes::Section {
+                order: 10,
+                heading: "your own memory, in all your conversations",
+                prefix: true,
+            }
+        }
+        fn skill_roots(&self, core: &Core) -> anyhow::Result<Vec<crate::skills::Root>> {
+            Ok(crate::skills::bot_roots(&core.data_dir))
+        }
+        fn check(&self, _: &Core, id: i64) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                self.0.bots.lock().unwrap().contains(&id),
+                "bot {id} does not exist"
+            );
+            Ok(())
+        }
+    }
+
+    struct AppProjects(Arc<App>);
+
+    impl crate::scopes::ScopeKind for AppProjects {
+        fn name(&self) -> &'static str {
+            crate::scopes::PROJECT
+        }
+        /// The project of the task whose thread it is (no memory: the projects a bot leads are the app's).
+        fn visible(
+            &self,
+            _: &Core,
+            turn: &crate::tools::Turn<'_>,
+            use_: crate::scopes::Use,
+        ) -> anyhow::Result<Vec<crate::scopes::Visible>> {
+            if use_ == crate::scopes::Use::Memory {
+                return Ok(Vec::new());
+            }
+            Ok(self
+                .0
+                .of_thread(turn.thread_id)
+                .and_then(|(_, p)| p)
+                .map(|p| crate::scopes::Visible::new(p, ""))
+                .into_iter()
+                .collect())
+        }
+        fn section(&self) -> crate::scopes::Section {
+            crate::scopes::Section {
+                order: 30,
+                heading: "a project you lead (id: the project's)",
+                prefix: false,
+            }
+        }
+        fn skill_roots(&self, core: &Core) -> anyhow::Result<Vec<crate::skills::Root>> {
+            let projects: Vec<(i64, std::path::PathBuf)> = (self.0.projects.lock().unwrap())
+                .iter()
+                .map(|(id, p)| (*id, p.path.clone()))
+                .collect();
+            Ok(crate::skills::project_roots(&core.data_dir, &projects))
+        }
+        fn check(&self, _: &Core, id: i64) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                self.0.projects.lock().unwrap().contains_key(&id),
+                "project {id}"
+            );
+            Ok(())
+        }
+        fn repo_autofix(&self, _: &Core, id: i64) -> anyhow::Result<bool> {
+            Ok(self
+                .0
+                .projects
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|p| p.autofix))
+        }
+        fn worktree(
+            &self,
+            _: &Core,
+            thread_id: i64,
+        ) -> anyhow::Result<Option<crate::skills::Tree>> {
+            let projects = self.0.projects.lock().unwrap();
+            Ok(projects
+                .iter()
+                .find_map(|(id, p)| {
+                    Some(crate::skills::Tree {
+                        project: *id,
+                        repo: p.path.clone(),
+                        dir: p.trees.get(&thread_id)?.clone(),
+                    })
+                })
+                .filter(|t| t.dir.join(".git").exists()))
+        }
     }
 
     /// `ScriptedLlm`, except that the first `hang` requests stream nothing until cancelled (not recorded in `seen`).
@@ -1109,7 +1289,7 @@ pub(crate) mod testutil {
         }
     }
 
-    /// `core`, but the first `hang` requests hang (see `Hanging`).
+    /// `core_only`'s Core without a setup, but the first `hang` requests hang (see `Hanging`).
     pub fn core_hanging(
         turns: Vec<Vec<Content>>,
         hang: usize,
@@ -1166,7 +1346,8 @@ pub(crate) mod testutil {
         }
     }
 
-    /// `core`, but the first `refuse` requests are refused by a usage limit (see `Limited`).
+    /// `core_only`'s Core without a setup, but the first `refuse` requests are refused by a usage limit (see
+    /// `Limited`).
     pub fn core_limited(
         turns: Vec<Vec<Content>>,
         refuse: usize,
@@ -1343,7 +1524,7 @@ mod tests {
         let catalog = Arc::new(ioti_router::Catalog::from_models(vec![testutil::model(
             200_000,
         )]));
-        let core = Core::open_core_only(dir.path().to_path_buf(), llm, catalog);
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
         let (thread_id, stop, ctx) = run_one(&core, work, "x").await;
         assert_eq!((thread_id, stop), (1, StopReason::Stop));
 

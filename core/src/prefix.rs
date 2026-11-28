@@ -182,18 +182,6 @@ pub fn for_thread(
     })
 }
 
-/// The prefix of the bot's default conversation (tests).
-#[cfg(test)]
-pub(crate) fn for_bot(core: &Core, bot: &crate::bots::Bot) -> anyhow::Result<Prefix> {
-    for_thread(
-        core,
-        &core.turn_setup(bot.thread_id)?,
-        bot.thread_id,
-        None,
-        true,
-    )
-}
-
 /// The part of the role prompt of a conversation with a channel (2.4) after the bot's name: where the bot is,
 /// how the marks of the speakers read (3.2), how to keep quiet (3.5), and that nothing of the owner's is told
 /// here.

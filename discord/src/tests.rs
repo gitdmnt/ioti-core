@@ -1,14 +1,29 @@
 use ioti_router::{Catalog, ScriptedLlm};
 
 use super::*;
-use ioti_core::bots::{Bot, BotInput};
 use ioti_core::platform::{HookResult, InputHook};
 use ioti_core::thread;
 
 const ME: u64 = 900;
 const OWNER: u64 = 100;
 
-/// A Core of the ioti app with Discord's schema, Discord's entrance registered.
+/// The host's connections of a test: one per conversation, named ゆず, without an image.
+struct Bots;
+
+impl Connections for Bots {
+    fn ids(&self, core: &Core) -> anyhow::Result<Vec<i64>> {
+        core.conversations()
+    }
+    fn profile(&self, _: &Core, _: i64) -> anyhow::Result<Profile> {
+        Ok(Profile {
+            name: "ゆず".into(),
+            avatar: String::new(),
+        })
+    }
+}
+
+/// A Core with Discord's schema, Discord's entrance registered, and conversations whose connection is their thread
+/// (`testutil::Fixed`).
 fn core() -> (Arc<Core>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::open_in_memory_with(
@@ -18,7 +33,10 @@ fn core() -> (Arc<Core>, tempfile::TempDir) {
         &[&SCHEMA],
     )
     .unwrap();
-    register(&core);
+    let setup = ioti_core::agent::testutil::turn_setup(dir.path());
+    core.set_setup(Arc::new(ioti_core::agent::testutil::Fixed(setup)))
+        .unwrap();
+    register(&core, Arc::new(Bots));
     (core, dir)
 }
 
@@ -153,16 +171,22 @@ fn the_config_is_the_audience_core_sorts_by() {
     assert_eq!(a.blocked, ["9"]);
 }
 
+/// A bot: connection `id`, whose main conversation is thread `id`.
+struct Bot {
+    id: i64,
+    thread_id: i64,
+    name: String,
+    avatar: String,
+}
+
 fn new_bot(core: &Core) -> Bot {
-    bots::create(
-        core,
-        &BotInput {
-            name: "ゆず".into(),
-            model: "test/m".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap()
+    let id = thread::create(core, None).unwrap();
+    Bot {
+        id,
+        thread_id: id,
+        name: "ゆず".into(),
+        avatar: String::new(),
+    }
 }
 
 /// The channel the main conversation answered in before core kept it moves there once.
@@ -174,7 +198,7 @@ fn the_old_reply_channel_moves_to_core_once() {
         s.channel_id = Some(50);
         s.last_message_id = Some(9);
     });
-    register(&core);
+    register(&core, Arc::new(Bots));
     let want = platform::ReplyTo {
         platform: NAME.into(),
         channel: format!("{}/50", bot.id),
@@ -187,7 +211,7 @@ fn the_old_reply_channel_moves_to_core_once() {
         channel: format!("{}/60", bot.id),
     };
     platform::set_main_reply_to(&core, bot.id, Some(newer.clone()));
-    register(&core);
+    register(&core, Arc::new(Bots));
     assert_eq!(platform::main_reply_to(&core, bot.id), Some(newer));
 }
 
@@ -281,7 +305,7 @@ async fn bot_updated_from_a_thread_outside_the_runtime_does_not_panic() {
     std::thread::spawn(move || {
         assert!(tokio::runtime::Handle::try_current().is_err());
         bot_updated(&c, bot.id);
-        ioti_core::bots::cancel(&c, bot.id);
+        let _ = ioti_core::turns::cancel(&c, bot.id);
     })
     .join()
     .expect("no panic outside the runtime");

@@ -1,19 +1,15 @@
-//! OWNER: CoreBots. Built-in tools (fs, shell, search, web, memory, tasks).
+//! OWNER: CoreBots. Built-in tools (fs, shell, search, web, memory, skills, routines, images) and their registry.
 
 mod fs;
 mod hashline;
 pub mod image;
-pub mod letters;
 pub mod lists;
 mod memory;
-mod projects;
 mod registry;
-pub(crate) mod reports;
 mod routines;
 mod search;
-pub(crate) mod shell;
+pub mod shell;
 mod skills;
-mod tasks;
 mod web_fetch;
 mod web_search;
 
@@ -82,9 +78,11 @@ pub fn register_base(reg: &ToolRegistry) {
     reg.register(
         image::NAME,
         make(|core, turn| {
+            let thread_id = turn.thread_id;
             Some(Arc::new(image::ImageGenerate {
                 core: core.clone(),
-                bot_id: bot_of(core, turn).unwrap_or_default(),
+                scope: crate::memory::own_scope(core, turn).ok().flatten(),
+                roles: Box::new(move |core| Ok(core.turn_setup(thread_id)?.roles)),
             }))
         }),
     );
@@ -122,7 +120,7 @@ pub fn register_base(reg: &ToolRegistry) {
         make(|core, turn| {
             Some(skill_manage_tool(
                 core,
-                bot_of(core, turn).unwrap_or_default(),
+                crate::scopes::turn_bot(core, turn).unwrap_or_default(),
             ))
         }),
     );
@@ -139,80 +137,6 @@ pub fn register_base(reg: &ToolRegistry) {
         );
     }
     reg.register_source(Arc::new(crate::mcp_config::Servers));
-}
-
-/// Registers the ioti app's tools that still live in core (design-crate-split 5.2, until S8 moves them) on `reg`:
-/// task_create, task_list, task_get, task_message, task_cancel, task_move, task_merge over the bot's own tasks,
-/// report (report cards with answer forms), ask_user (quick forms for what must be asked right away), the project
-/// tools, and bot_list and bot_message (letters to the user's other bots).
-pub fn register_app(reg: &ToolRegistry) {
-    for name in tasks::NAMES {
-        reg.register(
-            name,
-            make(move |core, turn| {
-                Some(Arc::new(tasks::Orchestrate {
-                    core: core.clone(),
-                    bot_id: bot_of(core, turn)?,
-                    name,
-                }))
-            }),
-        );
-    }
-    reg.register(
-        "report",
-        make(|core, turn| {
-            Some(Arc::new(reports::BotReport {
-                core: core.clone(),
-                bot_id: bot_of(core, turn)?,
-            }))
-        }),
-    );
-    reg.register(
-        "ask_user",
-        make(|core, turn| {
-            Some(Arc::new(reports::AskUser {
-                core: core.clone(),
-                bot_id: bot_of(core, turn)?,
-            }))
-        }),
-    );
-    for name in projects::NAMES {
-        reg.register(
-            name,
-            make(move |core, turn| {
-                Some(Arc::new(projects::Projects {
-                    core: core.clone(),
-                    bot_id: bot_of(core, turn)?,
-                    name,
-                }))
-            }),
-        );
-    }
-    reg.register(
-        "bot_list",
-        make(|core, turn| {
-            Some(Arc::new(letters::BotList {
-                core: core.clone(),
-                bot_id: bot_of(core, turn)?,
-            }))
-        }),
-    );
-    reg.register(
-        "bot_message",
-        make(|core, turn| {
-            Some(Arc::new(letters::BotMessage {
-                core: core.clone(),
-                bot_id: bot_of(core, turn)?,
-            }))
-        }),
-    );
-}
-
-/// The bot of the turn's thread (the app's `threads.bot_id`). The app's tools are not made for a thread of no bot;
-/// core's still keyed by bot (`image_generate`, `skill_manage`) are, with bot 0, which has
-/// nothing. ponytail: until S8 of design-crate-split 7 gives them the thread's scopes.
-fn bot_of(core: &Core, turn: &Turn<'_>) -> Option<i64> {
-    crate::bots::of_thread(core, turn.thread_id)
 }
 
 /// `f` as a `MakeTool` (a closure passed here gets the signature the trait wants).
@@ -310,26 +234,6 @@ impl Tool for Refused {
     ) -> futures::future::BoxFuture<'a, ToolOutput> {
         Box::pin(async move { ToolOutput::error(self.why) })
     }
-}
-
-/// memory_search, memory_get over the memory the task's thread sees (the owner bot's), task_progress, report and task_report for its task (sub-agents).
-pub fn sub_agent_tools(core: &Arc<Core>, task_id: i64) -> Vec<Arc<dyn Tool>> {
-    vec![
-        Arc::new(memory::Search { core: core.clone() }),
-        Arc::new(memory::Get { core: core.clone() }),
-        Arc::new(tasks::Progress {
-            core: core.clone(),
-            task_id,
-        }),
-        Arc::new(reports::TaskMidReport {
-            core: core.clone(),
-            task_id,
-        }),
-        Arc::new(reports::TaskReport {
-            core: core.clone(),
-            task_id,
-        }),
-    ]
 }
 
 /// Selectable tool names (`Bot.tools`), sorted: the coding tools and `image_generate`, all registered by

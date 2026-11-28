@@ -4,7 +4,6 @@ use ioti_router::ScriptedLlm;
 
 use super::*;
 use crate::agent::testutil::{self, eventually};
-use crate::bots::{Bot, BotInput};
 
 const OWNER: &str = "100";
 
@@ -255,22 +254,36 @@ impl Fake {
     }
 }
 
-fn new_bot(core: &Core) -> Bot {
-    crate::bots::create(
-        core,
-        &BotInput {
-            name: "ゆず".into(),
-            model: "test/m".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap()
+/// The bot of the fake entrance: connection `id`, whose main conversation is thread `id` (`testutil::Fixed`).
+struct Bot {
+    id: i64,
+    thread_id: i64,
+}
+
+/// The ioti app's part in the main conversation: its turn's reply goes out where the conversation is.
+struct Replies;
+
+impl crate::TurnHooks for Replies {
+    fn turn_ended(
+        &self,
+        core: &Arc<Core>,
+        thread_id: i64,
+        result: Option<(&str, ioti_router::StopReason)>,
+        messages: &[ioti_router::Message],
+    ) {
+        turn_ended(core, thread_id, result, messages);
+    }
 }
 
 /// A Core with a bot whose owner is `OWNER` on the fake entrance.
 fn setup(turns: Vec<Vec<Content>>) -> (Arc<Core>, Bot, Arc<Fake>, tempfile::TempDir) {
-    let (core, _llm, dir) = testutil::core(turns, 200_000);
-    let bot = new_bot(&core);
+    let (core, _llm, dir) = testutil::core_only(turns, 200_000);
+    core.set_hooks(Arc::new(Replies)).unwrap();
+    let t = testutil::conversation(&core);
+    let bot = Bot {
+        id: t,
+        thread_id: t,
+    };
     let fake = Arc::new(Fake::default());
     *fake.audience.lock().unwrap() = aud(true);
     register(&core, fake.clone());
