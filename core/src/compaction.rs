@@ -111,7 +111,22 @@ pub async fn compact(
         &attribution,
     )
     .await?;
-    let summary = thread::visible_text(&reply);
+    let mut summary = thread::visible_text(&reply);
+    if summary.trim().is_empty() && !req.tools.is_empty() {
+        tracing::warn!("compaction returned no text; retrying without tools");
+        req.tools.clear();
+        let reply = agent::complete(
+            core,
+            core.llm.as_ref(),
+            Some(thread_id),
+            model,
+            &req,
+            &opts,
+            &attribution,
+        )
+        .await?;
+        summary = thread::visible_text(&reply);
+    }
     anyhow::ensure!(
         !summary.trim().is_empty(),
         "compaction produced an empty summary"
@@ -372,6 +387,60 @@ mod tests {
         assert_eq!(summary_opts.session_id, turn_opts.session_id);
         assert_eq!(summary_opts.temperature, turn_opts.temperature);
         assert_eq!(summary_opts.max_tokens, Some(8_000));
+    }
+
+    #[tokio::test]
+    async fn empty_tool_call_retries_without_tools_and_preserves_history_on_failure() {
+        for success in [true, false] {
+            let (core, llm, _dir) = testutil::core_only(
+                vec![
+                    ScriptedLlm::tool_call("call", "test", serde_json::json!({})),
+                    ScriptedLlm::text(if success { "summary" } else { "  " }),
+                ],
+                1_000,
+            );
+            let thread_id = thread::create(&core, None).unwrap();
+            let message = Message::User {
+                content: vec![Content::Text {
+                    text: "original".into(),
+                }],
+                timestamp: 0,
+            };
+            thread::append_message(&core, thread_id, &message).unwrap();
+            let ctx = Context {
+                messages: vec![message],
+                tools: vec![ioti_router::ToolDef {
+                    name: "test".into(),
+                    description: "test".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }],
+                ..Default::default()
+            };
+            let epoch = thread::epoch(&core, thread_id).unwrap();
+            let result = compact(
+                &core,
+                thread_id,
+                &testutil::model(1_000),
+                &ctx,
+                &StreamOptions::default(),
+                &Attribution::default(),
+                None,
+            )
+            .await;
+            assert_eq!(result.is_ok(), success);
+            let seen = llm.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].tools.len(), 1);
+            assert!(seen[1].tools.is_empty());
+            assert_eq!(seen[0].messages, seen[1].messages);
+            let (summary, live) = thread::load_live(&core, thread_id).unwrap();
+            assert_eq!(summary.as_deref(), success.then_some("summary"));
+            assert_eq!(thread::visible_text(&live[0]), "original");
+            assert_eq!(
+                thread::epoch(&core, thread_id).unwrap(),
+                epoch + i64::from(success)
+            );
+        }
     }
 
     #[tokio::test]

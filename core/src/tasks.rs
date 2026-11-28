@@ -1258,8 +1258,8 @@ async fn run_turn(
     if let Err(e) = worktree::settle(core, id).and_then(|_| worktree::sweep_stale(core)) {
         tracing::warn!("task {id} worktree clean-up: {e:#}");
     }
-    if let Some((ctx, p)) = ran {
-        compaction::maybe_compact(
+    if let Some((ctx, p)) = ran
+        && let Err(e) = compaction::maybe_compact(
             core,
             task.thread_id,
             &p.model,
@@ -1267,7 +1267,9 @@ async fn run_turn(
             &p.opts,
             &p.attribution,
         )
-        .await?;
+        .await
+    {
+        tracing::warn!("task {id} compaction failed: {e:#}");
     }
     Ok(())
 }
