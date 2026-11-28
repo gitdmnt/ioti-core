@@ -752,6 +752,83 @@ pub(crate) mod testutil {
         }
     }
 
+    /// A stand-in for ioti-discord's schema (`ioti_discord::SCHEMA`, the speaker table), which core cannot name: the
+    /// ioti app's database has it.
+    pub const SPEAKERS: crate::db::Schema = crate::db::Schema {
+        name: "discord",
+        before: |_| Ok(()),
+        sql: &["CREATE TABLE IF NOT EXISTS speakers (id INTEGER PRIMARY KEY, platform TEXT NOT NULL,
+                  external_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                  last_seen_at INTEGER NOT NULL, UNIQUE (platform, external_id));"],
+        added_columns: &[],
+        migrate: |_| Ok(()),
+    };
+
+    /// A stand-in for ioti-discord's `speaker` kind (`ioti_discord::speakers::SpeakerScope`): the same name,
+    /// section and rules, read from the speaker table of `SPEAKERS`.
+    struct SpeakerTable;
+
+    impl crate::scopes::ScopeKind for SpeakerTable {
+        fn name(&self) -> &'static str {
+            crate::channel::SPEAKER
+        }
+        fn visible(
+            &self,
+            core: &Core,
+            turn: &crate::tools::Turn<'_>,
+            use_: crate::scopes::Use,
+        ) -> anyhow::Result<Vec<crate::scopes::Visible>> {
+            let ids = match use_ {
+                crate::scopes::Use::Memory => {
+                    crate::memory::scope_ids(core, crate::channel::SPEAKER)?
+                }
+                crate::scopes::Use::Tools => turn.speakers.to_vec(),
+                crate::scopes::Use::Skills => return Ok(Vec::new()),
+            };
+            Ok(ids
+                .into_iter()
+                .map(|id| crate::scopes::Visible::new(id, crate::memory::speaker_label(core, id)))
+                .collect())
+        }
+        fn section(&self) -> crate::scopes::Section {
+            crate::scopes::Section {
+                order: 40,
+                heading: "what you keep about one person, shown when they speak (id: the number of their `speaker=\"s3\"`)",
+                prefix: false,
+            }
+        }
+        fn forget(&self, core: &Core, id: i64) -> anyhow::Result<()> {
+            crate::recall::delete_cards(core, id)
+        }
+        fn writable(
+            &self,
+            core: &Core,
+            _: &crate::tools::Turn<'_>,
+            id: i64,
+        ) -> anyhow::Result<bool> {
+            Ok(self.label(core, id).is_some())
+        }
+        fn offered(&self, _: &Core, turn: &crate::tools::Turn<'_>) -> anyhow::Result<bool> {
+            Ok(turn.channel.is_some())
+        }
+        fn label(&self, core: &Core, id: i64) -> Option<String> {
+            use rusqlite::OptionalExtension as _;
+            core.db
+                .with(|c| {
+                    Ok(
+                        c.query_row("SELECT name FROM speakers WHERE id = ?1", [id], |r| {
+                            r.get(0)
+                        })
+                        .optional()?,
+                    )
+                })
+                .ok()
+                .flatten()
+        }
+    }
+
+    /// A Core of the ioti app with Discord as ioti app opens it: its database has the speaker table (`SPEAKERS`)
+    /// and the `speaker` kind is registered (`SpeakerTable`).
     pub fn core(
         turns: Vec<Vec<Content>>,
         context_window: u64,
@@ -759,7 +836,10 @@ pub(crate) mod testutil {
         let dir = tempfile::tempdir().unwrap();
         let llm = Arc::new(ScriptedLlm::new(turns));
         let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
-        let core = Core::open_in_memory(dir.path().to_path_buf(), llm.clone(), catalog).unwrap();
+        let core =
+            Core::open_in_memory_with(dir.path().to_path_buf(), llm.clone(), catalog, &[&SPEAKERS])
+                .unwrap();
+        core.scopes.register(Arc::new(SpeakerTable)).unwrap();
         (core, llm, dir)
     }
 

@@ -1,5 +1,8 @@
-//! OWNER: Discord. Discord's entrance (`platform::Platform`, design-platform-abstraction): a bot with its own
-//! Discord bot token talks in Discord under its own name and avatar.
+//! OWNER: Discord. Discord's entrance (`ioti_core::platform::Platform`, design-platform-abstraction): a bot with its
+//! own Discord bot token talks in Discord under its own name and avatar. Core knows no Discord type.
+//!
+//! A host opens its Core with `SCHEMA` (the speaker table), calls `register` before any turn runs (the entrance and
+//! the scope kinds `speaker` and `discord_role`), then `start` (the connections).
 //!
 //! - Token: in the credential store (`AuthStore`: Keychain in release builds, auth.json in debug) as the
 //!   API key of provider `discord-bot-<bot id>`. Checked with Discord before it is stored.
@@ -26,6 +29,8 @@ pub mod roles;
 pub mod speakers;
 mod split;
 
+pub use speakers::SCHEMA;
+
 use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -51,9 +56,11 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, UserMarker};
 use twilight_model::oauth::Application;
 
-use crate::i18n::{self, Lang, Msg};
-use crate::platform::{self, Address, Audience, ChannelRule, Incoming, Mode, Outgoing, Platform};
-use crate::{Core, CoreEvent, bots, now_ms, reply};
+use ioti_core::i18n::{self, Lang, Msg};
+use ioti_core::platform::{
+    self, Address, Audience, ChannelRule, Incoming, Mode, Outgoing, Platform,
+};
+use ioti_core::{Core, CoreEvent, bots, now_ms, reply};
 
 /// The entrance's name: `threads.platform`, `speakers.platform` and the origin of what it passes.
 pub const NAME: &str = "discord";
@@ -316,10 +323,12 @@ pub fn register(core: &Arc<Core>) {
         }),
     );
     for kind in [
-        Arc::new(speakers::SpeakerScope) as Arc<dyn crate::scopes::ScopeKind>,
+        Arc::new(speakers::SpeakerScope) as Arc<dyn ioti_core::scopes::ScopeKind>,
         Arc::new(roles::RoleScope),
     ] {
-        if let Err(e) = core.scopes.register(kind) {
+        if core.scopes.get(kind.name()).is_none()
+            && let Err(e) = core.scopes.register(kind)
+        {
             tracing::warn!("discord: {e:#}");
         }
     }

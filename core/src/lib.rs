@@ -48,7 +48,6 @@ pub mod projects;
 pub mod worktree;
 
 // Discord
-pub mod discord;
 pub mod platform;
 pub mod reply;
 
@@ -110,17 +109,20 @@ pub struct Core {
 }
 
 impl Core {
+    /// `hosts`: the schemas of the other crates the host uses (`ioti_discord::SCHEMA`), applied after core's and
+    /// before the app's (design-crate-split 6.2).
     pub fn open(
         data_dir: PathBuf,
         llm: Arc<dyn Llm>,
         catalog: Arc<Catalog>,
         auth: Arc<AuthStore>,
         rt: tokio::runtime::Handle,
+        hosts: &[&db::Schema],
     ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
         // Worktrees of the removed issue workers (M3). Task worktrees live under `worktree_root`.
         let _ = std::fs::remove_dir_all(data_dir.join("worktrees"));
-        let db = Db::open(&data_dir.join("harness.db"))?;
+        let db = Db::open_with(&data_dir.join("harness.db"), &with_app(hosts))?;
         let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from);
@@ -140,9 +142,19 @@ impl Core {
         llm: Arc<dyn Llm>,
         catalog: Arc<Catalog>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::open_in_memory_with(data_dir, llm, catalog, &[])
+    }
+
+    /// `open_in_memory` with the schemas of other crates, as `open` takes them.
+    pub fn open_in_memory_with(
+        data_dir: PathBuf,
+        llm: Arc<dyn Llm>,
+        catalog: Arc<Catalog>,
+        hosts: &[&db::Schema],
+    ) -> anyhow::Result<Arc<Self>> {
         let auth = Arc::new(AuthStore::in_memory());
         let core = Self::with_db(
-            Db::open_in_memory()?,
+            Db::open_in_memory_with(&with_app(hosts))?,
             data_dir,
             None,
             llm,
@@ -272,6 +284,13 @@ impl Core {
     pub fn emit(&self, event: CoreEvent) {
         self.events.send(event);
     }
+}
+
+/// `hosts`, then the app's schema (in core until S8).
+fn with_app<'a>(hosts: &[&'a db::Schema]) -> Vec<&'a db::Schema> {
+    let mut all = hosts.to_vec();
+    all.push(&app::SCHEMA);
+    all
 }
 
 /// A runtime shared by in-memory Cores built outside tokio (tests on plain threads).

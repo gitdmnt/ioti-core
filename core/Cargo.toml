@@ -31,9 +31,6 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 urlencoding = "2.1.3"
 sha2 = "0.11.1"
 rand = "0.10.4"
-twilight-gateway = { version = "0.18", default-features = false, features = ["rustls-platform-verifier"] }
-twilight-http = { version = "0.18", default-features = false, features = ["rustls-platform-verifier"] }
-twilight-model = "0.18"
 similar = "2"
 libc = "0.2"
 

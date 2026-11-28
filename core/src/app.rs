@@ -27,8 +27,7 @@ use crate::{
 
 pub(crate) use schema::SCHEMA;
 
-/// Registers the app's scope kinds (`bot`, `project`), tools, turn setup, hooks and event handlers on a new Core,
-/// and Discord's entrance until S7 moves it to ioti-discord.
+/// Registers the app's scope kinds (`bot`, `project`), tools, turn setup, hooks and event handlers on a new Core.
 pub(crate) fn register(core: &Arc<Core>) {
     for kind in [
         Arc::new(bots::BotScope) as Arc<dyn crate::scopes::ScopeKind>,
@@ -42,7 +41,6 @@ pub(crate) fn register(core: &Arc<Core>) {
     core.set_hooks(app).expect("a new Core");
     handle_events(core);
     forms::post_in_chat(core);
-    crate::discord::register(core);
 }
 
 struct App;

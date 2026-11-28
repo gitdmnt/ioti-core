@@ -1991,10 +1991,11 @@ mod tests {
     }
 
     fn core(turns: Vec<Vec<Content>>) -> Arc<Core> {
-        Core::open_in_memory(
+        Core::open_in_memory_with(
             temp_dir(),
             Arc::new(ScriptedLlm::new(turns)),
             Arc::new(Catalog::from_models(vec![model()])),
+            &[&crate::agent::testutil::SPEAKERS],
         )
         .unwrap()
     }

@@ -204,7 +204,7 @@ fn candidates_in(
 
 /// Deletes the speaker cards about `speaker` from every thread (the speaker's memories are gone,
 /// `channel::SpeakerScope::forget`).
-pub(crate) fn delete_cards(core: &Core, speaker: i64) -> anyhow::Result<()> {
+pub fn delete_cards(core: &Core, speaker: i64) -> anyhow::Result<()> {
     let card = card_start(speaker);
     let threads = core.db.with(|c| {
         let tx = c.transaction()?;

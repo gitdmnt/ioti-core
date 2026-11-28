@@ -4,9 +4,9 @@
 
 use std::collections::HashSet;
 
-use super::split;
-use crate::platform::File;
-use crate::reply::{image_ext_of, mark_index, unmark};
+use crate::split;
+use ioti_core::platform::File;
+use ioti_core::reply::{image_ext_of, mark_index, unmark};
 
 /// Discord takes at most this many attachments per message.
 pub const PER_MESSAGE: usize = 10;
@@ -110,8 +110,8 @@ pub fn batches(sizes: &[usize]) -> Vec<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::Lang;
-    use crate::reply::{Roots, prepare, prepare_public};
+    use ioti_core::i18n::Lang;
+    use ioti_core::reply::{Roots, prepare, prepare_public};
 
     fn png(w: u32, h: u32, seed: u8) -> Vec<u8> {
         let img = image::RgbImage::from_fn(w, h, |x, y| {

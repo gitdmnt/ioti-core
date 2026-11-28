@@ -1,4 +1,4 @@
--- OWNER: Discord. The schema of `discord::speakers::SCHEMA`, applied after core's; S7 moves it to ioti-discord
+-- OWNER: Discord. The schema of `ioti_discord::SCHEMA`, applied after core's and before the app's
 -- (design-crate-split 5.7.2).
 -- A person on a platform, one row across bots (design-multi-speaker 2.2). The owner typing in the app has no row.
 -- Content-bearing column (forget scope): name.

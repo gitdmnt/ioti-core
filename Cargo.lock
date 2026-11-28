@@ -2071,11 +2071,32 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
+ "urlencoding",
+]
+
+[[package]]
+name = "ioti-discord"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures",
+ "image",
+ "ioti-core",
+ "ioti-router",
+ "ioti-web",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "twilight-gateway",
  "twilight-http",
  "twilight-model",
- "url",
- "urlencoding",
 ]
 
 [[package]]

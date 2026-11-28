@@ -1,22 +1,24 @@
 use ioti_router::{Catalog, ScriptedLlm};
 
 use super::*;
-use crate::bots::{Bot, BotInput};
-use crate::platform::{HookResult, InputHook};
-use crate::thread;
+use ioti_core::bots::{Bot, BotInput};
+use ioti_core::platform::{HookResult, InputHook};
+use ioti_core::thread;
 
 const ME: u64 = 900;
 const OWNER: u64 = 100;
 
-/// A Core of the ioti app, Discord's entrance registered.
+/// A Core of the ioti app with Discord's schema, Discord's entrance registered.
 fn core() -> (Arc<Core>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let core = Core::open_in_memory(
+    let core = Core::open_in_memory_with(
         dir.path().to_path_buf(),
         Arc::new(ScriptedLlm::new([])),
         Arc::new(Catalog::from_models(vec![])),
+        &[&SCHEMA],
     )
     .unwrap();
+    register(&core);
     (core, dir)
 }
 
@@ -238,12 +240,12 @@ fn a_command_mentioning_the_bot_in_a_server_is_still_a_command() {
         &[ME],
     );
     assert_eq!(
-        crate::slash::builtin(&clean_text(&m, me)),
-        Some((crate::slash::Builtin::Compact, "the plan"))
+        ioti_core::slash::builtin(&clean_text(&m, me)),
+        Some((ioti_core::slash::Builtin::Compact, "the plan"))
     );
     let m = message(2, OWNER, None, "/skill:greet hi", &[]);
     assert_eq!(
-        crate::slash::builtin(&clean_text(&m, me)),
+        ioti_core::slash::builtin(&clean_text(&m, me)),
         None,
         "a skill goes to the conversation"
     );
@@ -279,7 +281,7 @@ async fn bot_updated_from_a_thread_outside_the_runtime_does_not_panic() {
     std::thread::spawn(move || {
         assert!(tokio::runtime::Handle::try_current().is_err());
         bot_updated(&c, bot.id);
-        crate::bots::cancel(&c, bot.id);
+        ioti_core::bots::cancel(&c, bot.id);
     })
     .join()
     .expect("no panic outside the runtime");
@@ -425,11 +427,11 @@ fn an_old_config_without_the_new_fields_reads_as_before() {
 /// memory, none without speakers.
 #[test]
 fn the_roles_of_the_turns_speakers_are_its_role_scopes() {
-    use crate::scopes::{ScopeKind, Use};
+    use ioti_core::scopes::{ScopeKind, Use};
     let (core, _dir) = core();
     roles::seen(&core, 7, &[61, 3]);
     roles::seen(&core, 9, &[3]);
-    let turn = |speakers| crate::tools::Turn {
+    let turn = |speakers| ioti_core::tools::Turn {
         thread_id: 1,
         channel: None,
         speakers,

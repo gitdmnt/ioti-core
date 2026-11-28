@@ -4,17 +4,17 @@
 
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::Core;
-use crate::channel::SPEAKER;
-use crate::db::Schema;
-use crate::scopes::{ScopeKind, Section, Use, Visible};
-use crate::tools::Turn;
+use ioti_core::Core;
+use ioti_core::channel::SPEAKER;
+use ioti_core::db::Schema;
+use ioti_core::scopes::{ScopeKind, Section, Use, Visible};
+use ioti_core::tools::Turn;
 
 /// The Discord tables: the speaker table.
-pub(crate) const SCHEMA: Schema = Schema {
+pub const SCHEMA: Schema = Schema {
     name: "discord",
     before: none,
-    sql: &[include_str!("../../schema/15_speakers.sql")],
+    sql: &[include_str!("../schema/15_speakers.sql")],
     added_columns: &[],
     migrate: none,
 };
@@ -24,7 +24,7 @@ fn none(_: &Connection) -> anyhow::Result<()> {
 }
 
 /// What is kept about one person (`speakers.id`), shared by every bot.
-pub(crate) struct SpeakerScope;
+pub struct SpeakerScope;
 
 impl ScopeKind for SpeakerScope {
     fn name(&self) -> &'static str {
@@ -35,13 +35,13 @@ impl ScopeKind for SpeakerScope {
     /// turn's input (5.4.2), none for its tool definitions.
     fn visible(&self, core: &Core, turn: &Turn<'_>, use_: Use) -> anyhow::Result<Vec<Visible>> {
         let ids = match use_ {
-            Use::Memory => crate::memory::scope_ids(core, SPEAKER)?,
+            Use::Memory => ioti_core::memory::scope_ids(core, SPEAKER)?,
             Use::Tools => turn.speakers.to_vec(),
             Use::Skills => return Ok(Vec::new()),
         };
         Ok(ids
             .into_iter()
-            .map(|id| Visible::new(id, crate::memory::speaker_label(core, id)))
+            .map(|id| Visible::new(id, ioti_core::memory::speaker_label(core, id)))
             .collect())
     }
 
@@ -55,7 +55,7 @@ impl ScopeKind for SpeakerScope {
 
     /// The speaker cards that showed the memories.
     fn forget(&self, core: &Core, id: i64) -> anyhow::Result<()> {
-        crate::recall::delete_cards(core, id)
+        ioti_core::recall::delete_cards(core, id)
     }
 
     /// Anyone the speaker table knows, so the first memory about a person can be written (5.3).
@@ -97,7 +97,7 @@ pub(crate) fn register(core: &Core, external_id: &str, name: &str) -> anyhow::Re
             "INSERT INTO speakers(platform, external_id, name, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(platform, external_id) DO UPDATE SET name = excluded.name, last_seen_at = excluded.last_seen_at
              RETURNING id",
-            rusqlite::params![super::NAME, external_id, name, crate::now_ms()],
+            rusqlite::params![crate::NAME, external_id, name, ioti_core::now_ms()],
             |r| r.get(0),
         )?)
     })

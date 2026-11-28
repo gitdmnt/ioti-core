@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["router", "web", "core"]
+members = ["router", "web", "core", "discord"]
 
 [workspace.package]
 license = "MIT"
@@ -16,6 +16,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 ioti-router = { path = "router" }
 ioti-web = { path = "web" }
+ioti-core = { path = "core" }
 
 [profile.dev]
 split-debuginfo = "packed"

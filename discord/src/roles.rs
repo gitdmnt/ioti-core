@@ -7,9 +7,9 @@ use std::sync::{LazyLock, Mutex};
 
 use twilight_model::channel::Message as DMessage;
 
-use crate::Core;
-use crate::scopes::{ScopeKind, ScopeRef, Section, Use, Visible};
-use crate::tools::Turn;
+use ioti_core::Core;
+use ioti_core::scopes::{ScopeKind, ScopeRef, Section, Use, Visible};
+use ioti_core::tools::Turn;
 
 pub const KIND: &str = "discord_role";
 
@@ -56,7 +56,7 @@ pub(crate) fn seen(core: &Core, speaker: i64, roles: &[i64]) {
 /// The role was deleted in its server (`GUILD_ROLE_DELETE`): what is kept about it goes.
 pub(crate) fn deleted(core: &Core, role: u64) {
     let Ok(id) = i64::try_from(role) else { return };
-    if let Err(e) = crate::scopes::forget(core, ScopeRef::new(KIND, id)) {
+    if let Err(e) = ioti_core::scopes::forget(core, ScopeRef::new(KIND, id)) {
         tracing::warn!("discord role {id}: {e:#}");
     }
 }

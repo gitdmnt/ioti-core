@@ -1430,7 +1430,7 @@ struct Section {
 }
 
 /// The `s3` a channel's prompts show for a speaker, with the name the speaker kind gives it (`scopes::label`).
-pub(crate) fn speaker_label(core: &Core, speaker: i64) -> String {
+pub fn speaker_label(core: &Core, speaker: i64) -> String {
     match crate::scopes::label(core, crate::channel::speaker_scope(speaker)) {
         Some(name) if !name.trim().is_empty() => format!("s{speaker} ({})", name.trim()),
         _ => format!("s{speaker}"),

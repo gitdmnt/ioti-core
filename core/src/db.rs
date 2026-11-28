@@ -32,15 +32,15 @@ pub const CORE: Schema = Schema {
     migrate: core_migrate,
 };
 
-/// The schemas of the ioti app's database after core's, in the order they apply.
-const HOSTS: &[&Schema] = &[&crate::discord::speakers::SCHEMA, &crate::app::SCHEMA];
+/// The app's schema, after core's and the other hosts' (`Core::open`).
+const HOSTS: &[&Schema] = &[&crate::app::SCHEMA];
 
 /// ponytail: one connection behind a mutex; split into a reader pool if UI queries contend with agent writes.
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
 impl Db {
-    /// The ioti app's database: core's schema, Discord's (`discord::speakers::SCHEMA`) and the app's (`app::SCHEMA`).
+    /// Core's schema and the app's (`app::SCHEMA`), without Discord's (`Core::open` takes `ioti_discord::SCHEMA`).
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         Self::open_with(path, HOSTS)
     }
@@ -1309,7 +1309,9 @@ mod tests {
             own_effort(&c, column)
         };
         for _ in 0..2 {
-            let db = super::Db::open(std::path::Path::new(&path)).unwrap();
+            // As the ioti app opens it (`Core::open` with ioti-discord's speaker table).
+            let hosts = [&crate::agent::testutil::SPEAKERS, &crate::app::SCHEMA];
+            let db = super::Db::open_with(std::path::Path::new(&path), &hosts).unwrap();
             if let Some(s4) = &s4 {
                 s4.check(&db);
             }
