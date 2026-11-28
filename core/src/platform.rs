@@ -8,7 +8,7 @@
 //! the entrance's name). A channel's (`Route::Channel`) are marked with who wrote them (`channel::mark`) and wait a
 //! moment for the next ones (`WAIT`, at most `WAIT_MAX` after the first), then go together as one input of the
 //! channel's conversation (`Setup::channel_thread`, design-multi-speaker 3.4). Messages only heard (`Route::Ambient`)
-//! are kept in memory by channel (`HEARD_MAX`, `HEARD_FOR`) and go in, in the order written, with the next input
+//! are kept in memory by channel (`HEARD_MAX`, `HEARD_FOR`) and go in, in the order they came, with the next input
 //! of that channel's conversation (3.6). Only a message just written (`FRESH`) may be answered unasked
 //! (`reply_rate`): what a reconnect reads again is only heard.
 //! Out: the main conversation answers where the owner last wrote (`main_reply_to`) while the newest user input of
@@ -734,7 +734,8 @@ struct Waiting {
 /// One message in a channel as the conversation takes it.
 struct Said {
     id: String,
-    at_ms: i64,
+    /// When it arrived (`arrival`).
+    n: u64,
     speaker: Option<i64>,
     /// Its mark (`channel::mark`), then its images.
     content: Vec<Content>,
@@ -742,8 +743,15 @@ struct Said {
 
 /// A message only heard in a channel: its mark, with its attachments (images too) as lines.
 struct Heard {
+    n: u64,
     at_ms: i64,
     text: String,
+}
+
+/// A number that grows with each message a channel's conversation takes, to put them in the order they came.
+fn arrival() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Keeps `m` (`Route::Ambient`) for the next input of its channel's conversation, the newest `HEARD_MAX`.
@@ -759,6 +767,7 @@ fn hear(core: &Core, bot_id: i64, m: &Incoming) {
         return;
     }
     let heard = Heard {
+        n: arrival(),
         at_ms: m.at_ms,
         text: channel::mark(&m.author.name, m.author.speaker, m.at_ms, false, &text),
     };
@@ -872,7 +881,7 @@ async fn to_channel(
     content.extend(images);
     let said = Said {
         id: m.id.clone(),
-        at_ms: m.at_ms,
+        n: arrival(),
         speaker: (speaker > 0).then_some(speaker),
         content,
     };
@@ -930,7 +939,7 @@ fn wait(
 }
 
 /// The held messages of a channel as one input of its conversation (design-multi-speaker 3.2, 3.4), less those of
-/// speakers past their limit, with what was only heard there since the last input (3.6), all in the order written;
+/// speakers past their limit, with what was only heard there since the last input (3.6), all in the order they came;
 /// past the day's limit the channel is told so once.
 async fn give(core: &Arc<Core>, thread_id: i64, w: Waiting) {
     let now = crate::now_ms();
@@ -943,11 +952,11 @@ async fn give(core: &Arc<Core>, thread_id: i64, w: Waiting) {
     let Some(last) = said.last() else { return };
     let (speaker, from) = (last.speaker, last.id.clone());
     let heard = take_heard(core, w.bot_id, &w.at.channel).into_iter();
-    let mut all: Vec<(i64, Vec<Content>)> = heard
-        .map(|h| (h.at_ms, vec![Content::Text { text: h.text }]))
-        .chain(said.into_iter().map(|s| (s.at_ms, s.content)))
+    let mut all: Vec<(u64, Vec<Content>)> = heard
+        .map(|h| (h.n, vec![Content::Text { text: h.text }]))
+        .chain(said.into_iter().map(|s| (s.n, s.content)))
         .collect();
-    all.sort_by_key(|(at, _)| *at);
+    all.sort_by_key(|(n, _)| *n);
     let mut content: Vec<Content> = Vec::new();
     for c in all.into_iter().flat_map(|(_, c)| c) {
         match (content.last_mut(), c) {

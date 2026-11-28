@@ -774,7 +774,7 @@ async fn messages_only_heard_start_no_turn() {
     assert!(fake.sent.lock().unwrap().is_empty());
 }
 
-/// What was only heard goes in with the next input of the channel's conversation, in the order written (also what
+/// What was only heard goes in with the next input of the channel's conversation, in the order they came (also what
 /// came while the bot waited), and only once; the reply still refers to the message aimed at the bot.
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_only_heard_go_in_with_the_next_input() {
@@ -785,10 +785,9 @@ async fn messages_only_heard_go_in_with_the_next_input() {
         chatter(10, 8, "ramen", 2000),
         chatter(11, 9, "curry", 1000),
         ask,
+        chatter(13, 8, "either is fine", 0),
     ];
     receive(&core, bot.id, "discord", batch).await.unwrap();
-    let late = chatter(13, 8, "either is fine", 0);
-    receive(&core, bot.id, "discord", vec![late]).await.unwrap();
     eventually(|| !replies(&fake).is_empty()).await;
     let t = conversation_of(&core, "1/50");
     let inputs: Vec<String> = (texts_of(&core, t).into_iter())
