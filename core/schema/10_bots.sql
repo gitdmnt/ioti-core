@@ -1,4 +1,4 @@
--- OWNER: CoreBots (the ioti app's schema, db::APP; design-crate-split 6.1). Content-bearing tables (forget scope):
+-- OWNER: CoreBots (the ioti app's schema, app::SCHEMA; design-crate-split 6.1). Content-bearing tables (forget scope):
 -- tasks (title, note), task_reports (body, raw, note), user_forms (title, questions, answers).
 CREATE TABLE IF NOT EXISTS bots (
   id INTEGER PRIMARY KEY,

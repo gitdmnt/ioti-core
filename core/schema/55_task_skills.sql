@@ -1,4 +1,4 @@
--- OWNER: Skills (the ioti app's schema, db::APP): what tasks tell of the skills; they point at core's `skills`.
+-- OWNER: Skills (the ioti app's schema, app::SCHEMA): what tasks tell of the skills; they point at core's `skills`.
 
 -- What a task's report said of the skills it read (design-skills 6.3, `task_report`'s `skill_feedback`): one row
 -- per skill named, written when the turn is judged (`skills::judge`). Names the task cannot see are dropped.

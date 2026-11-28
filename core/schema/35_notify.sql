@@ -1,4 +1,4 @@
--- OWNER: StatsNotify (the ioti app's schema, db::APP). One row per notification sent (notify.rs).
+-- OWNER: StatsNotify (the ioti app's schema, app::SCHEMA). One row per notification sent (notify.rs).
 CREATE TABLE IF NOT EXISTS notification_log (
   id INTEGER PRIMARY KEY,
   ts INTEGER NOT NULL,

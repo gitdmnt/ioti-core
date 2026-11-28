@@ -1,4 +1,4 @@
--- OWNER: CoreProjects (the ioti app's schema, db::APP). A project is a named place to work: a git repository, how its tasks are integrated, and
+-- OWNER: CoreProjects (the ioti app's schema, app::SCHEMA). A project is a named place to work: a git repository, how its tasks are integrated, and
 -- the hooks run around that. Content-bearing columns (forget scope): project_hooks.name, project_hooks.command.
 CREATE TABLE IF NOT EXISTS projects (
   id INTEGER PRIMARY KEY,
