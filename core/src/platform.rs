@@ -8,7 +8,9 @@
 //! the entrance's name). A channel's (`Route::Channel`) are marked with who wrote them (`channel::mark`) and wait a
 //! moment for the next ones (`WAIT`, at most `WAIT_MAX` after the first), then go together as one input of the
 //! channel's conversation (`Setup::channel_thread`, design-multi-speaker 3.4). Messages only heard (`Route::Ambient`)
-//! are not kept yet (P8).
+//! are kept in memory by channel (`HEARD_MAX`, `HEARD_FOR`) and go in, in the order written, with the next input
+//! of that channel's conversation (3.6). Only a message just written (`FRESH`) may be answered unasked
+//! (`reply_rate`): what a reconnect reads again is only heard.
 //! Out: the main conversation answers where the owner last wrote (`main_reply_to`) while the newest user input of
 //! its thread came from that entrance; a channel's conversation answers in its channel, as a reply to the newest
 //! message of the turn when someone wrote there since, and says nothing for `channel::NO_REPLY`. The typing indicator
@@ -37,6 +39,12 @@ const DEFAULT_REPLY_RATE: u8 = 30;
 const WAIT: Duration = Duration::from_secs(3);
 /// How long they wait at most after the first.
 const WAIT_MAX: Duration = Duration::from_secs(15);
+/// How many messages only heard a channel keeps (design-multi-speaker 3.6).
+const HEARD_MAX: usize = 30;
+/// How long they are kept, from when they were written (ms).
+const HEARD_FOR: i64 = 2 * 3600 * 1000;
+/// A message older than this (ms) when it arrives, as read again after a reconnect, is never answered unasked.
+const FRESH: i64 = 60 * 1000;
 
 /// One message an entrance received.
 #[derive(Clone, Debug, PartialEq)]
@@ -217,6 +225,8 @@ pub struct Platforms {
     turn_from: Mutex<HashMap<i64, String>>,
     /// By channel address: the newest message there, None once core sent there since.
     newest: Mutex<HashMap<String, Option<String>>>,
+    /// By bot and channel address: the messages only heard there (`Route::Ambient`), oldest first.
+    heard: Mutex<HashMap<(i64, String), Vec<Heard>>>,
     /// The tests' (`WAIT`, `WAIT_MAX`).
     #[cfg(test)]
     waits: Mutex<Option<(Duration, Duration)>>,
@@ -263,6 +273,7 @@ pub fn bot_removed(core: &Core, bot_id: i64) {
         p.bot_removed(bot_id);
     }
     set_main_reply_to(core, bot_id, None);
+    (core.platforms.heard.lock().unwrap()).retain(|(bot, _), _| *bot != bot_id);
 }
 
 /// The main conversation's thread of the bot (`Core::main_thread`).
@@ -426,7 +437,7 @@ fn addressed(aud: &Audience, m: &Incoming) -> bool {
             .any(|n| !n.is_empty() && m.text.trim_start().starts_with(n))
 }
 
-/// `roll` is a number in 0..100 drawn for this message (`reply_rate` is compared with it).
+/// `roll` is a number in 0..100 drawn for this message (`reply_rate` is compared with it; `u8::MAX` never answers).
 pub(crate) fn route(aud: &Audience, m: &Incoming, roll: u8) -> Route {
     if listed(&aud.blocked, &m.author.id) {
         return Route::Ignore;
@@ -572,7 +583,14 @@ pub async fn receive(
             }
             continue;
         }
-        match route(&aud, m, rand::random_range(0..100)) {
+        // Only a message just written may be answered unasked; one read again late is only heard.
+        let fresh = crate::now_ms() - m.at_ms <= FRESH;
+        let roll = if fresh {
+            rand::random_range(0..100)
+        } else {
+            u8::MAX
+        };
+        match route(&aud, m, roll) {
             Route::Main => {}
             Route::Channel { addressed, .. } => {
                 if let Err(e) = to_channel(core, bot_id, &p, &aud, m, addressed).await {
@@ -580,8 +598,11 @@ pub async fn receive(
                 }
                 continue;
             }
-            // Messages only heard are not kept yet (P8).
-            Route::Ambient(_) | Route::Ignore => continue,
+            Route::Ambient(_) => {
+                hear(core, bot_id, m);
+                continue;
+            }
+            Route::Ignore => continue,
         }
         last = Some(m);
         // A built-in command (`/compact`, slash.rs) runs on its own and is answered here; it is not a message.
@@ -713,9 +734,49 @@ struct Waiting {
 /// One message in a channel as the conversation takes it.
 struct Said {
     id: String,
+    at_ms: i64,
     speaker: Option<i64>,
     /// Its mark (`channel::mark`), then its images.
     content: Vec<Content>,
+}
+
+/// A message only heard in a channel: its mark, with its attachments (images too) as lines.
+struct Heard {
+    at_ms: i64,
+    text: String,
+}
+
+/// Keeps `m` (`Route::Ambient`) for the next input of its channel's conversation, the newest `HEARD_MAX`.
+fn hear(core: &Core, bot_id: i64, m: &Incoming) {
+    let mut text = m.text.clone();
+    for a in &m.attachments {
+        text.push_str(&format!(
+            "\n[attachment {} ({} bytes)] {}",
+            a.name, a.size, a.url
+        ));
+    }
+    if text.trim().is_empty() {
+        return;
+    }
+    let heard = Heard {
+        at_ms: m.at_ms,
+        text: channel::mark(&m.author.name, m.author.speaker, m.at_ms, false, &text),
+    };
+    let mut all = core.platforms.heard.lock().unwrap();
+    let list = all.entry((bot_id, m.channel.address.clone())).or_default();
+    list.push(heard);
+    let over = list.len().saturating_sub(HEARD_MAX);
+    list.drain(..over);
+}
+
+/// Takes what was only heard in the channel `address` within `HEARD_FOR`.
+fn take_heard(core: &Core, bot_id: i64, address: &str) -> Vec<Heard> {
+    let mut all = core.platforms.heard.lock().unwrap();
+    let list = all
+        .remove(&(bot_id, address.to_string()))
+        .unwrap_or_default();
+    let since = crate::now_ms() - HEARD_FOR;
+    list.into_iter().filter(|h| h.at_ms >= since).collect()
 }
 
 fn note_newest(core: &Core, m: &Incoming) {
@@ -811,6 +872,7 @@ async fn to_channel(
     content.extend(images);
     let said = Said {
         id: m.id.clone(),
+        at_ms: m.at_ms,
         speaker: (speaker > 0).then_some(speaker),
         content,
     };
@@ -868,7 +930,8 @@ fn wait(
 }
 
 /// The held messages of a channel as one input of its conversation (design-multi-speaker 3.2, 3.4), less those of
-/// speakers past their limit; past the day's limit the channel is told so once.
+/// speakers past their limit, with what was only heard there since the last input (3.6), all in the order written;
+/// past the day's limit the channel is told so once.
 async fn give(core: &Arc<Core>, thread_id: i64, w: Waiting) {
     let now = crate::now_ms();
     let said: Vec<Said> = (w.said.into_iter())
@@ -879,8 +942,14 @@ async fn give(core: &Arc<Core>, thread_id: i64, w: Waiting) {
         .collect();
     let Some(last) = said.last() else { return };
     let (speaker, from) = (last.speaker, last.id.clone());
+    let heard = take_heard(core, w.bot_id, &w.at.channel).into_iter();
+    let mut all: Vec<(i64, Vec<Content>)> = heard
+        .map(|h| (h.at_ms, vec![Content::Text { text: h.text }]))
+        .chain(said.into_iter().map(|s| (s.at_ms, s.content)))
+        .collect();
+    all.sort_by_key(|(at, _)| *at);
     let mut content: Vec<Content> = Vec::new();
-    for c in said.into_iter().flat_map(|s| s.content) {
+    for c in all.into_iter().flat_map(|(_, c)| c) {
         match (content.last_mut(), c) {
             (Some(Content::Text { text }), Content::Text { text: more }) => {
                 text.push('\n');

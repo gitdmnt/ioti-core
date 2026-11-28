@@ -171,6 +171,40 @@ fn the_config_is_the_audience_core_sorts_by() {
     assert_eq!(a.blocked, ["9"]);
 }
 
+/// MESSAGE_CONTENT is asked for only when something reads messages not aimed at the bot: a `listen` channel of a
+/// public server, or call names.
+#[test]
+fn message_content_only_for_listen_channels_or_call_names() {
+    let reads = |v: serde_json::Value| {
+        let c: BotConfig = serde_json::from_value(v).unwrap();
+        intents(&c).contains(Intents::MESSAGE_CONTENT)
+    };
+    assert!(
+        !reads(serde_json::json!({"allowed_users": ["1"]})),
+        "today's settings"
+    );
+    assert!(!reads(
+        serde_json::json!({"guilds": ["3"], "default_mode": "mention"})
+    ));
+    assert!(reads(
+        serde_json::json!({"guilds": ["3"], "default_mode": "listen"})
+    ));
+    assert!(reads(serde_json::json!({
+        "guilds": ["3"], "channels": {"50": {"mode": "listen"}}
+    })));
+    assert!(
+        !reads(serde_json::json!({"default_mode": "listen"})),
+        "no public server: nothing listens"
+    );
+    assert!(reads(serde_json::json!({"call_names": ["まなみ"]})));
+    assert!(!reads(serde_json::json!({"call_names": [" "]})));
+    let base = intents(&BotConfig::default());
+    assert_eq!(
+        base,
+        Intents::DIRECT_MESSAGES | Intents::GUILD_MESSAGES | Intents::GUILDS
+    );
+}
+
 /// A bot: connection `id`, whose main conversation is thread `id`.
 struct Bot {
     id: i64,

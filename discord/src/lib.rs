@@ -455,7 +455,8 @@ pub async fn connect(core: &Arc<Core>, bot_id: i64) {
         .insert(conn_key(core, bot_id), live.clone());
     core.emit(CoreEvent::DiscordChanged { bot_id });
     tokio::spawn(inbox(Arc::downgrade(core), live.clone(), rx));
-    tokio::spawn(run(Arc::downgrade(core), live, token));
+    let intents = intents(&config(core, bot_id));
+    tokio::spawn(run(Arc::downgrade(core), live, token, intents));
 }
 
 fn disconnect(core: &Core, bot_id: i64) {
@@ -548,14 +549,33 @@ fn close_reason(code: u16) -> String {
             "Discord refused the token (it was reset or is wrong). Paste the current token again."
                 .into()
         }
-        4013 | 4014 => format!("Discord refused the requested intents (close code {code})."),
+        4013 => format!("Discord refused the requested intents (close code {code})."),
+        // Asked for only with a `listen` channel or call names (`intents`).
+        4014 => format!(
+            "Discord refused the Message Content intent (close code {code}). Turn on Message Content Intent \
+             for the bot in the Discord Developer Portal, or remove the listen channels and call names."
+        ),
         _ => format!("Discord closed the connection (close code {code})."),
     }
 }
 
-async fn run(core: Weak<Core>, live: Arc<Live>, token: String) {
-    // No privileged intent: Discord sends the content of DMs and of messages mentioning the bot anyway.
-    let intents = Intents::DIRECT_MESSAGES | Intents::GUILD_MESSAGES | Intents::GUILDS;
+/// The intents to connect with: the content of messages not aimed at the bot (the privileged MESSAGE_CONTENT) only
+/// for a `listen` channel of a public server or call names, which read them (design-multi-speaker 6.3). Without it
+/// Discord still sends the content of DMs and of messages mentioning the bot. Read when connecting.
+fn intents(cfg: &BotConfig) -> Intents {
+    let base = Intents::DIRECT_MESSAGES | Intents::GUILD_MESSAGES | Intents::GUILDS;
+    let listen = !cfg.guilds.is_empty()
+        && (cfg.default_mode == Mode::Listen
+            || cfg.channels.values().any(|c| c.mode == Some(Mode::Listen)));
+    let names = cfg.call_names.iter().any(|n| !n.trim().is_empty());
+    if listen || names {
+        base | Intents::MESSAGE_CONTENT
+    } else {
+        base
+    }
+}
+
+async fn run(core: Weak<Core>, live: Arc<Live>, token: String, intents: Intents) {
     let mut shard = Shard::new(ShardId::ONE, token, intents);
     let wanted = EventTypeFlags::READY
         | EventTypeFlags::RESUMED

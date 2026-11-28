@@ -703,3 +703,145 @@ async fn in_a_channel_only_the_owners_command_runs() {
     eventually(|| replies(&fake).len() == 2).await;
     assert_eq!(replies(&fake)[1].1, "re: /compact");
 }
+
+// ---- listen (P8) --------------------------------------------------------------------------------------------
+
+/// `listen` answers a message not aimed at the bot when the roll (0..100) is below `reply_rate`: 0 never, 100
+/// always, and a roll of `u8::MAX` (a message read again late) never.
+#[test]
+fn reply_rate_is_compared_with_a_roll_of_0_to_99() {
+    let hi = message(1, "7", Some("3"), "hi");
+    let unasked = Route::Channel {
+        channel: channel(),
+        addressed: false,
+    };
+    let at = |rate: u8| {
+        let mut c = public(Mode::Listen);
+        let rule = ChannelRule {
+            mode: None,
+            reply_rate: Some(rate),
+        };
+        c.channels.insert("50".into(), rule);
+        c
+    };
+    assert_eq!(route(&at(30), &hi, 29), unasked);
+    assert_eq!(route(&at(30), &hi, 30), Route::Ambient(channel()));
+    assert_eq!(route(&at(0), &hi, 0), Route::Ambient(channel()), "0: never");
+    assert_eq!(route(&at(100), &hi, 99), unasked, "100: always");
+    assert_eq!(route(&at(100), &hi, u8::MAX), Route::Ambient(channel()));
+}
+
+/// `public_setup` in `listen` mode, answering nothing unasked.
+fn listen_setup() -> (Arc<Core>, Bot, Arc<Fake>, Arc<Echo>, tempfile::TempDir) {
+    let (core, bot, fake, llm, dir) = public_setup(echo);
+    let mut a = public(Mode::Listen);
+    let rule = ChannelRule {
+        mode: None,
+        reply_rate: Some(0),
+    };
+    a.channels.insert("50".into(), rule);
+    *fake.audience.lock().unwrap() = a;
+    (core, bot, fake, llm, dir)
+}
+
+/// `in_channel` in channel 50, not aimed at the bot, written `ago_ms` before now.
+fn chatter(id: u64, speaker: i64, text: &str, ago_ms: i64) -> Incoming {
+    let mut m = in_channel(id, speaker, "50", text);
+    m.mentioned = false;
+    m.at_ms = crate::now_ms() - ago_ms;
+    m
+}
+
+fn the_channel(core: &Core) -> Option<i64> {
+    let ch = thread::Channel {
+        platform: "discord".into(),
+        address: "1/50".into(),
+        label: String::new(),
+    };
+    thread::find_channel(core, &ch).unwrap()
+}
+
+/// Messages only heard start no turn: no conversation, no indicator, nothing sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_only_heard_start_no_turn() {
+    let (core, bot, fake, llm, _dir) = listen_setup();
+    let batch = vec![chatter(10, 7, "lunch?", 0), chatter(11, 8, "sure", 0)];
+    receive(&core, bot.id, "discord", batch).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(the_channel(&core), None, "no conversation, so no input");
+    assert!(llm.seen.lock().unwrap().is_empty(), "no turn");
+    assert!(fake.typing.lock().unwrap().is_empty());
+    assert!(fake.sent.lock().unwrap().is_empty());
+}
+
+/// What was only heard goes in with the next input of the channel's conversation, in the order written (also what
+/// came while the bot waited), and only once; the reply still refers to the message aimed at the bot.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_only_heard_go_in_with_the_next_input() {
+    let (core, bot, fake, llm, _dir) = listen_setup();
+    let mut ask = in_channel(12, 7, "50", "まなみ, which?");
+    ask.at_ms = crate::now_ms();
+    let batch = vec![
+        chatter(10, 8, "ramen", 2000),
+        chatter(11, 9, "curry", 1000),
+        ask,
+    ];
+    receive(&core, bot.id, "discord", batch).await.unwrap();
+    let late = chatter(13, 8, "either is fine", 0);
+    receive(&core, bot.id, "discord", vec![late]).await.unwrap();
+    eventually(|| !replies(&fake).is_empty()).await;
+    let t = conversation_of(&core, "1/50");
+    let inputs: Vec<String> = (texts_of(&core, t).into_iter())
+        .filter(|s| s.starts_with("<msg "))
+        .collect();
+    assert_eq!(inputs.len(), 1, "{inputs:?}");
+    assert_eq!(
+        channel::unmark(&inputs[0]),
+        "ramen\ncurry\nまなみ, which?\neither is fine"
+    );
+    assert_eq!(channel::speakers_in(&inputs[0]), [8, 9, 7]);
+    assert_eq!(inputs[0].matches(r#" to="you""#).count(), 1);
+    assert_eq!(llm.seen.lock().unwrap().len(), 1, "one turn");
+    assert_eq!(replies(&fake)[0].0.reply_to.as_deref(), Some("12"));
+    // Taken once: the next input has only what came since.
+    let mut again = in_channel(14, 7, "50", "and you?");
+    again.at_ms = crate::now_ms();
+    receive(&core, bot.id, "discord", vec![again])
+        .await
+        .unwrap();
+    eventually(|| replies(&fake).len() == 2).await;
+    let inputs: Vec<String> = (texts_of(&core, t).into_iter())
+        .filter(|s| s.starts_with("<msg "))
+        .collect();
+    assert_eq!(channel::unmark(&inputs[1]), "and you?");
+}
+
+/// A message read again late (after a reconnect) is only heard, even at `reply_rate` 100; one older than the
+/// buffer keeps them is not heard at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_read_again_late_is_only_heard() {
+    let (core, bot, fake, llm, _dir) = listen_setup();
+    let mut a = public(Mode::Listen);
+    let rule = ChannelRule {
+        mode: None,
+        reply_rate: Some(100),
+    };
+    a.channels.insert("50".into(), rule);
+    *fake.audience.lock().unwrap() = a;
+    let batch = vec![
+        chatter(9, 8, "too old", HEARD_FOR + 60_000),
+        chatter(10, 8, "while you were away", 10 * 60_000),
+    ];
+    receive(&core, bot.id, "discord", batch).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(llm.seen.lock().unwrap().is_empty(), "no turn");
+    let mut ask = in_channel(11, 7, "50", "hi");
+    ask.at_ms = crate::now_ms();
+    receive(&core, bot.id, "discord", vec![ask]).await.unwrap();
+    eventually(|| !replies(&fake).is_empty()).await;
+    let t = conversation_of(&core, "1/50");
+    let input = (texts_of(&core, t).into_iter())
+        .find(|s| s.starts_with("<msg "))
+        .unwrap();
+    assert_eq!(channel::unmark(&input), "while you were away\nhi");
+}
