@@ -19,7 +19,7 @@ use tokio::net::{
     TcpListener,
     tcp::{OwnedReadHalf, OwnedWriteHalf},
 };
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::auth::{AuthStore, OAuthCred, oauth};
@@ -221,12 +221,10 @@ impl Host {
         write_private(&agent.join("bridge.md"), AGENT.as_bytes())?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port().to_string();
-        let mut child = Command::new(binary)
+        let mut child = crate::antigravity_cli_binary::command(binary)
             .args(["acp", "--agent", "bridge", "--gemini-dir"])
             .arg(dir.path())
             .args(["--ide-mcp-port", &port, "--dangerously-skip-permissions"])
-            .env("SSH_TTY", "ioti-agy-file-auth")
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

@@ -10,7 +10,6 @@ use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use super::{
@@ -31,12 +30,11 @@ async fn login_with(binary: &Path, ui: &dyn LoginUi) -> Result<OAuthCred> {
         .prefix("ioti-agy-login-")
         .tempdir()?;
     let app_dir = dir.path().join("antigravity-cli");
-    let mut child = Command::new(binary)
+    // agy's default app data dir is `<gemini-dir>/antigravity-cli`, the same
+    // directory the runtime host stages tokens in.
+    let mut child = crate::antigravity_cli_binary::command(binary)
         .args(["acp", "--login", "--gemini-dir"])
         .arg(dir.path())
-        .args(["--app-data-dir", "antigravity-cli"])
-        .env("SSH_TTY", "ioti-agy-file-auth")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -116,13 +114,12 @@ async fn login_with(binary: &Path, ui: &dyn LoginUi) -> Result<OAuthCred> {
     if !status.success() {
         bail!("Antigravity CLI sign-in failed");
     }
-    let credential_path = app_dir.join("antigravity-oauth-token");
-    let result = std::fs::read(&credential_path)
-        .ok()
-        .and_then(|bytes| parse_credentials(&bytes).ok());
-    match result {
-        Some(cred) => Ok(cred),
-        None => {
+    let Ok(bytes) = std::fs::read(app_dir.join("antigravity-oauth-token")) else {
+        bail!("Antigravity CLI did not write its isolated credential file; sign in again");
+    };
+    match parse_credentials(&bytes) {
+        Ok(cred) => Ok(cred),
+        Err(_) => {
             let retained = dir.keep();
             bail!(
                 "Antigravity CLI credential export failed; private login state retained at {}",

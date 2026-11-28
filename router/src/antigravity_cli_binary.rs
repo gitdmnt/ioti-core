@@ -65,6 +65,19 @@ pub(crate) async fn resolve() -> Result<PathBuf> {
     install(&root).await
 }
 
+/// Starts agy so it keeps tokens in `<gemini-dir>/antigravity-cli`, never in the
+/// user's keychain. agy 1.5.16 and later ignore `SSH_TTY` on macOS while the
+/// login keychain is unlocked and honor only `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`;
+/// older releases take `SSH_TTY` as the headless marker.
+pub(crate) fn command(binary: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+        .env("SSH_TTY", "ioti-agy-file-auth")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+    command
+}
+
 fn stale(record: &Path) -> bool {
     std::fs::metadata(record)
         .and_then(|m| m.modified())

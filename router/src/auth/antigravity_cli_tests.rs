@@ -72,23 +72,38 @@ async fn mock_cli_login_and_failures() {
         .unwrap_err()
         .to_string();
     assert!(missing.contains("could not be started"));
-    let agy = script(
-        dir.path(),
-        &format!(
-            r#"
-        [ "$1" = acp ] && [ "$2" = --login ] && [ "$3" = --gemini-dir ] && [ "$5" = --app-data-dir ] && [ "$6" = antigravity-cli ] || exit 2
-        [ "$SSH_TTY" = ioti-agy-file-auth ] || exit 3
+    // Like agy 1.5.16 and later on macOS: without the force variable the grant
+    // goes to the keychain and the process still exits 0.
+    let grant = dir.path().join("grant.json");
+    let body = format!(
+        r#"
+        [ "$#" = 4 ] && [ "$1" = acp ] && [ "$2" = --login ] && [ "$3" = --gemini-dir ] || exit 2
+        [ "$SSH_TTY" = ioti-agy-file-auth ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = 1 ] || exit 3
         printf 'https://accounts.google.com/auth?client_id={CLIENT_ID}\n' >&2
         read code
         [ "$code" = example ] || exit 4
-        mkdir -p "$4/$6"
-        printf '%s' '{{"auth_method":"consumer","token":{{"access_token":"fake-access","refresh_token":"fake-refresh","expiry":"2030-01-01T00:00:00Z"}},"id_token_email":"fake@example.invalid"}}' > "$4/$6/antigravity-oauth-token"
-    "#
-        ),
+        [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] || exit 0
+        mkdir -p "$4/antigravity-cli"
+        cat '{}' > "$4/antigravity-cli/antigravity-oauth-token"
+    "#,
+        grant.display()
     );
+    let agy = script(dir.path(), &body);
+    std::fs::write(&grant, br#"{"auth_method":"consumer","token":{"access_token":"fake-access","refresh_token":"fake-refresh","expiry":"2030-01-01T00:00:00Z"},"id_token_email":"fake@example.invalid"}"#).unwrap();
     let cred = login_with(&agy, &ui).await.unwrap();
     assert_eq!(cred.access, "fake-access");
     assert_eq!(ui.0.lock().unwrap().len(), 1);
+    std::fs::write(&grant, "not json").unwrap();
+    let err = login_with(&agy, &ui).await.unwrap_err().to_string();
+    let retained = err.split("retained at ").nth(1).unwrap();
+    assert!(Path::new(retained).join("antigravity-cli").is_dir());
+    std::fs::remove_dir_all(retained).unwrap();
+    let keychain = script(
+        dir.path(),
+        &body.replace("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "UNSET_VARIABLE"),
+    );
+    let err = login_with(&keychain, &ui).await.unwrap_err().to_string();
+    assert!(err.contains("did not write its isolated credential file"));
     let agy = script(
         dir.path(),
         &format!(

@@ -9,6 +9,7 @@ args = sys.argv
 root = args[args.index('--gemini-dir') + 1]
 assert args[1:4] == ['acp', '--agent', 'bridge']
 assert os.environ['SSH_TTY'] == 'ioti-agy-file-auth'
+assert os.environ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] == '1'
 with open(os.path.join(root, 'antigravity-cli', 'antigravity-oauth-token')) as f:
     assert json.load(f)['token']['access_token'] == 'fake-access'
 port = int(args[args.index('--ide-mcp-port') + 1])
