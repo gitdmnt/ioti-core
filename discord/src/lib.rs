@@ -29,7 +29,12 @@
 
 mod commands;
 mod images;
-pub use commands::{HostCall, HostCommand, HostOption, add_command};
+mod rest;
+pub use commands::{HostCall, HostCommand, HostOption, OptionKind, add_command};
+pub use rest::{
+    Button, ButtonHandler, ButtonPress, ButtonReply, ButtonStyle, HostMessage, Rest,
+    add_button_handler, rest,
+};
 pub mod roles;
 pub mod speakers;
 mod split;
@@ -181,6 +186,14 @@ impl BotConfig {
         self.role.as_deref()?.trim().parse().ok()
     }
 
+    /// What a public channel does with messages: its own mode, else `default_mode` (a Discord thread's parent is not
+    /// looked at).
+    pub fn channel_mode(&self, channel_id: &str) -> Mode {
+        (self.channels.get(channel_id))
+            .and_then(|c| c.mode)
+            .unwrap_or(self.default_mode)
+    }
+
     /// The settings as core reads them.
     pub fn audience(&self) -> Audience {
         Audience {
@@ -254,6 +267,22 @@ pub fn config(core: &Core, bot_id: i64) -> BotConfig {
     map::<BotConfig>(core, CONFIG_KEY)
         .remove(&bot_id.to_string())
         .unwrap_or_default()
+}
+
+/// Changes the settings of one channel of the bot (`BotConfig::channels`, the same setting the app edits), at once:
+/// the next message is routed by it. `mode` Off ignores the channel, Mention answers what is aimed at the bot,
+/// Listen also answers `reply_rate` percent of the rest. A bot without a role that has no `listen` channel has no
+/// MESSAGE_CONTENT intent, which is asked for when connecting: a new `listen` channel needs a reconnect there.
+pub fn set_channel(
+    core: &Core,
+    bot_id: i64,
+    channel_id: &str,
+    f: impl FnOnce(&mut ChannelConfig),
+) -> anyhow::Result<()> {
+    edit::<BotConfig>(core, CONFIG_KEY, bot_id, |c| {
+        let cfg = c.get_or_insert_default();
+        f(cfg.channels.entry(channel_id.to_string()).or_default());
+    })
 }
 
 fn state(core: &Core, bot_id: i64) -> BotState {

@@ -459,6 +459,15 @@ interaction (`INTERACTION_CREATE`) は次の順で処理する。
 組み込みと同じ名前 (`tool`、`compact`、`memory`) は足せない。登録は次のセッションの開始で送るので、`start` の前に足す。
 `/model` と `/effort` のような個別のコマンドは、この口を使うホストが書く。ioti-core には入れない。
 
+`HostCall` はこれに加えて次を持つ。
+
+- `rest: Rest`。Discord の REST の口である。`add_role`、`remove_role` (サーバーのメンバーのロール)、`messages` (チャンネルの過去の発言。新しい順で最大100件、`before` で区切れる)、`send` (任意のチャンネルへ。2000字ごとに分け、誰にも通知しない)、`send_buttons` (ボタンの行つきの発言)、`edit` (ボット自身の発言の本文とボタンの書き換え)。`Rest` は複製でき、コマンドの応答のあとも使える (一定時間後のロール解除、時間切れでボタンを外す、など)。呼び出しのたびに接続を引くので、再接続をまたいで使える。接続がなければエラーを返す。起動時の仕事のように `HostCall` がない場面では `rest(core, bot_id)` で得る。
+- オプションの型。`HostOption::kind` は `String` (既定)、`User`、`Channel`、`Integer` (`min`、`max` で範囲) を取り、値はどれも文字列として `options` に入る (ユーザーとチャンネルは id、整数は10進)。`HostCall::integer(name)` で整数に読める。
+
+ボタンは `add_button_handler(core, prefix, handler)` で受ける。`custom_id` の最初の `:` より前が `prefix` のハンドラに渡り、`ButtonPress` (押した人、チャンネル、発言の id と本文、`custom_id`、`rest`) を受けて `ButtonReply` を返す。`Update` は押されたボタンのある発言を書き換え (`buttons` が `Some(vec![])` ならボタンを外す)、`Private` は押した人にだけ見える文を返し、`Ignore` は何も変えない。押した人は、コマンドと同じ `allowed` の判定を通った人だけである。ハンドラのないボタン (再起動で登録が消えたものなど) は、押した人にだけ見える断りを返す。Discord は3秒しか待たないので、重い処理は `Ignore` を返してから `rest` で行う。
+
+チャンネルごとの設定は `BotConfig::channels` (`mode`、`reply_rate`) をそのまま使う。`set_channel(core, bot_id, channel_id, |c| ...)` が設定 `discord_bots` を書き換え、次の発言から入口の判定 (`Audience`) に効く。アプリの設定画面と同じ保存先なので、画面にも見える。`BotConfig::channel_mode` は、そのチャンネルに実際に効くモード (自分の指定、なければ `default_mode`) を返す。`role` のないボットで初めて `listen` のチャンネルができるときは、MESSAGE_CONTENT の intent が接続時に決まるので、再接続が要る。
+
 ## 5. フックの一般化
 
 P6b の `DiscordHook` を、入口によらないフックにする。

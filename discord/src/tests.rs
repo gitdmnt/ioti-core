@@ -855,6 +855,7 @@ async fn a_host_command_is_registered_with_the_builtins_and_checked_like_them() 
                 ("Fast".into(), "fast".into()),
                 ("Deep".into(), "deep".into()),
             ],
+            ..Default::default()
         }],
         run: Arc::new(move |call: HostCall| {
             log.lock()
@@ -913,4 +914,347 @@ async fn a_host_command_is_registered_with_the_builtins_and_checked_like_them() 
 fn the_default_list_has_conversation_search() {
     assert!(super::CHANNEL_DEFAULT.contains(&"conversation_search"));
     assert!(super::CHANNEL_DEFAULT.contains(&"memory_search"));
+}
+
+// ---- host commands: typed options, REST, buttons, channel settings -----------------------------------------
+
+/// A server standing in for Discord that answers every request: records "METHOD path body" and replies with
+/// `reply(path)` as JSON. Runs until the test ends.
+async fn fake_api(reply: fn(&str) -> String) -> (String, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head, body) = loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let want = (head.lines())
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0usize);
+                    if body.len() >= want {
+                        break (head.to_string(), body.to_string());
+                    }
+                };
+                let mut first = head.lines().next().unwrap().split(' ');
+                let (method, path) = (first.next().unwrap(), first.next().unwrap());
+                seen.lock().unwrap().push(format!("{method} {path} {body}"));
+                let out = reply(path);
+                let status = if out.is_empty() {
+                    "204 No Content"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            });
+        }
+    });
+    (addr, log)
+}
+
+fn api_reply(path: &str) -> String {
+    let user = r#"{"id":"7","username":"u","discriminator":"0","avatar":null,"global_name":"Uu"}"#;
+    let msg = |id: u64, content: &str| {
+        format!(
+            r#"{{"id":"{id}","channel_id":"50","author":{user},"content":"{content}","timestamp":"2026-11-26T10:00:00.000000+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0}}"#
+        )
+    };
+    if path.contains("/roles/") {
+        String::new()
+    } else if path.ends_with("/messages") {
+        msg(31, "sent")
+    } else if path.contains("/messages?") {
+        format!("[{},{}]", msg(22, "newer"), msg(21, "older"))
+    } else if path.contains("/messages/") {
+        msg(31, "edited")
+    } else {
+        String::new()
+    }
+}
+
+/// A connected bot (id 1) whose Discord is `fake_api`.
+async fn with_api(core: &Arc<Core>) -> (Arc<Live>, Arc<Mutex<Vec<String>>>) {
+    let (addr, log) = fake_api(api_reply).await;
+    let l = live(
+        1,
+        Client::builder()
+            .token("t".into())
+            .proxy(addr, true)
+            .ratelimiter(None)
+            .build(),
+    );
+    CONNS.lock().unwrap().insert(conn_key(core, 1), l.clone());
+    (l, log)
+}
+
+#[test]
+fn typed_options_are_registered_and_arrive_as_text() {
+    let (core, _dir) = core();
+    let opt = |name: &str, kind| HostOption {
+        name: name.into(),
+        description: "d".into(),
+        kind,
+        min: Some(1),
+        max: Some(60),
+        ..Default::default()
+    };
+    let run: Arc<dyn Fn(HostCall) -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync> =
+        Arc::new(|_| Box::pin(async { Ok(String::new()) }));
+    add_command(
+        &core,
+        HostCommand {
+            name: "typed".into(),
+            description: "d".into(),
+            options: vec![
+                opt("who", OptionKind::User),
+                opt("minutes", OptionKind::Integer),
+                opt("where", OptionKind::Channel),
+            ],
+            run,
+        },
+    )
+    .unwrap();
+    let defs = commands::definitions(&core);
+    let o = &defs[3].options;
+    assert_eq!(o[0].kind, CommandOptionType::User);
+    assert_eq!(o[1].kind, CommandOptionType::Integer);
+    assert_eq!(o[2].kind, CommandOptionType::Channel);
+    assert!(o[1].min_value.is_some() && o[1].max_value.is_some());
+    assert!(o[0].min_value.is_none());
+
+    let options = serde_json::json!([
+        {"name": "who", "type": 6, "value": "7"},
+        {"name": "minutes", "type": 4, "value": 15},
+        {"name": "where", "type": 7, "value": "50"},
+    ]);
+    let i = interaction_json(7, Some((3, &[ROLE])), "typed", options);
+    let roles = commands::member_roles(&i).unwrap();
+    let commands::Plan::Run(run) = commands::plan(&core, &role_cfg(), 1, &i, &roles) else {
+        panic!("not run");
+    };
+    let commands::What::Host(_, got) = run.what else {
+        panic!("not a host command");
+    };
+    assert_eq!(got["who"], "7");
+    assert_eq!(got["minutes"], "15");
+    assert_eq!(got["where"], "50");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_changes_roles_reads_messages_and_sends_to_any_channel() {
+    let (core, _dir) = core();
+    let (_l, log) = with_api(&core).await;
+    let r = rest(&core, 1);
+    r.add_role("3", "7", "11").await.unwrap();
+    r.remove_role("3", "7", "12").await.unwrap();
+    let got = r.messages("50", 2, Some("30")).await.unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(
+        (
+            got[0].id.as_str(),
+            got[0].author_name.as_str(),
+            got[0].content.as_str()
+        ),
+        ("22", "Uu", "newer")
+    );
+    assert!(got[0].timestamp_ms > 0 && !got[0].author_is_bot);
+    assert_eq!(r.send("60", "hello").await.unwrap(), "31");
+    let id = r
+        .send_buttons(
+            "60",
+            "pick",
+            &[Button {
+                custom_id: "g:1:a".into(),
+                label: "A".into(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    r.edit("60", &id, None, Some(&[])).await.unwrap();
+    assert!(r.add_role("x", "7", "11").await.is_err(), "not an id");
+    let log = log.lock().unwrap().clone();
+    assert!(
+        log[0].starts_with("PUT /api/v10/guilds/3/members/7/roles/11"),
+        "{}",
+        log[0]
+    );
+    assert!(
+        log[1].starts_with("DELETE /api/v10/guilds/3/members/7/roles/12"),
+        "{}",
+        log[1]
+    );
+    assert!(
+        log[2].starts_with("GET /api/v10/channels/50/messages?"),
+        "{}",
+        log[2]
+    );
+    assert!(
+        log[2].contains("before=30") && log[2].contains("limit=2"),
+        "{}",
+        log[2]
+    );
+    assert!(log[3].starts_with("POST /api/v10/channels/60/messages") && log[3].contains("hello"));
+    assert!(
+        log[4].contains(r#""custom_id":"g:1:a""#) && log[4].contains(r#""components""#),
+        "{}",
+        log[4]
+    );
+    assert!(
+        log[5].starts_with("PATCH /api/v10/channels/60/messages/31")
+            && log[5].contains(r#""components":[]"#),
+        "{}",
+        log[5]
+    );
+    // A bot that is not connected is an error, not a panic.
+    disconnect(&core, 1);
+    assert!(rest(&core, 1).send("60", "x").await.is_err());
+}
+
+/// A press of a button as the gateway sends it, from `user` (holding `roles`) in channel 50 of server 3.
+fn press_json(user: u64, roles: &[u64], custom_id: &str) -> Interaction {
+    let mut i = serde_json::to_value(interaction_json(
+        user,
+        Some((3, roles)),
+        "x",
+        serde_json::json!([]),
+    ))
+    .unwrap();
+    i["type"] = 3.into();
+    i["data"] = serde_json::json!({"custom_id": custom_id, "component_type": 2});
+    i["message"] = serde_json::to_value(message(31, ME, Some(3), "pick", &[])).unwrap();
+    serde_json::from_value(i).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_press_reaches_its_handler_and_the_reply_rewrites_the_message() {
+    let (core, _dir) = core();
+    let (l, log) = with_api(&core).await;
+    edit(&core, CONFIG_KEY, 1, |c| *c = Some(role_cfg())).unwrap();
+    let seen: Arc<Mutex<Vec<(String, String, String, String)>>> = Arc::default();
+    let s = seen.clone();
+    add_button_handler(
+        &core,
+        "game",
+        Arc::new(move |p: ButtonPress| {
+            s.lock().unwrap().push((
+                p.user_id.clone(),
+                p.channel_id.clone(),
+                p.message_id.clone(),
+                p.custom_id.clone(),
+            ));
+            Box::pin(async move {
+                Ok(match p.custom_id.as_str() {
+                    "game:1:stop" => ButtonReply::Update {
+                        text: Some("done".into()),
+                        buttons: Some(vec![]),
+                    },
+                    "game:1:peek" => ButtonReply::Private("secret".into()),
+                    _ => ButtonReply::Ignore,
+                })
+            })
+        }),
+    );
+    let go = |i| commands::interaction(core.clone(), l.clone(), i);
+    go(press_json(7, &[ROLE], "game:1:stop")).await;
+    go(press_json(7, &[ROLE], "game:1:peek")).await;
+    go(press_json(7, &[ROLE], "game:1:other")).await;
+    // Without the role the handler is not reached; an unknown prefix is refused too.
+    go(press_json(8, &[5], "game:1:stop")).await;
+    go(press_json(7, &[ROLE], "nobody:1")).await;
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        ("7".into(), "50".into(), "31".into(), "game:1:stop".into())
+    );
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.len(), 5);
+    assert!(
+        log.iter()
+            .all(|l| l.starts_with("POST /api/v10/interactions/1/tok/callback"))
+    );
+    assert!(
+        log[0].contains(r#""type":7"#)
+            && log[0].contains("done")
+            && log[0].contains(r#""components":[]"#),
+        "{}",
+        log[0]
+    );
+    assert!(
+        log[1].contains(r#""type":4"#)
+            && log[1].contains("secret")
+            && log[1].contains(r#""flags":64"#),
+        "{}",
+        log[1]
+    );
+    assert!(log[2].contains(r#""type":6"#), "{}", log[2]);
+    assert!(log[3].contains(r#""type":4"#) && log[3].contains(r#""flags":64"#));
+    assert!(log[4].contains(r#""flags":64"#));
+}
+
+#[test]
+fn a_channel_setting_changed_while_running_is_what_the_entrance_reads_next() {
+    let (core, _dir) = core();
+    let public = BotConfig {
+        guilds: vec!["3".into()],
+        ..cfg(true)
+    };
+    edit(&core, CONFIG_KEY, 1, |c| *c = Some(public)).unwrap();
+    let rule = |core: &Core| {
+        platform::get(core, NAME)
+            .unwrap()
+            .audience(1)
+            .channels
+            .get("50")
+            .cloned()
+    };
+    assert_eq!(config(&core, 1).channel_mode("50"), Mode::Mention);
+    assert_eq!(rule(&core), None);
+    set_channel(&core, 1, "50", |c| {
+        c.mode = Some(Mode::Listen);
+        c.reply_rate = Some(25);
+    })
+    .unwrap();
+    assert_eq!(config(&core, 1).channel_mode("50"), Mode::Listen);
+    assert_eq!(config(&core, 1).channel_mode("51"), Mode::Mention);
+    assert_eq!(
+        rule(&core),
+        Some(ChannelRule {
+            mode: Some(Mode::Listen),
+            reply_rate: Some(25)
+        })
+    );
+    // The rest of the bot's settings stay, and a later change keeps what it does not touch.
+    set_channel(&core, 1, "50", |c| c.mode = Some(Mode::Off)).unwrap();
+    assert_eq!(
+        rule(&core),
+        Some(ChannelRule {
+            mode: Some(Mode::Off),
+            reply_rate: Some(25)
+        })
+    );
+    assert_eq!(config(&core, 1).guilds, ["3"]);
+    assert_eq!(config(&core, 1).owners, cfg(true).owners);
 }

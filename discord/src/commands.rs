@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use twilight_http::Client;
+use twilight_model::application::command::CommandOptionValue as CommandOptionValueDef;
 use twilight_model::application::command::{
     Command, CommandOption, CommandOptionChoice, CommandOptionChoiceValue, CommandOptionType,
     CommandType,
@@ -41,7 +42,20 @@ pub struct HostCommand {
     pub run: Arc<dyn Fn(HostCall) -> BoxFuture<'static, anyhow::Result<String>> + Send + Sync>,
 }
 
-/// A string option of a host command.
+/// What a host command's option takes. Whatever it is, the value reaches `HostCall::options` as text: a user's or
+/// a channel's id, an integer in decimal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptionKind {
+    #[default]
+    String,
+    /// Discord's user picker.
+    User,
+    /// Discord's channel picker.
+    Channel,
+    Integer,
+}
+
+/// An option of a host command (text unless `kind` says otherwise).
 #[derive(Clone, Debug, Default)]
 pub struct HostOption {
     pub name: String,
@@ -49,6 +63,10 @@ pub struct HostOption {
     pub required: bool,
     /// (label shown, value passed); empty: any text.
     pub choices: Vec<(String, String)>,
+    pub kind: OptionKind,
+    /// The range of an `Integer` option.
+    pub min: Option<i64>,
+    pub max: Option<i64>,
 }
 
 /// What a host command is called with.
@@ -64,6 +82,15 @@ pub struct HostCall {
     pub guild_id: Option<String>,
     /// The options the person gave, by name.
     pub options: HashMap<String, String>,
+    /// Discord, for what the command does besides answering (roles, past messages, other channels, buttons).
+    pub rest: Rest,
+}
+
+impl HostCall {
+    /// An `Integer` option the person gave.
+    pub fn integer(&self, name: &str) -> Option<i64> {
+        self.options.get(name)?.parse().ok()
+    }
 }
 
 #[derive(Default)]
@@ -193,13 +220,19 @@ pub(crate) fn definitions(core: &Core) -> Vec<Command> {
     for c in added(core) {
         let options = (c.options.iter())
             .map(|o| {
-                option(
-                    string,
-                    &o.name,
-                    &o.description,
-                    o.required,
-                    o.choices.clone(),
-                )
+                let kind = match o.kind {
+                    OptionKind::String => string,
+                    OptionKind::User => CommandOptionType::User,
+                    OptionKind::Channel => CommandOptionType::Channel,
+                    OptionKind::Integer => CommandOptionType::Integer,
+                };
+                let mut d = option(kind, &o.name, &o.description, o.required, o.choices.clone());
+                if o.kind == OptionKind::Integer {
+                    d.choices = None;
+                    d.min_value = o.min.map(CommandOptionValueDef::Integer);
+                    d.max_value = o.max.map(CommandOptionValueDef::Integer);
+                }
+                d
             })
             .collect();
         all.push(command(&c.name, &c.description, options));
@@ -271,6 +304,9 @@ fn strings(options: &[CommandDataOption]) -> HashMap<String, String> {
     (options.iter())
         .filter_map(|o| match &o.value {
             CommandOptionValue::String(s) => Some((o.name.clone(), s.clone())),
+            CommandOptionValue::Integer(n) => Some((o.name.clone(), n.to_string())),
+            CommandOptionValue::User(id) => Some((o.name.clone(), id.to_string())),
+            CommandOptionValue::Channel(id) => Some((o.name.clone(), id.to_string())),
             _ => None,
         })
         .collect()
@@ -354,6 +390,7 @@ pub(crate) async fn execute(core: &Arc<Core>, bot_id: i64, run: Run) -> String {
                 channel_id: run.channel.id,
                 guild_id: run.channel.group,
                 options,
+                rest: rest(core, bot_id),
             };
             match (c.run)(call).await {
                 Ok(text) => text,
@@ -388,17 +425,94 @@ fn reply(
     }
 }
 
+async fn roles_of(live: &Live, cfg: &BotConfig, i: &Interaction) -> Vec<i64> {
+    match (member_roles(i), i.author_id()) {
+        (Some(roles), _) => roles,
+        (None, Some(user)) => dm_roles(live, user, cfg).await,
+        (None, None) => Vec::new(),
+    }
+}
+
+/// A press of a button: checked as a command's person is (`allowed`), then the handler added for its `custom_id`
+/// answers by rewriting the message, a note to the presser, or nothing.
+async fn press(core: Arc<Core>, live: Arc<Live>, i: Interaction) {
+    let (Some(InteractionData::MessageComponent(data)), Some(user)) = (&i.data, i.author_id())
+    else {
+        return;
+    };
+    let cfg = config(&core, live.bot_id);
+    let roles = roles_of(&live, &cfg, &i).await;
+    let api = live.http.interaction(i.application_id);
+    let lang = i18n::lang(&core);
+    let private = |text: String| {
+        reply(
+            InteractionResponseType::ChannelMessageWithSource,
+            Some(text),
+            true,
+        )
+    };
+    let handler = rest::handler_of(&core, &data.custom_id);
+    let response = match (
+        allowed(&cfg, &user.to_string(), &roles),
+        handler,
+        &i.channel,
+    ) {
+        (false, ..) => private(refusal(lang, &Plan::Refuse).into()),
+        (true, None, _) | (true, _, None) => private(refusal(lang, &Plan::Unknown).into()),
+        (true, Some(handler), Some(channel)) => {
+            let press = ButtonPress {
+                core: core.clone(),
+                bot_id: live.bot_id,
+                rest: rest(&core, live.bot_id),
+                user_id: user.to_string(),
+                channel_id: channel.id.to_string(),
+                guild_id: i.guild_id.map(|g| g.to_string()),
+                message_id: (i.message.as_ref()).map_or_else(String::new, |m| m.id.to_string()),
+                message_text: (i.message.as_ref()).map_or_else(String::new, |m| m.content.clone()),
+                custom_id: data.custom_id.clone(),
+            };
+            match handler(press).await {
+                Ok(ButtonReply::Ignore) => InteractionResponse {
+                    kind: InteractionResponseType::DeferredUpdateMessage,
+                    data: None,
+                },
+                Ok(ButtonReply::Private(text)) => private(text),
+                Ok(ButtonReply::Update { text, buttons }) => {
+                    let components = match buttons.as_deref().map(rest::components).transpose() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!("discord bot {} buttons: {e:#}", live.bot_id);
+                            None
+                        }
+                    };
+                    InteractionResponse {
+                        kind: InteractionResponseType::UpdateMessage,
+                        data: Some(InteractionResponseData {
+                            allowed_mentions: Some(AllowedMentions::default()),
+                            content: text,
+                            components,
+                            ..Default::default()
+                        }),
+                    }
+                }
+                Err(e) => private(format!("{e:#}")),
+            }
+        }
+    };
+    if let Err(e) = api.create_response(i.id, &i.token, &response).await {
+        tracing::warn!("discord bot {} button: {e:#}", live.bot_id);
+    }
+}
+
 /// Answers one interaction of the gateway.
 pub(crate) async fn interaction(core: Arc<Core>, live: Arc<Live>, i: Interaction) {
-    if i.kind != InteractionType::ApplicationCommand {
-        return;
+    match i.kind {
+        InteractionType::ApplicationCommand => {}
+        InteractionType::MessageComponent => return press(core, live, i).await,
+        _ => return,
     }
     let cfg = config(&core, live.bot_id);
-    let roles = match (member_roles(&i), i.author_id()) {
-        (Some(roles), _) => roles,
-        (None, Some(user)) => dm_roles(&live, user, &cfg).await,
-        (None, None) => Vec::new(),
-    };
+    let roles = roles_of(&live, &cfg, &i).await;
     let plan = plan(&core, &cfg, live.bot_id, &i, &roles);
     let http: &Client = &live.http;
     let api = http.interaction(i.application_id);
