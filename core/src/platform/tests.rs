@@ -29,6 +29,7 @@ fn message(id: u64, author: &str, group: Option<&str>, text: &str) -> Incoming {
         attachments: Vec::new(),
         mentioned: false,
         reply_to_bot: false,
+        replayed: false,
     }
 }
 
@@ -815,10 +816,10 @@ async fn messages_only_heard_go_in_with_the_next_input() {
     assert_eq!(channel::unmark(&inputs[1]), "and you?");
 }
 
-/// A message read again late (after a reconnect) is only heard, even at `reply_rate` 100; one older than the
-/// buffer keeps them is not heard at all.
+/// A message received as it was written rolls `reply_rate` whatever its time says; one the entrance read again
+/// (`replayed`) is only heard, even at `reply_rate` 100, and goes in with the next input.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_read_again_late_is_only_heard() {
+async fn only_a_message_read_again_is_kept_from_reply_rate() {
     let (core, bot, fake, llm, _dir) = listen_setup();
     let mut a = public(Mode::Listen);
     let rule = ChannelRule {
@@ -827,22 +828,167 @@ async fn a_message_read_again_late_is_only_heard() {
     };
     a.channels.insert("50".into(), rule);
     *fake.audience.lock().unwrap() = a;
-    let batch = vec![
-        chatter(9, 8, "too old", HEARD_FOR + 60_000),
-        chatter(10, 8, "while you were away", 10 * 60_000),
-    ];
-    receive(&core, bot.id, "discord", batch).await.unwrap();
+    let mut again = chatter(10, 8, "while you were away", 10 * 60_000);
+    again.replayed = true;
+    receive(&core, bot.id, "discord", vec![again])
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(llm.seen.lock().unwrap().is_empty(), "no turn");
-    let mut ask = in_channel(11, 7, "50", "hi");
-    ask.at_ms = crate::now_ms();
+    assert_eq!(the_channel(&core), None);
+    let live = chatter(11, 8, "written long ago by the clock", 10 * 60_000);
+    receive(&core, bot.id, "discord", vec![live]).await.unwrap();
+    eventually(|| !replies(&fake).is_empty()).await;
+    assert_eq!(llm.seen.lock().unwrap().len(), 1, "answered unasked");
+    let t = conversation_of(&core, "1/50");
+    let input = (texts_of(&core, t).into_iter())
+        .find(|s| s.starts_with("<msg "))
+        .unwrap();
+    assert_eq!(
+        channel::unmark(&input),
+        "while you were away\nwritten long ago by the clock"
+    );
+}
+
+// ---- one role (no owner) -------------------------------------------------------------------------------------
+
+const ROLE: i64 = 77;
+
+fn by_role(mode: Mode) -> Audience {
+    Audience {
+        role: Some(ROLE),
+        default_mode: mode,
+        ..Default::default()
+    }
+}
+
+/// `m` written by someone who holds the role.
+fn member(mut m: Incoming) -> Incoming {
+    m.author.roles = vec![3, ROLE];
+    m
+}
+
+/// Whoever holds the role is heard in a DM and in a channel of any server, the others never; a DM and a channel
+/// are each their own conversation and nothing goes to the main one.
+#[test]
+fn whoever_holds_the_role_is_heard_in_dms_and_channels() {
+    let a = by_role(Mode::Mention);
+    let dm = message(1, "7", None, "hi");
+    let key = |group: Option<&str>| ChannelKey {
+        group: group.map(str::to_string),
+        id: "50".into(),
+    };
+    let to = |group: Option<&str>| Route::Channel {
+        channel: key(group),
+        addressed: true,
+    };
+    assert_eq!(route(&a, &dm, 0), Route::Ignore, "no role");
+    assert_eq!(route(&a, &member(dm.clone()), 0), to(None));
+    for g in ["3", "4"] {
+        let hi = message(1, "7", Some(g), "hi");
+        assert_eq!(route(&a, &to_bot(1, "7", Some(g), "hi"), 0), Route::Ignore);
+        assert_eq!(
+            route(&a, &member(to_bot(1, "7", Some(g), "hi")), 0),
+            to(Some(g))
+        );
+        assert_eq!(route(&a, &member(hi), 0), Route::Ambient(key(Some(g))));
+    }
+    // The owner has no say: without the role they are ignored too, with it they are one of the members.
+    let mut c = by_role(Mode::Mention);
+    c.owners = vec![OWNER.into()];
+    assert_eq!(route(&c, &message(1, OWNER, None, "hi"), 0), Route::Ignore);
+    assert_eq!(
+        route(&c, &member(message(1, OWNER, None, "hi")), 0),
+        to(None)
+    );
+    // A blocked member stays blocked.
+    c.blocked = vec!["7".into()];
+    assert_eq!(route(&c, &member(dm), 0), Route::Ignore);
+}
+
+/// Off ignores, mention only keeps what it hears, listen rolls `reply_rate` on each message.
+#[test]
+fn the_role_uses_the_channels_mode() {
+    let hi = member(message(1, "7", Some("3"), "hi"));
+    assert_eq!(route(&by_role(Mode::Off), &hi, 0), Route::Ignore);
+    assert_eq!(
+        route(&by_role(Mode::Mention), &hi, 0),
+        Route::Ambient(channel())
+    );
+    let l = by_role(Mode::Listen);
+    assert_eq!(
+        route(&l, &hi, 29),
+        Route::Channel {
+            channel: channel(),
+            addressed: false
+        }
+    );
+    assert_eq!(route(&l, &hi, 30), Route::Ambient(channel()));
+}
+
+/// A `mention` channel keeps what it hears and gives it with the next input; the DM of each user is a conversation
+/// of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mention_channel_gives_what_it_heard_with_the_next_input() {
+    let (core, bot, fake, _llm, _dir) = public_setup(echo);
+    *fake.audience.lock().unwrap() = by_role(Mode::Mention);
+    let mut a = member(chatter(10, 8, "ramen", 0));
+    a.channel.group = Some("4".into());
+    let mut ask = member(in_channel(11, 7, "50", "which?"));
+    ask.channel.group = Some("4".into());
+    receive(&core, bot.id, "discord", vec![a]).await.unwrap();
+    let outsider = chatter(12, 9, "secret", 0);
+    receive(&core, bot.id, "discord", vec![outsider])
+        .await
+        .unwrap();
+    assert_eq!(the_channel(&core), None, "only heard: no conversation");
     receive(&core, bot.id, "discord", vec![ask]).await.unwrap();
     eventually(|| !replies(&fake).is_empty()).await;
     let t = conversation_of(&core, "1/50");
     let input = (texts_of(&core, t).into_iter())
         .find(|s| s.starts_with("<msg "))
         .unwrap();
-    assert_eq!(channel::unmark(&input), "while you were away\nhi");
+    assert_eq!(channel::unmark(&input), "ramen\nwhich?");
+    // Two users' DMs are two conversations.
+    let dm = |id: u64, user: &str, channel: &str| {
+        let mut m = member(message(id, user, None, "hello"));
+        m.channel.id = channel.into();
+        m.channel.address = format!("1/{channel}");
+        m
+    };
+    receive(
+        &core,
+        bot.id,
+        "discord",
+        vec![dm(20, "7", "70"), dm(21, "8", "80")],
+    )
+    .await
+    .unwrap();
+    eventually(|| replies(&fake).len() == 3).await;
+    let (a, b) = (
+        conversation_of(&core, "1/70"),
+        conversation_of(&core, "1/80"),
+    );
+    assert!(a != b && a != t && b != t);
+}
+
+/// `reply_rate` is rolled on every message, however long ago it was written.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_role_rolls_reply_rate_on_every_message_without_a_time_limit() {
+    let (core, bot, fake, llm, _dir) = public_setup(echo);
+    let mut a = by_role(Mode::Listen);
+    a.channels.insert(
+        "50".into(),
+        ChannelRule {
+            mode: None,
+            reply_rate: Some(100),
+        },
+    );
+    *fake.audience.lock().unwrap() = a;
+    let old = member(chatter(10, 8, "while you were away", 10 * 60_000));
+    receive(&core, bot.id, "discord", vec![old]).await.unwrap();
+    eventually(|| !replies(&fake).is_empty()).await;
+    assert_eq!(llm.seen.lock().unwrap().len(), 1, "answered unasked");
 }
 
 // ---- routines (P9) ------------------------------------------------------------------------------------------

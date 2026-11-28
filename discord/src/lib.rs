@@ -9,7 +9,8 @@
 //! - `discord_bots` setting (UI): per bot id, `allowed_users` (Discord user ids; the application owner is
 //!   filled in when the token is saved), `server_mentions` (also answer an owner's @mention in a server channel;
 //!   DMs always work) and the public-server settings (`guilds`, `default_mode`, `channels`, `call_names`,
-//!   `member_dms`, `blocked_users`). Read per message and handed to core as its `Audience`, so edits apply at once.
+//!   `member_dms`, `blocked_users`) and `role` (a role id: whoever holds it talks, in DMs and in every server, and
+//!   the owner settings are not used, design-multi-speaker 6.2.1). Read per message and handed to core as its `Audience`, so edits apply at once.
 //! - `discord_state` setting (internal, ids only): per bot, the newest message passed to core (overall and of each
 //!   channel written in within `CATCH_UP_MAX_AGE_MS`), whether the first DM was sent and the profile last synced.
 //!
@@ -55,7 +56,9 @@ use twilight_model::channel::Message as DMessage;
 use twilight_model::channel::message::{AllowedMentions, MessageType};
 use twilight_model::http::attachment::Attachment as Upload;
 use twilight_model::id::Id;
-use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, MessageMarker, UserMarker};
+use twilight_model::id::marker::{
+    ApplicationMarker, ChannelMarker, GuildMarker, MessageMarker, UserMarker,
+};
 use twilight_model::oauth::Application;
 
 use ioti_core::i18n::{self, Lang, Msg};
@@ -140,6 +143,13 @@ pub struct BotConfig {
     pub member_dms: bool,
     #[serde(default)]
     pub blocked_users: Vec<String>,
+    /// The Discord role id whose holders may talk to the bot, in DMs and in every server it is in. Set: this
+    /// replaces the owner rules above (`allowed_users`, `server_mentions`, `guilds`, `member_dms`): every
+    /// conversation is a channel's (a DM is the user's own), there is no main conversation, `default_mode`,
+    /// `channels` and `call_names` apply to every server, what is only heard is kept in `mention` channels too,
+    /// `reply_rate` is used on every message and MESSAGE_CONTENT is always asked for. Unset: the owner rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 fn yes() -> bool {
@@ -157,11 +167,17 @@ impl Default for BotConfig {
             call_names: Vec::new(),
             member_dms: false,
             blocked_users: Vec::new(),
+            role: None,
         }
     }
 }
 
 impl BotConfig {
+    /// `role` as an id; None when unset or not a number.
+    fn role_id(&self) -> Option<i64> {
+        self.role.as_deref()?.trim().parse().ok()
+    }
+
     /// The settings as core reads them.
     pub fn audience(&self) -> Audience {
         Audience {
@@ -181,6 +197,7 @@ impl BotConfig {
                 .collect(),
             call_names: self.call_names.clone(),
             member_dms: self.member_dms,
+            role: self.role_id(),
         }
     }
 }
@@ -287,6 +304,8 @@ struct Live {
     cancel: CancellationToken,
     status: Mutex<Status>,
     me: Mutex<Option<Id<UserMarker>>>,
+    /// The servers the bot is in now (a DM's author is looked up in them, `dm_roles`).
+    guilds: Mutex<HashSet<Id<GuildMarker>>>,
     /// By channel: the typing indicator showing there.
     typing: Mutex<HashMap<Id<ChannelMarker>, CancellationToken>>,
     /// By channel: its name and the parent of a Discord thread (`channel_info`), as read once per session.
@@ -294,7 +313,8 @@ struct Live {
     /// Keeps the parts of one reply together and replies in order.
     send: tokio::sync::Mutex<()>,
     greet: tokio::sync::Mutex<()>,
-    inbox: mpsc::UnboundedSender<Vec<DMessage>>,
+    /// Messages for `take`; true: read again by `catch_up` (`Incoming::replayed`).
+    inbox: mpsc::UnboundedSender<(Vec<DMessage>, bool)>,
 }
 
 /// Keyed by Core address and bot id, like the bot runtimes (tests run several Cores).
@@ -443,6 +463,7 @@ pub async fn connect(core: &Arc<Core>, bot_id: i64) {
             ..Default::default()
         }),
         me: Mutex::new(None),
+        guilds: Mutex::default(),
         typing: Mutex::default(),
         channels: tokio::sync::Mutex::default(),
         send: tokio::sync::Mutex::new(()),
@@ -559,16 +580,17 @@ fn close_reason(code: u16) -> String {
     }
 }
 
-/// The intents to connect with: the content of messages not aimed at the bot (the privileged MESSAGE_CONTENT) only
-/// for a `listen` channel of a public server or call names, which read them (design-multi-speaker 6.3). Without it
-/// Discord still sends the content of DMs and of messages mentioning the bot. Read when connecting.
+/// The intents to connect with: the content of messages not aimed at the bot (the privileged MESSAGE_CONTENT) always
+/// when `role` is set (every channel keeps what it hears), else only for a `listen` channel of a public server or
+/// call names, which read them (design-multi-speaker 6.3). Without it Discord still sends the content of DMs and of
+/// messages mentioning the bot. Read when connecting.
 fn intents(cfg: &BotConfig) -> Intents {
     let base = Intents::DIRECT_MESSAGES | Intents::GUILD_MESSAGES | Intents::GUILDS;
     let listen = !cfg.guilds.is_empty()
         && (cfg.default_mode == Mode::Listen
             || cfg.channels.values().any(|c| c.mode == Some(Mode::Listen)));
     let names = cfg.call_names.iter().any(|n| !n.trim().is_empty());
-    if listen || names {
+    if cfg.role_id().is_some() || listen || names {
         base | Intents::MESSAGE_CONTENT
     } else {
         base
@@ -583,7 +605,6 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String, intents: Intents)
         | EventTypeFlags::GUILD_DELETE
         | EventTypeFlags::MESSAGE_CREATE
         | EventTypeFlags::ROLE_DELETE;
-    let mut guilds = HashSet::new();
     loop {
         let item = tokio::select! {
             _ = live.cancel.cancelled() => break,
@@ -605,12 +626,16 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String, intents: Intents)
         match event {
             Event::Ready(r) => {
                 *live.me.lock().unwrap() = Some(r.user.id);
-                guilds = r.guilds.iter().map(|g| g.id).collect();
+                let n = {
+                    let mut guilds = live.guilds.lock().unwrap();
+                    *guilds = r.guilds.iter().map(|g| g.id).collect();
+                    guilds.len()
+                };
                 set_status(&core, &live, |s| {
                     s.state = "online".into();
                     s.user = Some(r.user.name.clone());
                     s.invite_url = Some(invite_url(r.application.id));
-                    s.guilds = guilds.len();
+                    s.guilds = n;
                     s.error = None;
                 });
                 let live = live.clone();
@@ -621,17 +646,25 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String, intents: Intents)
                 s.error = None;
             }),
             Event::GuildCreate(g) => {
-                guilds.insert(g.id());
-                set_status(&core, &live, |s| s.guilds = guilds.len());
+                let n = {
+                    let mut guilds = live.guilds.lock().unwrap();
+                    guilds.insert(g.id());
+                    guilds.len()
+                };
+                set_status(&core, &live, |s| s.guilds = n);
                 let live = live.clone();
                 tokio::spawn(async move { greet(&core, &live).await });
             }
             Event::GuildDelete(g) => {
-                guilds.remove(&g.id);
-                set_status(&core, &live, |s| s.guilds = guilds.len());
+                let n = {
+                    let mut guilds = live.guilds.lock().unwrap();
+                    guilds.remove(&g.id);
+                    guilds.len()
+                };
+                set_status(&core, &live, |s| s.guilds = n);
             }
             Event::MessageCreate(m) => {
-                let _ = live.inbox.send(vec![m.message]);
+                let _ = live.inbox.send((vec![m.message], false));
             }
             // What is kept about the role, and its tool list, go with it (design-crate-split 5.7.4).
             Event::RoleDelete(r) => roles::deleted(&core, r.role_id.get()),
@@ -652,7 +685,8 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String, intents: Intents)
 async fn after_ready(core: &Arc<Core>, live: &Arc<Live>) {
     // Names and threads may have changed while the session was down.
     live.channels.lock().await.clear();
-    if config(core, live.bot_id).owners.is_empty() {
+    let cfg = config(core, live.bot_id);
+    if cfg.owners.is_empty() && cfg.role_id().is_none() {
         match live.http.current_user_application().await {
             Ok(r) => match r.model().await {
                 Ok(app) => {
@@ -724,10 +758,14 @@ fn avatar_data(avatar: &str) -> Option<String> {
 /// to reply to.
 async fn greet(core: &Arc<Core>, live: &Live) {
     let _g = live.greet.lock().await;
-    if state(core, live.bot_id).greeted || live.status.lock().unwrap().guilds == 0 {
+    let cfg = config(core, live.bot_id);
+    if state(core, live.bot_id).greeted
+        || live.status.lock().unwrap().guilds == 0
+        || cfg.role_id().is_some()
+    {
         return;
     }
-    let first = config(core, live.bot_id).owners.into_iter().next();
+    let first = cfg.owners.into_iter().next();
     let Some(user) = first
         .and_then(|u| u.trim().parse().ok())
         .and_then(Id::new_checked)
@@ -825,7 +863,7 @@ async fn catch_up(core: &Arc<Core>, live: &Live) {
         missed.retain(|m| m.timestamp.as_micros() / 1000 >= cutoff);
         missed.sort_by_key(|m| m.id);
         if !missed.is_empty() {
-            let _ = live.inbox.send(missed);
+            let _ = live.inbox.send((missed, true));
         }
     }
 }
@@ -833,13 +871,17 @@ async fn catch_up(core: &Arc<Core>, live: &Live) {
 // ---- in ---------------------------------------------------------------------------------------------
 
 /// Passes messages in arrival order (image downloads must not reorder them).
-async fn inbox(core: Weak<Core>, live: Arc<Live>, mut rx: mpsc::UnboundedReceiver<Vec<DMessage>>) {
-    while let Some(batch) = rx.recv().await {
+async fn inbox(
+    core: Weak<Core>,
+    live: Arc<Live>,
+    mut rx: mpsc::UnboundedReceiver<(Vec<DMessage>, bool)>,
+) {
+    while let Some((batch, replayed)) = rx.recv().await {
         let Some(core) = core.upgrade() else { break };
         if live.cancel.is_cancelled() {
             break;
         }
-        if let Err(e) = take(&core, &live, batch).await {
+        if let Err(e) = take(&core, &live, batch, replayed).await {
             tracing::warn!("discord bot {} message: {e:#}", live.bot_id);
         }
     }
@@ -898,18 +940,45 @@ fn incoming(bot_id: i64, me: Option<Id<UserMarker>>, m: &DMessage, speaker: i64)
             .collect(),
         mentioned,
         reply_to_bot,
+        replayed: false,
     }
 }
 
 /// Whether the author goes in the speaker table: someone a conversation can hear (a DM, a public server, or a
 /// message to the bot). The others of the servers the bot is in are not written down.
 fn heard(cfg: &BotConfig, m: &Incoming) -> bool {
+    if let Some(role) = cfg.role_id() {
+        return m.author.roles.contains(&role);
+    }
     m.mentioned
         || m.reply_to_bot
         || m.channel
             .group
             .as_ref()
             .is_none_or(|g| cfg.guilds.iter().any(|p| p.trim() == g))
+}
+
+/// The roles of a DM's author, which a DM does not carry: those they hold in the first server the bot is in where
+/// they hold the configured role (`@everyone` included, as in `roles::of`); none when they hold it nowhere, are in
+/// none of the servers, or Discord could not be asked.
+async fn dm_roles(live: &Live, user: Id<UserMarker>, cfg: &BotConfig) -> Vec<i64> {
+    let Some(role) = cfg.role_id() else {
+        return Vec::new();
+    };
+    let guilds: Vec<_> = live.guilds.lock().unwrap().iter().copied().collect();
+    for guild in guilds {
+        let member =
+            async { anyhow::Ok(live.http.guild_member(guild, user).await?.model().await?) };
+        let Ok(member) = member.await else { continue };
+        let mut roles: Vec<i64> = (member.roles.iter())
+            .filter_map(|r| i64::try_from(r.get()).ok())
+            .collect();
+        if roles.contains(&role) {
+            roles.extend(i64::try_from(guild.get()));
+            return roles;
+        }
+    }
+    Vec::new()
 }
 
 /// A channel's name and, for a Discord thread, its parent channel.
@@ -943,7 +1012,12 @@ async fn channel_info(live: &Live, channel: Id<ChannelMarker>) -> ChannelInfo {
 
 /// Passes the new messages of a person to core, noting the newest of each channel so a reconnect does not pass them
 /// again. A message of a public server carries its channel's name and a Discord thread's parent.
-async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyhow::Result<()> {
+async fn take(
+    core: &Arc<Core>,
+    live: &Arc<Live>,
+    batch: Vec<DMessage>,
+    replayed: bool,
+) -> anyhow::Result<()> {
     let cfg = config(core, live.bot_id);
     let me = *live.me.lock().unwrap();
     let st = state(core, live.bot_id);
@@ -961,6 +1035,10 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
         let mark = marks.entry(channel).or_default();
         *mark = (*mark).max(m.id.get());
         let mut msg = incoming(live.bot_id, me, m, 0);
+        msg.replayed = replayed;
+        if cfg.role_id().is_some() && m.guild_id.is_none() {
+            msg.author.roles = dm_roles(live, m.author.id, &cfg).await;
+        }
         if heard(&cfg, &msg) {
             match speakers::register(core, &msg.author.id, &msg.author.name) {
                 Ok(id) => {
@@ -970,8 +1048,8 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
                 Err(e) => tracing::warn!("discord speaker {}: {e:#}", msg.author.id),
             }
         }
-        let public =
-            (msg.channel.group.as_ref()).is_some_and(|g| cfg.guilds.iter().any(|p| p.trim() == g));
+        let public = (msg.channel.group.as_ref())
+            .is_some_and(|g| cfg.role_id().is_some() || cfg.guilds.iter().any(|p| p.trim() == g));
         if public {
             let info = channel_info(live, m.channel_id).await;
             if !info.name.is_empty() {

@@ -9,8 +9,8 @@
 //! moment for the next ones (`WAIT`, at most `WAIT_MAX` after the first), then go together as one input of the
 //! channel's conversation (`Setup::channel_thread`, design-multi-speaker 3.4). Messages only heard (`Route::Ambient`)
 //! are kept in memory by channel (`HEARD_MAX`, `HEARD_FOR`) and go in, in the order they came, with the next input
-//! of that channel's conversation (3.6). Only a message just written (`FRESH`) may be answered unasked
-//! (`reply_rate`): what a reconnect reads again is only heard.
+//! of that channel's conversation (3.6). Only a message received as it was written may be answered
+//! unasked (`reply_rate`): what the entrance read again after a reconnect (`Incoming::replayed`) is only heard.
 //! Out: the main conversation answers where the owner last wrote (`main_reply_to`) while the newest user input of
 //! its thread came from that entrance; a channel's conversation answers in its channel, as a reply to the newest
 //! message of the turn when someone wrote there since, and says nothing for `channel::NO_REPLY`. The typing indicator
@@ -43,8 +43,6 @@ const WAIT_MAX: Duration = Duration::from_secs(15);
 const HEARD_MAX: usize = 30;
 /// How long they are kept, from when they were written (ms).
 const HEARD_FOR: i64 = 2 * 3600 * 1000;
-/// A message older than this (ms) when it arrives, as read again after a reconnect, is never answered unasked.
-const FRESH: i64 = 60 * 1000;
 
 /// One message an entrance received.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +59,9 @@ pub struct Incoming {
     pub mentioned: bool,
     /// The message replies to one of the bot's.
     pub reply_to_bot: bool,
+    /// The entrance read it again (after a reconnect) instead of receiving it as it was written: it is never
+    /// answered unasked, only heard (`receive`).
+    pub replayed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -127,6 +128,12 @@ pub struct Audience {
     pub call_names: Vec<String>,
     /// Take DMs from people other than the owners.
     pub member_dms: bool,
+    /// Some: whoever holds this role (`Author::roles`; the entrance fills it for a DM too) talks to the bot, and
+    /// the owner rules (`owners`, `owner_mentions`, `public_groups`, `member_dms`) are not used. Every message
+    /// goes to a channel's conversation (a DM is its user's own), never to the main one; `default_mode` and
+    /// `channels` apply in every server; `mention` channels keep what they hear as `listen` ones do; `reply_rate`
+    /// is rolled on every message, however old (`receive`).
+    pub role: Option<i64>,
 }
 
 /// A public channel's own rule; what is missing falls back to the bot's defaults.
@@ -416,7 +423,7 @@ fn rule<'a>(aud: &'a Audience, ch: &ChannelRef) -> Option<&'a ChannelRule> {
 /// The mode of a channel of a public server; None when the server is not public (or in a DM).
 fn channel_mode(aud: &Audience, ch: &ChannelRef) -> Option<Mode> {
     let group = ch.group.as_deref()?;
-    if !aud.public_groups.iter().any(|g| g.trim() == group) {
+    if aud.role.is_none() && !aud.public_groups.iter().any(|g| g.trim() == group) {
         return None;
     }
     Some(
@@ -442,13 +449,23 @@ pub(crate) fn route(aud: &Audience, m: &Incoming, roll: u8) -> Route {
     if listed(&aud.blocked, &m.author.id) {
         return Route::Ignore;
     }
+    if let Some(role) = aud.role
+        && !m.author.roles.contains(&role)
+    {
+        return Route::Ignore;
+    }
     let owner = listed(&aud.owners, &m.author.id);
     let channel = ChannelKey {
         group: m.channel.group.clone(),
         id: m.channel.id.clone(),
     };
     if m.channel.group.is_none() {
-        return if owner {
+        return if aud.role.is_some() {
+            Route::Channel {
+                channel,
+                addressed: true,
+            }
+        } else if owner {
             Route::Main
         } else if aud.member_dms {
             Route::Channel {
@@ -473,6 +490,7 @@ pub(crate) fn route(aud: &Audience, m: &Incoming, roll: u8) -> Route {
             channel,
             addressed: true,
         },
+        Mode::Mention if aud.role.is_some() => Route::Ambient(channel),
         Mode::Mention => Route::Ignore,
         Mode::Listen => {
             let rate = rule(aud, &m.channel)
@@ -583,9 +601,8 @@ pub async fn receive(
             }
             continue;
         }
-        // Only a message just written may be answered unasked; one read again late is only heard.
-        let fresh = crate::now_ms() - m.at_ms <= FRESH;
-        let roll = if fresh {
+        // A message read again is only heard, whatever its time; one received as it was written rolls `reply_rate`.
+        let roll = if !m.replayed {
             rand::random_range(0..100)
         } else {
             u8::MAX

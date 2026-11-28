@@ -205,6 +205,33 @@ fn message_content_only_for_listen_channels_or_call_names() {
     );
 }
 
+/// With `role` the entrance asks for MESSAGE_CONTENT whatever else is set, and hands the role id to core; a role
+/// that is no number is none.
+#[test]
+fn a_role_always_reads_message_content_and_goes_to_core() {
+    let c: BotConfig =
+        serde_json::from_value(serde_json::json!({"role": "1066469915458011198"})).unwrap();
+    assert!(intents(&c).contains(Intents::MESSAGE_CONTENT));
+    assert_eq!(c.audience().role, Some(1066469915458011198));
+    let bad = BotConfig {
+        role: Some("x".into()),
+        ..Default::default()
+    };
+    assert_eq!(bad.audience().role, None);
+    assert!(!intents(&bad).contains(Intents::MESSAGE_CONTENT));
+    // The author of a server message holds the role it carries; only they are written in the speaker table.
+    let mut m = incoming(
+        4,
+        Id::new_checked(ME),
+        &message(7, 5, Some(3), "hi", &[]),
+        0,
+    );
+    assert!(!heard(&c, &m));
+    m.author.roles = vec![1066469915458011198, 3];
+    assert!(heard(&c, &m));
+    assert!(!m.replayed);
+}
+
 /// A bot: connection `id`, whose main conversation is thread `id`.
 struct Bot {
     id: i64,
@@ -317,6 +344,7 @@ fn live(bot_id: i64, http: Client) -> Arc<Live> {
         cancel: CancellationToken::new(),
         status: Mutex::new(Status::default()),
         me: Mutex::new(Id::new_checked(ME)),
+        guilds: Mutex::default(),
         typing: Mutex::default(),
         channels: tokio::sync::Mutex::default(),
         send: tokio::sync::Mutex::new(()),
@@ -409,7 +437,7 @@ async fn a_message_the_hook_handled_is_answered_and_never_reaches_the_thread() {
         .len();
     // The owner in a DM would be taken as input; the hook takes it first.
     let batch = vec![message(10, OWNER, None, "!dice 1d6", &[])];
-    take(&core, &l, batch).await.unwrap();
+    take(&core, &l, batch, false).await.unwrap();
     let requests = server.await.unwrap();
     assert!(requests[0].contains("rolled 4"), "{}", requests[0]);
     assert_eq!(
@@ -450,7 +478,7 @@ async fn only_people_a_conversation_hears_are_registered() {
         message(11, 8, Some(3), "in the public server", &[]),
         message(12, 9, Some(4), "<@900> to the bot", &[ME]),
     ];
-    take(&core, &l, batch).await.unwrap();
+    take(&core, &l, batch, false).await.unwrap();
     let ids: Vec<String> = core
         .db
         .with(|c| {
@@ -537,13 +565,14 @@ async fn each_channel_keeps_its_own_mark() {
     let l = live(bot.id, Client::new("t".into()));
     let (a, b) = (snowflake(60_000, 0), snowflake(1_000, 0));
     let old = snowflake(CATCH_UP_MAX_AGE_MS + 60_000, 0);
-    take(&core, &l, vec![in_channel(old, 70, "x")])
+    take(&core, &l, vec![in_channel(old, 70, "x")], false)
         .await
         .unwrap();
     take(
         &core,
         &l,
         vec![in_channel(a, 50, "x"), in_channel(b, 60, "x")],
+        false,
     )
     .await
     .unwrap();
@@ -559,6 +588,7 @@ async fn each_channel_keeps_its_own_mark() {
         &core,
         &l,
         vec![in_channel(between, 50, "x"), in_channel(a, 50, "x")],
+        false,
     )
     .await
     .unwrap();

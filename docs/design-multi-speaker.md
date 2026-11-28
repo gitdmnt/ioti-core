@@ -333,7 +333,7 @@ ioti では、チャンネル用の役割の文で「返事が要らないとき
 
 ### 3.6 呼ばれていない発言
 
-後述の `listen` のチャンネル (6.2) では、ボットに向けていない発言も文脈として読む。
+`listen` のチャンネルは、呼ばれていなくても発言を聞いて記憶し、`reply_rate` の確率で反応する。`mention` のチャンネルは、呼ばれたときだけ返すが、聞こえた発言は文脈の把握のために同じように溜める (ロールの指定がある bot。6.5)。ロールの指定がない bot の `mention` のチャンネルは、呼ばれていない発言を捨てる (いまの動き)。以下の「呼ばれていない発言」は、溜めるほうの発言を指す。
 これらを届くたびに thread に足すと、`bots::needs_model` が末尾の利用者行を見て「モデルの番」と判断し、再起動のときに `bots::start` がターンを始めてしまう。
 そこで、呼ばれていない発言は Discord の受け口 (入口の設計書の後は core の `platform::receive`) がチャンネルごとにメモリで持ち (最大 30 件、2 時間まで)、次にターンを始めるときに、届いた順に並べて同じ入力に入れる。
 再起動の時点でメモリにあった分は取り戻さない (P8 で決めた)。
@@ -657,11 +657,24 @@ enum Route {
 
 udamanami の `!` で始まるコマンド (dice、calc、jail など) は LLM の会話ではないので、`route` の手前のフックで扱う (9.3、10 章の決定 8)。
 
+### 6.2.1 ロールの指定がある bot
+
+`BotConfig.role` (Discord のロール id、`Audience::role`) があるとき、上の判定の順を次のものに替える。持ち主を軸にした設定 (`allowed_users`、`server_mentions`、`guilds`、`member_dms`) は使わない。
+
+1. `blocked_users` は `Ignore`。
+2. 発言者がそのロールを持っていなければ `Ignore`。DM も同じ条件である。DM の発言にはロールが付かないので、入口 (`ioti-discord` の `dm_roles`) が、ボットの入っているサーバーのメンバーとして発言者を引き、ロールを `Author::roles` に入れる。どのサーバーでも持っていなければ空で、`Ignore` になる。
+3. DM：その人の DM が1本のチャンネルの会話になる (`Place { addressed: true }`)。メインの会話には入らない。
+4. サーバーのチャンネル：サーバーを区別せず (ボットが入っているサーバーはどれも同じ)、チャンネルごとの会話にする。モードは `channels` の指定、なければ `default_mode` で決める。`off` は `Ignore`。ボットに向けた発言は `Place { addressed: true }`。`mention` のほかの発言は `Ambient` (溜めるだけ)。`listen` のほかの発言は `Ambient` とし、`reply_rate` の確率で `Place { addressed: false }` にする。
+
+`reply_rate` は、ゲートウェイから受け取った発言ごとにそのまま使う。再接続の読み直しの発言 (`Incoming::replayed`) だけは使わず、溜めるだけにする (P8)。
+MESSAGE_CONTENT は常に要求する (6.3)。起動時の持ち主の割り当てと最初の DM は、持ち主を使わないのでしない。
+ロールの指定がない bot は、いままでの動き (持ち主の DM とメンションがメインの会話に入る) のままである。
+
 ### 6.3 インテント
 
 `listen` のモードと `call_names` は、ボットに向けていない発言の本文を読む。
 本文が届くのは DM とメンションした発言だけなので (`run` の説明)、特権の MESSAGE_CONTENT インテントが要る。
-`listen` のチャンネルか `call_names` があるときだけ、`run` のインテントに MESSAGE_CONTENT を足す。
+ロールの指定がある bot (6.2.1) は常に、そうでない bot は `listen` のチャンネルか `call_names` があるときだけ、`run` のインテントに MESSAGE_CONTENT を足す。
 Developer Portal でインテントを有効にしていないと、Discord は接続を閉じる。
 いまの `close_reason` は 4014 を「インテントを拒まれた」と表示するので、設定画面の案内にその対処を足す。
 
@@ -899,7 +912,7 @@ P7 から P11 の core と `ioti-discord` の分担は、入口の設計書 7.4 
 - MESSAGE_CONTENT を条件つきで足す、`call_names`、呼ばれていない発言のバッファ (3.6)、`reply_rate`。
 - 足すテスト：呼ばれていない発言がターンを始めず、次のターンの入力に前置きされること。
 
-実装は core の `core/src/platform.rs` (`hear`、`take_heard`、`give`、`receive` の `FRESH`) と `ioti-discord` の `discord/src/lib.rs` (`intents`) にある。
+実装は core の `core/src/platform.rs` (`hear`、`take_heard`、`give`、`receive` の `replayed` の判定) と `ioti-discord` の `discord/src/lib.rs` (`intents`) にある。
 振り分け (`route`、`call_names` による呼びかけの判定、`reply_rate` との比較) は P6 から core にあり、この段では変えていない。
 この段で決めた細部を次に書く。
 
@@ -915,7 +928,7 @@ P7 から P11 の core と `ioti-discord` の分担は、入口の設計書 7.4 
 #### `reply_rate` と読み直し (core)
 
 - `reply_rate` は 0 から 99 の乱数と比べ、乱数が `reply_rate` より小さければ `Place { addressed: false }` (コードでは `Route::Channel`) にする。0 なら返事をせず、100 以上なら必ず返事の機会にする。
-- 届いた時点で書かれてから 60 秒 (`FRESH`) を過ぎた発言は、`reply_rate` で拾わない (乱数の代わりに `u8::MAX` を渡す)。再接続の読み直しで届いた発言がこれに当たり、ボットに向けた発言でなければバッファに入るだけになる (6.4)。接続が切れていた間の雑談に、戻ってきたボットが急に口を挟まないためである。入口は読み直しかどうかを `Incoming` で伝えないので、時刻で分ける。
+- 入口が再接続のあとに読み直して渡した発言は、`Incoming` の `replayed` が真である。これは `reply_rate` で拾わない (乱数の代わりに `u8::MAX` を渡す)。ボットに向けた発言でなければバッファに入るだけになる (6.4)。接続が切れていた間の雑談に、戻ってきたボットが急に口を挟まないためである。ゲートウェイから受け取ったままの発言は `replayed` が偽で、書かれた時刻が古くても、受け取るたびに `reply_rate` と比べる。入口が読み直しかどうかを `Incoming` で伝えるので、core は時刻で当てない。ioti-discord は `catch_up` が取った発言にだけ `replayed` を立てる。
 
 #### 再接続のあとにバッファを取り戻さないこと
 

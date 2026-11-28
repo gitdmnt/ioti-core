@@ -160,6 +160,8 @@ pub struct Incoming {
     pub mentioned: bool,
     /// ボットの発言への返信である。
     pub reply_to_bot: bool,
+    /// 入口が再接続のあとに読み直して渡した発言である。`reply_rate` で拾わず、溜めるだけにする。
+    pub replayed: bool,
 }
 
 pub struct ChannelRef {
@@ -246,6 +248,9 @@ pub struct Audience {
     pub channels: HashMap<String, ChannelRule>,
     pub call_names: Vec<String>,
     pub member_dms: bool,
+    /// ある: このロールを持つ人なら誰でも話せる。持ち主を軸にした項目は使わず、DM もサーバーのチャンネルも
+    /// チャンネルの会話に入り、`mention` のチャンネルも聞こえた発言を溜める (multi-speaker 6.2.1)。
+    pub role: Option<i64>,
 }
 
 pub enum Mode { Off, Mention, Listen }
