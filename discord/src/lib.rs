@@ -38,6 +38,7 @@ pub use rest::{
 pub mod roles;
 pub mod speakers;
 mod split;
+mod tool_history;
 
 pub use speakers::SCHEMA;
 
@@ -425,6 +426,7 @@ pub fn register(core: &Arc<Core>, connections: Arc<dyn Connections>) {
             core: Arc::downgrade(core),
         }),
     );
+    tool_history::start(core);
     for kind in [
         Arc::new(speakers::SpeakerScope) as Arc<dyn ioti_core::scopes::ScopeKind>,
         Arc::new(roles::RoleScope),
