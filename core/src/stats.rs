@@ -61,7 +61,8 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
         } => (*usage, *stop_reason),
         _ => anyhow::bail!("record_request: message is not an assistant message"),
     };
-    let rates = r.model.cost;
+    let prompt_tokens = usage.input.saturating_add(usage.cache_read).saturating_add(usage.cache_write);
+    let rates = ioti_router::catalog::cost_for_prompt(r.model, prompt_tokens);
     let cost_no_cache = cost_no_cache(&usage, rates.input);
     let error_kind = error_kind(stop_reason, r.metrics.http_status);
     let stop = serde_json::to_value(stop_reason)?

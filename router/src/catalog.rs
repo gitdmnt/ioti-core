@@ -168,7 +168,8 @@ struct LongContext {
     cost: crate::ModelCost,
 }
 
-pub(crate) fn cost_for_prompt(model: &Model, prompt_tokens: u64) -> crate::ModelCost {
+/// Returns the applicable USD per million token rates for the complete prompt.
+pub fn cost_for_prompt(model: &Model, prompt_tokens: u64) -> crate::ModelCost {
     static TIERS: std::sync::LazyLock<HashMap<String, (Model, LongContext)>> =
         std::sync::LazyLock::new(|| {
             let rows: Vec<Row> = serde_json::from_str(BUNDLED).expect("valid bundled catalog");
