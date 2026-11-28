@@ -283,7 +283,7 @@ fn the_old_reply_channel_moves_to_core_once() {
 fn messages_never_ping_and_invites_ask_for_the_minimal_permissions() {
     assert_eq!(
         invite_url(Id::new(123)),
-        "https://discord.com/oauth2/authorize?client_id=123&scope=bot&permissions=117760"
+        "https://discord.com/oauth2/authorize?client_id=123&scope=bot%20applications.commands&permissions=117760"
     );
     let none = serde_json::to_value(AllowedMentions::default()).unwrap();
     assert_eq!(none["parse"], serde_json::json!([]));

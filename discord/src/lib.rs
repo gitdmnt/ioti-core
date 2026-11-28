@@ -561,7 +561,7 @@ pub fn bot_updated(core: &Arc<Core>, bot_id: i64) {
 
 fn invite_url(app: Id<ApplicationMarker>) -> String {
     format!(
-        "https://discord.com/oauth2/authorize?client_id={app}&scope=bot&permissions={PERMISSIONS}"
+        "https://discord.com/oauth2/authorize?client_id={app}&scope=bot%20applications.commands&permissions={PERMISSIONS}"
     )
 }
 
