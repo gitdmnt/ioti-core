@@ -1,111 +1,13 @@
-//! Changing a skill's name (design-skills 7.8). The name is the directory, the `name` of the frontmatter, what
-//! other skills call it and what `skill` is asked for, so `patch` may not touch it (4.3 rule 10) and `rename`
-//! does all of it as one group in the history: the directory moves, the frontmatter follows, the row keeps its
-//! id (and so its lock, reads and feedback), the old name stays behind in `skill_aliases` so `skill` still finds
-//! the skill, and the places other skills name it are rewritten. Undoing the `renamed` line undoes the group.
+//! Changing a skill's name (design-skills 7.8), the `skill` tool's `rename`. The name is the directory, the
+//! `name` of the frontmatter and what other skills call it, so a plain `mv` would leave a skill that does not
+//! load and a new row without the user's switches or the reads. `rename` does it all at once: the directory
+//! moves, the frontmatter follows, the row keeps its id (and so its switches and reads), and the places other
+//! skills name it are rewritten.
 
 use anyhow::{anyhow, bail, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 use super::*;
-
-/// Old names kept per skill; the oldest go first.
-pub const ALIASES_MAX: usize = 10;
-
-/// A name a skill had before.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Alias {
-    pub skill_id: i64,
-    pub alias: String,
-    /// The skill's name now.
-    pub name: String,
-}
-
-/// The old names of the skills `view` sees (of loadable skills only: an alias leads to a skill that can be read).
-pub fn aliases_seen(conn: &Connection, all: &[Skill], view: View) -> anyhow::Result<Vec<Alias>> {
-    let mut st = conn.prepare("SELECT skill_id, alias FROM skill_aliases ORDER BY id DESC")?;
-    let rows = st
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(skill_id, alias)| {
-            let s = all
-                .iter()
-                .find(|s| s.id == skill_id && loadable(s) && in_view(s, view))?;
-            Some(Alias {
-                skill_id,
-                alias,
-                name: s.name.clone(),
-            })
-        })
-        .collect())
-}
-
-/// The old names of one skill, newest first (the settings screen).
-pub fn aliases_of(conn: &Connection, skill_id: i64) -> anyhow::Result<Vec<String>> {
-    let mut st =
-        conn.prepare("SELECT alias FROM skill_aliases WHERE skill_id = ?1 ORDER BY id DESC")?;
-    let rows = st
-        .query_map([skill_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(rows)
-}
-
-/// The user frees an old name (7.8): `skill` no longer finds the skill under it, and a new skill may take it.
-pub fn remove_alias(core: &Core, skill_id: i64, alias: &str) -> anyhow::Result<()> {
-    let n = core.db.with(|c| {
-        Ok(c.execute(
-            "DELETE FROM skill_aliases WHERE skill_id = ?1 AND alias = ?2",
-            params![skill_id, alias],
-        )?)
-    })?;
-    ensure!(n == 1, "skill #{skill_id} has no old name `{alias}`");
-    Ok(())
-}
-
-/// After `skill` (the row as it was) took the name `now`: the name it had becomes an old name, and `now` stops
-/// being one of its own (a rename back). Beyond `ALIASES_MAX` the oldest go.
-pub(super) fn alias_swap(conn: &Connection, skill: &Skill, now: &str) -> anyhow::Result<()> {
-    conn.execute(
-        "DELETE FROM skill_aliases WHERE skill_id = ?1 AND alias IN (?2, ?3)",
-        params![skill.id, now, skill.name],
-    )?;
-    if skill.name != now {
-        conn.execute(
-            "INSERT INTO skill_aliases (skill_id, alias, scope_kind, scope_id, reason, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'renamed', ?5)",
-            params![
-                skill.id,
-                skill.name,
-                skill.scope_kind,
-                skill.scope_id,
-                now_ms()
-            ],
-        )?;
-    }
-    conn.execute(
-        "DELETE FROM skill_aliases WHERE skill_id = ?1 AND id NOT IN
-           (SELECT id FROM skill_aliases WHERE skill_id = ?1 ORDER BY id DESC LIMIT ?2)",
-        params![skill.id, ALIASES_MAX as i64],
-    )?;
-    Ok(())
-}
-
-/// `alias`, the name of a skill merged into `into` (8.3), leads to `into` from now on.
-pub fn alias_merged(conn: &Connection, into: &Skill, alias: &str) -> anyhow::Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO skill_aliases (skill_id, alias, scope_kind, scope_id, reason, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'merged', ?5)",
-        params![into.id, alias, into.scope_kind, into.scope_id, now_ms()],
-    )?;
-    conn.execute(
-        "DELETE FROM skill_aliases WHERE skill_id = ?1 AND id NOT IN
-           (SELECT id FROM skill_aliases WHERE skill_id = ?1 ORDER BY id DESC LIMIT ?2)",
-        params![into.id, ALIASES_MAX as i64],
-    )?;
-    Ok(())
-}
 
 fn name_char(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
@@ -151,7 +53,7 @@ fn with_name(text: &str, new: &str) -> anyhow::Result<String> {
 
 /// `text` (a `SKILL.md`, or its frontmatter block) with the top-level `key` of the frontmatter replaced by
 /// `line` (`key: value`, no line end), or given it as the first line when there is none.
-pub(super) fn with_field(text: &str, key: &str, line: &str) -> anyhow::Result<String> {
+fn with_field(text: &str, key: &str, line: &str) -> anyhow::Result<String> {
     let mut out = String::with_capacity(text.len() + line.len());
     let mut lines = text.split_inclusive('\n');
     let first = lines
@@ -208,190 +110,179 @@ fn overlap(a: Scope, b: Scope) -> bool {
     !matches!((a, b), (Scope::Bot(x), Scope::Bot(y)) | (Scope::Project(x), Scope::Project(y)) if x != y)
 }
 
-/// Renames `skill` to `new` (7.8). The checks are those of every write (`check_writable`: the actor sees it, it
-/// is not locked, not a link) and those of a new name: valid, not the name or an old name of a skill someone
-/// could see together with this one. A repository's skill is not renamed here (nothing writes a repository),
-/// and neither is the project's copy of one: the copy stands in for the skill of its name (7.7).
-pub fn rename(core: &Core, actor: Actor, skill: &Skill, new: &str) -> anyhow::Result<Skill> {
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// A symbolic link, or a file with another name elsewhere: writing it would change that other place too (4.3
+/// rule 3).
+fn is_any_link(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    is_link(path) || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+}
+
+/// Writes through a temporary file in the same directory, named with a leading dot so no scan reads it, and a
+/// rename, so a reader never sees half a file. The file keeps its permissions.
+fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    ensure!(
+        !is_any_link(path),
+        "{} is a link; links are not written",
+        path.display()
+    );
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
+    let tmp = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
+    std::fs::write(&tmp, text)?;
+    let put = (|| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if put.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    put
+}
+
+/// What a rename did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Renamed {
+    /// The row under its new name and directory (same id).
+    pub skill: Skill,
+    /// Other skills' files where the old name was rewritten (`<skill>` for its `SKILL.md`, else `<skill>/<file>`).
+    pub fixed: Vec<String>,
+    /// Places that name the old name and could not be rewritten (a repository's skill, a link): they still say it.
+    pub unfixed: Vec<String>,
+}
+
+/// Renames `skill` to `new` (7.8): a skill on disk, not a repository's (that one is renamed in the repository,
+/// in a task's worktree, and arrives with the merge) nor a bundled one, not a link, and `new` a valid name no
+/// skill someone could see together with this one has. Neither the lock nor the switches stop it; they follow
+/// the row. Runs under discovery's lock, so no scan sees the skill half renamed.
+pub fn rename(core: &Core, skill: &Skill, new: &str) -> anyhow::Result<Renamed> {
+    let _guard = SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    sync_unlocked(core, core.home.as_deref())?;
+    let skill = core
+        .db
+        .with(|c| get(c, skill.id))?
+        .ok_or_else(|| anyhow!("the skill is gone"))?;
     let new = new.trim();
     ensure!(
         skill.kind != Kind::Repo,
-        "`{}` is a repository skill; rename it in the repository itself",
+        "`{}` is a repository skill; rename it in the repository (`git mv` in the task's worktree, and the `name` in its SKILL.md), which arrives with the merge",
         skill.name
     );
     ensure!(
-        skill.repo_hash.is_none(),
-        "`{}` is this project's copy of its repository's skill and keeps that name",
+        skill.kind != Kind::Bundled,
+        "`{}` comes with the app and keeps its name",
         skill.name
     );
-    let from = write::check_writable(skill, actor)?;
+    ensure!(
+        loadable(&skill),
+        "`{}` is not on disk, does not load or is put away",
+        skill.name
+    );
     ensure!(
         valid_name(new),
         "the name `{new}` must be lowercase letters, digits and hyphens, starting with a letter or digit, up to 64 characters"
     );
     ensure!(new != skill.name, "the skill is already named `{new}`");
-    // A scan first, so a skill put there by hand is seen as the clash it is.
-    sync(core)?;
+    let from = PathBuf::from(&skill.dir);
+    ensure!(
+        !is_link(&from) && !is_any_link(&from.join(SKILL_FILE)),
+        "`{}` is a link; links are not moved or written",
+        skill.name
+    );
     let all = core.db.with(|c| list(c))?;
     if let Some(o) = all.iter().find(|o| {
         o.id != skill.id && o.name == new && loadable(o) && overlap(o.scope(), skill.scope())
     }) {
         bail!(
-            "the name `{new}` is used by a {} skill; take another name",
-            o.kind.as_str()
-        );
-    }
-    let taken: Option<String> = core.db.with(|c| {
-        let mut st =
-            c.prepare("SELECT skill_id FROM skill_aliases WHERE alias = ?1 AND skill_id <> ?2")?;
-        let ids = st
-            .query_map(params![new, skill.id], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(all
-            .iter()
-            .find(|o| ids.contains(&o.id) && overlap(o.scope(), skill.scope()))
-            .map(|o| o.name.clone()))
-    })?;
-    if let Some(now) = taken {
-        bail!(
-            "`{new}` was the name of the skill `{now}` until it was renamed; take another name (the user can free the old one in Settings > Skills)"
+            "the name `{new}` is used by a {} skill ({}); take another name",
+            o.kind.as_str(),
+            o.dir
         );
     }
     let to = from.with_file_name(new);
-    ensure!(!to.exists(), "{} already exists", to.display());
+    ensure!(
+        std::fs::symlink_metadata(&to).is_err(),
+        "{} already exists",
+        to.display()
+    );
     let text = std::fs::read_to_string(from.join(SKILL_FILE))
         .map_err(|e| anyhow!("cannot read {SKILL_FILE} of `{}`: {e}", skill.name))?;
     let next = with_name(&text, new)?;
 
-    let group = format!("rename-{}-{}", skill.id, now_ms());
-    let origin = Origin {
-        group_id: Some(group.clone()),
-        ..Origin::by(actor)
-    };
     std::fs::rename(&from, &to)?;
-    let moved = (|| {
+    let moved = write_atomic(&to.join(SKILL_FILE), &next).and_then(|()| {
         core.db.with(|c| {
             Ok(c.execute(
-                "UPDATE skills SET dir = ?2 WHERE id = ?1",
-                params![skill.id, dir_str(&to)],
+                "UPDATE skills SET dir = ?2, name = ?3 WHERE id = ?1",
+                params![skill.id, dir_str(&to), new],
             )?)
-        })?;
-        // The line is written under the old name, with the directory it leaves and the text it replaces: that
-        // is what undoing it puts back.
-        history::apply(
-            core,
-            skill,
-            &Origin {
-                moved_from: Some(skill.dir.clone()),
-                ..origin.clone()
-            },
-            "renamed",
-            SKILL_FILE,
-            &to.join(SKILL_FILE),
-            Some(&next),
-            &format!("renamed {} to {new}", skill.name),
-        )
-    })();
+        })
+    });
     if let Err(e) = moved {
         let _ = std::fs::rename(&to, &from);
-        core.db.with(|c| {
-            Ok(c.execute(
-                "UPDATE skills SET dir = ?2 WHERE id = ?1",
-                params![skill.id, skill.dir],
-            )?)
-        })?;
+        let _ = write_atomic(&from.join(SKILL_FILE), &text);
         return Err(e);
     }
-    core.db.with(|c| {
-        c.execute(
-            "UPDATE skills SET name = ?2 WHERE id = ?1",
-            params![skill.id, new],
-        )?;
-        alias_swap(c, skill, new)
-    })?;
-    let renamed = write::changed(core, &to)?;
-
-    let unfixed = fix_references(core, actor, &renamed, &skill.name, &origin)?;
+    let (fixed, unfixed) = fix_references(&all, &skill, new);
+    sync_unlocked(core, core.home.as_deref())?;
+    let renamed = core
+        .db
+        .with(|c| get(c, skill.id))?
+        .ok_or_else(|| anyhow!("the skill is gone"))?;
     core.hooks().skill_renamed(core, &renamed, &skill.name);
-    if !unfixed.is_empty() {
-        core.db.with(|c| {
-            Ok(c.execute(
-                "UPDATE skill_events SET summary = ?3 WHERE skill_id = ?1 AND group_id = ?2 AND action = 'renamed'",
-                params![
-                    skill.id,
-                    group,
-                    format!(
-                        "renamed {} to {new}; references not changed: {}",
-                        skill.name,
-                        unfixed.join(", ")
-                    )
-                ],
-            )?)
-        })?;
-    }
-    Ok(renamed)
+    Ok(Renamed {
+        skill: renamed,
+        fixed,
+        unfixed,
+    })
 }
 
-/// Rewrites `old` to the new name in the `SKILL.md` and `references/*.md` of every other skill that could be
-/// seen together with `renamed`, each as a write of its own (lock, links, the saved old text) in the rename's
-/// group. Returns the places that name it and were left as they are: `skill` still finds the skill under the old
-/// name, so they keep working.
-fn fix_references(
-    core: &Core,
-    actor: Actor,
-    renamed: &Skill,
-    old: &str,
-    origin: &Origin,
-) -> anyhow::Result<Vec<String>> {
-    let all = core.db.with(|c| list(c))?;
-    let mut unfixed = Vec::new();
+/// Rewrites the old name of `renamed` to `new` in the `SKILL.md` and the other Markdown files of every other skill
+/// that could be seen together with it. Returns the places rewritten and those left as they are (a repository's
+/// skill, which changes in the repository, or a link).
+fn fix_references(all: &[Skill], renamed: &Skill, new: &str) -> (Vec<String>, Vec<String>) {
+    let old = &renamed.name;
+    let (mut fixed, mut unfixed) = (Vec::new(), Vec::new());
     for other in all
         .iter()
         .filter(|o| o.id != renamed.id && loadable(o) && overlap(o.scope(), renamed.scope()))
     {
         let dir = Path::new(&other.dir);
         let mut files = vec![SKILL_FILE.to_string()];
-        files.extend(files_of(dir));
+        files.extend(files_of(dir).into_iter().filter(|f| f.ends_with(".md")));
         for rel in files {
-            let Ok(text) = std::fs::read_to_string(dir.join(&rel)) else {
+            let path = dir.join(&rel);
+            let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let Some(next) = replace_name(&text, old, &renamed.name) else {
+            let Some(next) = replace_name(&text, old, new) else {
                 continue;
             };
-            let fixed = (|| {
-                let dir = write::check_writable(other, actor)?;
-                let path = if rel == SKILL_FILE {
-                    dir.join(SKILL_FILE)
-                } else {
-                    write::reference_in(&dir, &rel)?
-                };
-                write::check_not_link(&path)?;
-                if rel == SKILL_FILE {
-                    write::check_skill_text(other, &next, text.len())?;
+            let place = if rel == SKILL_FILE {
+                other.name.clone()
+            } else {
+                format!("{}/{rel}", other.name)
+            };
+            let written = if matches!(other.kind, Kind::Repo | Kind::Bundled) || is_link(dir) {
+                Err(anyhow!("not written here"))
+            } else {
+                write_atomic(&path, &next)
+            };
+            match written {
+                Ok(()) => fixed.push(place),
+                Err(e) => {
+                    tracing::info!("skills: `{}` keeps `{old}` in {rel}: {e:#}", other.name);
+                    unfixed.push(place);
                 }
-                history::apply(
-                    core,
-                    other,
-                    origin,
-                    "patched",
-                    &rel,
-                    &path,
-                    Some(&next),
-                    &format!("{old} is now {} in {rel}", renamed.name),
-                )?;
-                write::changed(core, Path::new(&other.dir))?;
-                Ok::<_, anyhow::Error>(())
-            })();
-            if let Err(e) = fixed {
-                tracing::info!("skills: `{}` keeps `{old}` in {rel}: {e:#}", other.name);
-                unfixed.push(if rel == SKILL_FILE {
-                    other.name.clone()
-                } else {
-                    format!("{}/{rel}", other.name)
-                });
             }
         }
     }
-    Ok(unfixed)
+    (fixed, unfixed)
 }

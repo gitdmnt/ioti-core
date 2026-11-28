@@ -1,10 +1,11 @@
 //! OWNER: Skills. Skill discovery (design-skills 4, SK-S1): finds `<name>/SKILL.md` in the 4.2 locations, reads
 //! the Agent Skills frontmatter, sanitises descriptions, keeps the `skills` table in step with the filesystem
-//! (carrying a lock over when a skill directory moves, 7.4) and resolves name collisions for one bot or task.
-//! Discovery itself is read-only towards skill directories; `read` (the prompt list and the `skill` tool) and
-//! `write` (the one write path, with `rename` for a change of name, 7.8) are the submodules that use and change
-//! them; `judge` decides from numbers whether a finished task turn goes to the skill review (6.2, 6.3); `notice`
-//! tells a running conversation what changed in its frozen list.
+//! (carrying the user's switches and the reads over when a skill directory moves, 7.4) and resolves name
+//! collisions for one bot or task. A skill is a plain directory of files: the user, a bot and a task write it with
+//! their own tools, and discovery checks a `SKILL.md` whose hash changed (`check`), leaving a broken one out of the
+//! list with the reason in `problem`. Discovery itself is read-only towards skill directories; `read` (the prompt
+//! list and the `skill` tool), `rename` (the one change the harness makes, 7.8) and `stash` (putting skills away)
+//! are the submodules that use and move them; `notice` tells a running conversation what changed in its frozen list.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ pub const EXTERNAL_DIRS_KNOWN: &[&str] = &[
     "~/.omp/agent/skills",
     "~/.codex/skills",
 ];
-/// Setting: lock external skills when first found (7.4). Default false.
+/// Setting: lock external skills when first found, so they are never put away automatically (7.4). Default false.
 pub const LOCK_NEW_EXTERNAL_KEY: &str = "skills_lock_new_external";
 /// Skill directories inside a project repository, strongest first.
 pub const REPO_DIRS: &[&str] = &[".agents/skills", ".claude/skills", ".omp/skills"];
@@ -37,6 +38,8 @@ pub const SKILL_FILE: &str = "SKILL.md";
 pub const DESCRIPTION_MAX_CHARS: usize = 1_024;
 /// A larger `SKILL.md` is not read (it would not fit a prompt anyway).
 const READ_MAX_BYTES: u64 = 1 << 20;
+/// A changed `SKILL.md` larger than this does not load (4.3 rule 7): detail goes into supporting files.
+pub const SKILL_MAX_BYTES: usize = 20_000;
 
 /// Where a skill comes from, strongest first (4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
@@ -46,7 +49,8 @@ pub enum Kind {
     Bot,
     Shared,
     External,
-    Managed,
+    /// Comes with the app (`BUNDLED`), written to `skills-bundled/` at start.
+    Bundled,
 }
 
 impl Kind {
@@ -56,7 +60,7 @@ impl Kind {
             Kind::Bot => "bot",
             Kind::Shared => "shared",
             Kind::External => "external",
-            Kind::Managed => "managed",
+            Kind::Bundled => "bundled",
         }
     }
 
@@ -66,7 +70,7 @@ impl Kind {
             "bot" => Kind::Bot,
             "shared" => Kind::Shared,
             "external" => Kind::External,
-            "managed" => Kind::Managed,
+            "bundled" => Kind::Bundled,
             _ => return None,
         })
     }
@@ -77,7 +81,7 @@ impl Kind {
             Kind::Bot => 2,
             Kind::Shared => 3,
             Kind::External => 4,
-            Kind::Managed => 5,
+            Kind::Bundled => 5,
         }
     }
 }
@@ -118,15 +122,61 @@ pub fn shared_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("skills")
 }
 
+/// Where the bundled skills are written at start (not to be written by anyone else).
+pub fn bundled_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("skills-bundled")
+}
+
+/// The skills that come with the app: name, then each file (relative path, text). `{{DATA_DIR}}` in a text is the
+/// data directory. The text is kept in `core/skills/` so it changes with the code it describes.
+pub const BUNDLED: &[(&str, &[(&str, &str)])] = &[(
+    "ioti-skill-writing",
+    &[
+        (
+            SKILL_FILE,
+            include_str!("../skills/ioti-skill-writing/SKILL.md"),
+        ),
+        (
+            "scripts/check.py",
+            include_str!("../skills/ioti-skill-writing/scripts/check.py"),
+        ),
+    ],
+)];
+
+/// Writes `BUNDLED` under `bundled_dir`: a file only when its text differs, and a directory no bundled skill has
+/// any more goes.
+pub fn write_bundled(data_dir: &Path) -> anyhow::Result<()> {
+    let root = bundled_dir(data_dir);
+    let data = data_dir.to_string_lossy();
+    for (name, files) in BUNDLED {
+        for (rel, text) in *files {
+            let path = root.join(name).join(rel);
+            let text = text.replace("{{DATA_DIR}}", &data);
+            if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+                continue;
+            }
+            std::fs::create_dir_all(path.parent().expect("a file has a parent"))?;
+            std::fs::write(&path, &text)?;
+            if rel.starts_with("scripts/") {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+    }
+    for entry in std::fs::read_dir(&root)?.flatten() {
+        let name = entry.file_name();
+        if !BUNDLED.iter().any(|(n, _)| name == *n) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
 pub fn bot_dir(data_dir: &Path, bot_id: i64) -> PathBuf {
     data_dir
         .join("bots")
         .join(bot_id.to_string())
         .join("skills")
-}
-
-pub fn managed_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("skills-managed")
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -393,13 +443,13 @@ fn expand(path: &str, home: Option<&Path>) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
-/// Numbered subdirectories `<prefix><id>` of `dir` (bot workspaces, managed scopes).
-fn numbered(dir: &Path, prefix: &str) -> Vec<i64> {
+/// Numbered subdirectories of `dir` (bot workspaces).
+fn numbered(dir: &Path) -> Vec<i64> {
     let mut ids: Vec<i64> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_prefix(prefix)?.parse().ok())
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
         .collect();
     ids.sort_unstable();
     ids
@@ -413,55 +463,35 @@ pub fn roots(
     projects: &[(i64, PathBuf)],
 ) -> Vec<Root> {
     let mut out = base_roots(data_dir, home, external);
-    out.extend(project_roots(data_dir, projects));
+    out.extend(project_roots(projects));
     out.extend(bot_roots(data_dir));
     out.sort_by_key(|r| r.priority);
     out
 }
 
-/// The skill directories of the projects (`projects`: id, main checkout) and their managed skills (the project
-/// scope kind's, `projects::ProjectScope`).
-pub fn project_roots(data_dir: &Path, projects: &[(i64, PathBuf)]) -> Vec<Root> {
-    let mut out = Vec::new();
-    for (id, path) in projects {
-        out.extend(repo_roots(*id, path));
-    }
-    let managed = managed_dir(data_dir);
-    for id in numbered(&managed, "project-") {
-        out.push(Root {
-            kind: Kind::Managed,
-            scope: Scope::Project(id),
-            dir: managed.join(format!("project-{id}")),
-            priority: priority(Kind::Managed, 0),
-        });
-    }
-    out
+/// The skill directories of the projects' repositories (`projects`: id, main checkout; the project scope kind's,
+/// `projects::ProjectScope`).
+pub fn project_roots(projects: &[(i64, PathBuf)]) -> Vec<Root> {
+    projects
+        .iter()
+        .flat_map(|(id, path)| repo_roots(*id, path))
+        .collect()
 }
 
-/// The bots' skill directories and their managed skills (the bot scope kind's, `bots::BotScope`).
+/// The bots' skill directories (the bot scope kind's, `bots::BotScope`).
 pub fn bot_roots(data_dir: &Path) -> Vec<Root> {
-    let mut out = Vec::new();
-    for id in numbered(&data_dir.join("bots"), "") {
-        out.push(Root {
+    numbered(&data_dir.join("bots"))
+        .into_iter()
+        .map(|id| Root {
             kind: Kind::Bot,
             scope: Scope::Bot(id),
             dir: bot_dir(data_dir, id),
             priority: priority(Kind::Bot, 0),
-        });
-    }
-    let managed = managed_dir(data_dir);
-    for id in numbered(&managed, "bot-") {
-        out.push(Root {
-            kind: Kind::Managed,
-            scope: Scope::Bot(id),
-            dir: managed.join(format!("bot-{id}")),
-            priority: priority(Kind::Managed, 1),
-        });
-    }
-    out
+        })
+        .collect()
 }
 
-/// core's own locations: the global directory and the external ones.
+/// core's own locations: the global directory, the external ones and the bundled skills.
 fn base_roots(data_dir: &Path, home: Option<&Path>, external: &[String]) -> Vec<Root> {
     let mut out = Vec::new();
     out.push(Root {
@@ -478,6 +508,12 @@ fn base_roots(data_dir: &Path, home: Option<&Path>, external: &[String]) -> Vec<
             priority: priority(Kind::External, i as i64),
         });
     }
+    out.push(Root {
+        kind: Kind::Bundled,
+        scope: Scope::All,
+        dir: bundled_dir(data_dir),
+        priority: priority(Kind::Bundled, 0),
+    });
     out
 }
 
@@ -564,17 +600,48 @@ fn load(root: &Root, dir: PathBuf, dir_name: &str, len: u64) -> Found {
     }
     found.description = listed_description(&fm);
     found.hide = fm.hide;
-    found.problem = if !valid_name(&found.name) {
-        Some("name must be lowercase letters, digits and hyphens, up to 64".into())
-    } else if root.kind == Kind::Managed && found.name != dir_name {
-        // Managed skills are written by the harness under their name; a mismatch was placed by hand.
-        Some("name does not match the directory".into())
-    } else if found.description.is_empty() {
-        Some("no description".into())
-    } else {
-        None
-    };
+    found.problem = check(&found.name, dir_name, &found.description, text);
     found
+}
+
+static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}",
+        r"|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}",
+        r"|glpat-[A-Za-z0-9_-]{20,}",
+        r"|xox[abposr]-[A-Za-z0-9-]{10,}",
+        r"|AKIA[0-9A-Z]{16}",
+        r"|AIza[0-9A-Za-z_-]{35}",
+        r"|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    ))
+    .unwrap()
+});
+
+/// Why a `SKILL.md` with readable frontmatter does not load (4.3 rules 2, 7, 8 and 10), None when it does: a
+/// valid name that is its directory's, a description, at most `SKILL_MAX_BYTES`, and nothing shaped like an API
+/// key, a token or a private key (a skill goes into prompts). `apply` keeps the answer while the hash stays.
+pub fn check(name: &str, dir_name: &str, description: &str, text: &str) -> Option<String> {
+    if !valid_name(name) {
+        return Some("name must be lowercase letters, digits and hyphens, up to 64".into());
+    }
+    if name != dir_name {
+        return Some(format!(
+            "name `{name}` does not match the directory `{dir_name}`"
+        ));
+    }
+    if description.is_empty() {
+        return Some("no description".into());
+    }
+    if text.len() > SKILL_MAX_BYTES {
+        return Some(format!(
+            "{SKILL_FILE} is {} bytes; the limit is {SKILL_MAX_BYTES} (move detail into supporting files)",
+            text.len()
+        ));
+    }
+    let shown: String = SECRET.find(text)?.as_str().chars().take(8).collect();
+    Some(format!(
+        "{SKILL_FILE} holds what looks like a secret (`{shown}…`: an API key, token or private key)"
+    ))
 }
 
 /// What the list shows for a skill: `description` with `when_to_use` after it, sanitised and cut (4.1, 4.3 rule 6).
@@ -616,10 +683,20 @@ pub fn sync(core: &Core) -> anyhow::Result<SyncReport> {
 }
 
 /// At start: makes the global skills directory (the user drops skills there; a missing one reads as "no global
-/// skills" and nobody would know where to put them) and syncs. Neither failing stops the app.
+/// skills" and nobody would know where to put them), writes the bundled skills, removes the saved old versions of
+/// before skills were plain files (`skill-versions/`, task #444) and syncs. None failing stops the app.
 pub fn init(core: &Core) {
     if let Err(e) = std::fs::create_dir_all(shared_dir(&core.data_dir)) {
         tracing::warn!("skills: cannot create the global skills directory: {e}");
+    }
+    if let Err(e) = write_bundled(&core.data_dir) {
+        tracing::warn!("skills: cannot write the bundled skills: {e:#}");
+    }
+    let versions = core.data_dir.join("skill-versions");
+    if versions.exists()
+        && let Err(e) = std::fs::remove_dir_all(&versions)
+    {
+        tracing::warn!("skills: cannot remove {}: {e}", versions.display());
     }
     if let Err(e) = sync(core) {
         tracing::warn!("skills: first scan failed: {e:#}");
@@ -628,6 +705,11 @@ pub fn init(core: &Core) {
 
 pub fn sync_with_home(core: &Core, home: Option<&Path>) -> anyhow::Result<SyncReport> {
     let _guard = SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    sync_unlocked(core, home)
+}
+
+/// `sync_with_home` for a caller that holds `SYNC`.
+fn sync_unlocked(core: &Core, home: Option<&Path>) -> anyhow::Result<SyncReport> {
     let external = external_dirs(core)?;
     let lock_new = lock_new_external(core)?;
     let mut roots = base_roots(&core.data_dir, home, &external);
@@ -723,7 +805,9 @@ struct Known {
 
 /// Matches `found` (one full scan) against the rows. A row whose directory is gone first tries to follow a newly
 /// found skill with the same name and `SKILL.md` hash (lock, switches and counts move with it, 7.4); otherwise
-/// it is marked missing and kept, so the lock comes back if the skill returns to that path.
+/// it is marked missing and kept, so the switches come back if the skill returns to that path. A row whose
+/// `SKILL.md` hash is the same keeps its `problem`: `check` judges a changed file (a new one, one written in place,
+/// one found at another place), so a skill that loaded before the checks were added keeps loading until it changes.
 pub fn apply(
     conn: &Connection,
     found: &[Found],
@@ -767,13 +851,23 @@ pub fn apply(
             }
             Some(k) => {
                 seen.insert(k.id);
-                update(conn, k.id, f)?;
+                // The checks are of a changed `SKILL.md`: the same text keeps the answer it had.
+                let problem = if k.hash == f.hash && !f.hash.is_empty() {
+                    k.problem.clone()
+                } else {
+                    f.problem.clone()
+                };
+                update(conn, k.id, f, problem.as_deref())?;
                 if k.missing_at.is_some() {
                     report.returned.push(k.id);
-                } else if k.hash != f.hash
-                    || k.description != f.description
-                    || k.problem != f.problem
+                } else if k.hash != f.hash || k.description != f.description || k.problem != problem
                 {
+                    if k.hash != f.hash {
+                        conn.execute(
+                            "UPDATE skills SET patch_count = patch_count + 1, updated_at = ?2 WHERE id = ?1",
+                            params![k.id, now],
+                        )?;
+                    }
                     report.changed.push(k.id);
                 }
             }
@@ -800,7 +894,7 @@ pub fn apply(
                 "UPDATE skills SET kind = ?2, dir = ?3 WHERE id = ?1",
                 params![k.id, f.kind.as_str(), dir_str(&f.dir)],
             )?;
-            update(conn, k.id, f)?;
+            update(conn, k.id, f, f.problem.as_deref())?;
             report.moved.push(k.id);
         } else {
             let (scope_kind, scope_id) = f.scope.columns();
@@ -839,11 +933,11 @@ pub fn apply(
     Ok(report)
 }
 
-fn update(conn: &Connection, id: i64, f: &Found) -> rusqlite::Result<usize> {
+fn update(conn: &Connection, id: i64, f: &Found, problem: Option<&str>) -> rusqlite::Result<usize> {
     let (scope_kind, scope_id) = f.scope.columns();
     conn.execute(
-        "UPDATE skills SET scope_kind = ?2, scope_id = ?3, name = ?4, description = ?5, hash = ?6,
-           priority = CASE WHEN repo_hash IS NULL THEN ?7 ELSE -1 END, hide = ?8, problem = ?9, missing_at = NULL
+        "UPDATE skills SET scope_kind = ?2, scope_id = ?3, name = ?4, description = ?5, hash = ?6, priority = ?7,
+           hide = ?8, problem = ?9, missing_at = NULL
          WHERE id = ?1",
         params![
             id,
@@ -854,7 +948,7 @@ fn update(conn: &Connection, id: i64, f: &Found) -> rusqlite::Result<usize> {
             f.hash,
             f.priority,
             f.hide,
-            f.problem
+            problem
         ],
     )
 }
@@ -891,15 +985,11 @@ pub struct Skill {
     pub patch_count: i64,
     pub read_count: i64,
     pub last_read_at: Option<i64>,
-    pub merged_into: Option<i64>,
     pub archived_at: Option<i64>,
     pub archive_reason: Option<String>,
     /// Archived: where the directory was, so restoring puts it back there (8.4). `dir` is where it is now.
     pub origin_dir: Option<String>,
     pub stash_dir: Option<String>,
-    /// The project's copy of its repository's skill of this name, which it outranks (7.7): that skill's hash
-    /// when it was copied.
-    pub repo_hash: Option<String>,
 }
 
 impl Skill {
@@ -939,12 +1029,10 @@ impl Skill {
             patch_count: r.get("patch_count")?,
             read_count: r.get("read_count")?,
             last_read_at: r.get("last_read_at")?,
-            merged_into: r.get("merged_into")?,
             archived_at: r.get("archived_at")?,
             archive_reason: r.get("archive_reason")?,
             origin_dir: r.get("origin_dir")?,
             stash_dir: r.get("stash_dir")?,
-            repo_hash: r.get("repo_hash")?,
         })
     }
 }
@@ -1009,9 +1097,8 @@ pub fn in_view(s: &Skill, view: View) -> bool {
 }
 
 /// The loadable skills `view` sees (present, no problem, not archived), by name. Within a name the strongest
-/// wins (4.2: repo, bot, shared, external, managed, so a user's skill beats a managed one; a project's copy of
-/// its repository's skill beats them all, 7.7) and the rest are shadowed. A disabled or hidden skill still holds its name: switching off a user skill does not bring a
-/// same-named managed one into the list.
+/// wins (4.2: repo, bot, shared, external) and the rest are shadowed. A disabled or hidden skill still holds its
+/// name: switching it off does not bring a weaker one of the same name into the list.
 pub fn resolve(skills: &[Skill], view: View) -> Vec<Resolved<'_>> {
     let mut visible: Vec<&Skill> = skills
         .iter()
@@ -1061,19 +1148,17 @@ impl Tree {
     }
 }
 
-mod history;
 mod notice;
 mod read;
 mod rename;
+mod settings;
 mod stash;
-mod write;
 
-pub use history::*;
 pub use notice::*;
 pub use read::*;
 pub use rename::*;
+pub use settings::*;
 pub use stash::*;
-pub use write::*;
 
 #[cfg(test)]
 mod tests;

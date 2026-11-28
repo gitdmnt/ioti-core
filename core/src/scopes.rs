@@ -16,7 +16,7 @@ pub const ALL: &str = "all";
 /// One thread: its id.
 pub const THREAD: &str = "thread";
 /// The ioti app's kinds that core still keys some things by (design-crate-split 7, S8): the skills' own
-/// `skills::Scope`, the MCP servers, `image_generate` and `skill_manage` go by the turn's bot, and
+/// `skills::Scope`, the MCP servers and `image_generate` go by the turn's bot, and
 /// `memory_ops.bot_id` keeps a bot. The app registers both kinds.
 pub const BOT: &str = "bot";
 pub const PROJECT: &str = "project";
@@ -168,11 +168,6 @@ pub trait ScopeKind: Send + Sync {
     /// default every id is one.
     fn check(&self, _core: &Core, _id: i64) -> anyhow::Result<()> {
         Ok(())
-    }
-    /// Whether the skill review may fix the repository skills of scope `id` through a managed copy of them
-    /// (design-skills 7.7): the user's switch of the kind that has repository skills (the ioti app's projects).
-    fn repo_autofix(&self, _core: &Core, _id: i64) -> anyhow::Result<bool> {
-        Ok(false)
     }
     /// The worktree the work on `thread_id` reads its repository skills from (design-skills 4.2), when it has one
     /// on disk: the kind that has repository skills answers (the ioti app's projects, for a task's thread).

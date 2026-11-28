@@ -74,7 +74,7 @@ impl Db {
         conn.pragma_update(None, "secure_delete", true)?;
         // One transaction: a crash mid-migration leaves the old schema intact.
         let tx = conn.unchecked_transaction()?;
-        // A copied row may point at one copied after it (`skills.merged_into`): checked at the commit.
+        // A table set aside and copied back is pointed at by rows of others: checked at the commit.
         tx.pragma_update(None, "defer_foreign_keys", true)?;
         let memories_v1 = memories_v2_prepare(&tx)?;
         let retokenized = trigram_prepare(&tx)?;
@@ -140,24 +140,20 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skills", "stash_dir", "TEXT"),
     ("prefix_snapshots", "skills", "TEXT"),
     ("requests", "cost_known", "INTEGER NOT NULL DEFAULT 0"),
-    // SK-U2: the place a move started from, and when the user opened the line.
-    ("skill_events", "moved_from", "TEXT"),
-    ("skill_events", "opened_at", "INTEGER"),
-    // SK-P1: a repository's skill is fixed in a copy the project keeps (design-skills 7.7).
-    ("skills", "repo_hash", "TEXT"),
 ];
 
-/// Core's tables set aside before the transaction: the old `skill_events` and the S4 shapes.
+/// Core's tables set aside before the transaction: the S4 shapes, then the `skills` of before skills were plain
+/// files.
 fn core_before(conn: &Connection) -> anyhow::Result<()> {
-    skill_events_v2_set_aside(conn)?;
-    s4_set_aside(conn, &S4_TABLES)
+    s4_set_aside(conn, &S4_TABLES)?;
+    skills_plain_set_aside(conn)
 }
 
 /// Core's tables reshaped. The M10 memories and the trigram indexes are `Db::init_with`'s: their steps wrap every
 /// schema's.
 fn core_migrate(conn: &Connection) -> anyhow::Result<()> {
-    skill_events_v2_copy(conn)?;
     s4_copy(conn)?;
+    skills_plain_copy(conn)?;
     s4_requests(conn)?;
     requests_quota_cost(conn)
 }
@@ -226,41 +222,124 @@ pub fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// `skill_events` from task #100 allowed only the actions and actors of the first writes; its action `CHECK` now
-/// holds the full design-skills 4.4 list. A check cannot be altered, so the old table is set aside as
-/// `skill_events_v1` (foreign keys off, as in `m16_set_aside`, so `skill_versions` keeps referencing
-/// `skill_events`), the schema makes the new one and `skill_events_v2_copy` moves the rows over, ids kept.
-fn skill_events_v2_set_aside(conn: &Connection) -> anyhow::Result<()> {
-    let sql: Option<String> = conn
+/// Skills became plain files (task #444): the history (`skill_events`, `skill_versions`), the old names
+/// (`skill_aliases`), the managed kind, the project's copies of repository skills (`repo_hash`) and merging
+/// (`merged_into`) went. A check cannot be altered, so a `skills` whose kind check still holds `managed` is set
+/// aside as `skills_v1` like `s4_set_aside` (foreign keys off and the legacy rename, so `skill_reads` and the
+/// host's tables keep pointing at `skills`), and `skills_plain_copy` moves the rows over, ids kept.
+fn skills_plain_set_aside(conn: &Connection) -> anyhow::Result<()> {
+    let sql: String = conn
         .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'skill_events'",
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'skills'",
             [],
             |r| r.get(0),
         )
-        .ok();
-    if !sql.is_some_and(|s| !s.contains("'merged'")) || has_table(conn, "skill_events_v1")? {
+        .unwrap_or_default();
+    if !sql.contains("'managed'") || has_table(conn, "skills_v1")? {
         return Ok(());
     }
     conn.pragma_update(None, "foreign_keys", false)?;
     conn.pragma_update(None, "legacy_alter_table", true)?;
     let renamed = conn.execute_batch(
         "BEGIN;
-         DROP INDEX IF EXISTS skill_events_skill;
-         ALTER TABLE skill_events RENAME TO skill_events_v1;
+         DROP INDEX IF EXISTS skills_name;
+         ALTER TABLE skills RENAME TO skills_v1;
          COMMIT;",
     );
+    if renamed.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
     conn.pragma_update(None, "legacy_alter_table", false)?;
     Ok(renamed?)
 }
 
-fn skill_events_v2_copy(conn: &Connection) -> anyhow::Result<()> {
-    if has_table(conn, "skill_events_v1")? {
+/// The columns of a `skills` row copied from a table with the managed kind (`skills_v1`, `skills_s3`). A managed
+/// skill (under `skills-managed/`, no longer read) keeps its row as a missing skill of the kind of its scope, so
+/// discovery moves the row, switches and reads with it, when the skill turns up with the same name and text in
+/// a repository or a bot's directory (7.4). A merged skill was put away by curation, as an unused one is.
+fn skills_without_managed() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "kind",
+            "CASE WHEN kind = 'managed' THEN CASE scope_kind WHEN 'bot' THEN 'bot' WHEN 'project' THEN 'repo' \
+             ELSE 'shared' END ELSE kind END"
+                .into(),
+        ),
+        (
+            "missing_at",
+            "CASE WHEN kind = 'managed' AND state <> 'archived' \
+             THEN COALESCE(missing_at, CAST(strftime('%s', 'now') AS INTEGER) * 1000) ELSE missing_at END"
+                .into(),
+        ),
+        (
+            "archive_reason",
+            "CASE archive_reason WHEN 'merged' THEN 'unused' WHEN 'project_removed' THEN 'scope_removed' \
+             ELSE archive_reason END"
+                .into(),
+        ),
+    ]
+}
+
+/// Moves the rows `skills_plain_set_aside` put aside and drops the skill tables that went.
+fn skills_plain_copy(conn: &Connection) -> anyhow::Result<()> {
+    if has_table(conn, "skills_v1")? {
+        copy_columns(
+            conn,
+            "skills_v1",
+            "skills",
+            &skills_without_managed(),
+            "ORDER BY id",
+        )?;
+        // A managed skill already moved into its project's repository or its bot's directory (or one that stood in
+        // for its repository's skill) found there a row of its own: the reads, the counts, the pin and the lock go
+        // to that row, which the managed one was the same skill as.
         conn.execute_batch(
-            "INSERT INTO skill_events(id, ts, skill_id, name, action, actor, group_id, summary)
-               SELECT id, ts, skill_id, name, action, actor, group_id, summary FROM skill_events_v1 ORDER BY id;
-             DROP TABLE skill_events_v1;",
+            "CREATE TEMP TABLE skills_merge AS
+               SELECT m.id AS old, (SELECT o.id FROM skills_v1 o
+                   WHERE o.kind <> 'managed' AND o.name = m.name AND o.scope_kind = m.scope_kind
+                     AND o.scope_id = m.scope_id AND o.missing_at IS NULL AND o.state <> 'archived'
+                   ORDER BY o.priority, o.id LIMIT 1) AS new
+               FROM skills_v1 m WHERE m.kind = 'managed' AND m.state <> 'archived';
+             DELETE FROM skills_merge WHERE new IS NULL;",
+        )?;
+        // Every row pointing at the managed one (the reads, and the host's tables) points at the other from now.
+        let pointing: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT m.name, f.\"from\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f
+                  WHERE m.type = 'table' AND f.\"table\" = 'skills' AND m.name NOT IN ('skills', 'skills_v1')",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (table, col) in pointing {
+            conn.execute_batch(&format!(
+                "UPDATE OR IGNORE \"{table}\" SET \"{col}\" = (SELECT new FROM skills_merge WHERE old = \"{col}\")
+                   WHERE \"{col}\" IN (SELECT old FROM skills_merge);"
+            ))?;
+        }
+        conn.execute_batch(
+            "UPDATE skills SET
+               read_count = read_count + (SELECT SUM(v.read_count) FROM skills v JOIN skills_merge g ON g.old = v.id
+                 WHERE g.new = skills.id),
+               last_read_at = (SELECT MAX(t) FROM (SELECT skills.last_read_at AS t UNION ALL
+                 SELECT v.last_read_at FROM skills v JOIN skills_merge g ON g.old = v.id WHERE g.new = skills.id)),
+               pinned = pinned OR (SELECT MAX(v.pinned) FROM skills v JOIN skills_merge g ON g.old = v.id
+                 WHERE g.new = skills.id),
+               locked = locked OR (SELECT MAX(v.locked) FROM skills v JOIN skills_merge g ON g.old = v.id
+                 WHERE g.new = skills.id)
+               WHERE id IN (SELECT new FROM skills_merge);
+             DELETE FROM skills WHERE id IN (SELECT old FROM skills_merge);
+             DROP TABLE skills_merge;
+             DROP TABLE skills_v1;",
         )?;
     }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS skill_versions;
+         DROP TABLE IF EXISTS skill_events_v1;
+         DROP TABLE IF EXISTS skill_events_s3;
+         DROP TABLE IF EXISTS skill_events;
+         DROP TABLE IF EXISTS skill_aliases_s3;
+         DROP TABLE IF EXISTS skill_aliases;",
+    )?;
     Ok(())
 }
 
@@ -272,13 +351,7 @@ fn skill_events_v2_copy(conn: &Connection) -> anyhow::Result<()> {
 /// table and triggers, go first: the schema makes them again under the same names (the copy fills the index).
 /// A `<table>_s3` marks a migration a crash left half done.
 /// Core's; the app sets aside `routines` and `queued_inputs` (`app::schema`), which pointed at its bots.
-const S4_TABLES: [&str; 5] = [
-    "memories",
-    "memory_triggers",
-    "skills",
-    "skill_events",
-    "skill_aliases",
-];
+const S4_TABLES: [&str; 3] = ["memories", "memory_triggers", "skills"];
 
 /// Whether `table` has the shape before S4 (a table that is not there has none).
 fn before_s4(conn: &Connection, table: &str) -> anyhow::Result<bool> {
@@ -294,8 +367,6 @@ fn before_s4(conn: &Connection, table: &str) -> anyhow::Result<bool> {
         "memories" => has_column(conn, table, "bot_id")? && has_column(conn, table, "visibility")?,
         "memory_triggers" => sql.contains("CHECK (target_kind"),
         "skills" => has_column(conn, table, "created_task")?,
-        "skill_events" => has_column(conn, table, "task_id")?,
-        "skill_aliases" => sql.contains("CHECK (scope_kind"),
         _ => has_column(conn, table, "bot_id")?,
     })
 }
@@ -420,52 +491,17 @@ fn s4_copy(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch("DROP TABLE memory_triggers_s3")?;
     }
     if has_table(conn, "skills_s3")? {
-        copy_columns(
-            conn,
-            "skills_s3",
-            "skills",
-            &[
-                ("scope_id", "COALESCE(scope_id, 0)".into()),
-                (
-                    "created_by_kind",
-                    "CASE WHEN created_task IS NOT NULL THEN 'task' END".into(),
-                ),
-                ("created_by_id", "created_task".into()),
-                (
-                    "archive_reason",
-                    "CASE archive_reason WHEN 'project_removed' THEN 'scope_removed' ELSE archive_reason END"
-                        .into(),
-                ),
-            ],
-            "ORDER BY id",
-        )?;
+        let mut exprs = skills_without_managed();
+        exprs.extend([
+            ("scope_id", "COALESCE(scope_id, 0)".into()),
+            (
+                "created_by_kind",
+                "CASE WHEN created_task IS NOT NULL THEN 'task' END".into(),
+            ),
+            ("created_by_id", "created_task".into()),
+        ]);
+        copy_columns(conn, "skills_s3", "skills", &exprs, "ORDER BY id")?;
         conn.execute_batch("DROP TABLE skills_s3")?;
-    }
-    if has_table(conn, "skill_events_s3")? {
-        copy_columns(
-            conn,
-            "skill_events_s3",
-            "skill_events",
-            &[
-                (
-                    "origin_kind",
-                    "CASE WHEN task_id IS NOT NULL THEN 'task' END".into(),
-                ),
-                ("origin_id", "task_id".into()),
-            ],
-            "ORDER BY id",
-        )?;
-        conn.execute_batch("DROP TABLE skill_events_s3")?;
-    }
-    if has_table(conn, "skill_aliases_s3")? {
-        copy_columns(
-            conn,
-            "skill_aliases_s3",
-            "skill_aliases",
-            &[("scope_id", "COALESCE(scope_id, 0)".into())],
-            "ORDER BY id",
-        )?;
-        conn.execute_batch("DROP TABLE skill_aliases_s3")?;
     }
     Ok(())
 }
@@ -687,56 +723,112 @@ mod tests {
         super::Db::open_in_memory().unwrap();
     }
 
+    /// The `skills` of before task #444: the history, the old names and the managed kind go, the rows and their
+    /// reads stay (ids kept), a managed skill's row is a missing one of its scope's kind.
     #[test]
-    fn skill_events_get_the_full_action_list_and_keep_their_rows() {
-        let conn = Connection::open_in_memory().unwrap();
+    fn skills_become_plain_files_and_keep_their_rows_and_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness.db");
+        let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        // The task #100 shape: few actions.
-        let old = include_str!("../schema/50_skills.sql")
-            .replace(
-                "CHECK (action IN ('created','patched','merged','archived','restored','reverted','promoted',\n    'purged','external_changed','renamed','stale'))",
-                "CHECK (action IN ('created','patched','promoted','reverted','external_changed'))",
-            );
-        assert!(old.contains(
-            "CHECK (action IN ('created','patched','promoted','reverted','external_changed'))"
-        ));
         conn.execute_batch(include_str!("../schema/00_core.sql"))
             .unwrap();
-        conn.execute_batch(&old).unwrap();
+        conn.execute_batch(include_str!("testdata/skills_before_plain.sql"))
+            .unwrap();
         conn.execute_batch(
-            "INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at) VALUES (1, 'shared', 'all', 0, 's', '/s', 0);
+            "INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at, pinned, locked, read_count)
+               VALUES (1, 'shared', 'all', 0, 's', '/s', 0, 1, 1, 2);
+             INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at, repo_hash, priority)
+               VALUES (2, 'managed', 'project', 4, 'p', '/m/project-4/p', 0, 'h', -1);
+             INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at, merged_into, state,
+                 archive_reason, missing_at)
+               VALUES (3, 'managed', 'bot', 7, 'b', '/m/.archive/bot-7/b', 0, 1, 'archived', 'merged', NULL);
+             INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at)
+               VALUES (4, 'managed', 'bot', 7, 'c', '/m/bot-7/c', 0);
+             INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at, read_count, last_read_at)
+               VALUES (5, 'managed', 'project', 4, 'q', '/m/project-4/q', 0, 2, 9);
+             INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at, read_count, last_read_at)
+               VALUES (6, 'repo', 'project', 4, 'q', '/r/.agents/skills/q', 0, 1, 5);
+             INSERT INTO skill_reads(ts, skill_id) VALUES (1, 1), (2, 2), (3, 2), (5, 6), (8, 5), (9, 5);
              INSERT INTO skill_events(id, ts, skill_id, name, action, actor) VALUES (7, 1, 1, 's', 'created', 'user');
-             INSERT INTO skill_versions(event_id, skill_id, rel_path, existed) VALUES (7, 1, 'SKILL.md', 0);",
+             INSERT INTO skill_versions(event_id, skill_id, rel_path, existed) VALUES (7, 1, 'SKILL.md', 0);
+             INSERT INTO skill_aliases(skill_id, alias, scope_kind, scope_id, reason, created_at)
+               VALUES (1, 'old', 'all', 0, 'renamed', 0);",
         )
         .unwrap();
         let db = super::Db::init_with(conn, &[]).unwrap();
-        db.with(|c| {
-            let sql: String = c.query_row(
-                "SELECT sql FROM sqlite_master WHERE name = 'skill_versions'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert!(sql.contains("REFERENCES skill_events(id)"), "{sql}");
-            assert!(!super::has_table(c, "skill_events_v1")?);
-            let n: i64 = c.query_row(
-                "SELECT COUNT(*) FROM skill_versions v JOIN skill_events e ON e.id = v.event_id",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(n, 1);
-            c.execute(
-                "INSERT INTO skill_events(ts, skill_id, name, action, actor) VALUES (2, 1, 's', 'archived', 'curator')",
-                [],
-            )?;
-            let idx: i64 = c.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'skill_events_skill' AND tbl_name = 'skill_events'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(idx, 1);
-            Ok(())
-        })
-        .unwrap();
+        let check = |db: &super::Db| {
+            db.with(|c| {
+                for gone in [
+                    "skill_events",
+                    "skill_versions",
+                    "skill_aliases",
+                    "skills_v1",
+                ] {
+                    assert!(!super::has_table(c, gone)?, "{gone}");
+                }
+                for gone in ["repo_hash", "merged_into"] {
+                    assert!(!super::has_column(c, "skills", gone)?, "{gone}");
+                }
+                let sql: String = c.query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = 'skill_reads'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(sql.contains("REFERENCES skills(id)"), "{sql}");
+                type Row = (i64, String, bool, bool, bool, i64, Option<String>);
+                let rows: Vec<Row> = c
+                    .prepare(
+                        "SELECT id, kind, missing_at IS NOT NULL, pinned, locked, read_count, archive_reason
+                           FROM skills ORDER BY id",
+                    )?
+                    .query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(
+                    rows,
+                    vec![
+                        (1, "shared".into(), false, true, true, 2, None),
+                        (2, "repo".into(), true, false, false, 0, None),
+                        (3, "bot".into(), false, false, false, 0, Some("unused".into())),
+                        (4, "bot".into(), true, false, false, 0, None),
+                        // The managed `q` already moved into the repository: its row goes, its reads follow.
+                        (6, "repo".into(), false, false, false, 3, None),
+                    ]
+                );
+                let reads: i64 = c.query_row("SELECT COUNT(*) FROM skill_reads", [], |r| r.get(0))?;
+                assert_eq!(reads, 6);
+                let moved: (i64, i64) = c.query_row(
+                    "SELECT COUNT(*), (SELECT last_read_at FROM skills WHERE id = 6) FROM skill_reads WHERE skill_id = 6",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(moved, (3, 9));
+                let idx: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'skills_name' AND tbl_name = 'skills'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(idx, 1);
+                let bad: i64 = c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+                assert_eq!(bad, 0);
+                Ok(())
+            })
+            .unwrap()
+        };
+        check(&db);
+        drop(db);
+        // The migration runs once: the new shape opens as it is.
+        check(&super::Db::open(&path).unwrap());
     }
 
     /// a foreign key names, and none of the ioti app's.
@@ -802,8 +894,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("harness.db");
         std::fs::copy(&path, &copy).unwrap();
-        let (current, had_known, shape, tables, amounts) = {
+        let (current, had_known, shape, tables, amounts, merged) = {
             let c = Connection::open(&copy).unwrap();
+            // Managed skills already moved next to a row of their own: their rows go (`skills_plain_copy`).
+            let merged: i64 = if super::has_column(&c, "skills", "repo_hash").unwrap() {
+                c.query_row(
+                    "SELECT COUNT(*) FROM skills m WHERE m.kind = 'managed' AND m.state <> 'archived' AND EXISTS
+                       (SELECT 1 FROM skills o WHERE o.kind <> 'managed' AND o.name = m.name
+                          AND o.scope_kind = m.scope_kind AND o.scope_id = m.scope_id AND o.missing_at IS NULL
+                          AND o.state <> 'archived')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            } else {
+                0
+            };
             let current = !super::has_column(&c, "memories", "bot_id").unwrap()
                 && !super::has_column(&c, "threads", "kind").unwrap();
             let had_known = super::has_column(&c, "requests", "cost_known").unwrap();
@@ -817,6 +923,7 @@ mod tests {
                 schema_sql(&c),
                 table_counts(&c),
                 amounts,
+                merged,
             )
         };
         assert!(
@@ -825,10 +932,39 @@ mod tests {
         );
         super::Db::open(&copy).unwrap();
         let c = Connection::open(&copy).unwrap();
-        if had_known {
+        // Before task #444 the skills had a history; it goes, and `skills` is made again with its rows.
+        let skill_table = |name: &str| name.starts_with("skill");
+        let plain = !tables.iter().any(|(t, _)| t == "skill_events");
+        if had_known && plain {
             assert_eq!(schema_sql(&c), shape);
         }
-        assert_eq!(table_counts(&c), tables);
+        if had_known && !plain {
+            let others = |v: Vec<(String, String, Option<String>)>| -> Vec<_> {
+                v.into_iter().filter(|(_, n, _)| !skill_table(n)).collect()
+            };
+            assert_eq!(others(schema_sql(&c)), others(shape.clone()));
+        }
+        let after = table_counts(&c);
+        let keep = |v: &[(String, i64)], merged: i64| -> Vec<(String, i64)> {
+            v.iter()
+                .filter(|(t, _)| {
+                    !["skill_events", "skill_versions", "skill_aliases"].contains(&t.as_str())
+                })
+                .map(|(t, n)| (t.clone(), if t == "skills" { n - merged } else { *n }))
+                .collect()
+        };
+        assert_eq!(keep(&after, 0), keep(&tables, merged));
+        for gone in ["skill_events", "skill_versions", "skill_aliases"] {
+            assert!(!super::has_table(&c, gone).unwrap(), "{gone}");
+        }
+        let managed: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM skills WHERE dir LIKE '%/skills-managed/%' AND missing_at IS NULL AND state <> 'archived'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(managed, 0, "a managed skill's row is a missing one");
         let after: (i64, f64, f64) = c.query_row(
             "SELECT COUNT(*), COALESCE(SUM(cost_total), 0), COALESCE(SUM(cost_no_cache), 0) FROM requests", [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

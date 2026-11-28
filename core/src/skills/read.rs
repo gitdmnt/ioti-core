@@ -119,13 +119,9 @@ pub fn render_section(core: &Core, view: View) -> (String, Listing) {
 }
 
 /// The skill `view` gets under `name`: the strongest of that name (4.2), disabled or not. Scans once more before
-/// giving up, so a skill put down since the last scan is found. A name a skill had before leads to that skill.
+/// giving up, so a skill put down since the last scan is found. A skill of that name that does not load is named
+/// with the reason, so whoever just wrote it sees what to fix.
 pub fn find(core: &Core, view: View, name: &str) -> Result<Skill, String> {
-    find_aliased(core, view, name).map(|(s, _)| s)
-}
-
-/// `find`, saying when `name` was an old name of the skill found (7.8): true = found through `skill_aliases`.
-pub fn find_aliased(core: &Core, view: View, name: &str) -> Result<(Skill, bool), String> {
     let name = name.trim();
     for attempt in 0..2 {
         let all = core.db.with(|c| list(c)).map_err(|e| format!("{e:#}"))?;
@@ -134,18 +130,17 @@ pub fn find_aliased(core: &Core, view: View, name: &str) -> Result<(Skill, bool)
             .find(|r| r.skill.name == name && r.shadowed_by.is_none())
             .map(|r| r.skill.clone());
         if let Some(s) = found {
-            return Ok((s, false));
+            return Ok(s);
         }
         if attempt == 1 {
-            // A real skill of that name wins; only then the names skills had before, the newest first.
-            let old = core
-                .db
-                .with(|c| aliases_seen(c, &all, view))
-                .map_err(|e| format!("{e:#}"))?;
-            if let Some(a) = old.iter().find(|a| a.alias == name)
-                && let Some(s) = all.iter().find(|s| s.id == a.skill_id)
-            {
-                return Ok((s.clone(), true));
+            if let Some(s) = all.iter().find(|s| {
+                s.name == name && s.problem.is_some() && s.missing_at.is_none() && in_view(s, view)
+            }) {
+                return Err(format!(
+                    "The skill `{name}` in {} does not load: {}. Fix its {SKILL_FILE}; it is checked again when it changes.",
+                    s.dir,
+                    s.problem.as_deref().unwrap_or_default()
+                ));
             }
             let mut names: Vec<&str> = resolve(&all, view)
                 .into_iter()
@@ -223,7 +218,7 @@ pub fn inside(dir: &Path, rel: &str) -> Result<PathBuf, String> {
 
 /// What the `skill` tool returns: the body of `SKILL.md` (frontmatter off) with the directory and the other
 /// files, or one supporting `file`. Counts the read. A task that works in a worktree reads its repository's
-/// skills from that worktree (4.2); the project's copy of one, once there is one, is read in its place (7.7).
+/// skills from that worktree (4.2).
 pub fn read(
     core: &Core,
     view: View,
@@ -248,7 +243,7 @@ pub fn read_in(
     file: Option<&str>,
     tree: Option<&Tree>,
 ) -> Result<String, String> {
-    let (skill, aliased) = find_aliased(core, view, name)?;
+    let skill = find(core, view, name)?;
     if skill.disabled {
         return Err(format!(
             "The skill `{}` is switched off by the user; it cannot be read.",
@@ -280,13 +275,6 @@ pub fn read_in(
                 .map_err(|e| format!("cannot read {SKILL_FILE} of `{}`: {e}", skill.name))?;
             let body = parse_frontmatter(&raw).map_or(raw.as_str(), |(_, b)| b);
             let mut out = format!("# Skill `{}`\nDirectory: {}\n", skill.name, dir.display());
-            if aliased {
-                out.push_str(&format!(
-                    "`{}` is now `{}`: use the new name from here on.\n",
-                    name.trim(),
-                    skill.name
-                ));
-            }
             let files = files_of(&dir);
             if !files.is_empty() {
                 out.push_str("Other files (read with `file`):\n");
@@ -341,9 +329,6 @@ pub struct Entry {
     /// Days a task ran where the skill is seen since it was last read (8.2); filled in by the caller that asks
     /// for it (`skills_curate::idle_days`), None otherwise and for skills the clock does not run for.
     pub idle_days: Option<i64>,
-    /// A project's copy of its repository's skill (`repo_hash`) whose source changed after it was copied: the
-    /// copy still hides it (7.7).
-    pub repo_changed: bool,
 }
 
 pub(super) fn loadable(s: &Skill) -> bool {
@@ -377,17 +362,7 @@ pub fn entries(skills: Vec<Skill>) -> Vec<Entry> {
             } else {
                 Vec::new()
             };
-            let repo_changed = s.repo_hash.as_ref().is_some_and(|copied| {
-                skills.iter().any(|o| {
-                    o.kind == Kind::Repo
-                        && o.scope() == s.scope()
-                        && o.name == s.name
-                        && loadable(o)
-                        && o.hash != *copied
-                })
-            });
             Entry {
-                repo_changed,
                 skill: s.clone(),
                 shadowed_by,
                 overridden_by,
@@ -402,8 +377,6 @@ pub fn entries(skills: Vec<Skill>) -> Vec<Entry> {
 pub struct Peek {
     pub text: String,
     pub files: Vec<String>,
-    /// The names it had before, newest first (7.8); the user frees them here.
-    pub aliases: Vec<String>,
 }
 
 pub fn peek(core: &Core, id: i64) -> anyhow::Result<Peek> {
@@ -421,7 +394,6 @@ pub fn peek(core: &Core, id: i64) -> anyhow::Result<Peek> {
     Ok(Peek {
         text: std::fs::read_to_string(&path)?,
         files: files_of(&dir),
-        aliases: core.db.with(|c| aliases_of(c, id))?,
     })
 }
 

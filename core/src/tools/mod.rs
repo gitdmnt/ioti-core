@@ -51,8 +51,8 @@ fn web_env(core: &Core, model: Option<Model>) -> ioti_web::WebEnv {
 /// Registers the base tools (design-crate-split 5.2) on `reg`: read, write, edit, grep, glob (confined to
 /// `ToolCx::cwd`), `bash` (following the `sandbox` setting), web_search, web_fetch (public addresses only in a
 /// channel, `ioti_web::guard`), image_generate, the memory tools over the bot's memories and the projects it leads
-/// (described without USER.md in a channel, design-multi-speaker 4.1), skill, skill_manage, the routine tools over
-/// the bot's own routines, and the MCP servers assigned to the bot.
+/// (described without USER.md in a channel, design-multi-speaker 4.1), skill (read only in a channel), the routine
+/// tools over the bot's own routines, and the MCP servers assigned to the bot.
 pub fn register_base(reg: &ToolRegistry) {
     reg.register("read", make(|_, _| Some(Arc::new(fs::Read))));
     reg.register("write", make(|_, _| Some(Arc::new(fs::Write))));
@@ -117,16 +117,11 @@ pub fn register_base(reg: &ToolRegistry) {
             let view = crate::skills::View::of_turn(core, turn)
                 .inspect_err(|e| tracing::warn!("skill: the turn's skills: {e:#}"))
                 .ok()?;
-            Some(skill_view_tool(core, view))
-        }),
-    );
-    reg.register(
-        "skill_manage",
-        make(|core, turn| {
-            Some(skill_manage_tool(
-                core,
-                crate::scopes::turn_bot(core, turn).unwrap_or_default(),
-            ))
+            Some(Arc::new(skills::Read {
+                core: core.clone(),
+                view,
+                rename: turn.channel.is_none(),
+            }))
         }),
     );
     for name in routines::NAMES {
@@ -163,7 +158,7 @@ fn memory_tool<T: Tool + memory::Describe + 'static>(
     })
 }
 
-/// `skill`: reads the skills the bot sees, plus the ones of `project` for a task in one.
+/// `skill`: reads (and renames) the skills the bot sees, plus the ones of `project` for a task in one.
 pub fn skill_tool(core: &Arc<Core>, bot_id: i64, project: Option<i64>) -> Arc<dyn Tool> {
     skill_view_tool(
         core,
@@ -174,47 +169,21 @@ pub fn skill_tool(core: &Arc<Core>, bot_id: i64, project: Option<i64>) -> Arc<dy
     )
 }
 
-/// `skill` over the skills of `view`.
+/// `skill` over the skills of `view`, with `rename`.
 pub fn skill_view_tool(core: &Arc<Core>, view: crate::skills::View) -> Arc<dyn Tool> {
     Arc::new(skills::Read {
         core: core.clone(),
         view,
+        rename: true,
     })
 }
 
-/// `skill_manage`: the bot writes its own and the global skills (the bot's own thread only).
-pub fn skill_manage_tool(core: &Arc<Core>, bot_id: i64) -> Arc<dyn Tool> {
-    Arc::new(skills::Manage {
-        core: core.clone(),
-        actor: crate::skills::Actor::Bot(bot_id),
-    })
-}
-
-/// `skill_manage` of the review after `task` (design-skills 6.4): makes managed skills for the task's project
-/// (else its bot) and changes the managed ones the task sees.
-pub fn review_manage_tool(
-    core: &Arc<Core>,
-    bot: i64,
-    task: i64,
-    project: Option<i64>,
-) -> Arc<dyn Tool> {
-    Arc::new(skills::Manage {
-        core: core.clone(),
-        actor: crate::skills::Actor::Review { bot, task, project },
-    })
-}
-
-/// What the review after `task` may run (design-skills 6.4): `skill`, `skill_manage`, `memory_search` and
-/// `memory_get`, with the definitions the task's own list has.
-pub fn review_tools(
-    core: &Arc<Core>,
-    bot: i64,
-    task: i64,
-    project: Option<i64>,
-) -> Vec<Arc<dyn Tool>> {
+/// What the review after a task of `bot` in `project` may run from core (design-skills 6.4): `skill`,
+/// `memory_search` and `memory_get`, with the definitions the task's own list has. It writes skills with the file
+/// tools the host gives it.
+pub fn review_tools(core: &Arc<Core>, bot: i64, project: Option<i64>) -> Vec<Arc<dyn Tool>> {
     vec![
         skill_tool(core, bot, project),
-        review_manage_tool(core, bot, task, project),
         Arc::new(memory::Search { core: core.clone() }),
         Arc::new(memory::Get { core: core.clone() }),
     ]

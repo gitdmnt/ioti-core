@@ -1099,13 +1099,12 @@ pub mod testutil {
         /// thread -> (bot, project of the task)
         threads: std::sync::Mutex<std::collections::BTreeMap<i64, (i64, Option<i64>)>>,
         bots: std::sync::Mutex<Vec<i64>>,
-        /// id -> (main checkout, the switch, the worktree of each task thread)
+        /// id -> (main checkout, the worktree of each task thread)
         projects: std::sync::Mutex<std::collections::BTreeMap<i64, AppProject>>,
     }
 
     struct AppProject {
         path: std::path::PathBuf,
-        autofix: bool,
         trees: std::collections::BTreeMap<i64, std::path::PathBuf>,
     }
 
@@ -1147,7 +1146,7 @@ pub mod testutil {
                 .insert(thread_id, (bot, project));
         }
 
-        /// Project `id` with its main checkout at `path`, the switch on.
+        /// Project `id` with its main checkout at `path`.
         pub fn project(&self, id: i64, path: &std::path::Path) {
             self.projects
                 .lock()
@@ -1155,16 +1154,8 @@ pub mod testutil {
                 .entry(id)
                 .or_insert(AppProject {
                     path: path.to_path_buf(),
-                    autofix: true,
                     trees: Default::default(),
                 });
-        }
-
-        /// The switch of project `id`'s repository skills.
-        pub fn set_autofix(&self, id: i64, on: bool) {
-            if let Some(p) = self.projects.lock().unwrap().get_mut(&id) {
-                p.autofix = on;
-            }
         }
 
         /// The task on `thread_id` works in project `id`'s worktree `dir`.
@@ -1251,12 +1242,12 @@ pub mod testutil {
                 prefix: false,
             }
         }
-        fn skill_roots(&self, core: &Core) -> anyhow::Result<Vec<crate::skills::Root>> {
+        fn skill_roots(&self, _core: &Core) -> anyhow::Result<Vec<crate::skills::Root>> {
             let projects: Vec<(i64, std::path::PathBuf)> = (self.0.projects.lock().unwrap())
                 .iter()
                 .map(|(id, p)| (*id, p.path.clone()))
                 .collect();
-            Ok(crate::skills::project_roots(&core.data_dir, &projects))
+            Ok(crate::skills::project_roots(&projects))
         }
         fn check(&self, _: &Core, id: i64) -> anyhow::Result<()> {
             anyhow::ensure!(
@@ -1264,15 +1255,6 @@ pub mod testutil {
                 "project {id}"
             );
             Ok(())
-        }
-        fn repo_autofix(&self, _: &Core, id: i64) -> anyhow::Result<bool> {
-            Ok(self
-                .0
-                .projects
-                .lock()
-                .unwrap()
-                .get(&id)
-                .is_some_and(|p| p.autofix))
         }
         fn worktree(
             &self,
