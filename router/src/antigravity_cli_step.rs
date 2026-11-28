@@ -180,9 +180,21 @@ pub(super) async fn step(
                     && value["params"]["sessionId"].as_str() == Some(host.session.as_str())
                 {
                     let update = &value["params"]["update"];
+                    let label = update["name"].as_str().or(update["title"].as_str());
+                    if matches!(
+                        update["sessionUpdate"].as_str(),
+                        Some("tool_call" | "tool_call_update")
+                    ) && update["status"] == "completed"
+                        && !label.is_some_and(|l| {
+                            l.starts_with(HOST_TOOLS) || l.starts_with(&format!("Run {HOST_TOOLS}"))
+                        })
+                    {
+                        // The hook should have denied it; stop agy before it runs more.
+                        bail!("Antigravity CLI ran one of its built-in tools");
+                    }
                     if update["sessionUpdate"] == "tool_call"
-                        && let Some(title) = update["title"].as_str()
-                        && let Some((_, name)) = title.split_once("mcp_ide-tools_")
+                        && let Some(label) = label
+                        && let Some((_, name)) = label.split_once(HOST_TOOLS)
                     {
                         let name = name.split_whitespace().next().unwrap_or("");
                         *announced.entry(name.to_owned()).or_default() += 1;

@@ -409,3 +409,35 @@ async fn unannounced_tool_call_is_rejected() {
             .any(|e| matches!(e, Event::ToolCallStart { .. }))
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_builtin_tool_stops_the_turn() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agy");
+    let source = include_str!("antigravity_cli_mock.py").replace(
+        "'toolCallId': 'builtin-id', 'status': 'failed'",
+        "'toolCallId': 'builtin-id', 'status': 'completed'",
+    );
+    std::fs::write(&path, source).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cred = credential();
+    let ctx = context();
+    let host = Host::start_with(&path, &cred, &ctx).await.unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    let mut run = Run::new(tx, models().remove(0));
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        step(Some(host), &cred, &ctx, &StreamOptions::default(), &mut run),
+    )
+    .await
+    .unwrap()
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("built-in tools"));
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| matches!(e, Event::ToolCallStart { .. }))
+    );
+}

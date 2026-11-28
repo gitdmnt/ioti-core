@@ -29,7 +29,10 @@ use crate::{
     Usage,
 };
 
-const AGENT: &str = "---\nname: bridge\ndescription: Host-provided system prompt and tools.\nmainAgent: true\nsubagent: false\ntools: []\ninheritCustomizations: false\nexcludeDefaultComponents: true\n---\n";
+/// Prefix agy gives the tools of the host's `ide-tools` MCP server, both in the
+/// model's tool list and in the tool name a `PreToolUse` hook matches.
+const HOST_TOOLS: &str = "mcp_ide-tools_";
+const NOTE: &str = "Antigravity's built-in tools are blocked in this session. Call only the tools whose names start with mcp_ide-tools_.";
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(300);
 
@@ -216,15 +219,23 @@ impl Host {
             &json!({"token":{"access_token":cred.access,"refresh_token":cred.refresh,"token_type":"Bearer","expiry":expiry},"auth_method":"consumer","id_token_email":cred.email}),
         )?;
         write_private(&token_dir.join("antigravity-oauth-token"), &bytes)?;
-        let agent = dir.path().join("config/agents");
-        std::fs::create_dir_all(&agent)?;
-        write_private(&agent.join("bridge.md"), AGENT.as_bytes())?;
+        // agy 1.5.17 and later bill every `--agent` Markdown agent as `custom_agent`
+        // at four times the quota, so the default agent runs here. A global
+        // `PreToolUse` hook denies every tool outside the host's MCP server; agy
+        // treats a failing hook as a denial too. The empty workspace keeps project
+        // rules, hooks and MCP servers of the caller's directory out of the session.
+        let config = dir.path().join("config");
+        std::fs::create_dir(&config)?;
+        write_private(&config.join("hooks.json"), &serde_json::to_vec(&hooks())?)?;
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port().to_string();
         let mut child = crate::antigravity_cli_binary::command(binary)
-            .args(["acp", "--agent", "bridge", "--gemini-dir"])
+            .args(["acp", "--gemini-dir"])
             .arg(dir.path())
             .args(["--ide-mcp-port", &port, "--dangerously-skip-permissions"])
+            .current_dir(&workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -269,11 +280,12 @@ impl Host {
         };
         let init = host.request("initialize", json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bridge","title":"Host tool bridge","version":"1"}})).await?;
         host.wait_response(init).await?;
-        let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
+        let cwd = workspace.to_string_lossy().into_owned();
         let system = ctx
             .system
             .iter()
             .map(|s| s.text.as_str())
+            .chain([NOTE])
             .collect::<Vec<_>>()
             .join("\n\n");
         let create = host.request("session/new", json!({"cwd":cwd,"mcpServers":[],"_meta":{"antigravity":{"systemPrompt":{"append":system}}}})).await?;
@@ -410,6 +422,23 @@ impl Host {
         )
         .await
     }
+}
+
+/// `hooks.json` that denies every tool whose name does not start with
+/// [`HOST_TOOLS`]. The matcher is Go RE2, which has no lookahead, so it lists the
+/// names shorter than the prefix and the names that leave it at some character.
+fn hooks() -> Value {
+    let mut names = vec![format!(".{{0,{}}}", HOST_TOOLS.len() - 1)];
+    names.extend(
+        HOST_TOOLS
+            .char_indices()
+            .map(|(i, c)| format!("{}[^{c}].*", &HOST_TOOLS[..i])),
+    );
+    let deny = json!({"decision":"deny","reason":"Built-in tools are blocked in this session. Use the mcp_ide-tools_ tools."});
+    json!({"ioti-host-tools-only":{"PreToolUse":[{
+        "matcher": format!("(?s)^(?:{})$", names.join("|")),
+        "hooks": [{"type":"command","command":format!("echo '{deny}'"),"timeout":10}],
+    }]}})
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
