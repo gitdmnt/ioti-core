@@ -22,7 +22,7 @@ ioti app (Mac の Tauri アプリ) と udamanami (udasaba で動く別プロセ�
 - **入口**：チャンネルを外の世界につなぐもの。いまは Discord だけである。Rust では trait `Platform` で表し、`threads.platform` (U1 の前は `places.platform`) と `speakers.platform` の列の値 (`discord`) がその名前になる。
 - **発言**：入口が受け取った1通。Rust では `Incoming`。
 - **宛先**：入口が文を送る所。Discord ならチャンネル (Discord スレッドを含む) と、返信にするなら元の発言。Rust では `Address`。
-- **フレームワーク**：ioti-core のワークスペースにある crate。`ioti-router` (`ioti_router`、いまの `router`)、`ioti-web` (`ioti_web`、いまの `core/src/web`)、`ioti-core` (`ioti_core`、いまのパッケージ名 `harness-core`、ライブラリ名 `core_lib`)、この設計で足す `ioti-discord` (`ioti_discord`) の四つ (crate 分割の設計 3.1)。
+- **フレームワーク**：ioti-core のワークスペースにある crate。`ioti-router` (`ioti_router`、S0 の前の `router`)、`ioti-web` (`ioti_web`、S1 の前の `core/src/web`)、`ioti-core` (`ioti_core`、S0 の前のパッケージ名 `harness-core`、ライブラリ名 `core_lib`)、この設計で足す `ioti-discord` (`ioti_discord`) の四つ (crate 分割の設計 3.1)。
 - **ホスト**：フレームワークを使う実行ファイル。ioti app と udamanami の二つ。
 
 ## 1. いまの結びつき
