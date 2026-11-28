@@ -600,7 +600,8 @@ fn s4_copy_to_threads(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// S4 (5.9): `requests` says what a request worked for as a scope: a project's when it had one, else the bot's.
+/// S4 (5.9): `requests` says what a request worked for as a scope: a project's when it had one, else the bot's;
+/// a request with no thread (an image) counts for its bot.
 /// Nothing points at these columns, so they are added, filled and dropped in place.
 fn s4_requests(conn: &Connection) -> anyhow::Result<()> {
     if !has_column(conn, "requests", "bot_id")? {
@@ -614,8 +615,9 @@ fn s4_requests(conn: &Connection) -> anyhow::Result<()> {
     }
     conn.execute_batch(
         "UPDATE requests SET
-           scope_kind = CASE WHEN project_id IS NOT NULL THEN 'project' WHEN bot_id IS NOT NULL THEN 'bot' END,
-           scope_id = COALESCE(project_id, bot_id);
+           scope_kind = CASE WHEN thread_id IS NULL AND bot_id IS NOT NULL THEN 'bot'
+             WHEN project_id IS NOT NULL THEN 'project' WHEN bot_id IS NOT NULL THEN 'bot' END,
+           scope_id = CASE WHEN thread_id IS NULL AND bot_id IS NOT NULL THEN bot_id ELSE COALESCE(project_id, bot_id) END;
          ALTER TABLE requests DROP COLUMN bot_id;
          ALTER TABLE requests DROP COLUMN project_id;",
     )?;
@@ -1290,7 +1292,7 @@ mod tests {
                 "1|1|bot|1",
                 "2|3|project|5",
                 "3|NULL|bot|2",
-                "4|NULL|project|5",
+                "4|NULL|bot|1",
                 "1",
                 "1",
                 "1",
@@ -1516,7 +1518,7 @@ mod tests {
         created_by_task: i64,
         events_of_tasks: i64,
         requests_of_projects: i64,
-        /// Requests without a thread: all, and those with a project.
+        /// Requests without a thread: all, and those without a bot.
         threadless: (i64, i64),
         /// Bot -> the memory ids its memory tools see (its own, its projects', its speakers').
         seen: Vec<(i64, Vec<i64>)>,
@@ -1606,10 +1608,11 @@ mod tests {
                 skill_kinds,
                 created_by_task: n("SELECT COUNT(*) FROM skills WHERE created_task IS NOT NULL"),
                 events_of_tasks: n("SELECT COUNT(*) FROM skill_events WHERE task_id IS NOT NULL"),
-                requests_of_projects: n("SELECT COUNT(*) FROM requests WHERE project_id IS NOT NULL"),
+                requests_of_projects: n("SELECT COUNT(*) FROM requests WHERE project_id IS NOT NULL
+                                          AND (thread_id IS NOT NULL OR bot_id IS NULL)"),
                 threadless: (
                     n("SELECT COUNT(*) FROM requests WHERE thread_id IS NULL"),
-                    n("SELECT COUNT(*) FROM requests WHERE thread_id IS NULL AND project_id IS NOT NULL"),
+                    n("SELECT COUNT(*) FROM requests WHERE thread_id IS NULL AND bot_id IS NULL"),
                 ),
                 seen,
                 skills_seen,
@@ -1657,7 +1660,7 @@ mod tests {
                     n("SELECT COUNT(*) FROM requests WHERE scope_kind = 'project'"),
                     self.requests_of_projects
                 );
-                // A request without a thread keeps its bot, but the task's images, which keep their project.
+                // A request without a thread (an image, also a task's) keeps its bot.
                 assert_eq!(
                     n("SELECT COUNT(*) FROM requests WHERE thread_id IS NULL AND scope_kind = 'bot'"),
                     self.threadless.0 - self.threadless.1

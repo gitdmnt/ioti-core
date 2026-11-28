@@ -231,7 +231,7 @@ async fn draw(core: &Core, bot: &bots::Bot, subject: &str) -> anyhow::Result<Str
         cancel: None,
     };
     let result = core.llm.generate_image(&model, &req).await;
-    image::record(core, bot.id, None, &model, &result);
+    image::record(core, bot.id, &model, &result);
     let out = result?;
     let img = out
         .images

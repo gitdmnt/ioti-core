@@ -890,7 +890,7 @@ S4 の実装は、`m16_set_aside` と U1 と同じく、外部キーを切り `l
 | `skill_events` | `actor` の CHECK (`'review','curator','user','bot'`) を外す。`task_id` の外部キーを外し、`origin_kind TEXT`、`origin_id INTEGER` にする | `task_id` あり → `('task', task_id)` |
 | `routines` | `bot_id` を `thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE` に | `bots.thread_id` を引いて写す (いまは 0 行) |
 | `queued_inputs` | 同じく `thread_id` に | 同じ |
-| `requests` | `scope_kind TEXT`、`scope_id INTEGER` を足し、`bot_id` と `project_id` を消す。外部キーがないので作り直しは要らない (ADD COLUMN、UPDATE、DROP COLUMN) | `project_id` あり → `('project', project_id)`。それ以外で `bot_id` あり → `('bot', bot_id)` (ボットの会話の行も含む)。統計のボットの軸は、範囲がボットならその id、そうでなければ要求の thread を持つボット (`threads.bot_id`) から引く |
+| `requests` | `scope_kind TEXT`、`scope_id INTEGER` を足し、`bot_id` と `project_id` を消す。外部キーがないので作り直しは要らない (ADD COLUMN、UPDATE、DROP COLUMN) | `thread_id` が NULL で `bot_id` あり (画像の要求。タスクの中で作った画像も) → `('bot', bot_id)`。それ以外で `project_id` あり → `('project', project_id)`。それ以外で `bot_id` あり → `('bot', bot_id)` (ボットの会話の行も含む)。統計のボットの軸は、範囲がボットならその id、そうでなければ要求の thread を持つボット (`threads.bot_id`) から引く |
 
 `skills` を作り直すと、`skill_reads`、`skill_events`、`skill_versions`、`skill_feedback`、`skill_aliases` が `skills(id)` を指しているので、`skills` を最後に元の名前へ改めるまで外部キーを切っておく。
 `skill_events` の作り直しはいまの `skill_events_v2_set_aside` と `skill_events_v2_copy` に前例がある。
@@ -909,7 +909,7 @@ ioti app の振り返りと整理が `task` を入れ、core は表示のため�
 - 移行の前後で、`memories` の行の数が同じで、`(bot_id, project_id, speaker_id)` の組ごとの数が `(scope_kind, scope_id)` の組ごとの数に一対一で写っている。
 - `memories_fts` の検索の数が、移行の前と同じ (いまのテストの「埋め込み」の確かめと同じ)。
 - `skills` の `scope_kind` ごとの数 (設計を書いたときは `all` 18、`bot` 3、`project` 19)、`created_by_kind = 'task'` の数 (12)、`skill_events` の `origin_kind = 'task'` の数 (38) が、移行の前の数と同じ。
-- `requests` の `scope_kind = 'project'` の数が、移行の前の `project_id` のある行の数 (15,665) と同じで、`project_id` のない行にすべて `scope_kind = 'bot'` が入っている。
+- `requests` の `scope_kind = 'project'` の数が、移行の前の `project_id` のある行のうち `thread_id` のある行の数と同じで、`thread_id` のない行にすべて `scope_kind = 'bot'` が入っている。
 - `pragma_foreign_key_check` が 0 件、`PRAGMA integrity_check` が `ok`。
 - 2回目の `Db::open` が何も変えない (いまのテストと同じく2回回す)。
 
@@ -924,7 +924,7 @@ S4 で流した結果 (2026年11月28日の写し) は次のとおりである�
 | `skills` の範囲 | `all` 18、`bot` 4、`project` 21 | 同じ |
 | タスクから生まれたスキル | `created_task` 15 | `created_by_kind = 'task'` 15 |
 | タスクから出たスキルの出来事 | `task_id` 51 | `origin_kind = 'task'` 51 |
-| `requests` | 22,985 行、`project_id` あり 17,178、`thread_id` なし 1,271 (うち `project_id` あり 6) | `project` 17,178、`bot` 5,807、範囲なし 0 |
+| `requests` (写しを取り直して確かめた) | 23,117 行、`project_id` あり 17,240、`thread_id` なし 1,282 (うち `project_id` あり 6) | `project` 17,234、`bot` 5,883、範囲なし 0 |
 | `routines`、`queued_inputs` | 0、0 | 0、0 |
 | `pragma_foreign_key_check`、`integrity_check` | | 0 件、`ok` |
 
@@ -975,7 +975,7 @@ U1 を先に入れ、そのときに 5.4.8 のとおり `threads.tools` でな�
   - `scopes::forget` は記憶とツールの一覧を消してから種類の `forget` を呼ぶ。5.3 の「スキルをしまう」はしない。いまはプロジェクトのスキルを、整理 (`skills_curate`) が範囲の持ち主がいないと見てしまう (`archive_reason` は `scope_removed`) ので、二つの所でしまうことになるからである。`bots::delete` と `projects::delete` がこれを呼び、`speaker` の `forget` は想起の札を消す。
   - `skills::Scope` の列挙と `skills::View { bot, project, .. }` は、ioti app が組むので S8 まで残す。ターンの見える範囲はレジストリの `Use::Skills` から組む (`View::of_turn`)。列挙は `as_ref` と `from_columns` で `ScopeRef` と行き来し、`all` は id 0。`roots` は `base_roots` と、種類の `skill_roots` (`bot` と `project` の種類が `skills::bot_roots` と `skills::project_roots` を返す) を合わせる。`skills::Actor` を `Host` にまとめ直すこと (6.3 の最後) はこの段ではせず、行に書く値 (`created_by_*`、`origin_*`) だけを変えた。整理の報告の `Change.reason` は画面のために `project_removed` のまま返す。
   - `skill_aliases` も、`scope_kind` の CHECK を外し `scope_id` を NOT NULL にするために作り直した (6.3 の表になかった)。`created_by_id` と `origin_id` は外部キーを持たないので、消えたタスクを指すことがある。
-  - `requests` の範囲は、プロジェクトがあればプロジェクト、なければボットにした (6.3 の表の `thread_id` が NULL のときだけボット、から変えた。ボットの会話の行も、ボットの軸で数えるのにボットの範囲が要るからである)。統計の問い合わせ (`stats.rs` の `req_bot!`、`req_project!`) は、範囲と `threads.bot_id` から `bot_id` と `project_id` を組み直して、画面と同じ形で返す。CSV の書き出しは `bot_id`、`project_id` の代わりに範囲の列を出す。`thread_id` のない画像の要求 6 行はプロジェクトの範囲に入り、統計のボットの軸からは外れる。
+  - `requests` の範囲は、プロジェクトがあればプロジェクト、なければボットにした (6.3 の表の `thread_id` が NULL のときだけボット、から変えた。ボットの会話の行も、ボットの軸で数えるのにボットの範囲が要るからである)。thread を持たない画像の要求は、タスクの中で作ったものもボットの範囲にする (決定済み。写しでは 6 行がプロジェクトからボットに移る)。記録の側 (`tools::image::record`) もボットだけを書き、タスクのプロジェクトを引かない。統計の問い合わせ (`stats.rs` の `req_bot!`、`req_project!`) は、範囲と `threads.bot_id` から `bot_id` と `project_id` を組み直して、画面と同じ形で返す。CSV の書き出しは `bot_id`、`project_id` の代わりに範囲の列を出す。画像の要求は統計のプロジェクトの軸から外れる。
   - `routines` と `queued_inputs` はボットの既定の会話の thread を指す。`Routine` は `thread_id` と、`bots.thread_id` から引いた `bot_id` を返し、`RoutineInput.bot_id` はその既定の会話に写すので、ioti app の呼び出しは変わらない。ルーティンをボットで引く口は S8 まで残す。
   - `tools::Turn::bot_id` は、ioti app のツールが使うので残す。
   - ioti app (my-harness の 3ad7a8d) は変更なしで `cargo check` と `cargo test` が通る。app の SQL は `bots` の表の列 (`model`、`model_roles`、`tools_tasks_only`、`avatar` など) しか書かない。画面 (`src/`) で追従が要るのは、スキルのしまった理由に出る `scope_removed` の訳 (いまは `project_removed` の訳しかなく、生の値が出る) と、`api.ts` の `Memory` と `SkillEntry` の型 (`bot_id`、`project_id`、`created_task` を読む所はない) で、S8 で直す。

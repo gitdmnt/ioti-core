@@ -6,7 +6,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use ioti_router::{ImageRequest, ImageResult, Message, StopReason, ToolDef};
-use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -126,7 +125,7 @@ impl ImageGenerate {
             cancel: Some(cx.cancel.clone()),
         };
         let result = self.core.llm.generate_image(&model, &req).await;
-        self.record(&model, &result, cx.thread_id);
+        record(&self.core, self.bot_id, &model, &result);
         let out = result.map_err(|e| {
             ToolOutput::error(format!("Image generation with {model_ref_} failed: {e:#}"))
         })?;
@@ -151,38 +150,14 @@ impl ImageGenerate {
         }
         Ok(ToolOutput::text(text))
     }
-
-    fn record(
-        &self,
-        model: &ioti_router::Model,
-        result: &anyhow::Result<ImageResult>,
-        thread_id: i64,
-    ) {
-        // A call from a task counts for the task's project.
-        let project_id = self
-            .core
-            .db
-            .with(|c| {
-                Ok(c.query_row(
-                    "SELECT project_id FROM tasks WHERE thread_id = ?1",
-                    [thread_id],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .optional()?
-                .flatten())
-            })
-            .unwrap_or_default();
-        record(&self.core, self.bot_id, project_id, model, result);
-    }
 }
 
 /// One stats row per image request: provider, model, tokens, cost and errors (never the prompt). The row
 /// has no thread, so it never becomes the previous request that a thread's next one is compared with for
-/// cache breaks.
+/// cache breaks. It counts for the bot, also when a task drew it (design-crate-split 6.3).
 pub(crate) fn record(
     core: &Core,
     bot_id: i64,
-    project_id: Option<i64>,
     model: &ioti_router::Model,
     result: &anyhow::Result<ImageResult>,
 ) {
@@ -202,7 +177,7 @@ pub(crate) fn record(
     };
     let attribution = Attribution {
         thread_kind: "image".into(),
-        scope: Some(project_id.map_or(crate::bots::scope(bot_id), crate::projects::scope)),
+        scope: Some(crate::bots::scope(bot_id)),
     };
     let r = stats::record_request(
         core,
