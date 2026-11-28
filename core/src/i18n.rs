@@ -156,8 +156,8 @@ pub enum Msg<'a> {
     },
     // slash/tool.rs: `/tool`'s answers. `names` are joined with ", "; "" is an empty list.
     ToolsShown {
-        implemented: &'a str,
-        in_effect: &'a str,
+        available: &'a str,
+        unavailable: &'a str,
     },
     ToolScopeList {
         scope: &'a str,
@@ -304,20 +304,18 @@ impl Msg<'_> {
                 En => format!("/{name} opens a screen of the app; use it there."),
             },
             ToolsShown {
-                implemented,
-                in_effect,
+                available,
+                unavailable,
             } => {
                 let or_none = |s: &str| match (s.is_empty(), lang) {
                     (false, _) => s.to_string(),
                     (true, Ja) => "なし".to_string(),
                     (true, En) => "none".to_string(),
                 };
-                let (implemented, in_effect) = (or_none(implemented), or_none(in_effect));
+                let (available, unavailable) = (or_none(available), or_none(unavailable));
                 match lang {
-                    Ja => format!(
-                        "実装されているツール: {implemented}\n現在使用可能なツール: {in_effect}"
-                    ),
-                    En => format!("Implemented tools: {implemented}\nTools in effect: {in_effect}"),
+                    Ja => format!("使えるツール: {available}\n使えないツール: {unavailable}"),
+                    En => format!("Available tools: {available}\nUnavailable tools: {unavailable}"),
                 }
             }
             ToolScopeList { scope, names: "" } => match lang {
@@ -432,8 +430,8 @@ mod tests {
             },
             SlashAppOnly { name: "settings" },
             ToolsShown {
-                implemented: "`read`, `skill`",
-                in_effect: "",
+                available: "`read`, `skill`",
+                unavailable: "",
             },
             ToolScopeList {
                 scope: "thread 3",

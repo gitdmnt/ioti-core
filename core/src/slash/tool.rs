@@ -113,7 +113,7 @@ pub async fn run(
     Ok(text)
 }
 
-/// The tools registered for `cx`'s conversation, and those of them in effect now.
+/// Returns the available and unavailable tools for the conversation.
 async fn show(core: &Arc<Core>, cx: &CommandCx, lang: Lang) -> anyhow::Result<String> {
     let in_effect = crate::turns::tool_names(core, cx.thread_id).await?;
     let channel = thread::channel(core, cx.thread_id)?;
@@ -121,6 +121,10 @@ async fn show(core: &Arc<Core>, cx: &CommandCx, lang: Lang) -> anyhow::Result<St
         .tools
         .names(core, &crate::turns::turn_of(cx.thread_id, channel.as_ref()))
         .await;
+    let unavailable: Vec<String> = implemented
+        .into_iter()
+        .filter(|name| !in_effect.contains(name))
+        .collect();
     let quoted = |names: &[String]| {
         names
             .iter()
@@ -129,8 +133,8 @@ async fn show(core: &Arc<Core>, cx: &CommandCx, lang: Lang) -> anyhow::Result<St
             .join(", ")
     };
     Ok(Msg::ToolsShown {
-        implemented: &quoted(&implemented),
-        in_effect: &quoted(&in_effect),
+        available: &quoted(&in_effect),
+        unavailable: &quoted(&unavailable),
     }
     .text(lang))
 }

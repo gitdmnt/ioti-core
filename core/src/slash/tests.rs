@@ -425,9 +425,9 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
     assert!(expand_in_channel(&core, conv.thread_id, true, "/skill:greet").is_ok());
 }
 
-/// `/tool` without arguments: two lines, the registered tools and those in effect, in both languages.
+/// `/tool` が使えるツールと使えないツールを表示することを固定する。
 #[tokio::test(flavor = "multi_thread")]
-async fn tool_without_arguments_shows_implemented_and_in_effect() {
+async fn tool_without_arguments_shows_available_and_unavailable() {
     let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
     testutil::owns(&core);
     let bot = conversation(&core);
@@ -440,32 +440,72 @@ async fn tool_without_arguments_shows_implemented_and_in_effect() {
         l
     };
 
-    // No limit: both lines name every tool.
-    let en = lines(show(Lang::En).await);
-    let ja = lines(show(Lang::Ja).await);
-    assert!(en[0].starts_with("Implemented tools: `") && en[0].contains("`bash`, "));
-    assert_eq!(
-        en[1],
-        en[0].replace("Implemented tools:", "Tools in effect:")
-    );
-    assert_eq!(
-        ja[1],
-        ja[0].replace("実装されているツール:", "現在使用可能なツール:")
-    );
-    assert!(ja[0].starts_with("実装されているツール: `"));
-
-    // Narrowed by a thread's list.
-    crate::tools::lists::set(&core, here, Some(&["read".into(), "web_fetch".into()])).unwrap();
-    let en = lines(show(Lang::En).await);
-    let ja = lines(show(Lang::Ja).await);
-    assert!(en[0].contains("`bash`"));
-    assert_eq!(en[1], "Tools in effect: `read`, `web_fetch`");
-    assert_eq!(ja[1], "現在使用可能なツール: `read`, `web_fetch`");
-
-    // Nothing allowed.
-    crate::tools::lists::set(&core, here, Some(&[])).unwrap();
-    assert_eq!(lines(show(Lang::En).await)[1], "Tools in effect: none");
-    assert_eq!(lines(show(Lang::Ja).await)[1], "現在使用可能なツール: なし");
+    let channel = crate::thread::channel(&core, bot.thread_id).unwrap();
+    let registered = core
+        .tools
+        .names(
+            &core,
+            &crate::turns::turn_of(bot.thread_id, channel.as_ref()),
+        )
+        .await;
+    let registered: std::collections::BTreeSet<_> = registered.into_iter().collect();
+    let names = |line: &str| -> std::collections::BTreeSet<String> {
+        let value = line.split_once(": ").unwrap().1;
+        if value == "none" || value == "なし" {
+            return Default::default();
+        }
+        value
+            .split(", ")
+            .map(|name| {
+                name.strip_prefix('`')
+                    .unwrap()
+                    .strip_suffix('`')
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    for allowed in [
+        None,
+        Some(vec!["read".into(), "web_fetch".into()]),
+        Some(vec![]),
+    ] {
+        crate::tools::lists::set(&core, here, allowed.as_deref()).unwrap();
+        let en = lines(show(Lang::En).await);
+        let ja = lines(show(Lang::Ja).await);
+        assert!(en[0].starts_with("Available tools: "));
+        assert!(en[1].starts_with("Unavailable tools: "));
+        assert!(ja[0].starts_with("使えるツール: "));
+        assert!(ja[1].starts_with("使えないツール: "));
+        let available = names(&en[0]);
+        let unavailable = names(&en[1]);
+        assert_eq!(available, names(&ja[0]));
+        assert_eq!(unavailable, names(&ja[1]));
+        assert!(available.is_disjoint(&unavailable));
+        assert_eq!(
+            available
+                .union(&unavailable)
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            registered
+        );
+        match allowed {
+            None => {
+                assert_eq!(available, registered);
+                assert_eq!(en[1], "Unavailable tools: none");
+                assert_eq!(ja[1], "使えないツール: なし");
+            }
+            Some(ref list) if list.is_empty() => {
+                assert_eq!(en[0], "Available tools: none");
+                assert_eq!(ja[0], "使えるツール: なし");
+            }
+            Some(_) => {
+                assert_eq!(en[0], "Available tools: `read`, `web_fetch`");
+                assert_eq!(ja[0], "使えるツール: `read`, `web_fetch`");
+                assert!(unavailable.contains("bash"));
+            }
+        }
+    }
 }
 
 /// `/tool` (design-crate-split 5.4.4): without a scope it changes the default one (the thread it was typed in);
@@ -488,7 +528,7 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
 
     let shown = tool("").await;
     assert!(
-        shown.contains("Tools in effect: ") && shown.contains("`bash`") && !shown.contains("scope"),
+        shown.contains("Available tools: ") && shown.contains("`bash`") && !shown.contains("scope"),
         "{shown}"
     );
     let added = tool("add web_fetch").await;
@@ -501,16 +541,15 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
     assert_eq!(list(here), Some(vec!["read".into(), "web_fetch".into()]));
     let shown = tool("").await;
     assert!(
-        shown.contains("Implemented tools: ")
-            && shown.contains("`bash`")
-            && shown.ends_with("Tools in effect: `read`, `web_fetch`"),
+        shown.starts_with("Available tools: `read`, `web_fetch`\nUnavailable tools: ")
+            && shown.contains("`bash`"),
         "{shown}"
     );
     tool("remove read").await;
     let emptied = tool("remove web_fetch").await;
     assert!(emptied.contains("nothing is allowed"), "{emptied}");
     assert_eq!(list(here), Some(vec![]));
-    assert!(tool("").await.ends_with("Tools in effect: none"));
+    assert!(tool("").await.starts_with("Available tools: none\n"));
     tool("reset").await;
     assert_eq!(list(here), None);
 
@@ -521,7 +560,7 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
     assert!(!all.contains(&"bash".to_string()) && all.contains(&"read".to_string()));
 
     let shown = tool("").await;
-    let in_effect = shown.lines().last().unwrap();
+    let in_effect = shown.lines().next().unwrap();
     assert!(
         !in_effect.contains("`bash`") && in_effect.contains("`read`"),
         "{shown}"
