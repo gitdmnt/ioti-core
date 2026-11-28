@@ -325,6 +325,69 @@ fn replies_go_to_discord_while_the_user_last_wrote_there() {
     assert_eq!(main_reply_to(&core, bot.id), None);
 }
 
+#[tokio::test]
+async fn turn_keeps_its_destination_and_only_collects_started_tools() {
+    let (core, bot, fake, _dir) = setup(vec![]);
+    set_main_reply_to(
+        &core,
+        bot.id,
+        Some(ReplyTo {
+            platform: "discord".into(),
+            channel: "1/50".into(),
+        }),
+    );
+    input(&core, &bot, "discord");
+    capture_turn(&core, bot.thread_id, None);
+    core.emit(CoreEvent::Stream {
+        thread_id: bot.thread_id,
+        event: ioti_router::Event::ToolCallEnd {
+            index: 0,
+            id: "unrun".into(),
+            name: "unrun".into(),
+            arguments: serde_json::json!({}),
+        },
+    });
+    for name in ["first", "second"] {
+        core.emit(CoreEvent::ToolStarted {
+            thread_id: bot.thread_id,
+            name: name.into(),
+            arguments: serde_json::json!({"name": name}),
+        });
+    }
+    core.emit(CoreEvent::ToolStarted {
+        thread_id: bot.thread_id + 100,
+        name: "other".into(),
+        arguments: serde_json::json!({}),
+    });
+    set_main_reply_to(
+        &core,
+        bot.id,
+        Some(ReplyTo {
+            platform: "discord".into(),
+            channel: "1/60".into(),
+        }),
+    );
+    turn_ended(
+        &core,
+        bot.id,
+        Some(("answer", ioti_router::StopReason::Stop)),
+        &[],
+    );
+    eventually(|| !fake.sent.lock().unwrap().is_empty()).await;
+    let sent = fake.sent.lock().unwrap();
+    assert_eq!(sent[0].0.channel, "1/50");
+    assert_eq!(sent[0].1.text, "answer");
+    assert_eq!(
+        sent[0]
+            .1
+            .tool_calls
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+}
+
 /// The owner's message runs in the bot's thread with the entrance's origin, the indicator shows meanwhile, and
 /// the answer goes back to where they wrote.
 #[tokio::test]

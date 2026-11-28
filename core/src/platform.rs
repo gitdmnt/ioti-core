@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Msg};
 use crate::turns::Taken;
-use crate::{Core, channel, reply, thread};
+use crate::{Core, CoreEvent, channel, reply, thread};
 
 /// The setting holding, per bot id, where its main conversation answers (`ReplyTo`).
 pub const MAIN_REPLY_KEY: &str = "main_reply_to";
@@ -159,6 +159,14 @@ pub struct Address {
 pub struct Outgoing {
     pub text: String,
     pub files: Vec<File>,
+    /// Tools that actually started in this turn, in execution order.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +238,8 @@ pub struct Platforms {
     given: Mutex<HashMap<i64, String>>,
     /// By thread: the newest message of the running turn's inputs (`turn_began`), what its reply refers to.
     turn_from: Mutex<HashMap<i64, String>>,
+    /// Fixed destinations and tool subscriptions for turns in progress.
+    deliveries: Mutex<HashMap<i64, TurnDelivery>>,
     /// By channel address: the newest message there, None once core sent there since.
     newest: Mutex<HashMap<String, Option<String>>>,
     /// By bot and channel address: the messages only heard there (`Route::Ambient`), oldest first.
@@ -240,6 +250,66 @@ pub struct Platforms {
 }
 
 type Typing = (i64, Arc<dyn Platform>, Address);
+
+struct TurnDelivery {
+    target: (Arc<dyn Platform>, Address),
+    events: crate::events::Receiver,
+}
+
+pub(crate) fn capture_turn(core: &Core, thread_id: i64, channel: Option<&thread::Channel>) {
+    let target = core
+        .connection_of(thread_id)
+        .and_then(|bot_id| match channel {
+            Some(ch) => get(core, &ch.platform).map(|p| {
+                (
+                    p,
+                    Address {
+                        channel: ch.address.clone(),
+                        reply_to: None,
+                    },
+                )
+            }),
+            None if core.main_thread(bot_id).ok() == Some(thread_id) => reply_target(core, bot_id),
+            None => None,
+        });
+    let mut deliveries = core.platforms.deliveries.lock().unwrap();
+    deliveries.remove(&thread_id);
+    if let Some(target) = target {
+        deliveries.insert(
+            thread_id,
+            TurnDelivery {
+                target,
+                events: core.events.subscribe(),
+            },
+        );
+    }
+}
+
+pub(crate) fn discard_delivery(core: &Core, thread_id: i64) {
+    core.platforms.deliveries.lock().unwrap().remove(&thread_id);
+}
+
+fn take_delivery(
+    core: &Core,
+    thread_id: i64,
+) -> (Option<(Arc<dyn Platform>, Address)>, Vec<ToolCall>) {
+    let Some(mut delivery) = core.platforms.deliveries.lock().unwrap().remove(&thread_id) else {
+        return (None, Vec::new());
+    };
+    let mut calls = Vec::new();
+    loop {
+        match delivery.events.try_recv() {
+            Ok(CoreEvent::ToolStarted {
+                thread_id: id,
+                name,
+                arguments,
+            }) if id == thread_id => calls.push(ToolCall { name, arguments }),
+            Ok(_) | Err(crate::events::TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+    (Some(delivery.target), calls)
+}
 
 /// Registers an entrance (one per name; a later one replaces it).
 pub fn register(core: &Core, platform: Arc<dyn Platform>) {
@@ -383,6 +453,7 @@ async fn send_plain(
     let out = Outgoing {
         text: reply::unmark(text),
         files: Vec::new(),
+        tool_calls: Vec::new(),
     };
     p.send(bot_id, to, out).await
 }
@@ -1057,10 +1128,7 @@ pub(crate) fn turn_began(core: &Core, thread_id: i64) {
     };
 }
 
-/// A turn of the conversation with a channel on `thread_id` ended (`turns::run_turn`; the text is empty for
-/// `channel::NO_REPLY`). Sends its final text, with the images it made (never a local file: `reply::prepare_public`),
-/// to the channel, as a reply to the newest message of the turn when someone wrote there since. Nothing goes out for
-/// a turn that failed without a text or was stopped: the people there cannot see the app.
+/// Sends the ended turn of a channel's conversation to its captured destination.
 pub(crate) fn channel_turn_ended(
     core: &Arc<Core>,
     thread_id: i64,
@@ -1068,21 +1136,17 @@ pub(crate) fn channel_turn_ended(
     turn: &[ioti_router::Message],
 ) {
     let from = core.platforms.turn_from.lock().unwrap().remove(&thread_id);
+    let (target, tool_calls) = take_delivery(core, thread_id);
     // Another input waits: the indicator goes on for the next turn.
     if crate::turns::status(core, thread_id).ok().as_deref() != Some("waiting") {
         typing_off(core, thread_id);
     }
     let text = match result {
-        None | Some((_, StopReason::Aborted)) => return,
+        None | Some((_, StopReason::Aborted)) => String::new(),
+        Some((answer, _)) if channel::is_no_reply(answer.trim()) => String::new(),
         Some((answer, _)) => answer.trim().to_string(),
     };
-    if channel::is_no_reply(&text) {
-        return;
-    }
-    let Ok(Some(ch)) = thread::channel(core, thread_id) else {
-        return;
-    };
-    let (Some(p), Some(bot_id)) = (get(core, &ch.platform), core.connection_of(thread_id)) else {
+    let (Some((p, mut at)), Some(bot_id)) = (target, core.connection_of(thread_id)) else {
         return;
     };
     let Ok(setup) = core.turn_setup(thread_id) else {
@@ -1092,8 +1156,12 @@ pub(crate) fn channel_turn_ended(
         cwd: setup.cwd,
         outputs: crate::agent::spill_dir(core, thread_id),
     };
-    let generated = reply::generated(turn, &roots.outputs);
-    if text.is_empty() && generated.is_empty() {
+    let generated = if matches!(result, None | Some((_, StopReason::Aborted))) {
+        Vec::new()
+    } else {
+        reply::generated(turn, &roots.outputs)
+    };
+    if text.is_empty() && generated.is_empty() && tool_calls.is_empty() {
         return;
     }
     let newest = core
@@ -1101,12 +1169,9 @@ pub(crate) fn channel_turn_ended(
         .newest
         .lock()
         .unwrap()
-        .get(&ch.address)
+        .get(&at.channel)
         .cloned();
-    let at = Address {
-        reply_to: from.filter(|f| newest != Some(Some(f.clone()))),
-        channel: ch.address,
-    };
+    at.reply_to = from.filter(|f| newest != Some(Some(f.clone())));
     spoke(core, &at.channel);
     let lang = i18n::lang(core);
     core.spawn(async move {
@@ -1129,6 +1194,7 @@ pub(crate) fn channel_turn_ended(
                     data: i.data,
                 })
                 .collect(),
+            tool_calls,
         };
         if let Err(e) = p.send(bot_id, &at, out).await {
             tracing::warn!("{} bot {bot_id} channel reply: {e:#}", p.name());
@@ -1165,24 +1231,26 @@ pub(crate) fn status_changed(core: &Core, thread_id: i64, status: &str) {
 
 // ---- out ------------------------------------------------------------------------------------------------------
 
-/// A turn of the bot's main conversation ended (`None`: it failed before running; `turn` = its messages, for the
-/// images `image_generate` saved). Sends its final text, with the images it shows, where the conversation is
-/// when it is on an entrance; an aborted turn sends nothing (the next one answers).
+/// Sends the ended turn of a main conversation to its captured destination.
 pub fn turn_ended(
     core: &Arc<Core>,
     bot_id: i64,
     result: Option<(&str, StopReason)>,
     turn: &[ioti_router::Message],
 ) {
-    if matches!(result, Some((_, StopReason::Aborted))) {
-        return;
-    }
+    let aborted = matches!(result, Some((_, StopReason::Aborted)));
     let Ok(thread_id) = main_thread(core, bot_id) else {
         return;
     };
+    if !matches!(thread::channel(core, thread_id), Ok(None)) {
+        return;
+    }
+    let (target, tool_calls) = take_delivery(core, thread_id);
+    let Some((p, at)) = target else { return };
     let lang = i18n::lang(core);
     let failed = || Msg::DiscordTurnFailed.text(lang);
     let text = match result {
+        Some((_, StopReason::Aborted)) => String::new(),
         Some((answer, StopReason::Error)) if !answer.trim().is_empty() => {
             format!("{}\n\n{}", answer.trim(), failed())
         }
@@ -1197,15 +1265,18 @@ pub fn turn_ended(
         cwd: setup.cwd,
         outputs: crate::agent::spill_dir(core, thread_id),
     };
-    let generated = reply::generated(turn, &roots.outputs);
-    if text.is_empty() && generated.is_empty() {
+    let generated = if aborted {
+        Vec::new()
+    } else {
+        reply::generated(turn, &roots.outputs)
+    };
+    if text.is_empty() && generated.is_empty() && tool_calls.is_empty() {
         return;
     }
-    let core = core.clone();
-    core.clone().spawn(async move {
-        let Some((p, at)) = reply_target(&core, bot_id) else {
-            return;
-        };
+    if aborted && tool_calls.is_empty() {
+        return;
+    }
+    core.spawn(async move {
         if !p.online(bot_id) {
             return;
         }
@@ -1224,6 +1295,7 @@ pub fn turn_ended(
                     data: i.data,
                 })
                 .collect(),
+            tool_calls,
         };
         if let Err(e) = p.send(bot_id, &at, out).await {
             tracing::warn!("{} bot {bot_id} reply: {e:#}", p.name());

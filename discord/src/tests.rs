@@ -627,6 +627,7 @@ async fn a_reply_carries_its_message_reference() {
     let out = Outgoing {
         text: "hi".into(),
         files: Vec::new(),
+        tool_calls: Vec::new(),
     };
     let p = platform::get(&core, NAME).unwrap();
     p.send(bot.id, &to, out).await.unwrap();
@@ -1017,6 +1018,51 @@ async fn with_api(core: &Arc<Core>) -> (Arc<Live>, Arc<Mutex<Vec<String>>>) {
     );
     CONNS.lock().unwrap().insert(conn_key(core, 1), l.clone());
     (l, log)
+}
+
+#[tokio::test]
+async fn tool_lines_are_sent_in_order_before_the_answer() {
+    let (core, _dir) = core();
+    let (live, log) = with_api(&core).await;
+    let out = Outgoing {
+        text: "answer".into(),
+        files: Vec::new(),
+        tool_calls: vec![
+            platform::ToolCall {
+                name: "first".into(),
+                arguments: serde_json::json!({"n": 1}),
+            },
+            platform::ToolCall {
+                name: "second".into(),
+                arguments: serde_json::json!({"n": 2}),
+            },
+        ],
+    };
+    send_reply(&live, &Target::new(Id::new(50)), out, Lang::Ja)
+        .await
+        .unwrap();
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let contents: Vec<String> = requests
+        .iter()
+        .map(|request| {
+            let body = request.splitn(3, ' ').nth(2).unwrap();
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        contents,
+        [
+            "> -# ツール first を使ったよ (引数: {\"n\":1})",
+            "> -# ツール second を使ったよ (引数: {\"n\":2})",
+            "answer",
+        ]
+    );
+    drop(requests);
+    disconnect(&core, 1);
 }
 
 #[test]

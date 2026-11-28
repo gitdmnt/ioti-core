@@ -426,7 +426,6 @@ pub fn register(core: &Arc<Core>, connections: Arc<dyn Connections>) {
             core: Arc::downgrade(core),
         }),
     );
-    tool_history::start(core);
     for kind in [
         Arc::new(speakers::SpeakerScope) as Arc<dyn ioti_core::scopes::ScopeKind>,
         Arc::new(roles::RoleScope),
@@ -1237,6 +1236,7 @@ async fn send_text(
     let out = Outgoing {
         text: reply::unmark(text),
         files: Vec::new(),
+        tool_calls: Vec::new(),
     };
     send_reply(live, &Target::new(channel), out, lang).await
 }
@@ -1246,6 +1246,9 @@ async fn send_text(
 /// could not be uploaded (no Attach Files permission, too large) leave a one-line notice. Nobody is pinged.
 async fn send_reply(live: &Live, to: &Target, out: Outgoing, lang: Lang) -> anyhow::Result<()> {
     let _g = live.send.lock().await;
+    for line in tool_history::calls(lang, &out.tool_calls) {
+        create(live, to, &line, Vec::new()).await?;
+    }
     let parts = images::parts(&out.text, split::LIMIT);
     let files = images::fitted(out.files);
     let mut lost = files.iter().filter(|f| f.is_none()).count();

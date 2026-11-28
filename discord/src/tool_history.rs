@@ -1,80 +1,12 @@
-use std::sync::Arc;
+use ioti_core::i18n::Lang;
+use ioti_core::platform::ToolCall;
 
-use ioti_core::i18n::{self, Lang};
-use ioti_core::{Core, CoreEvent, platform, thread};
-use ioti_router::{Content, Event, Message, StopReason};
+use crate::split;
 
-use crate::{NAME, live, send_text, split};
-
-pub(super) fn start(core: &Arc<Core>) {
-    let mut events = core.events.subscribe();
-    let weak = Arc::downgrade(core);
-    core.spawn(async move {
-        loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(ioti_core::events::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            };
-            let CoreEvent::Stream {
-                thread_id,
-                event:
-                    Event::Done {
-                        message:
-                            Message::Assistant {
-                                content,
-                                stop_reason,
-                                ..
-                            },
-                        ..
-                    },
-            } = event
-            else {
-                continue;
-            };
-            if matches!(stop_reason, StopReason::Error | StopReason::Aborted) {
-                continue;
-            }
-            let Some(core) = weak.upgrade() else { break };
-            let Some(bot_id) = core.connection_of(thread_id) else {
-                continue;
-            };
-            let address = match thread::channel(&core, thread_id) {
-                Ok(Some(channel)) if channel.platform == NAME => Some(platform::Address {
-                    channel: channel.address,
-                    reply_to: None,
-                }),
-                Ok(None) if core.main_thread(bot_id).ok() == Some(thread_id) => {
-                    platform::main_address(&core, bot_id)
-                        .and_then(|(name, address)| (name == NAME).then_some(address))
-                }
-                _ => None,
-            };
-            let (Some(address), Some(live)) = (address, live(&core, bot_id)) else {
-                continue;
-            };
-            let Ok(channel) = crate::channel_of(&address) else {
-                continue;
-            };
-            let lang = i18n::lang(&core);
-            for text in calls(lang, content) {
-                if let Err(e) = send_text(&live, channel, &text, lang).await {
-                    tracing::warn!("discord tool history: {e:#}");
-                }
-            }
-        }
-    });
-}
-
-fn calls(lang: Lang, content: Vec<Content>) -> Vec<String> {
+pub(super) fn calls(lang: Lang, content: &[ToolCall]) -> Vec<String> {
     content
-        .into_iter()
-        .filter_map(|item| match item {
-            Content::ToolCall {
-                name, arguments, ..
-            } => Some(format_call(lang, &name, &arguments.to_string())),
-            _ => None,
-        })
+        .iter()
+        .map(|call| format_call(lang, &call.name, &call.arguments.to_string()))
         .collect()
 }
 
@@ -121,21 +53,16 @@ mod tests {
     #[test]
     fn preserves_tool_order() {
         let content = vec![
-            Content::ToolCall {
-                id: "1".into(),
+            ToolCall {
                 name: "first".into(),
                 arguments: serde_json::json!({"n": 1}),
             },
-            Content::Text {
-                text: "ignored".into(),
-            },
-            Content::ToolCall {
-                id: "2".into(),
+            ToolCall {
                 name: "second".into(),
                 arguments: serde_json::json!({"n": 2}),
             },
         ];
-        let lines = calls(Lang::Ja, content);
+        let lines = calls(Lang::Ja, &content);
         assert_eq!(
             lines,
             [

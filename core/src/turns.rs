@@ -663,7 +663,11 @@ async fn queue(core: Weak<Core>, h: Arc<Handle>, mut rx: mpsc::UnboundedReceiver
             tracing::error!("thread {thread_id} turn failed: {e:#}");
             h.set_status(&core, "blocked");
             core.hooks().turn_ended(&core, thread_id, None, &[]);
+            if thread::has_channel(&core, thread_id).unwrap_or(false) {
+                crate::platform::channel_turn_ended(&core, thread_id, None, &[]);
+            }
         }
+        crate::platform::discard_delivery(&core, thread_id);
         *h.last_request.lock().unwrap() = Some(Instant::now());
         h.busy.store(false, Ordering::SeqCst);
     }
@@ -1008,6 +1012,7 @@ pub async fn run_turn(
     if !system.is_empty() {
         thread::append_input(core, thread_id, &user(system.join("\n\n")), "system")?;
     }
+    crate::platform::capture_turn(core, thread_id, channel.as_ref());
     // Inputs are stored first so a misconfigured model never loses them.
     let model = turn_model(core, &setup)?;
 

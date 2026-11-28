@@ -462,6 +462,11 @@ async fn execute_calls(
         let out = if cancel.is_cancelled() {
             ToolOutput::error("Cancelled before this tool ran. Wait for the next instruction.")
         } else if let Some(tool) = tool {
+            core.emit(CoreEvent::ToolStarted {
+                thread_id,
+                name: name.clone(),
+                arguments: args.clone(),
+            });
             tokio::select! {
                 biased;
                 out = tool.call(args.clone(), &tool_cx) => out,
@@ -914,8 +919,10 @@ pub mod testutil {
 
         /// The connection named before the `/` of the channel's address (`<connection>/<channel>`, as Discord's).
         fn connection(&self, core: &Core, thread_id: i64) -> Option<i64> {
-            let ch = crate::thread::channel(core, thread_id).ok()??;
-            ch.address.split_once('/')?.0.parse().ok()
+            match crate::thread::channel(core, thread_id).ok()? {
+                Some(ch) => ch.address.split_once('/')?.0.parse().ok(),
+                None => Some(thread_id),
+            }
         }
     }
 
@@ -1452,9 +1459,24 @@ mod tests {
             ],
             200_000,
         );
+        let mut events = core.events.subscribe();
         std::fs::write(dir.path().join("a.txt"), "hello file").unwrap();
         let (thread_id, stop, ctx) = run_one(&core, dir.path().to_path_buf(), "read a.txt").await;
         assert_eq!(stop, StopReason::Stop);
+        let started: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                CoreEvent::ToolStarted {
+                    thread_id,
+                    name,
+                    arguments,
+                } => Some((thread_id, name, arguments)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started,
+            [(thread_id, "read".into(), json!({"path": "a.txt"}))]
+        );
 
         let (summary, live) = thread::load_live(&core, thread_id).unwrap();
         assert!(summary.is_none());
@@ -1504,6 +1526,7 @@ mod tests {
             ],
             200_000,
         );
+        let mut events = core.events.subscribe();
         let (_, stop, ctx) = run_one(&core, dir.path().to_path_buf(), "x").await;
         assert_eq!(stop, StopReason::Stop);
         let Message::ToolResult { is_error, .. } = &ctx.messages[2] else {
@@ -1515,6 +1538,38 @@ mod tests {
             text.contains("Unknown tool `nope`")
                 && text.contains("bash, edit, glob, grep, read, web_fetch, web_search, write"),
             "{text}"
+        );
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, CoreEvent::ToolStarted { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_does_not_emit_tool_started() {
+        let (core, _, dir) = testutil::core_only(vec![], 200_000);
+        let thread_id = thread::create(&core, None).unwrap();
+        let p = params(&core, thread_id, dir.path().to_path_buf());
+        p.tool_cx.cancel.cancel();
+        let mut events = core.events.subscribe();
+        let mut ctx = Context {
+            system: vec![],
+            messages: vec![],
+            tools: vec![],
+        };
+        execute_calls(
+            &core,
+            thread_id,
+            &mut ctx,
+            &p,
+            vec![("1".into(), "read".into(), json!({"path": "a"}))],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, CoreEvent::ToolStarted { .. }))
         );
     }
 

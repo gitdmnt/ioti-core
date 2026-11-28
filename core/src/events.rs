@@ -27,6 +27,12 @@ pub enum CoreEvent {
         thread_id: i64,
         event: ioti_router::Event,
     },
+    /// A tool is starting in this thread; cancelled and unknown calls do not emit this event.
+    ToolStarted {
+        thread_id: i64,
+        name: String,
+        arguments: serde_json::Value,
+    },
     /// A row was appended to (or rewritten in) `events` for this thread.
     ThreadChanged {
         thread_id: i64,
