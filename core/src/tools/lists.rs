@@ -9,7 +9,6 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::Core;
 use crate::scopes::{self, ScopeRef, Use};
-use crate::thread::Conversation;
 use crate::tools::Turn;
 
 /// The tool names a turn may have; None: no limit.
@@ -70,10 +69,15 @@ pub fn set(core: &Core, scope: ScopeRef, names: Option<&[String]>) -> anyhow::Re
     let Some(kind) = core.scopes.get(scope.kind) else {
         return Ok(());
     };
-    for conv in crate::thread::all_conversations(core)? {
-        let seen = kind.visible(core, &turn_of(&conv), Use::Tools)?;
+    for thread_id in core.conversations()? {
+        let channel = crate::thread::channel(core, thread_id)?;
+        let seen = kind.visible(
+            core,
+            &crate::turns::turn_of(thread_id, channel.as_ref()),
+            Use::Tools,
+        )?;
         if seen.iter().any(|v| v.id == scope.id) {
-            crate::thread::bump_epoch(core, conv.thread_id)?;
+            crate::thread::bump_epoch(core, thread_id)?;
         }
     }
     Ok(())
@@ -116,15 +120,6 @@ pub fn narrowing(core: &Core, turn: &Turn<'_>) -> anyhow::Result<(Allowed, Vec<L
         out.meet(joined);
     }
     Ok((out, by))
-}
-
-/// The turn of a conversation without speakers: the one its tool definitions are made for (5.4.3).
-pub fn turn_of(conv: &Conversation) -> Turn<'_> {
-    Turn {
-        thread_id: conv.thread_id,
-        channel: conv.channel.as_ref(),
-        speakers: &[],
-    }
 }
 
 /// The names sorted and once each, as JSON.
@@ -179,16 +174,36 @@ mod tests {
         }
     }
 
-    fn bot(core: &Core) -> crate::bots::Bot {
-        crate::bots::create(
-            core,
-            &crate::bots::BotInput {
-                name: "Ann".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap()
+    /// A kind like the ioti app's `bot`: the threads of `.0` see the id paired with theirs.
+    struct Bots(Vec<(i64, i64)>);
+
+    impl ScopeKind for Bots {
+        fn name(&self) -> &'static str {
+            BOT
+        }
+
+        fn visible(&self, _: &Core, turn: &Turn<'_>, _: Use) -> anyhow::Result<Vec<Visible>> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|(t, _)| *t == turn.thread_id)
+                .map(|(_, b)| Visible::new(*b, "Ann"))
+                .collect())
+        }
+
+        fn section(&self) -> Section {
+            Section {
+                order: 10,
+                heading: "a bot",
+                prefix: true,
+            }
+        }
+    }
+
+    const BOT: &str = "test_bot";
+
+    fn turn_of(t: i64) -> Turn<'static> {
+        crate::turns::turn_of(t, None)
     }
 
     fn names(a: &Allowed) -> Option<Vec<&str>> {
@@ -204,45 +219,40 @@ mod tests {
     /// a narrow scope cannot widen what a wide one allows.
     #[test]
     fn the_lists_of_the_scopes_meet() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bot(&core);
-        let conv = thread::conversation(&core, bot.thread_id).unwrap().unwrap();
-        let turn = turn_of(&conv);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let t = testutil::conversation(&core);
+        core.scopes.register(Arc::new(Bots(vec![(t, 1)]))).unwrap();
+        let turn = turn_of(t);
         assert_eq!(allowed(&core, &turn).unwrap(), Allowed(None));
         assert!(allowed(&core, &turn).unwrap().permits("bash"));
 
         set_list(&core, scopes::ALL, 0, &["bash", "read", "skill"]);
-        set_list(
-            &core,
-            scopes::THREAD,
-            conv.thread_id,
-            &["read", "skill", "web_fetch"],
-        );
-        set_list(&core, crate::bots::KIND, bot.id, &["bash", "read", "skill"]);
+        set_list(&core, scopes::THREAD, t, &["read", "skill", "web_fetch"]);
+        set_list(&core, BOT, 1, &["bash", "read", "skill"]);
         assert_eq!(
             names(&allowed(&core, &turn).unwrap()),
             Some(vec!["read", "skill"])
         );
         // Another thread's list does not count.
-        set_list(&core, scopes::THREAD, conv.thread_id + 100, &[]);
+        set_list(&core, scopes::THREAD, t + 100, &[]);
         assert_eq!(
             names(&allowed(&core, &turn).unwrap()),
             Some(vec!["read", "skill"])
         );
 
-        set_list(&core, crate::bots::KIND, bot.id, &[]);
+        set_list(&core, BOT, 1, &[]);
         let none = allowed(&core, &turn).unwrap();
         assert_eq!(names(&none), Some(vec![]));
         assert!(!none.permits("read"));
 
-        set(&core, ScopeRef::new(crate::bots::KIND, bot.id), None).unwrap();
+        set(&core, ScopeRef::new(BOT, 1), None).unwrap();
         set(&core, ScopeRef::ALL, None).unwrap();
         let (a, by) = narrowing(&core, &turn).unwrap();
         assert_eq!(names(&a), Some(vec!["read", "skill", "web_fetch"]));
         assert_eq!(
             by,
             [(
-                ScopeRef::new(scopes::THREAD, conv.thread_id),
+                ScopeRef::new(scopes::THREAD, t),
                 vec!["read".into(), "skill".into(), "web_fetch".into()]
             )]
         );
@@ -252,13 +262,14 @@ mod tests {
     /// role without a list leaves its speaker unlimited by roles (5.4.2).
     #[test]
     fn a_speakers_roles_join_and_the_speakers_meet() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         core.scopes.register(Arc::new(Roles)).unwrap();
-        let bot = bot(&core);
-        let conv = testutil::channel(&core, bot.id, "c1");
+        testutil::speakers(&core, &[7, 9]);
+        let t = testutil::channel_thread(&core, "1/c1");
+        let channel = thread::channel(&core, t).unwrap();
         thread::set_tools(
             &core,
-            conv.thread_id,
+            t,
             Some(&[
                 "bash".into(),
                 "image_generate".into(),
@@ -269,7 +280,7 @@ mod tests {
         .unwrap();
         let turn = |speakers| Turn {
             speakers,
-            ..turn_of(&conv)
+            ..crate::turns::turn_of(t, channel.as_ref())
         };
         // @everyone-like role 1 without image_generate, role 2 (a moderator) with it.
         set_list(&core, "test_role", 1, &["read", "web_fetch"]);
@@ -306,7 +317,7 @@ mod tests {
         // The definitions (no speakers) see neither.
         assert_eq!(
             allowed(&core, &turn(&[])).unwrap(),
-            allowed(&core, &turn_of(&conv)).unwrap()
+            allowed(&core, &crate::turns::turn_of(t, channel.as_ref())).unwrap()
         );
         assert_eq!(
             names(&allowed(&core, &turn(&[])).unwrap()),
@@ -315,23 +326,25 @@ mod tests {
     }
 
     /// Changing a list starts a new epoch in the conversations whose definitions see the scope: `all` every one,
-    /// `bot` the bot's, `thread` that one, a speaker's none.
+    /// a bot's (the host's kind) the bot's, `thread` that one, a speaker's none.
     #[test]
     fn a_change_starts_an_epoch_where_the_definitions_see_it() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let a = bot(&core);
-        let b = bot(&core);
-        let ca = testutil::channel(&core, a.id, "c1");
-        let threads = [a.thread_id, ca.thread_id, b.thread_id];
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let (a, b) = (testutil::conversation(&core), testutil::conversation(&core));
+        let ca = testutil::channel_thread(&core, "1/c1");
+        core.scopes
+            .register(Arc::new(Bots(vec![(a, 1), (ca, 1), (b, 2)])))
+            .unwrap();
+        let threads = [a, ca, b];
         let epochs = || threads.map(|t| thread::epoch(&core, t).unwrap());
         let start = epochs();
         let moved = |by: [i64; 3]| {
             let now = epochs();
             (0..3).map(|i| now[i] - start[i]).collect::<Vec<_>>() == by
         };
-        set_list(&core, scopes::THREAD, ca.thread_id, &["read"]);
+        set_list(&core, scopes::THREAD, ca, &["read"]);
         assert!(moved([0, 1, 0]));
-        set_list(&core, crate::bots::KIND, a.id, &["read"]);
+        set_list(&core, BOT, 1, &["read"]);
         assert!(moved([1, 2, 0]));
         set_list(&core, scopes::ALL, 0, &["read"]);
         assert!(moved([2, 3, 1]));

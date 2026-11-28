@@ -777,6 +777,16 @@ pub(crate) mod testutil {
         (core, llm, dir)
     }
 
+    /// `core_only` on `llm`, with a catalog of `model(200_000)`.
+    pub fn core_only_on(llm: Arc<dyn Llm>) -> (Arc<Core>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(Catalog::from_models(vec![model(200_000)]));
+        let core = Core::open_core_only(dir.path().to_path_buf(), llm, catalog);
+        core.set_setup(Arc::new(Fixed(turn_setup(dir.path()))))
+            .unwrap();
+        (core, dir)
+    }
+
     /// What a conversation of a core-only test runs with (design-crate-split 5.6.1: core's tests give a fixed
     /// setup): `Ann` on `test/m`, SOUL.md and the working directory under `dir`.
     pub fn turn_setup(dir: &std::path::Path) -> crate::TurnSetup {
@@ -789,6 +799,7 @@ pub(crate) mod testutil {
             roles: Default::default(),
             soul: dir.join("SOUL.md"),
             cwd: dir.join("work"),
+            without: Vec::new(),
         }
     }
 
@@ -798,6 +809,15 @@ pub(crate) mod testutil {
     impl crate::Setup for Fixed {
         fn turn(&self, _: &Core, _: i64) -> anyhow::Result<crate::TurnSetup> {
             Ok(self.0.clone())
+        }
+
+        /// Every thread, oldest first.
+        fn conversations(&self, core: &Core) -> anyhow::Result<Vec<i64>> {
+            core.db.with(|c| {
+                Ok(c.prepare("SELECT id FROM threads ORDER BY id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
         }
     }
 
@@ -936,20 +956,34 @@ pub(crate) mod testutil {
 
     /// The bot's conversation in Discord channel `id` (`#general`, on the bot's connection) with the tools a
     /// Discord channel starts with (`discord::CHANNEL_DEFAULT`).
-    pub fn channel(core: &Core, bot_id: i64, id: &str) -> crate::thread::Conversation {
-        let channel = crate::thread::Channel {
-            platform: "discord".into(),
-            address: format!("{bot_id}/{id}"),
-            label: "#general".into(),
-        };
-        let t = crate::thread::ensure_channel(
+    pub fn channel(core: &Core, bot_id: i64, id: &str) -> crate::bots::Conversation {
+        let t = crate::bots::ensure_channel(
             core,
             bot_id,
-            &channel,
+            &discord_channel(&format!("{bot_id}/{id}")),
             &crate::discord::channel_default(),
         )
         .unwrap();
-        crate::thread::conversation(core, t).unwrap().unwrap()
+        crate::bots::conversation(core, t).unwrap().unwrap()
+    }
+
+    /// `#general` on Discord at `address`.
+    pub fn discord_channel(address: &str) -> crate::thread::Channel {
+        crate::thread::Channel {
+            platform: "discord".into(),
+            address: address.into(),
+            label: "#general".into(),
+        }
+    }
+
+    /// A conversation of a core-only test in Discord channel `address` with the tools a Discord channel starts with.
+    pub fn channel_thread(core: &Core, address: &str) -> i64 {
+        crate::thread::ensure_channel(
+            core,
+            &discord_channel(address),
+            &crate::discord::channel_default(),
+        )
+        .unwrap()
     }
 
     /// `ScriptedLlm`, except that the first `hang` requests stream nothing until cancelled (not recorded in `seen`).

@@ -120,11 +120,12 @@ pub fn load(core: &Core, thread_id: i64, epoch: Option<i64>) -> anyhow::Result<O
 pub fn for_thread(
     core: &Core,
     setup: &TurnSetup,
-    conv: &thread::Conversation,
+    thread_id: i64,
+    channel: Option<&thread::Channel>,
     skills: bool,
 ) -> anyhow::Result<Prefix> {
-    frozen(core, conv.thread_id, || {
-        let (summary, live) = thread::load_live(core, conv.thread_id)?;
+    frozen(core, thread_id, || {
+        let (summary, live) = thread::load_live(core, thread_id)?;
         // Relevance query: the most recent user text in the live thread (harness notes are not the user's).
         let query = live
             .iter()
@@ -138,7 +139,7 @@ pub fn for_thread(
                 skills::View::of_turn(
                     core,
                     &crate::tools::Turn {
-                        thread_id: conv.thread_id,
+                        thread_id,
                         channel: None,
                         speakers: &[],
                     },
@@ -150,7 +151,7 @@ pub fn for_thread(
         if !setup.title.is_empty() {
             s.push_str(&format!(", {}", setup.title));
         }
-        if let Some(c) = &conv.channel {
+        if let Some(c) = channel {
             s.push_str(&channel_role_prompt(c));
         }
         s.push_str(&setup.role_prompt);
@@ -161,7 +162,7 @@ pub fn for_thread(
                 persona::render_soul(&persona::read_soul_file(&setup.soul)),
             ),
         ];
-        if conv.channel.is_none() {
+        if channel.is_none() {
             sections.push((
                 "user".into(),
                 persona::render_user(&persona::read_user(core)),
@@ -169,10 +170,7 @@ pub fn for_thread(
         }
         sections.extend([
             ("skills".into(), skill_list),
-            (
-                "memory".into(),
-                render_memory(core, conv.thread_id, &query)?,
-            ),
+            ("memory".into(), render_memory(core, thread_id, &query)?),
             (
                 "history".into(),
                 summary
@@ -187,8 +185,13 @@ pub fn for_thread(
 /// The prefix of the bot's default conversation (tests).
 #[cfg(test)]
 pub(crate) fn for_bot(core: &Core, bot: &crate::bots::Bot) -> anyhow::Result<Prefix> {
-    let conv = thread::conversation(core, bot.thread_id)?.expect("the default conversation");
-    for_thread(core, &core.turn_setup(bot.thread_id)?, &conv, true)
+    for_thread(
+        core,
+        &core.turn_setup(bot.thread_id)?,
+        bot.thread_id,
+        None,
+        true,
+    )
 }
 
 /// The part of the role prompt of a conversation with a channel (2.4) after the bot's name: where the bot is,
@@ -236,44 +239,48 @@ fn render_memory(core: &Core, thread_id: i64, query: &str) -> anyhow::Result<Str
 mod tests {
     use super::*;
     use crate::agent::testutil;
-    use crate::bots::{self, BotInput};
 
     fn texts(p: &Prefix) -> Vec<String> {
         p.blocks.iter().map(|b| b.text.clone()).collect()
     }
 
-    /// The prefix of a conversation with a channel, with the `skill` tool.
-    fn for_channel(core: &Core, conv: &thread::Conversation) -> anyhow::Result<Prefix> {
-        for_thread(core, &core.turn_setup(conv.thread_id)?, conv, true)
+    /// The prefix of the conversation on `t` (`channel`: with one), with the `skill` tool.
+    fn of(core: &Core, t: i64) -> Prefix {
+        let channel = thread::channel(core, t).unwrap();
+        for_thread(
+            core,
+            &core.turn_setup(t).unwrap(),
+            t,
+            channel.as_ref(),
+            true,
+        )
+        .unwrap()
+    }
+
+    fn write_soul(core: &Core, text: &str) {
+        let soul = core.turn_setup(0).unwrap().soul;
+        std::fs::write(soul, text).unwrap();
     }
 
     /// SOUL.md and USER.md go right after the role prompt, verbatim, and stay frozen for the epoch.
     #[tokio::test]
     async fn soul_and_user_md_are_frozen_per_epoch() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "B".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let plain = for_bot(&core, &bot).unwrap();
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let t = testutil::conversation(&core);
+        let plain = of(&core, t);
         assert!(!plain.hashes.contains_key("soul") && !plain.hashes.contains_key("user"));
-        assert!(texts(&plain)[0].contains("USER.md ("));
+        assert!(texts(&plain)[0].starts_with("You are Ann"));
 
-        persona::write_soul(&core, bot.id, "Answer like a pirate.\n").unwrap();
+        write_soul(&core, "Answer like a pirate.\n");
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
         // Same epoch: the snapshot stands.
-        assert_eq!(for_bot(&core, &bot).unwrap(), plain);
+        assert_eq!(of(&core, t), plain);
 
-        thread::bump_epoch(&core, bot.thread_id).unwrap();
-        let p = for_bot(&core, &bot).unwrap();
-        let t = texts(&p);
-        assert_eq!(t[1], "# Soul (SOUL.md)\n\nAnswer like a pirate.");
-        assert_eq!(t[2], "# About the user (USER.md)\n\n- Name: Naoto");
+        thread::bump_epoch(&core, t).unwrap();
+        let p = of(&core, t);
+        let x = texts(&p);
+        assert_eq!(x[1], "# Soul (SOUL.md)\n\nAnswer like a pirate.");
+        assert_eq!(x[2], "# About the user (USER.md)\n\n- Name: Naoto");
         assert_eq!(
             p.hashes.keys().map(String::as_str).collect::<Vec<_>>(),
             ["soul", "system", "user"]
@@ -282,10 +289,10 @@ mod tests {
         persona::write_user(&core, "- Name: Someone else\n")
             .await
             .unwrap();
-        assert_eq!(for_bot(&core, &bot).unwrap(), p);
-        thread::bump_epoch(&core, bot.thread_id).unwrap();
+        assert_eq!(of(&core, t), p);
+        thread::bump_epoch(&core, t).unwrap();
         assert_eq!(
-            texts(&for_bot(&core, &bot).unwrap())[2],
+            texts(&of(&core, t))[2],
             "# About the user (USER.md)\n\n- Name: Someone else"
         );
     }
@@ -293,36 +300,24 @@ mod tests {
     /// A channel's prefix has its own role prompt and no USER.md (design-multi-speaker 2.4); the default one keeps it.
     #[tokio::test]
     async fn a_channel_prefix_leaves_out_user_md() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "B".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        persona::write_soul(&core, bot.id, "Answer like a pirate.\n").unwrap();
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let main = testutil::conversation(&core);
+        write_soul(&core, "Answer like a pirate.\n");
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
-        let conv = testutil::channel(&core, bot.id, "c1");
+        let conv = testutil::channel_thread(&core, "1/c1");
 
-        let p = for_channel(&core, &conv).unwrap();
+        let p = of(&core, conv);
         assert_eq!(
             p.hashes.keys().map(String::as_str).collect::<Vec<_>>(),
             ["soul", "system"]
         );
-        let t = texts(&p);
+        let x = texts(&p);
         assert!(
-            t.iter()
+            x.iter()
                 .all(|t| !t.contains("Naoto") && !t.contains("USER.md"))
         );
-        assert!(t[0].contains("#general on discord") && t[0].contains("<no-reply/>"));
-        assert_eq!(t[1], "# Soul (SOUL.md)\n\nAnswer like a pirate.");
-        assert!(
-            texts(&for_bot(&core, &bot).unwrap())
-                .iter()
-                .any(|t| t.contains("Naoto"))
-        );
+        assert!(x[0].contains("#general on discord") && x[0].contains("<no-reply/>"));
+        assert_eq!(x[1], "# Soul (SOUL.md)\n\nAnswer like a pirate.");
+        assert!(texts(&of(&core, main)).iter().any(|t| t.contains("Naoto")));
     }
 }

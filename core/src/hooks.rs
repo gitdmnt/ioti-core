@@ -33,11 +33,18 @@ pub struct TurnSetup {
     pub soul: PathBuf,
     /// The working directory of the turn's tools; made when missing.
     pub cwd: PathBuf,
+    /// Tools the host takes from the conversation after the tool lists (the ioti app's bot settings).
+    pub without: Vec<String>,
 }
 
 pub trait Setup: Send + Sync {
     /// What the turns of the conversation on `thread_id` run with.
     fn turn(&self, core: &Core, thread_id: i64) -> anyhow::Result<TurnSetup>;
+    /// The threads the host runs turns in through core (its conversations), those that share their own memory
+    /// (`memory::own_scope`) in the order the first of them is the one its idle work goes to (the ioti app: each
+    /// bot's default conversation, then those with a channel). `turns::start` resumes them and the idle check
+    /// looks at them.
+    fn conversations(&self, core: &Core) -> anyhow::Result<Vec<i64>>;
 }
 
 /// A conversation's turn as it ended, for `TurnHooks::after_turn`.
@@ -81,6 +88,18 @@ pub trait TurnHooks: Send + Sync {
     /// minutes, holding the conversation's memory work (no turn and no memory pass of its bot runs meanwhile).
     fn between_turns<'a>(&'a self, _core: &'a Arc<Core>, _thread_id: i64) -> BoxFuture<'a, ()> {
         Box::pin(async {})
+    }
+
+    /// The turn of the conversation on `thread_id` ended (`result`: its answer and how it stopped; None: it failed
+    /// before the model answered) with `messages`, before `CoreEvent::TurnEnded` goes out: the host sends the
+    /// answer where it has to go (the ioti app: Discord, for a bot's default conversation).
+    fn turn_ended(
+        &self,
+        _core: &Arc<Core>,
+        _thread_id: i64,
+        _result: Option<(&str, StopReason)>,
+        _messages: &[Message],
+    ) {
     }
 
     /// What happened lately, since `since` (ms), that the check of the memories' conditions of the conversation on

@@ -71,8 +71,13 @@ pub enum CoreEvent {
         status: String,
     },
     /// The messages queued for a bot (`bots::queued`) changed: one was queued, started its turn or was taken back.
+    /// The ioti app's, from `ThreadQueueChanged` of the bot's default conversation (`app.rs`).
     QueueChanged {
         bot_id: i64,
+    },
+    /// The messages queued on a thread (`turns::queued`) changed.
+    ThreadQueueChanged {
+        thread_id: i64,
     },
     /// A bot's row changed outside the editor (its generated icon arrived); read it again.
     BotChanged {

@@ -21,8 +21,8 @@ use crate::i18n::{self, Msg};
 use crate::tools::Turn;
 use crate::{
     AfterTurn, Core, CoreEvent, Notification, NotificationKind, Setup, TurnHooks, TurnSetup, forms,
-    judge, limits, memory, notify, now_ms, persona, roles, skills, skills_curate, tasks, thread,
-    tools, unread,
+    judge, limits, memory, notify, now_ms, roles, skills, skills_curate, tasks, thread, tools,
+    unread,
 };
 
 pub(crate) use schema::SCHEMA;
@@ -48,19 +48,11 @@ struct App;
 
 impl Setup for App {
     fn turn(&self, core: &Core, thread_id: i64) -> anyhow::Result<TurnSetup> {
-        let conv = thread::conversation(core, thread_id)?
-            .ok_or_else(|| anyhow::anyhow!("thread {thread_id} is no conversation"))?;
-        let bot = bots::get(core, conv.bot_id)?;
-        Ok(TurnSetup {
-            role_prompt: bots::role_prompt(core, &bot, conv.channel.is_some()),
-            soul: persona::soul_path(core, bot.id),
-            cwd: core.data_dir.join("bots").join(bot.id.to_string()),
-            name: bot.name,
-            title: bot.title,
-            model: bot.model,
-            effort: bot.effort,
-            roles: bot.model_roles,
-        })
+        bots::turn_setup(core, thread_id)
+    }
+
+    fn conversations(&self, core: &Core) -> anyhow::Result<Vec<i64>> {
+        bots::conversation_threads(core)
     }
 }
 
@@ -135,7 +127,7 @@ impl TurnHooks for App {
                 Ok(false) => return,
                 Err(e) => return tracing::warn!("skill curation: {e:#}"),
             }
-            let Ok(Some(conv)) = thread::conversation(core, thread_id) else {
+            let Ok(Some(conv)) = bots::conversation(core, thread_id) else {
                 return;
             };
             if CURATING.swap(true, Ordering::SeqCst) {
@@ -152,6 +144,22 @@ impl TurnHooks for App {
             }
             CURATING.store(false, Ordering::SeqCst);
         })
+    }
+
+    /// Discord follows the default conversation only: a channel's reply is not for the owner (design-multi-speaker
+    /// 2.3), and its sending comes with Discord's channels.
+    fn turn_ended(
+        &self,
+        core: &Arc<Core>,
+        thread_id: i64,
+        result: Option<(&str, StopReason)>,
+        messages: &[Message],
+    ) {
+        if let Ok(Some(conv)) = bots::conversation(core, thread_id)
+            && conv.default
+        {
+            crate::discord::turn_ended(core, conv.bot_id, result, messages);
+        }
     }
 
     /// The bot's tasks that finished since `since`.
@@ -320,6 +328,14 @@ fn handle_events(core: &Arc<Core>) {
                 CoreEvent::ThreadStatus { thread_id, status } => {
                     thread_status(&core, thread_id, &status)
                 }
+                // The app shows the queue of a bot's default conversation.
+                CoreEvent::ThreadQueueChanged { thread_id } => {
+                    if let Ok(Some(c)) = bots::conversation(&core, thread_id)
+                        && c.default
+                    {
+                        core.emit(CoreEvent::QueueChanged { bot_id: c.bot_id });
+                    }
+                }
                 CoreEvent::TurnEnded {
                     thread_id,
                     answer,
@@ -366,7 +382,7 @@ fn handle_events(core: &Arc<Core>) {
 
 /// A bot's status is its default conversation's (`bots.status`); a channel's is told only.
 fn thread_status(core: &Core, thread_id: i64, status: &str) {
-    match thread::conversation(core, thread_id) {
+    match bots::conversation(core, thread_id) {
         Ok(Some(c)) if c.default => bots::set_status(core, c.bot_id, status),
         Ok(Some(c)) if c.channel.is_some() => core.emit(CoreEvent::ChannelStatus {
             thread_id,
@@ -381,7 +397,7 @@ fn thread_status(core: &Core, thread_id: i64, status: &str) {
 /// The unread count and the notification follow the default conversation only: a channel's reply is not for the
 /// owner (design-multi-speaker 2.3).
 async fn reply_ended(core: Arc<Core>, thread_id: i64, answer: String, failed: bool, awaited: bool) {
-    let Ok(Some(conv)) = thread::conversation(&core, thread_id) else {
+    let Ok(Some(conv)) = bots::conversation(&core, thread_id) else {
         return;
     };
     if !conv.default {
@@ -396,7 +412,7 @@ async fn reply_ended(core: Arc<Core>, thread_id: i64, answer: String, failed: bo
 }
 
 async fn routine_ended(core: Arc<Core>, routine_id: i64, thread_id: i64, text: String) {
-    let Ok(Some(conv)) = thread::conversation(&core, thread_id) else {
+    let Ok(Some(conv)) = bots::conversation(&core, thread_id) else {
         return tracing::warn!("routine {routine_id}: its bot is gone, no notification");
     };
     let lang = i18n::lang(&core);

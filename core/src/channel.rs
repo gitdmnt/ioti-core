@@ -1,17 +1,16 @@
 //! OWNER: CoreBots. What the people of a channel write, as the bot reads it (design-multi-speaker 3, 5.4).
 //!
-//! A conversation with a channel (`thread::Conversation::channel`: a server channel, a Discord thread in one, or a
-//! DM with someone other than the owner) runs on a queue of its own (`bots::channel_handle`). Several people
-//! speak there: each message reaches the model in the mark of `mark` (3.2), and the bot answers `NO_REPLY` when
-//! it has nothing to say (3.5). How much the people there may make it talk is bounded per speaker, per channel
-//! and per bot (`LIMITS`, `over`, 5.4).
+//! A conversation with a channel (`thread::channel`: a server channel, a Discord thread in one, or a DM with someone
+//! other than the owner) runs on a queue of its own (`turns.rs`). Several people speak there: each message reaches
+//! the model in the mark of `mark` (3.2), and the bot answers `NO_REPLY` when it has nothing to say (3.5). How much
+//! the people there may make it talk is bounded per speaker, per channel and over the Core (`LIMITS`, `over`, 5.4,
+//! design-crate-split 5.6.4).
 
 use chrono::{DateTime, FixedOffset};
 use rusqlite::params;
 
 use crate::Core;
 use crate::scopes::ScopeRef;
-use crate::thread::Conversation;
 
 /// The scope kind of a speaker (design-crate-split 5.7): what is kept about one person, shared by every bot. To core
 /// a speaker is the number the entrance gives (`events.speaker_id`, the marks); the kind, which knows the names, is
@@ -78,19 +77,19 @@ pub fn is_no_reply(answer: &str) -> bool {
 /// never permission: the limits count messages and money, the tools stay the conversation's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
-    /// Messages one speaker may send the bot's channels in the last hour; past it the bot ignores them.
+    /// Messages one speaker may send the channels in the last hour; past it they are ignored.
     pub speaker_per_hour: u32,
-    /// Messages a channel may send the bot in a day (Japan time); past it the channel is closed until tomorrow.
+    /// Messages a channel may send in a day (Japan time); past it the channel is closed until tomorrow.
     pub channel_per_day: u32,
-    /// Dollars the bot's channel conversations may cost in a day (Japan time); past it every channel is closed.
-    pub bot_cost_per_day: f64,
+    /// Dollars the conversations with a channel may cost in a day (Japan time); past it every channel is closed.
+    pub cost_per_day: f64,
 }
 
 /// The limits until the Discord settings name their own (P6).
 pub const LIMITS: Limits = Limits {
     speaker_per_hour: 20,
     channel_per_day: 200,
-    bot_cost_per_day: 5.0,
+    cost_per_day: 5.0,
 };
 
 /// A limit a new message in a channel is past (`over`).
@@ -98,7 +97,7 @@ pub const LIMITS: Limits = Limits {
 pub enum Over {
     /// The speaker's: the bot keeps quiet to them.
     Speaker,
-    /// The channel's or the bot's for the day: the bot says once that it cannot talk any more today, then keeps
+    /// The channel's or the Core's for the day: the bot says once that it cannot talk any more today, then keeps
     /// quiet in the channel until `until` (the next midnight in Japan, unix ms).
     Day { until: i64 },
 }
@@ -112,12 +111,13 @@ fn day_start(now: i64) -> i64 {
     (now + JST_MS).div_euclid(DAY_MS) * DAY_MS - JST_MS
 }
 
-/// The limit a new message of `speaker` in `conv` at `now` is past, if any: the messages already in the bot's
-/// conversations with a channel (`events` with their speaker and origin `discord`) and the cost of their requests
-/// (`requests` of kind `channel`). Messages still waiting for the turn are not counted yet.
+/// The limit a new message of `speaker` in the conversation on `thread_id` at `now` is past, if any: the messages
+/// already in the conversations with a channel (`events` with their speaker and origin `discord`) and the cost of
+/// their requests (`requests` of kind `channel`), counted over the Core (design-crate-split 5.6.4). Messages still
+/// waiting for the turn are not counted yet.
 pub fn over(
     core: &Core,
-    conv: &Conversation,
+    thread_id: i64,
     speaker: Option<i64>,
     now: i64,
     limits: &Limits,
@@ -127,26 +127,26 @@ pub fn over(
         let by_speaker: u32 = match speaker {
             Some(s) => c.query_row(
                 "SELECT COUNT(*) FROM events WHERE speaker_id = ?1 AND origin = 'discord' AND created_at > ?2
-                   AND thread_id IN (SELECT id FROM threads WHERE bot_id = ?3 AND address IS NOT NULL)",
-                params![s, now - HOUR_MS, conv.bot_id],
+                   AND thread_id IN (SELECT id FROM threads WHERE address IS NOT NULL)",
+                params![s, now - HOUR_MS],
                 |r| r.get(0),
             )?,
             None => 0,
         };
         let by_channel: u32 = c.query_row(
             "SELECT COUNT(*) FROM events WHERE thread_id = ?1 AND origin = 'discord' AND created_at >= ?2",
-            params![conv.thread_id, today],
+            params![thread_id, today],
             |r| r.get(0),
         )?;
         let cost: f64 = c.query_row(
-            "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE scope_kind = 'bot' AND scope_id = ?1 AND thread_kind = 'channel' AND ts >= ?2",
-            params![conv.bot_id, today],
+            "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE thread_kind = 'channel' AND ts >= ?1",
+            [today],
             |r| r.get(0),
         )?;
         Ok((by_speaker, by_channel, cost))
     })?;
     Ok(
-        if by_channel >= limits.channel_per_day || cost >= limits.bot_cost_per_day {
+        if by_channel >= limits.channel_per_day || cost >= limits.cost_per_day {
             Some(Over::Day {
                 until: today + DAY_MS,
             })
@@ -219,89 +219,47 @@ fn attr(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::agent::testutil;
-    use crate::bots::{self, BotInput};
     use crate::{now_ms, thread};
 
+    /// A channel has one thread, made with the entrance's initial tool list and renamed in place; the default
+    /// conversation has none; another connection's channel of the same id is another thread.
     #[test]
-    fn a_channel_has_one_thread_and_goes_with_its_bot() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "B".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let p = testutil::channel(&core, bot.id, "c1");
+    fn a_channel_has_one_thread() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let main = testutil::conversation(&core);
+        let p = testutil::channel_thread(&core, "1/c1");
         assert_eq!(
-            thread::tools(&core, p.thread_id).unwrap().unwrap(),
+            thread::tools(&core, p).unwrap().unwrap(),
             crate::discord::channel_default()
         );
-        assert_ne!(p.thread_id, bot.thread_id);
+        assert_ne!(p, main);
         let renamed = thread::ensure_channel(
             &core,
-            bot.id,
             &thread::Channel {
                 label: "#lounge".into(),
-                ..p.channel.clone().unwrap()
+                ..testutil::discord_channel("1/c1")
             },
             &[],
         )
         .unwrap();
-        assert_eq!(renamed, p.thread_id);
-        let conv = thread::conversation(&core, p.thread_id).unwrap().unwrap();
-        assert_eq!(conv.channel.unwrap().label, "#lounge");
-        assert!(!conv.default);
-        let main = thread::conversation(&core, bot.thread_id).unwrap().unwrap();
-        assert!(main.default && main.channel.is_none());
-        assert_eq!(thread::tools(&core, bot.thread_id).unwrap(), None);
-        assert_eq!(
-            thread::conversations(&core, bot.id)
-                .unwrap()
-                .iter()
-                .map(|c| c.thread_id)
-                .collect::<Vec<_>>(),
-            [bot.thread_id, p.thread_id]
-        );
-        // The bot's own row stays one: its thread is the default conversation.
-        assert_eq!(bots::list(&core).unwrap().len(), 1);
-        assert_eq!(bots::get(&core, bot.id).unwrap().thread_id, bot.thread_id);
+        assert_eq!(renamed, p);
+        assert_eq!(thread::channel(&core, p).unwrap().unwrap().label, "#lounge");
+        assert_eq!(thread::channel(&core, main).unwrap(), None);
+        assert_eq!(thread::tools(&core, main).unwrap(), None);
 
-        let epoch = thread::epoch(&core, p.thread_id).unwrap();
-        thread::set_tools(&core, p.thread_id, None).unwrap();
-        assert_eq!(thread::tools(&core, p.thread_id).unwrap(), None);
-        assert_eq!(thread::epoch(&core, p.thread_id).unwrap(), epoch + 1);
-        thread::set_tools(&core, p.thread_id, None).unwrap();
+        let epoch = thread::epoch(&core, p).unwrap();
+        thread::set_tools(&core, p, None).unwrap();
+        assert_eq!(thread::tools(&core, p).unwrap(), None);
+        assert_eq!(thread::epoch(&core, p).unwrap(), epoch + 1);
+        thread::set_tools(&core, p, None).unwrap();
         assert_eq!(
-            thread::epoch(&core, p.thread_id).unwrap(),
+            thread::epoch(&core, p).unwrap(),
             epoch + 1,
             "no change, no new epoch"
         );
-        thread::set_tools(&core, p.thread_id, Some(&["skill".into()])).unwrap();
 
         // Another connection's channel of the same id is another conversation.
-        let other = thread::ensure_channel(
-            &core,
-            bot.id,
-            &thread::Channel {
-                platform: "discord".into(),
-                address: "2/c1".into(),
-                label: "#general".into(),
-            },
-            &[],
-        )
-        .unwrap();
-        assert_ne!(other, p.thread_id);
-
-        bots::delete(&core, bot.id).unwrap();
-        assert_eq!(thread::conversation(&core, p.thread_id).unwrap(), None);
-        let lists: i64 = core
-            .db
-            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM tool_lists", [], |r| r.get(0))?))
-            .unwrap();
-        assert_eq!(lists, 0, "the bot's threads take their tool lists along");
+        assert_ne!(testutil::channel_thread(&core, "2/c1"), p);
     }
 
     #[test]
@@ -342,45 +300,38 @@ mod tests {
         assert_eq!(day_start(start - 1), start - DAY_MS);
     }
 
-    /// A speaker past the hour's messages is over their own limit; a channel past the day's messages, or a bot past
-    /// the day's cost of its channels, closes the channel for the day. The default conversation counts for none.
+    /// A speaker past the hour's messages is over their own limit; a channel past the day's messages, or the
+    /// conversations with a channel past the day's cost, closes the channel for the day (counted over the Core,
+    /// design-crate-split 5.6.4). The default conversation counts for none.
     #[test]
     fn limits_count_speakers_channels_and_cost() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "B".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let main = testutil::conversation(&core);
         let (a, b) = (
-            testutil::channel(&core, bot.id, "c1"),
-            testutil::channel(&core, bot.id, "c2"),
+            testutil::channel_thread(&core, "1/c1"),
+            testutil::channel_thread(&core, "1/c2"),
         );
         let limits = Limits {
             speaker_per_hour: 3,
             channel_per_day: 5,
-            bot_cost_per_day: 1.0,
+            cost_per_day: 1.0,
         };
-        let say = |p: &Conversation, s: Option<i64>| {
+        let say = |p: &i64, s: Option<i64>| {
             let m = ioti_router::Message::User {
                 content: vec![ioti_router::Content::Text { text: "hi".into() }],
                 timestamp: 0,
             };
-            thread::append_input_as(&core, p.thread_id, &m, "discord", s).unwrap();
+            thread::append_input_as(&core, *p, &m, "discord", s).unwrap();
         };
         let now = now_ms();
-        let over = |p: &Conversation, s: Option<i64>| over(&core, p, s, now_ms(), &limits).unwrap();
+        let over = |p: &i64, s: Option<i64>| over(&core, *p, s, now_ms(), &limits).unwrap();
         say(&a, Some(7));
         say(&b, Some(7));
         // The owner's app messages in the main conversation are no channel's.
         for _ in 0..5 {
             thread::append_input(
                 &core,
-                bot.thread_id,
+                main,
                 &ioti_router::Message::User {
                     content: vec![ioti_router::Content::Text { text: "hi".into() }],
                     timestamp: 0,
@@ -391,11 +342,7 @@ mod tests {
         }
         assert_eq!(over(&a, Some(7)), None);
         say(&a, Some(7));
-        assert_eq!(
-            over(&a, Some(7)),
-            Some(Over::Speaker),
-            "3 in the bot's channels"
-        );
+        assert_eq!(over(&a, Some(7)), Some(Over::Speaker), "3 in the channels");
         assert_eq!(over(&b, Some(7)), Some(Over::Speaker));
         assert_eq!(over(&a, Some(8)), None);
         assert_eq!(over(&a, None), None);
@@ -418,14 +365,14 @@ mod tests {
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
                      VALUES (?1, ?2, ?3, 'bot', ?4, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
-                    params![now, bot.thread_id, "bot", bot.id],
+                    params![now, main, "bot", 1],
                 )?;
                 c.execute(
                     "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
                      VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
-                    params![now, b.thread_id, bot.id],
+                    params![now, b, 1],
                 )?;
                 Ok(())
             })
@@ -442,7 +389,7 @@ mod tests {
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
                        cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
                      VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0)",
-                    params![now, a.thread_id, bot.id],
+                    params![now, a, 1],
                 )?;
                 Ok(())
             })

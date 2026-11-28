@@ -278,20 +278,15 @@ pub async fn run(core: &Arc<Core>, cx: &CommandCx, b: Builtin, args: &str) -> an
     Ok(match b {
         Builtin::Compact => {
             let focus = (!args.trim().is_empty()).then(|| args.trim().to_string());
-            if bots::compact_thread(core, cx.thread_id, focus).await? {
+            if crate::turns::compact(core, cx.thread_id, focus).await? {
                 Done::Compacted
             } else {
                 Done::NothingToCompact
             }
         }
-        Builtin::MemorySync => {
-            let bot_id = crate::thread::conversation(core, cx.thread_id)?
-                .ok_or_else(|| anyhow::anyhow!("thread {} is no conversation", cx.thread_id))?
-                .bot_id;
-            Done::Consolidated {
-                report: bots::consolidate(core, bot_id).await?,
-            }
-        }
+        Builtin::MemorySync => Done::Consolidated {
+            report: crate::turns::consolidate(core, cx.thread_id).await?,
+        },
         Builtin::Settings | Builtin::Stats | Builtin::Usage => Done::Open { builtin: b },
         Builtin::Tool => Done::Tool {
             text: tool::run(core, cx, args, crate::i18n::lang(core)).await?,
@@ -327,19 +322,18 @@ pub async fn run_in_channel(
 }
 
 /// The text one message in a channel gives the turn, before its mark (`channel::mark`): the owner's skill
-/// invocation gets the skill the bot sees (`bots::skill_view`); anyone else's text stays as typed. Err: the
+/// invocation gets the skill the conversation sees; anyone else's text stays as typed. Err: the
 /// owner's skill is not there or switched off.
 pub fn expand_in_channel(
     core: &Core,
-    conv: &crate::thread::Conversation,
+    thread_id: i64,
     owner: bool,
     text: &str,
 ) -> Result<String, String> {
-    let view = bots::skill_view(conv.bot_id);
+    let view = crate::skills::View::of_turn(core, &crate::turns::turn_of(thread_id, None))
+        .map_err(|e| format!("{e:#}"))?;
     match parse_in(core, view, text, false) {
-        Some(Command::Skill(name, _)) if owner => {
-            expand(core, view, Some(conv.thread_id), name, text)
-        }
+        Some(Command::Skill(name, _)) if owner => expand(core, view, Some(thread_id), name, text),
         _ => Ok(text.to_string()),
     }
 }

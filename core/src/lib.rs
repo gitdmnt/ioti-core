@@ -38,6 +38,7 @@ pub mod slots;
 pub mod tasks;
 pub mod thread;
 pub mod tools;
+pub mod turns;
 pub mod unread;
 
 // CoreProjects
@@ -238,6 +239,14 @@ impl Core {
             .get()
             .ok_or_else(|| anyhow::anyhow!("no turn setup"))?
             .turn(self, thread_id)
+    }
+
+    /// The host's conversations (`Setup::conversations`); none without a setup.
+    pub fn conversations(&self) -> anyhow::Result<Vec<i64>> {
+        match self.setup.get() {
+            Some(s) => s.conversations(self),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// The hooks around the conversations' turns (none set: they do nothing).

@@ -335,11 +335,11 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
         );
     }
     assert_eq!(
-        expand_in_channel(&core, &conv, false, "/skill:quiz now").unwrap(),
+        expand_in_channel(&core, conv.thread_id, false, "/skill:quiz now").unwrap(),
         "/skill:quiz now"
     );
     assert_eq!(
-        expand_in_channel(&core, &conv, false, "/quiz").unwrap(),
+        expand_in_channel(&core, conv.thread_id, false, "/quiz").unwrap(),
         "/quiz"
     );
     assert!(llm.seen.lock().unwrap().is_empty());
@@ -351,7 +351,7 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
             .await
             .is_none()
     );
-    let owner = expand_in_channel(&core, &conv, true, "/skill:quiz now").unwrap();
+    let owner = expand_in_channel(&core, conv.thread_id, true, "/skill:quiz now").unwrap();
     assert!(
         owner.starts_with("<skill-invocation name=\"quiz\">") && owner.ends_with("/skill:quiz now"),
         "{owner}"
@@ -359,7 +359,7 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
     // A shared skill shows in a channel too (design-thread-unification 3.4.6: no `own_only`).
     put_skill(&skills::shared_dir(dir.path()), "greet", "");
     skills::sync(&core).unwrap();
-    assert!(expand_in_channel(&core, &conv, true, "/skill:greet").is_ok());
+    assert!(expand_in_channel(&core, conv.thread_id, true, "/skill:greet").is_ok());
 }
 
 /// `/tool` (design-crate-split 5.4.4): without a scope it changes the default one (the thread it was typed in);

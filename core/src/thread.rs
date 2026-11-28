@@ -61,63 +61,24 @@ pub struct Channel {
     pub label: String,
 }
 
-/// A thread a bot talks in (`conversation`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Conversation {
-    pub thread_id: i64,
-    pub bot_id: i64,
-    /// None: only the owner writes here.
-    pub channel: Option<Channel>,
-    /// The bot's default conversation (`bots.thread_id`): what is the bot's (status, unread, reports) goes here.
-    pub default: bool,
-}
-
-const CONVERSATION: &str = "SELECT t.id, t.bot_id, t.platform, t.address, t.label,
-       EXISTS (SELECT 1 FROM bots b WHERE b.thread_id = t.id)
-     FROM threads t";
-
-fn conversation_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Conversation>> {
-    let (thread_id, bot_id, platform, address, label, default): (
-        i64,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-        String,
-        bool,
-    ) = (
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-    );
-    let channel = platform.zip(address).map(|(platform, address)| Channel {
-        platform,
-        address,
-        label,
-    });
-    Ok(match bot_id {
-        Some(bot_id) if default || channel.is_some() => Some(Conversation {
-            thread_id,
-            bot_id,
-            channel,
-            default,
-        }),
-        _ => None,
-    })
-}
-
-/// The conversation of `thread_id`; None for a work thread or no thread.
-pub fn conversation(core: &Core, thread_id: i64) -> anyhow::Result<Option<Conversation>> {
+/// The channel of `thread_id` (design-thread-unification 3.3); None: only the owner writes there. An error for no
+/// thread.
+pub fn channel(core: &Core, thread_id: i64) -> anyhow::Result<Option<Channel>> {
     core.db.with(|c| {
-        Ok(c.query_row(
-            &format!("{CONVERSATION} WHERE t.id = ?1"),
-            [thread_id],
-            conversation_row,
-        )
-        .optional()?
-        .flatten())
+        let row: Option<(Option<String>, Option<String>, String)> = c
+            .query_row(
+                "SELECT platform, address, label FROM threads WHERE id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (platform, address, label) =
+            row.ok_or_else(|| anyhow::anyhow!("thread {thread_id} does not exist"))?;
+        Ok(platform.zip(address).map(|(platform, address)| Channel {
+            platform,
+            address,
+            label,
+        }))
     })
 }
 
@@ -132,57 +93,34 @@ pub fn has_channel(core: &Core, thread_id: i64) -> anyhow::Result<bool> {
     })
 }
 
-/// The bot's conversations: the default one first, then those with a channel, oldest first.
-pub fn conversations(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Conversation>> {
+/// The thread on `channel.platform` at `channel.address`, if any.
+pub fn find_channel(core: &Core, channel: &Channel) -> anyhow::Result<Option<i64>> {
     core.db.with(|c| {
-        let mut st = c.prepare(&format!(
-            "{CONVERSATION} WHERE t.bot_id = ?1
-               AND (t.address IS NOT NULL OR t.id IN (SELECT thread_id FROM bots WHERE id = ?1))
-             ORDER BY t.address IS NOT NULL, t.id"
-        ))?;
-        let rows = st.query_map([bot_id], conversation_row)?;
-        let all: Vec<Option<Conversation>> = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(all.into_iter().flatten().collect())
+        Ok(c.query_row(
+            "SELECT id FROM threads WHERE platform = ?1 AND address = ?2",
+            params![channel.platform, channel.address],
+            |r| r.get(0),
+        )
+        .optional()?)
     })
 }
 
-/// Every bot's conversations.
-pub fn all_conversations(core: &Core) -> anyhow::Result<Vec<Conversation>> {
-    core.db.with(|c| {
-        let mut st = c.prepare(&format!("{CONVERSATION} ORDER BY t.id"))?;
-        let rows = st.query_map([], conversation_row)?;
-        let all: Vec<Option<Conversation>> = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(all.into_iter().flatten().collect())
-    })
-}
-
-/// The bot's conversation on `channel.platform` at `channel.address`, made when new with `initial` for its tool
-/// list (design-thread-unification 3.4.4; the entrance decides it). An existing one keeps its list and takes the
-/// new label. Returns its thread.
-pub fn ensure_channel(
-    core: &Core,
-    bot_id: i64,
-    channel: &Channel,
-    initial: &[String],
-) -> anyhow::Result<i64> {
+/// The thread on `channel.platform` at `channel.address`, made when new with `initial` for its tool list
+/// (design-thread-unification 3.4.4; the entrance decides it). An existing one keeps its list and takes the new
+/// label. Returns its thread.
+pub fn ensure_channel(core: &Core, channel: &Channel, initial: &[String]) -> anyhow::Result<i64> {
     let list = crate::tools::lists::list_json(initial)?;
     core.db.with(|c| {
         let tx = c.transaction()?;
-        let found: Option<(i64, Option<i64>)> = tx
+        let found: Option<i64> = tx
             .query_row(
-                "SELECT id, bot_id FROM threads WHERE platform = ?1 AND address = ?2",
+                "SELECT id FROM threads WHERE platform = ?1 AND address = ?2",
                 params![channel.platform, channel.address],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
         let id = match found {
-            Some((id, owner)) => {
-                anyhow::ensure!(
-                    owner == Some(bot_id),
-                    "{} {} is a conversation of another bot",
-                    channel.platform,
-                    channel.address
-                );
+            Some(id) => {
                 tx.execute(
                     "UPDATE threads SET label = ?1 WHERE id = ?2",
                     params![channel.label, id],
@@ -191,14 +129,8 @@ pub fn ensure_channel(
             }
             None => {
                 tx.execute(
-                    "INSERT INTO threads(bot_id, platform, address, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        bot_id,
-                        channel.platform,
-                        channel.address,
-                        channel.label,
-                        now_ms()
-                    ],
+                    "INSERT INTO threads(platform, address, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![channel.platform, channel.address, channel.label, now_ms()],
                 )?;
                 let id = tx.last_insert_rowid();
                 tx.execute(
@@ -484,14 +416,16 @@ pub fn commit_compaction(
     Ok(epoch)
 }
 
-/// Who writes the user-role rows of a thread, for `infer_origin`: a task's thread (`bot`), a channel's (its
-/// platform), a default conversation (`human`), anything else (`system`). Design-thread-unification 2.3 (15).
+/// Who writes the user-role rows of a thread, for `infer_origin`: a channel's platform, else the origin of its first
+/// user row stored with one that is no note or system input (the ioti app's default conversation `human`, a task's
+/// `bot`), else `system`. Design-thread-unification 2.3 (15); the rows of before `events.origin` got theirs from
+/// the ioti app's tables (`app::schema`).
 fn source_of(c: &Connection, thread_id: i64) -> anyhow::Result<String> {
     c.query_row(
-        "SELECT CASE WHEN EXISTS (SELECT 1 FROM tasks WHERE thread_id = t.id) THEN 'bot'
-                     WHEN t.platform IS NOT NULL THEN t.platform
-                     WHEN EXISTS (SELECT 1 FROM bots WHERE thread_id = t.id) THEN 'human'
-                     ELSE 'system' END
+        "SELECT COALESCE(t.platform,
+                  (SELECT e.origin FROM events e WHERE e.thread_id = t.id AND e.origin NOT IN ('note', 'system')
+                   ORDER BY e.id LIMIT 1),
+                  'system')
          FROM threads t WHERE t.id = ?1",
         [thread_id],
         |r| r.get(0),
@@ -502,7 +436,7 @@ fn source_of(c: &Connection, thread_id: i64) -> anyhow::Result<String> {
 
 /// Origin of a user-role row stored without one (older rows, compaction tails); `source` is the thread's
 /// (`source_of`).
-fn infer_origin(source: &str, msg: &Message) -> String {
+pub(crate) fn infer_origin(source: &str, msg: &Message) -> String {
     if is_note(msg) {
         return "note".into();
     }
@@ -616,14 +550,9 @@ fn summary_text(body: &str) -> anyhow::Result<String> {
 mod tests {
     use ioti_router::{Content, Message};
 
-    /// The default conversation of a new bot.
+    /// A conversation of a core-only test.
     fn default_thread(core: &crate::Core) -> i64 {
-        let input = crate::bots::BotInput {
-            name: "B".into(),
-            model: "test/m".into(),
-            ..Default::default()
-        };
-        crate::bots::create(core, &input).unwrap().thread_id
+        crate::agent::testutil::conversation(core)
     }
 
     fn user(text: &str) -> Message {
@@ -635,7 +564,7 @@ mod tests {
 
     #[test]
     fn events_carry_stored_or_inferred_origin() {
-        let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
+        let (core, _llm, _dir) = crate::agent::testutil::core_only(vec![], 1000);
         let t = default_thread(&core);
         super::append_input(&core, t, &user("hi"), "human").unwrap();
         super::append_message(&core, t, &user("<system-input>\nTask #1\n</system-input>")).unwrap();
@@ -650,7 +579,7 @@ mod tests {
 
     #[test]
     fn speaker_is_stored_and_shown() {
-        let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
+        let (core, _llm, _dir) = crate::agent::testutil::core_only(vec![], 1000);
         let t = default_thread(&core);
         super::append_input_as(&core, t, &user("hi"), "discord", Some(42)).unwrap();
         super::append_input(&core, t, &user("owner"), "human").unwrap();
@@ -663,7 +592,7 @@ mod tests {
     /// A row without a speaker serializes as it did before the field existed.
     #[test]
     fn row_without_speaker_json_is_unchanged() {
-        let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
+        let (core, _llm, _dir) = crate::agent::testutil::core_only(vec![], 1000);
         let t = default_thread(&core);
         super::append_input(&core, t, &user("hi"), "human").unwrap();
         let rows = super::events(&core, t, None, 10).unwrap();
@@ -676,7 +605,7 @@ mod tests {
     /// replayed but asks for no reply.
     #[test]
     fn notes_keep_out_of_tool_exchanges_and_need_no_reply() {
-        let (core, _llm, _dir) = crate::agent::testutil::core(vec![], 1000);
+        let (core, _llm, _dir) = crate::agent::testutil::core_only(vec![], 1000);
         let t = default_thread(&core);
         let call = Message::Assistant {
             content: vec![Content::ToolCall {
@@ -725,7 +654,7 @@ mod tests {
         let live = super::load_live(&core, t).unwrap().1;
         assert!(super::is_note(live.last().unwrap()));
         assert!(
-            crate::bots::needs_model(&live),
+            crate::turns::needs_model(&live),
             "the user's message still waits"
         );
         let origins: Vec<_> = super::events(&core, t, None, 10)

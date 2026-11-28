@@ -798,7 +798,7 @@ pub fn start(core: Arc<Core>) {
         .collect();
     for t in tasks {
         let unfinished = thread::load_live(&core, t.thread_id)
-            .map(|(_, m)| bots::needs_model(&m))
+            .map(|(_, m)| crate::turns::needs_model(&m))
             .unwrap_or(false);
         let r = if journaled.contains(&t.thread_id) || unfinished {
             handle(&core, t.id, t.bot_id).send(Input::Start)
@@ -1449,9 +1449,9 @@ fn prepare(
             *t = bash.clone();
         }
     }
-    let needs_model = bots::needs_model(&messages);
+    let needs_model = crate::turns::needs_model(&messages);
     if needs_model {
-        bots::tell_skills(core, task.thread_id, skill_view(task), &mut messages);
+        crate::turns::tell_skills(core, task.thread_id, skill_view(task), &mut messages);
     }
     let ctx = Context {
         system: prefix.blocks,
@@ -2803,7 +2803,7 @@ for line in sys.stdin:
         );
         let messages = thread::load_live(&core, bot.thread_id).unwrap().1;
         assert!(messages.iter().all(thread::is_note), "the bot never spoke");
-        assert!(!bots::needs_model(&messages));
+        assert!(!crate::turns::needs_model(&messages));
         let all = reports::list(&core, Some(bot.id), 5).unwrap();
         assert_eq!(
             (all[0].status.as_str(), all[0].raw.as_str()),

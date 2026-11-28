@@ -8,7 +8,7 @@ use super::CommandCx;
 use crate::i18n::{Lang, Msg};
 use crate::scopes::{self, ScopeRef};
 use crate::tools::lists;
-use crate::{Core, bots, thread};
+use crate::{Core, thread};
 
 /// The answer to `/tool <args>` in `cx`. Err only when the database fails; a wrong command is answered.
 pub async fn run(
@@ -59,8 +59,11 @@ pub async fn run(
         }
         ("add" | "remove", false) => {
             // The registry's names and the sources' for this conversation (MCP: those it gives now).
-            let conv = conversation(core, cx.thread_id)?;
-            let known = core.tools.names(core, &lists::turn_of(&conv)).await;
+            let channel = thread::channel(core, cx.thread_id)?;
+            let known = core
+                .tools
+                .names(core, &crate::turns::turn_of(cx.thread_id, channel.as_ref()))
+                .await;
             let in_list = |n: &str| now.as_ref().is_some_and(|l| l.iter().any(|x| x == n));
             // A name that is gone from the registry may still be removed from a list.
             if let Some(bad) = names
@@ -84,9 +87,7 @@ pub async fn run(
                     fresh: now.is_none(),
                 }
                 .text(lang);
-                if scope.kind == scopes::THREAD
-                    && thread::conversation(core, scope.id)?.is_some_and(|c| c.channel.is_some())
-                {
+                if scope.kind == scopes::THREAD && thread::has_channel(core, scope.id)? {
                     t.push('\n');
                     t.push_str(&Msg::ToolChannelWarning { names: &joined }.text(lang));
                 }
@@ -114,9 +115,9 @@ pub async fn run(
 
 /// The tools of `cx`'s conversation, and the lists that narrow them.
 async fn show(core: &Arc<Core>, cx: &CommandCx, lang: Lang) -> anyhow::Result<String> {
-    let names = bots::conversation_tool_names(core, cx.thread_id).await?;
-    let conv = conversation(core, cx.thread_id)?;
-    let (_, by) = lists::narrowing(core, &lists::turn_of(&conv))?;
+    let names = crate::turns::tool_names(core, cx.thread_id).await?;
+    let channel = thread::channel(core, cx.thread_id)?;
+    let (_, by) = lists::narrowing(core, &crate::turns::turn_of(cx.thread_id, channel.as_ref()))?;
     let mut out = vec![
         Msg::ToolInEffect {
             names: &names.join(", "),
@@ -132,11 +133,6 @@ async fn show(core: &Arc<Core>, cx: &CommandCx, lang: Lang) -> anyhow::Result<St
         }
     }
     Ok(out.join("\n"))
-}
-
-fn conversation(core: &Core, thread_id: i64) -> anyhow::Result<thread::Conversation> {
-    thread::conversation(core, thread_id)?
-        .ok_or_else(|| anyhow::anyhow!("thread {thread_id} is no conversation"))
 }
 
 /// `thread 42`; `all` for the one scope of its kind.
