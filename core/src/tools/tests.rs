@@ -821,9 +821,10 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
 #[tokio::test]
 async fn selectable_names_are_registered() {
     let dir = tempfile::tempdir().unwrap();
-    let core = crate::projects::tests::core_with(
+    let core = crate::Core::open_core_only(
+        dir.path().to_path_buf(),
         Arc::new(ioti_router::ScriptedLlm::default()),
-        dir.path(),
+        Arc::new(ioti_router::Catalog::from_models(vec![])),
     );
     let channel = crate::thread::Channel {
         platform: "discord".into(),
@@ -857,9 +858,10 @@ async fn selectable_names_are_registered() {
 #[test]
 fn a_registered_tool_replaces_one_of_the_same_name() {
     let dir = tempfile::tempdir().unwrap();
-    let core = crate::projects::tests::core_with(
+    let core = crate::Core::open_core_only(
+        dir.path().to_path_buf(),
         Arc::new(ioti_router::ScriptedLlm::default()),
-        dir.path(),
+        Arc::new(ioti_router::Catalog::from_models(vec![])),
     );
     let turn = Turn {
         thread_id: 1,

@@ -122,6 +122,7 @@ impl Core {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from);
         let core = Self::with_db(db, data_dir, home, llm, catalog, auth, rt);
+        app::register(&core);
         // The global skills directory exists from the start (the user drops skills there), and the table is
         // brought in line with whatever is on disk.
         skills::init(&core);
@@ -137,7 +138,7 @@ impl Core {
         catalog: Arc<Catalog>,
     ) -> anyhow::Result<Arc<Self>> {
         let auth = Arc::new(AuthStore::in_memory());
-        Ok(Self::with_db(
+        let core = Self::with_db(
             Db::open_in_memory()?,
             data_dir,
             None,
@@ -145,18 +146,41 @@ impl Core {
             catalog,
             auth,
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
-        ))
+        );
+        app::register(&core);
+        Ok(core)
     }
 
     /// `open_in_memory` with `home` as `$HOME` (tests of the external skill directories).
     #[cfg(test)]
     pub(crate) fn open_in_memory_at_home(data_dir: PathBuf, home: PathBuf) -> Arc<Self> {
-        Self::with_db(
+        let core = Self::with_db(
             Db::open_in_memory().unwrap(),
             data_dir,
             Some(home),
             Arc::new(ioti_router::ScriptedLlm::new([])),
             Arc::new(Catalog::from_models(vec![])),
+            Arc::new(AuthStore::in_memory()),
+            tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
+        );
+        app::register(&core);
+        core
+    }
+
+    /// A Core with core's schema only and nothing of the ioti app registered (design-crate-split 6.2): core's tests
+    /// run on it, so a core table pointing at the app's, or core code reading them, fails there.
+    #[cfg(test)]
+    pub(crate) fn open_core_only(
+        data_dir: PathBuf,
+        llm: Arc<dyn Llm>,
+        catalog: Arc<Catalog>,
+    ) -> Arc<Self> {
+        Self::with_db(
+            Db::open_in_memory_with(&[]).unwrap(),
+            data_dir,
+            None,
+            llm,
+            catalog,
             Arc::new(AuthStore::in_memory()),
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
         )
@@ -175,7 +199,7 @@ impl Core {
         tools::register_base(&registry);
         let kinds = scopes::ScopeKinds::default();
         scopes::register_base(&kinds);
-        let core = Arc::new(Self {
+        Arc::new(Self {
             db,
             llm,
             catalog,
@@ -191,9 +215,7 @@ impl Core {
             discord_hook: std::sync::OnceLock::new(),
             setup: std::sync::OnceLock::new(),
             hooks: std::sync::OnceLock::new(),
-        });
-        app::register(&core);
-        core
+        })
     }
 
     /// Sets what the conversations' turns run with; an error when it is set already.

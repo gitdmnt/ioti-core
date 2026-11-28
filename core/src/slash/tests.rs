@@ -62,7 +62,7 @@ fn builtin_commands_by_name_and_subcommand() {
 
 #[test]
 fn skills_by_prefix_or_bare_name_and_builtins_win_a_bare_name() {
-    let (core, _llm, dir) = testutil::core(vec![], 200_000);
+    let (core, _llm, dir) = testutil::core_only(vec![], 200_000);
     let shared = skills::shared_dir(dir.path());
     put_skill(&shared, "greet", "");
     put_skill(&shared, "compact", "");

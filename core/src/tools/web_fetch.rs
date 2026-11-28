@@ -207,7 +207,7 @@ mod tests {
     /// conversation's reads them as before.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_public_copy_refuses_internal_addresses() {
-        let (core, _llm, dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, dir) = testutil::core_only(vec![], 200_000);
         let port = local_server().await;
         let cx = ToolCx {
             thread_id: 1,

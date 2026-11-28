@@ -22,18 +22,29 @@ struct Env {
     core: Arc<Core>,
 }
 
+/// With the ioti app (its schema and registrations): the tests of what is still the bots' or the projects' (S8).
 fn env() -> Env {
+    env_of(|data, llm, catalog| Core::open_in_memory(data, llm, catalog).unwrap())
+}
+
+/// With core's schema only (`Core::open_core_only`).
+fn env_core_only() -> Env {
+    env_of(Core::open_core_only)
+}
+
+fn env_of(
+    open: impl FnOnce(PathBuf, Arc<dyn ioti_router::Llm>, Arc<ioti_router::Catalog>) -> Arc<Core>,
+) -> Env {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    let core = Core::open_in_memory(
+    let core = open(
         data.clone(),
         Arc::new(ioti_router::ScriptedLlm::new([])),
         Arc::new(ioti_router::Catalog::from_models(vec![])),
-    )
-    .unwrap();
+    );
     Env {
         _tmp: tmp,
         data,
@@ -125,7 +136,7 @@ fn names() {
 
 #[test]
 fn scans_every_location_and_skips_what_is_not_a_skill() {
-    let e = env();
+    let e = env_core_only();
     let claude = e.home.join(".claude/skills");
     let agents = e.home.join(".agents/skills");
     write_skill(&claude, "good", &skill_text("good", "Does <good> things"));
@@ -381,7 +392,7 @@ fn collisions_follow_the_location_order() {
 
 #[test]
 fn sync_tracks_additions_changes_and_removals() {
-    let e = env();
+    let e = env_core_only();
     let claude = e.home.join(".claude/skills");
     write_skill(&claude, "a", &skill_text("a", "first"));
     write_skill(&claude, "b", &skill_text("b", "bee"));
@@ -420,7 +431,7 @@ fn sync_tracks_additions_changes_and_removals() {
 
 #[test]
 fn lock_follows_a_moved_skill_and_comes_back() {
-    let e = env();
+    let e = env_core_only();
     let claude = e.home.join(".claude/skills");
     let agents = e.home.join(".agents/skills");
     write_skill(&claude, "keep", &skill_text("keep", "kept"));
@@ -477,7 +488,7 @@ fn lock_follows_a_moved_skill_and_comes_back() {
 
 #[test]
 fn lock_follows_the_most_recently_seen_row() {
-    let e = env();
+    let e = env_core_only();
     let claude = e.home.join(".claude/skills");
     let agents = e.home.join(".agents/skills");
     let text = skill_text("dup", "same");
@@ -511,7 +522,7 @@ fn lock_follows_the_most_recently_seen_row() {
 
 #[test]
 fn new_external_skills_can_start_locked() {
-    let e = env();
+    let e = env_core_only();
     e.core.db.set_setting(LOCK_NEW_EXTERNAL_KEY, &true).unwrap();
     write_skill(
         &e.home.join(".claude/skills"),
@@ -546,7 +557,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime, u32)>
 
 #[test]
 fn sync_does_not_touch_skill_directories() {
-    let e = env();
+    let e = env_core_only();
     let claude = e.home.join(".claude/skills");
     write_skill(&claude, "a", &skill_text("a", "x"));
     write_skill(&claude, "nodesc", "---\nname: nodesc\n---\n");
@@ -588,7 +599,7 @@ fn section(e: &Env, bot: i64) -> String {
 
 #[test]
 fn start_makes_the_global_directory() {
-    let e = env();
+    let e = env_core_only();
     assert!(!shared_dir(&e.data).exists());
     init(&e.core);
     assert!(shared_dir(&e.data).is_dir());
@@ -735,7 +746,7 @@ fn a_disabled_skill_is_neither_listed_nor_read_and_keeps_its_name() {
 
 #[test]
 fn the_list_keeps_names_and_cuts_descriptions_to_the_budget() {
-    let e = env();
+    let e = env_core_only();
     let long = "d".repeat(900);
     for i in 0..30 {
         write_skill(
@@ -937,7 +948,7 @@ fn patching_is_checked_and_locks_and_owners_are_respected() {
 
 #[test]
 fn supporting_files_are_written_under_references_only() {
-    let e = env();
+    let e = env_core_only();
     let s = create(
         &e.core,
         Target::Shared,
@@ -1174,7 +1185,7 @@ fn a_global_skill_patched_by_a_bot_is_put_back_by_the_user() {
 
 #[test]
 fn undoing_is_allowed_on_a_locked_skill_and_asks_after_a_later_change() {
-    let e = env();
+    let e = env_core_only();
     let s = create(
         &e.core,
         Target::Shared,
@@ -1208,7 +1219,7 @@ fn undoing_is_allowed_on_a_locked_skill_and_asks_after_a_later_change() {
 
 #[test]
 fn supporting_files_come_back_and_created_ones_go_away() {
-    let e = env();
+    let e = env_core_only();
     let s = create(
         &e.core,
         Target::Shared,
@@ -1265,7 +1276,7 @@ fn stash_dir_for_test(e: &Env, id: i64) -> PathBuf {
 
 #[test]
 fn only_the_newest_versions_and_the_first_are_kept() {
-    let e = env();
+    let e = env_core_only();
     let s = create(
         &e.core,
         Target::Shared,
@@ -1304,7 +1315,7 @@ fn only_the_newest_versions_and_the_first_are_kept() {
 
 #[test]
 fn a_write_that_cannot_save_the_old_text_is_refused_and_outside_edits_are_noted() {
-    let e = env();
+    let e = env_core_only();
     let s = create(
         &e.core,
         Target::Shared,
@@ -1451,7 +1462,7 @@ fn set_event(e: &Env, id: i64, sql: &str) {
 
 #[test]
 fn undoing_a_creation_archives_it_and_it_comes_back_or_goes_for_good() {
-    let e = env();
+    let e = env_core_only();
     let s = create(
         &e.core,
         Target::Shared,
@@ -1575,7 +1586,7 @@ fn the_history_shows_every_skill_with_unread_marks_and_diffs() {
 
 #[test]
 fn a_rename_and_a_curator_round_are_undone_together() {
-    let e = env();
+    let e = env_core_only();
     let s = create(
         &e.core,
         Target::Shared,
@@ -1707,7 +1718,7 @@ fn a_rename_and_a_curator_round_are_undone_together() {
 
 #[test]
 fn an_external_skill_is_undone_in_place_and_soon_archived_lines_are_not_changes() {
-    let e = env();
+    let e = env_core_only();
     let ext = e.data.join("ext");
     e.core
         .db
@@ -1972,7 +1983,7 @@ fn a_new_skill_like_a_managed_one_is_refused_unless_told_apart() {
 
 #[test]
 fn secrets_and_hard_links_are_not_written() {
-    let e = env();
+    let e = env_core_only();
     let s = create(
         &e.core,
         Target::Shared,

@@ -577,6 +577,57 @@ mod tests {
         super::Db::open_in_memory().unwrap();
     }
 
+    /// Core's tables point only at core's (design-crate-split 6.2): a database of core's schema alone has every table
+    /// a foreign key names, and none of the ioti app's.
+    #[test]
+    fn core_schema_stands_alone() {
+        let tables = |db: &super::Db| -> Vec<String> {
+            db.with(|c| {
+                Ok(c.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+        };
+        let core = super::Db::open_in_memory_with(&[]).unwrap();
+        let names = tables(&core);
+        let referenced: Vec<(String, String)> = core
+            .with(|c| {
+                let mut out = Vec::new();
+                for t in &names {
+                    let mut st = c.prepare("SELECT \"table\" FROM pragma_foreign_key_list(?1)")?;
+                    for to in st.query_map([t], |r| r.get::<_, String>(0))? {
+                        out.push((t.clone(), to?));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert!(!referenced.is_empty());
+        for (from, to) in &referenced {
+            assert!(names.contains(to), "{from} points at {to}, not core's");
+        }
+        for app in [
+            "bots",
+            "tasks",
+            "projects",
+            "notification_log",
+            "forget_jobs",
+            "skill_reviews",
+        ] {
+            assert!(!names.contains(&app.to_string()), "{app} is the app's");
+        }
+        core.with(|c| {
+            assert!(!super::has_column(c, "threads", "bot_id")?);
+            Ok(())
+        })
+        .unwrap();
+        let full = tables(&super::Db::open_in_memory().unwrap());
+        assert!(names.iter().all(|t| full.contains(t)) && full.len() > names.len());
+    }
+
     /// The column the first SK-P1 added to `skill_reviews` goes, rows kept; `skills` gets `repo_hash`.
     #[test]
     fn the_reviews_in_turn_column_is_dropped() {

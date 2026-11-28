@@ -551,7 +551,11 @@ mod tests {
     #[tokio::test]
     async fn credentials_do_not_enter_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let core = core_with(Arc::new(ScriptedLlm::default()), dir.path());
+        let core = crate::Core::open_core_only(
+            dir.path().to_path_buf(),
+            Arc::new(ScriptedLlm::default()),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
+        );
         let config = Config {
             servers: vec![ServerConfig {
                 name: "test".into(),

@@ -41,13 +41,17 @@ pub enum EventItem {
     Summary { text: String },
 }
 
-/// A work thread of `bot_id` (a task's, a forget job's, a skill review's): no channel, no tool list.
+/// A work thread of `bot_id` (a task's, a forget job's, a skill review's): no channel, no tool list. Without a bot it
+/// does not name `threads.bot_id`, the ioti app's column (a database of core's schema only has none).
 pub fn create(core: &Core, bot_id: Option<i64>) -> anyhow::Result<i64> {
     core.db.with(|c| {
-        c.execute(
-            "INSERT INTO threads(bot_id, created_at) VALUES (?1, ?2)",
-            params![bot_id, now_ms()],
-        )?;
+        match bot_id {
+            Some(b) => c.execute(
+                "INSERT INTO threads(bot_id, created_at) VALUES (?1, ?2)",
+                params![b, now_ms()],
+            )?,
+            None => c.execute("INSERT INTO threads(created_at) VALUES (?1)", [now_ms()])?,
+        };
         Ok(c.last_insert_rowid())
     })
 }

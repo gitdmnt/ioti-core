@@ -1876,6 +1876,42 @@ mod tests {
         items.iter().map(|m| m.id).collect()
     }
 
+    /// The global memory works on core's schema alone (design-crate-split 6.2): writes, the trigram index, a trigger on
+    /// another memory and the deletion.
+    #[test]
+    fn the_global_memory_needs_only_cores_tables() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let a = put(
+            &core,
+            Scope::ALL,
+            "indexed",
+            "埋め込みの検索は trigram で引く",
+        );
+        let b = put(&core, Scope::ALL, "pinned", "the second note");
+        assert_eq!(
+            ids(&search(&core, Scope::ALL, "埋め込み", None, 10).unwrap()),
+            vec![a]
+        );
+        add_trigger(
+            &core,
+            b,
+            &TriggerSpec {
+                target: format!("memory:{a}"),
+                event: "removed".into(),
+                action: "expire".into(),
+            },
+        )
+        .unwrap();
+        delete(&core, a).unwrap();
+        assert_eq!(get(&core, b).unwrap().visibility, "search");
+        assert!(
+            search(&core, Scope::ALL, "埋め込み", None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(ids(&list(&core, Scope::ALL, None).unwrap()), vec![b]);
+    }
+
     #[test]
     fn fts_search_scopes_and_touch() {
         let (core, _llm, _dir) = testutil::core(vec![], 200_000);

@@ -1867,6 +1867,16 @@ mod tests {
         .unwrap()
     }
 
+    /// With core's schema only: the tests of the recording and the quota, core's part of the stats (5.9).
+    fn core_only() -> Arc<Core> {
+        let dir = std::env::temp_dir().join(format!("harness-stats-{}", std::process::id()));
+        Core::open_core_only(
+            dir,
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
+        )
+    }
+
     fn model() -> Model {
         Model {
             provider: "anthropic".into(),
@@ -2366,7 +2376,7 @@ mod tests {
         let q = forecast("anthropic", "5h", &[(0, 0.5)], None);
         assert_eq!((q.burn_per_hour, q.exhausts_at), (None, None));
 
-        let core = core();
+        let core = core_only();
         record_quota(
             &core,
             &[ioti_router::quota::QuotaWindow {
@@ -2399,7 +2409,7 @@ mod tests {
 
     #[test]
     fn quota_from_response_headers() {
-        let core = core();
+        let core = core_only();
         let mut rx = core.events.subscribe();
         let reset = now_ms() + 3_600_000;
         // Arrives with a request; the usage poll reported the same reset a second earlier.
@@ -2460,7 +2470,7 @@ mod tests {
 
     #[test]
     fn rate_limit_snapshots() {
-        let core = core();
+        let core = core_only();
         let metrics = |pairs: &[(&str, &str)]| RequestMetrics {
             rate_limit: hashes(pairs),
             ..Default::default()

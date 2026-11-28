@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn missing_files_render_nothing() {
-        let (core, _llm, _d) = testutil::core(vec![], 200_000);
+        let (core, _llm, _d) = testutil::core_only(vec![], 200_000);
         assert_eq!(read_user(&core), "");
         assert_eq!(read_soul(&core, 1), "");
         assert_eq!(render_user(""), "");
@@ -319,7 +319,7 @@ mod tests {
 
     #[tokio::test]
     async fn ops_append_and_rewrite() {
-        let (core, _llm, _d) = testutil::core(vec![], 200_000);
+        let (core, _llm, _d) = testutil::core_only(vec![], 200_000);
         let m = testutil::model(200_000);
         let ops = [
             UserOp::Add("- Writes in Japanese".into()),
@@ -341,7 +341,7 @@ mod tests {
 
     #[tokio::test]
     async fn over_the_cap_is_tidied_or_dropped() {
-        let (core, llm, _d) = testutil::core(
+        let (core, llm, _d) = testutil::core_only(
             vec![
                 ScriptedLlm::text("```markdown\n- short\n```"),
                 ScriptedLlm::text(&"x".repeat(100)),

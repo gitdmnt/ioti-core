@@ -763,6 +763,18 @@ pub(crate) mod testutil {
         (core, llm, dir)
     }
 
+    /// `core` with core's schema only and nothing of the ioti app registered (`Core::open_core_only`).
+    pub fn core_only(
+        turns: Vec<Vec<Content>>,
+        context_window: u64,
+    ) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(turns));
+        let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
+        let core = Core::open_core_only(dir.path().to_path_buf(), llm.clone(), catalog);
+        (core, llm, dir)
+    }
+
     /// All the registered tools for bot `bot_id` outside a channel (thread 0).
     pub fn tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn crate::agent::Tool>> {
         let turn = crate::tools::Turn {
@@ -973,7 +985,7 @@ mod tests {
 
     #[tokio::test]
     async fn executes_tool_call_then_stops_and_persists() {
-        let (core, llm, dir) = testutil::core(
+        let (core, llm, dir) = testutil::core_only(
             vec![
                 ScriptedLlm::tool_call("c1", "read", json!({"path": "a.txt"})),
                 ScriptedLlm::text("done"),
@@ -1025,7 +1037,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_tool_lists_valid_names() {
-        let (core, _llm, dir) = testutil::core(
+        let (core, _llm, dir) = testutil::core_only(
             vec![
                 ScriptedLlm::tool_call("c1", "nope", json!({})),
                 ScriptedLlm::text("ok"),
@@ -1069,7 +1081,7 @@ mod tests {
         let catalog = Arc::new(ioti_router::Catalog::from_models(vec![testutil::model(
             200_000,
         )]));
-        let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
+        let core = Core::open_core_only(dir.path().to_path_buf(), llm, catalog);
         let (thread_id, stop, ctx) = run_one(&core, work, "x").await;
         assert_eq!((thread_id, stop), (1, StopReason::Stop));
 
@@ -1097,7 +1109,7 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_tool_calls_are_answered_not_rerun() {
-        let (core, _llm, dir) = testutil::core(vec![ScriptedLlm::text("resumed")], 200_000);
+        let (core, _llm, dir) = testutil::core_only(vec![ScriptedLlm::text("resumed")], 200_000);
         // `write` would create the file if it were re-run.
         let thread_id = thread::create(&core, None).unwrap();
         let p = params(&core, thread_id, dir.path().to_path_buf());
@@ -1296,7 +1308,7 @@ mod tests {
 
     #[tokio::test]
     async fn deltas_of_one_part_are_batched_and_flushed_before_other_events() {
-        let (core, _, _dir) = testutil::core(vec![], 200_000);
+        let (core, _, _dir) = testutil::core_only(vec![], 200_000);
         let done = failed(
             &testutil::model(200_000),
             StopReason::Stop,
@@ -1372,7 +1384,7 @@ mod tests {
 
     #[tokio::test]
     async fn batched_deltas_go_out_while_the_stream_is_quiet_and_before_a_cancel() {
-        let (core, _, _dir) = testutil::core(vec![], 200_000);
+        let (core, _, _dir) = testutil::core_only(vec![], 200_000);
         let mut p = params(&core, 1, PathBuf::new());
         p.llm = Arc::new(Deltas {
             events: vec![Event::Start, text(0, "a"), text(0, "b")],
