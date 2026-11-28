@@ -30,6 +30,7 @@
 
 mod embeds;
 mod images;
+pub(crate) mod speakers;
 mod split;
 
 use std::collections::{HashMap, HashSet};

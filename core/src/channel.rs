@@ -7,64 +7,19 @@
 //! and per bot (`LIMITS`, `over`, 5.4).
 
 use chrono::{DateTime, FixedOffset};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use crate::Core;
-use crate::scopes::{ScopeKind, ScopeRef, Section, Use, Visible};
+use crate::scopes::ScopeRef;
 use crate::thread::Conversation;
-use crate::tools::Turn;
 
-/// The scope kind of a speaker (design-crate-split 5.7): what is kept about one person (`speakers.id`), shared by
-/// every bot. ponytail: here with the speaker table until S7 moves both to ioti-discord.
+/// The scope kind of a speaker (design-crate-split 5.7): what is kept about one person, shared by every bot. To core
+/// a speaker is the number the entrance gives (`events.speaker_id`, the marks); the kind, which knows the names, is
+/// the speaker table's (`discord::speakers`).
 pub const SPEAKER: &str = "speaker";
 
 pub fn speaker_scope(speaker: i64) -> ScopeRef {
     ScopeRef::new(SPEAKER, speaker)
-}
-
-pub(crate) struct SpeakerScope;
-
-impl ScopeKind for SpeakerScope {
-    fn name(&self) -> &'static str {
-        SPEAKER
-    }
-
-    /// Memory: every speaker something is kept about, whether there or not (5.7.3). Tools: those who wrote the
-    /// turn's input (5.4.2), none for its tool definitions.
-    fn visible(&self, core: &Core, turn: &Turn<'_>, use_: Use) -> anyhow::Result<Vec<Visible>> {
-        let ids = match use_ {
-            Use::Memory => crate::memory::scope_ids(core, SPEAKER)?,
-            Use::Tools => turn.speakers.to_vec(),
-            Use::Skills => return Ok(Vec::new()),
-        };
-        Ok(ids
-            .into_iter()
-            .map(|id| Visible::new(id, crate::memory::speaker_label(core, id)))
-            .collect())
-    }
-
-    fn section(&self) -> Section {
-        Section {
-            order: 40,
-            heading: "what you keep about one person, shown when they speak (id: the number of their `speaker=\"s3\"`)",
-            prefix: false,
-        }
-    }
-
-    /// The speaker cards that showed the memories.
-    fn forget(&self, core: &Core, id: i64) -> anyhow::Result<()> {
-        crate::recall::delete_cards(core, id)
-    }
-
-    /// Anyone the speaker table knows, so the first memory about a person can be written (5.3).
-    fn writable(&self, core: &Core, _: &Turn<'_>, id: i64) -> anyhow::Result<bool> {
-        Ok(speaker_name(core, id).is_some())
-    }
-
-    /// In a conversation with a channel, where the people speak.
-    fn offered(&self, _: &Core, turn: &Turn<'_>) -> anyhow::Result<bool> {
-        Ok(turn.channel.is_some())
-    }
 }
 
 /// The speakers who wrote in the thread (`events.speaker_id`), first seen first.
@@ -77,21 +32,6 @@ pub fn thread_speakers(core: &Core, thread_id: i64) -> anyhow::Result<Vec<i64>> 
         let rows = st.query_map([thread_id], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
-}
-
-/// The name a speaker showed last (`speakers.name`); None for an unknown id.
-pub fn speaker_name(core: &Core, speaker: i64) -> Option<String> {
-    core.db
-        .with(|c| {
-            Ok(
-                c.query_row("SELECT name FROM speakers WHERE id = ?1", [speaker], |r| {
-                    r.get(0)
-                })
-                .optional()?,
-            )
-        })
-        .ok()
-        .flatten()
 }
 
 /// The speakers of the marks (`mark`) in `text`, in order. A speaker's own text cannot hold a mark (its `<msg`

@@ -153,6 +153,12 @@ pub trait ScopeKind: Send + Sync {
     fn offered(&self, core: &Core, turn: &Turn<'_>) -> anyhow::Result<bool> {
         Ok(!self.visible(core, turn, Use::Memory)?.is_empty())
     }
+
+    /// The name the prompts give `id` beside its number (a person's display name); None for an id the kind does
+    /// not know.
+    fn label(&self, _core: &Core, _id: i64) -> Option<String> {
+        None
+    }
 }
 
 /// The registered kinds, in section order.
@@ -225,6 +231,11 @@ pub fn section(core: &Core, kind: &str) -> Section {
         },
         |k| k.section(),
     )
+}
+
+/// The kind's label of the scope (`ScopeKind::label`); None for a kind not registered.
+pub fn label(core: &Core, scope: ScopeRef) -> Option<String> {
+    core.scopes.get(scope.kind)?.label(core, scope.id)
 }
 
 /// A scope is gone (its owner was removed): deletes its memories and its tool list, then lets the kind clean up.

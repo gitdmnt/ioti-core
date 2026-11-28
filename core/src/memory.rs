@@ -1458,9 +1458,9 @@ struct Section {
     related: Vec<Memory>,
 }
 
-/// The `s3` a channel's prompts show for a speaker, with the name last seen.
+/// The `s3` a channel's prompts show for a speaker, with the name the speaker kind gives it (`scopes::label`).
 pub(crate) fn speaker_label(core: &Core, speaker: i64) -> String {
-    match crate::channel::speaker_name(core, speaker) {
+    match crate::scopes::label(core, crate::channel::speaker_scope(speaker)) {
         Some(name) if !name.trim().is_empty() => format!("s{speaker} ({})", name.trim()),
         _ => format!("s{speaker}"),
     }
@@ -1632,8 +1632,9 @@ pub async fn update_pass_in(
             return Ok(crate::bots::scope(bot_id));
         };
         anyhow::ensure!(in_channel, "speaker_add is for a place's turn");
+        // One the speaker kind knows (it has a label).
         let speaker = parse_speaker(v)
-            .filter(|&s| crate::channel::speaker_name(core, s).is_some())
+            .filter(|&s| crate::scopes::label(core, crate::channel::speaker_scope(s)).is_some())
             .ok_or_else(|| anyhow::anyhow!("speaker `{v}` is no known speaker id like s3"))?;
         Ok(crate::channel::speaker_scope(speaker))
     };

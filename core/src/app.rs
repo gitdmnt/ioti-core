@@ -33,7 +33,7 @@ pub(crate) fn register(core: &Arc<Core>) {
     for kind in [
         Arc::new(bots::BotScope) as Arc<dyn crate::scopes::ScopeKind>,
         Arc::new(crate::projects::ProjectScope),
-        Arc::new(crate::channel::SpeakerScope),
+        Arc::new(crate::discord::speakers::SpeakerScope),
     ] {
         core.scopes.register(kind).expect("a new Core");
     }

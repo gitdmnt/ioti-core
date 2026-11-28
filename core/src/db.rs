@@ -18,14 +18,13 @@ pub struct Schema {
     pub migrate: fn(&Connection) -> anyhow::Result<()>,
 }
 
-/// Core's tables (design-crate-split 6.1). `speakers` stays here until S7 moves it to ioti-discord.
+/// Core's tables (design-crate-split 6.1).
 pub const CORE: Schema = Schema {
     name: "core",
     before: core_before,
     sql: &[
         include_str!("../schema/00_core.sql"),
         include_str!("../schema/10_threads.sql"),
-        include_str!("../schema/15_speakers.sql"),
         include_str!("../schema/30_stats.sql"),
         include_str!("../schema/50_skills.sql"),
     ],
@@ -33,19 +32,22 @@ pub const CORE: Schema = Schema {
     migrate: core_migrate,
 };
 
+/// The schemas of the ioti app's database after core's, in the order they apply.
+const HOSTS: &[&Schema] = &[&crate::discord::speakers::SCHEMA, &crate::app::SCHEMA];
+
 /// ponytail: one connection behind a mutex; split into a reader pool if UI queries contend with agent writes.
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
 impl Db {
-    /// The ioti app's database: core's schema and the app's (`app::SCHEMA`).
+    /// The ioti app's database: core's schema, Discord's (`discord::speakers::SCHEMA`) and the app's (`app::SCHEMA`).
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        Self::open_with(path, &[&crate::app::SCHEMA])
+        Self::open_with(path, HOSTS)
     }
 
     /// `open` in memory.
     pub fn open_in_memory() -> anyhow::Result<Self> {
-        Self::open_in_memory_with(&[&crate::app::SCHEMA])
+        Self::open_in_memory_with(HOSTS)
     }
 
     /// Core's schema, then the hosts'.
@@ -62,7 +64,7 @@ impl Db {
 
     #[cfg(test)]
     fn init(conn: Connection) -> anyhow::Result<Self> {
-        Self::init_with(conn, &[&crate::app::SCHEMA])
+        Self::init_with(conn, HOSTS)
     }
 
     fn init_with(conn: Connection, hosts: &[&Schema]) -> anyhow::Result<Self> {
@@ -616,6 +618,7 @@ mod tests {
             "notification_log",
             "forget_jobs",
             "skill_reviews",
+            "speakers",
         ] {
             assert!(!names.contains(&app.to_string()), "{app} is the app's");
         }
