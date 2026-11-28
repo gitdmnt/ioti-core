@@ -395,14 +395,21 @@ fn decode_gemini(v: &Value) -> anyhow::Result<ImageResult> {
         }
     }
     let text = texts.join("\n").trim().to_string();
+    let metadata = v.get("usageMetadata");
+    let mut token_usage = usage(metadata, "promptTokenCount", "candidatesTokenCount");
+    let n = |key: &str| {
+        metadata
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    token_usage.cache_read = n("cachedContentTokenCount").min(token_usage.input);
+    token_usage.input -= token_usage.cache_read;
+    token_usage.output = token_usage.output.saturating_add(n("thoughtsTokenCount"));
     Ok(ImageResult {
         images,
         text: (!text.is_empty()).then_some(text),
-        usage: usage(
-            v.get("usageMetadata"),
-            "promptTokenCount",
-            "candidatesTokenCount",
-        ),
+        usage: token_usage,
         ..Default::default()
     })
 }
@@ -553,4 +560,26 @@ async fn decode_hosted(mut frames: Frames) -> anyhow::Result<ImageResult> {
     let text = texts.join("\n").trim().to_string();
     out.text = (!text.is_empty()).then_some(text);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_image_usage_includes_thoughts_and_separates_cached_input() {
+        let out = decode_gemini(&json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 40,
+                "candidatesTokenCount": 20,
+                "thoughtsTokenCount": 30
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            (out.usage.input, out.usage.cache_read, out.usage.output),
+            (60, 40, 50)
+        );
+    }
 }
