@@ -320,9 +320,14 @@ fn finish(
     ctx: &Context,
     run: &mut Run,
     content: Vec<Content>,
-    usage: Usage,
+    mut usage: Usage,
     stop_reason: StopReason,
 ) {
+    if let Some(cost) =
+        crate::catalog::equivalent_usage_cost(&run.model.provider, &run.model.id, &usage)
+    {
+        usage.cost = cost;
+    }
     let message = Message::Assistant {
         content,
         provider: run.model.provider.clone(),

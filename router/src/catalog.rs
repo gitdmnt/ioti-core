@@ -180,10 +180,100 @@ pub fn cost_for_prompt(model: &Model, prompt_tokens: u64) -> crate::ModelCost {
                 })
                 .collect()
         });
+    if let Some(rates) = equivalent_cost(&model.provider, &model.id, prompt_tokens) {
+        return rates;
+    }
     match TIERS.get(&model_ref(model)) {
         Some((bundled, tier)) if model == bundled && prompt_tokens > tier.above => tier.cost,
         _ => model.cost,
     }
+}
+
+/// Provider whose requests run on a flat quota and report tokens only, so the cost recorded is the API
+/// equivalent: the price the same model id has elsewhere in the catalog.
+pub const QUOTA_PROVIDER: &str = "antigravity-cli";
+
+/// API-equivalent USD per million token rates of a `QUOTA_PROVIDER` model, taken from the bundled rows with
+/// the same model id (a `vendor/` prefix is ignored: `google/gemini-4-neon` is `gemini-4-neon`).
+/// None for any other provider, and when no row has that id: the cost then stays unknown.
+///
+/// When providers price the id differently, the `google` row wins (the model's maker, so the list price
+/// the others resell); otherwise the cheapest by input then output rate, then provider name, so the
+/// choice is fixed. Rows priced 0 for both input and output are free tiers, not prices, and are skipped.
+pub fn equivalent_cost(provider: &str, id: &str, prompt_tokens: u64) -> Option<crate::ModelCost> {
+    static BY_ID: std::sync::LazyLock<HashMap<String, (crate::ModelCost, Option<LongContext>)>> =
+        std::sync::LazyLock::new(|| {
+            let rows: Vec<Row> = serde_json::from_str(BUNDLED).expect("valid bundled catalog");
+            let mut best: HashMap<String, Row> = HashMap::new();
+            let rank = |m: &Model| {
+                (
+                    m.provider != "google",
+                    m.cost.input,
+                    m.cost.output,
+                    m.provider.clone(),
+                )
+            };
+            for row in rows {
+                if row.model.cost.input <= 0.0 && row.model.cost.output <= 0.0 {
+                    continue;
+                }
+                let bare = row
+                    .model
+                    .id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let better = best.get(&bare).is_none_or(|cur| {
+                    let (a, b) = (rank(&row.model), rank(&cur.model));
+                    a.0.cmp(&b.0)
+                        .then(a.1.total_cmp(&b.1))
+                        .then(a.2.total_cmp(&b.2))
+                        .then(a.3.cmp(&b.3))
+                        .is_lt()
+                });
+                if better {
+                    best.insert(bare, row);
+                }
+            }
+            best.into_iter()
+                .map(|(id, row)| (id, (row.model.cost, row.long_context)))
+                .collect()
+        });
+    if provider != QUOTA_PROVIDER {
+        return None;
+    }
+    let (cost, tier) = BY_ID.get(id.rsplit('/').next().unwrap_or_default())?;
+    Some(match tier {
+        Some(t) if prompt_tokens > t.above => t.cost,
+        _ => *cost,
+    })
+}
+
+/// The API-equivalent cost of `usage` (see `equivalent_cost`); None when the cost stays unknown.
+pub fn equivalent_usage_cost(
+    provider: &str,
+    id: &str,
+    usage: &crate::Usage,
+) -> Option<crate::Cost> {
+    let prompt = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write);
+    let r = equivalent_cost(provider, id, prompt)?;
+    let per = |rate: f64, n: u64| Some(rate * n as f64 / 1e6);
+    let (input, output) = (per(r.input, usage.input), per(r.output, usage.output));
+    let (read, write) = (
+        per(r.cache_read, usage.cache_read),
+        per(r.cache_write, usage.cache_write),
+    );
+    Some(crate::Cost {
+        input,
+        output,
+        cache_read: read,
+        cache_write: write,
+        total: Some(input? + output? + read? + write?),
+    })
 }
 
 pub struct Catalog {
@@ -415,6 +505,33 @@ mod tests {
             headers: Default::default(),
             kind: None,
         }
+    }
+
+    #[test]
+    fn quota_provider_cost_is_the_google_row_of_the_same_id() {
+        let agy = custom_model(QUOTA_PROVIDER, "gemini-4-neon");
+        let r = equivalent_cost(&agy.provider, &agy.id, 1000).unwrap();
+        assert_eq!((r.input, r.output, r.cache_read), (3.0, 15.0, 0.15));
+        assert_eq!(cost_for_prompt(&agy, 1000), r);
+        let usage = crate::Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 1_000_000,
+            ..Default::default()
+        };
+        let c = equivalent_usage_cost(&agy.provider, &agy.id, &usage).unwrap();
+        assert!((c.total.unwrap() - 18.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn no_same_id_or_another_provider_stays_unknown() {
+        let agy = custom_model(QUOTA_PROVIDER, "no-such-model-anywhere");
+        assert_eq!(equivalent_cost(QUOTA_PROVIDER, &agy.id, 10), None);
+        assert_eq!(
+            equivalent_usage_cost(QUOTA_PROVIDER, &agy.id, &crate::Usage::default()),
+            None
+        );
+        assert_eq!(equivalent_cost("other", "gemini-4-neon", 10), None);
     }
 
     #[test]

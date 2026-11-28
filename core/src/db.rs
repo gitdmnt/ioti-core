@@ -158,7 +158,56 @@ fn core_before(conn: &Connection) -> anyhow::Result<()> {
 fn core_migrate(conn: &Connection) -> anyhow::Result<()> {
     skill_events_v2_copy(conn)?;
     s4_copy(conn)?;
-    s4_requests(conn)
+    s4_requests(conn)?;
+    requests_quota_cost(conn)
+}
+
+/// Fills in the cost of `antigravity-cli` requests recorded before it was converted from the catalog: rows
+/// with tokens and `cost_known = 0` get the API-equivalent cost. It runs at every open but selects only
+/// unconverted rows, so it changes nothing the second time. `cost_known` 63 is every amount but the miss
+/// cost, which needs the thread's previous request and stays unknown.
+fn requests_quota_cost(conn: &Connection) -> anyhow::Result<()> {
+    use ioti_router::catalog::QUOTA_PROVIDER;
+    if !has_column(conn, "requests", "cost_known")? {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String, [u64; 4])> = {
+        let mut st = conn.prepare(
+            "SELECT id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM requests
+             WHERE provider = ?1 AND cost_known = 0
+               AND input_tokens + output_tokens + cache_read_tokens + cache_write_tokens > 0",
+        )?;
+        st.query_map([QUOTA_PROVIDER], |r| {
+            let n = |i| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
+            Ok((r.get(0)?, r.get(1)?, [n(2)?, n(3)?, n(4)?, n(5)?]))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    for (id, model, [input, output, cache_read, cache_write]) in rows {
+        let usage = ioti_router::Usage {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            ..Default::default()
+        };
+        let Some(c) = ioti_router::catalog::equivalent_usage_cost(QUOTA_PROVIDER, &model, &usage)
+        else {
+            continue;
+        };
+        let prompt = input + cache_read + cache_write;
+        let rate_input = ioti_router::catalog::equivalent_cost(QUOTA_PROVIDER, &model, prompt)
+            .map_or(0.0, |r| r.input);
+        let c = [c.input, c.output, c.cache_read, c.cache_write, c.total]
+            .map(Option::unwrap_or_default);
+        let no_cache = prompt as f64 * rate_input / 1e6 + c[1];
+        conn.execute(
+            "UPDATE requests SET cost_input = ?2, cost_output = ?3, cost_cache_read = ?4, cost_cache_write = ?5,
+                cost_total = ?6, cost_no_cache = ?7, cost_known = 63 WHERE id = ?1",
+            rusqlite::params![id, c[0], c[1], c[2], c[3], c[4], no_cache],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
@@ -579,6 +628,59 @@ mod tests {
         added_columns: &[],
         migrate: |_| Ok(()),
     };
+
+    #[test]
+    fn quota_provider_requests_are_converted_once() {
+        let db = super::Db::open_in_memory().unwrap();
+        db.with(|c| {
+                for (provider, model, known) in [
+                    ("antigravity-cli", "gemini-4-neon", 0),
+                    ("antigravity-cli", "no-such-model-anywhere", 0),
+                    ("antigravity-cli", "gemini-4-neon", 16),
+                    ("anthropic", "gemini-4-neon", 0),
+                ] {
+                    c.execute(
+                        "INSERT INTO requests(ts, thread_kind, provider, model, api, stop_reason, duration_ms,
+                           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_known,
+                           cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache)
+                         VALUES (1, 'channel', ?1, ?2, 'x', 'stop', 1, 1000000, 1000000, 0, 0, 0, ?3, 0, 0, 0, 0, 0, 0)",
+                        rusqlite::params![provider, model, known],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let rows = |db: &super::Db| {
+            db.with(|c| {
+                let mut st = c.prepare(
+                    "SELECT cost_known, cost_total, cost_no_cache FROM requests ORDER BY id",
+                )?;
+                Ok(st
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, f64>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+        };
+        db.with(|c| super::requests_quota_cost(c)).unwrap();
+        let first = rows(&db);
+        assert_eq!(
+            first,
+            vec![
+                (63, 18.0, 18.0),
+                (0, 0.0, 0.0),
+                (16, 0.0, 0.0),
+                (0, 0.0, 0.0)
+            ]
+        );
+        db.with(|c| super::requests_quota_cost(c)).unwrap();
+        assert_eq!(rows(&db), first);
+    }
 
     #[test]
     fn schema_applies() {
