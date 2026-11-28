@@ -76,13 +76,13 @@ async fn mock_cli_login_and_failures() {
         dir.path(),
         &format!(
             r#"
-        [ "$1" = acp ] && [ "$2" = --login ] && [ "$3" = --gemini-dir ] && [ "$5" = --app-data-dir ] || exit 2
+        [ "$1" = acp ] && [ "$2" = --login ] && [ "$3" = --gemini-dir ] && [ "$5" = --app-data-dir ] && [ "$6" = antigravity-cli ] || exit 2
         [ "$SSH_TTY" = ioti-agy-file-auth ] || exit 3
         printf 'https://accounts.google.com/auth?client_id={CLIENT_ID}\n' >&2
         read code
         [ "$code" = example ] || exit 4
-        mkdir -p "$6"
-        printf '%s' '{{"auth_method":"consumer","token":{{"access_token":"fake-access","refresh_token":"fake-refresh","expiry":"2030-01-01T00:00:00Z"}},"id_token_email":"fake@example.invalid"}}' > "$6/antigravity-oauth-token"
+        mkdir -p "$4/$6"
+        printf '%s' '{{"auth_method":"consumer","token":{{"access_token":"fake-access","refresh_token":"fake-refresh","expiry":"2030-01-01T00:00:00Z"}},"id_token_email":"fake@example.invalid"}}' > "$4/$6/antigravity-oauth-token"
     "#
         ),
     );
