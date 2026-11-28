@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Model roles and their fallback rules (a turn's `TurnSetup::roles`).
+//! OWNER: Core. Model roles and their fallback rules (a turn's `TurnSetup::roles`).
 
 use std::collections::BTreeMap;
 

@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Threads and their append-only event log (+ events_fts).
+//! OWNER: Core. Threads and their append-only event log (+ events_fts).
 //!
 //! A thread is a conversation or a work thread (design-thread-unification 2). A conversation is a bot's default
 //! one (`bots.thread_id`) or has a channel (`Channel`: where outside it talks, `ensure_channel`); a work thread

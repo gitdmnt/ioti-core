@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Built-in tools (fs, shell, search, web, memory, skills, routines, images) and their registry.
+//! OWNER: Core. Built-in tools (fs, shell, search, web, memory, skills, routines, images) and their registry.
 
 mod fs;
 mod hashline;

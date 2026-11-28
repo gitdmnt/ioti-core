@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Memory consolidation (M10 P2): one LLM pass per conversation's own memory that keeps pinned
+//! OWNER: Core. Memory consolidation (M10 P2): one LLM pass per conversation's own memory that keeps pinned
 //! memory small.
 //!
 //! A pass is for the memory a conversation sees (design-crate-split 5.6.3): its own (`memory::own_scope`, the bot's

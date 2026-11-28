@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Scope kinds (design-crate-split 5.3): memories, skills and tool lists belong to a scope, a kind
+//! OWNER: Core. Scope kinds (design-crate-split 5.3): memories, skills and tool lists belong to a scope, a kind
 //! (`scope_kind`, a name in code) and an id (`scope_id`, an integer referencing nothing). The kinds are registered in
 //! code at start, core's (`all`, `thread`) by `register_base` and the host's after it; settings, rows, input and model
 //! output never add one. A kind tells which of its ids a turn sees (`ScopeKind::visible`), where it goes among the

@@ -1,4 +1,4 @@
-//! Execution backend of the `bash` tool: the host (the default) or a throwaway rootless podman container.
+//! OWNER: Core. Execution backend of the `bash` tool: the host (the default) or a throwaway rootless podman container.
 //!
 //! Setting `sandbox` (JSON object in `settings`; every field optional, see [`Config`]). Unset means the host.
 //! The container gets no network, capped memory/CPU/processes, a read-only root, a tmpfs `/tmp`, no

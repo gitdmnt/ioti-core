@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. The engine of `web_search` and `web_fetch`, ported from omp (`src/web`, `src/tools/fetch.ts`).
+//! OWNER: Web. The engine of `web_search` and `web_fetch`, ported from omp (`src/web`, `src/tools/fetch.ts`).
 //!
 //! `search` runs the configured engine chain with fallback; `fetch` renders a URL through the
 //! site-specific `scrapers`, then generic content negotiation and reader backends.

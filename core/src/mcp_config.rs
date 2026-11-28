@@ -1,3 +1,5 @@
+//! OWNER: Core. MCP server settings and the servers a turn connects to.
+
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;

@@ -1,4 +1,4 @@
-//! Core -> UI event bus. src-tauri forwards every variant to the webview as `core-event`.
+//! OWNER: Core. Core -> UI event bus. src-tauri forwards every variant to the webview as `core-event`.
 //!
 //! Every subscriber gets every event in emit order on a queue of its own, and no event is dropped except
 //! stream deltas (`TextDelta`, `ThinkingDelta`, `ToolCallDelta`): once `DELTA_BACKLOG` of them wait unread,

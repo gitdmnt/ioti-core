@@ -1,4 +1,4 @@
-//! OWNER: TaskCore. The concurrency slots of sub-agent tasks (`max_concurrent_tasks`), resizable while they
+//! OWNER: Core. The concurrency slots of sub-agent tasks (`max_concurrent_tasks`), resizable while they
 //! are held, and the slot of one turn, which a usage limit wait gives back until the window resets.
 
 use std::sync::{Arc, Mutex};

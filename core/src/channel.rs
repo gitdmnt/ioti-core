@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. What the people of a channel write, as the bot reads it (design-multi-speaker 3, 5.4).
+//! OWNER: Core. What the people of a channel write, as the bot reads it (design-multi-speaker 3, 5.4).
 //!
 //! A conversation with a channel (`thread::channel`: a server channel, a Discord thread in one, or a DM with someone
 //! other than the owner) runs on a queue of its own (`turns.rs`). Several people speak there: each message reaches

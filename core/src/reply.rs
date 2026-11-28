@@ -1,4 +1,4 @@
-//! OWNER: Discord. What a reply sent through an entrance (`platform.rs`) shows: its images, as attachments of the
+//! OWNER: Platform. What a reply sent through an entrance (`platform.rs`) shows: its images, as attachments of the
 //! message part that shows them, and the files it embeds (design-platform-abstraction 4.3). Whether a file may go
 //! out is the channel's trust, the same for every entrance; how parts and attachments fit a message is the
 //! entrance's (Discord's limits are ioti-discord's).

@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Memory recall: each message the user sends is searched in the bot's memory, and the titles
+//! OWNER: Core. Memory recall: each message the user sends is searched in the bot's memory, and the titles
 //! of the close matches go after it as a harness note (`kind="recall"`), so the bot sees what it knows without
 //! having to think of `memory_search`. Titles only: the bot reads a body with `memory_get` when it matters.
 //! A match counts when its relevance reaches `MIN_SCORE`; a message of almost no content words (`作業して`,

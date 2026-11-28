@@ -1,4 +1,4 @@
-//! OWNER: StatsNotify. Recording (called by the agent loop) and the quota left (design-crate-split 5.9). Numbers
+//! OWNER: Stats. Recording (called by the agent loop) and the quota left (design-crate-split 5.9). Numbers
 //! only. The dashboard queries, the budgets and the OTLP export are the ioti app's.
 
 use std::collections::BTreeMap;

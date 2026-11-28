@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Usage limit waits. A turn whose request a subscription window refused (Claude 5h or
+//! OWNER: Core. Usage limit waits. A turn whose request a subscription window refused (Claude 5h or
 //! weekly, Codex primary or secondary) does not fail: the agent loop waits until the window resets and sends
 //! the same request again. The wait is a `limit_waits` row per thread, so it outlives a restart: the journal
 //! resumes the turn, which finds the row and keeps waiting without a new request or a new notification.

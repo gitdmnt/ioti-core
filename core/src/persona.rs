@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. SOUL.md and USER.md, plain files rendered verbatim into the frozen prefix.
+//! OWNER: Core. SOUL.md and USER.md, plain files rendered verbatim into the frozen prefix.
 //!
 //! - `bots/<id>/SOUL.md`: the bot's persona, tone and conduct. Written by the user (bot edit tab) or the
 //!   bot itself (file tools; it is in the bot's working directory).

@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. The one entry for typed judgements (`ask`): a state and named questions (Choice, Score,
+//! OWNER: Core. The one entry for typed judgements (`ask`): a state and named questions (Choice, Score,
 //! Noul) in, one typed answer per question out, whatever model the caller resolved (the `judge` role).
 //!
 //! A judge-only model (`Model::is_judge`, TypeSafe Jev) gets the request as is (`Llm::judge`) and answers

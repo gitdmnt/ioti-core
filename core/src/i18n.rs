@@ -1,4 +1,4 @@
-//! OWNER: StatsNotify. Strings Rust shows to the user (answers to built-in commands, Discord replies, what a
+//! OWNER: Core. Strings Rust shows to the user (answers to built-in commands, Discord replies, what a
 //! routine sends) in the UI language; the host has its own (the ioti app's notifications and tray menu). Errors, prompts, tool descriptions and system inputs stay in English.
 //!
 //! Every [`Msg`] arm matches on [`Lang`] without a wildcard, so a message missing one language does not compile.

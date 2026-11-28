@@ -1,15 +1,14 @@
 //! Tauri-independent harness core. Module owners are marked in each file header.
 
-pub mod db;
-pub mod events;
-pub mod hooks;
-
-// CoreBots
+// Core
 pub mod agent;
 pub mod channel;
 pub mod compaction;
 pub mod consolidate;
-pub mod embed;
+pub mod db;
+pub mod events;
+pub mod hooks;
+pub mod i18n;
 pub mod invalidate;
 pub mod judge;
 pub mod limits;
@@ -28,7 +27,8 @@ pub mod thread;
 pub mod tools;
 pub mod turns;
 
-// Discord
+// Platform
+pub mod embed;
 pub mod platform;
 pub mod reply;
 
@@ -36,8 +36,7 @@ pub mod reply;
 pub mod skills;
 pub mod slash;
 
-// StatsNotify
-pub mod i18n;
+// Stats
 pub mod stats;
 
 use std::any::{Any, TypeId};
@@ -300,5 +299,37 @@ mod spawn_tests {
             .join()
             .unwrap();
         assert_eq!(out.await.unwrap(), 7);
+    }
+}
+
+#[cfg(test)]
+mod owners {
+    /// Every module under a `// <owner>` heading above says `OWNER: <owner>.` on its first line.
+    #[test]
+    fn each_module_header_names_its_heading() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut owner = None;
+        for line in include_str!("lib.rs").lines() {
+            if let Some(heading) = line.strip_prefix("// ") {
+                owner = Some(heading);
+            } else if let Some(m) = line
+                .strip_prefix("pub mod ")
+                .and_then(|m| m.strip_suffix(';'))
+            {
+                let file = [format!("{m}.rs"), format!("{m}/mod.rs")]
+                    .into_iter()
+                    .map(|f| src.join(f))
+                    .find(|f| f.exists())
+                    .unwrap();
+                let owner = owner.unwrap_or_else(|| panic!("`{m}` has no owner heading"));
+                let first = std::fs::read_to_string(&file).unwrap();
+                let first = first.lines().next().unwrap_or_default();
+                assert!(
+                    first.starts_with(&format!("//! OWNER: {owner}. ")),
+                    "{}: {first}",
+                    file.display()
+                );
+            }
+        }
     }
 }

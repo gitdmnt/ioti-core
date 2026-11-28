@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. M10 P3: an LLM judges the free-text `invalidate_note` of memories against the latest
+//! OWNER: Core. M10 P3: an LLM judges the free-text `invalidate_note` of memories against the latest
 //! turn and what the host tells happened lately (`TurnHooks::recent_events`: the ioti app's recently finished
 //! tasks). A memory whose condition came true is marked stale (needs review) or demoted to `search`. Nothing is
 //! deleted.

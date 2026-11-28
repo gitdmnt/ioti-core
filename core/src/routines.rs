@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Cron routines: a prompt queued to a conversation's thread on schedule (design-crate-split 5.5,
+//! OWNER: Core. Cron routines: a prompt queued to a conversation's thread on schedule (design-crate-split 5.5,
 //! `create_in`, `list_in`, `update_in`), its result told as `CoreEvent::RoutineEnded`. `Routine::bot_id` is the bot of
 //! the thread's own memory (`memory::own_bot`); the ioti app names a routine by its bot (`RoutineInput::bot_id`).
 

@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Summarize-and-rollover when the live context grows past the threshold.
+//! OWNER: Core. Summarize-and-rollover when the live context grows past the threshold.
 //!
 //! Runs right after a turn, while the provider cache for (prefix + history) is still warm: the summary
 //! request is the turn's last request plus its reply and one instruction. It reuses the exact same system

@@ -1,4 +1,4 @@
-//! OWNER: Discord. The entrance layer (design-platform-abstraction 4): what an entrance (`Platform`) hands core
+//! OWNER: Platform. The entrance layer (design-platform-abstraction 4): what an entrance (`Platform`) hands core
 //! (`Incoming`), the rules that sort it (`Audience`, `route`), the hook that sees it first (`InputHook`), and what
 //! core sends back (`Address`, `Outgoing`). Core knows no Discord type: Discord's entrance is ioti-discord, which
 //! registers itself here.

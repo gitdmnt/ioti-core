@@ -1,4 +1,4 @@
-//! The turns of the conversations (design-crate-split 5.6): every thread the host runs turns in has a queue task of
+//! OWNER: Core. The turns of the conversations (design-crate-split 5.6): every thread the host runs turns in has a queue task of
 //! its own (`Handle`, keyed by thread id). A user message cancels the running turn and runs next; other inputs
 //! (routines, task reports, letters from other bots) wait and are batched into one turn; a message queued with
 //! `queue_user_message` waits for the running turn and gets one of its own. The memory work after turns (update

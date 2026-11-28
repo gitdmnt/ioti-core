@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. What a host puts into the core's turns (design-crate-split 5.6.1 and 5.8): the turn's setup
+//! OWNER: Core. What a host puts into the core's turns (design-crate-split 5.6.1 and 5.8): the turn's setup
 //! (`Setup`) and the hooks around a turn (`TurnHooks`). Each is set once (`Core::set_setup`, `Core::set_hooks`). What a
 //! turn tells the host afterwards goes out as events instead (`CoreEvent::TurnEnded`, `ThreadStatus`, `RoutineEnded`,
 //! `LimitWait`).

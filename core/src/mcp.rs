@@ -1,3 +1,5 @@
+//! OWNER: Core. The MCP client.
+
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::Arc;

@@ -1,3 +1,5 @@
+//! OWNER: Core. The database: its connection, the schemas and their migrations, and the settings.
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 

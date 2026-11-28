@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. The shared agent loop used by bots, sub-agent tasks, compaction and the forget agent.
+//! OWNER: Core. The shared agent loop used by bots, sub-agent tasks, compaction and the forget agent.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

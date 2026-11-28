@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Long-term memory (M10 v2). Every memory is permanent and has a visibility:
+//! OWNER: Core. Long-term memory (M10 v2). Every memory is permanent and has a visibility:
 //! pinned (full text in the prompt), indexed (one title line in the prompt, body via search/get) or
 //! search (not in the prompt). `expires_at` and structured triggers demote or flag a memory; nothing
 //! here hard-deletes except `delete` (the user, the bot or forget).

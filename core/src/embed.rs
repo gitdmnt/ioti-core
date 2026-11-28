@@ -1,4 +1,4 @@
-//! Files embedded in a reply with Obsidian's embed syntax: `![[/absolute/path]]`, optionally a line range
+//! OWNER: Platform. Files embedded in a reply with Obsidian's embed syntax: `![[/absolute/path]]`, optionally a line range
 //! as `#L10` or `#L10-L20` (GitHub's form; Obsidian has none) and an alias after `|` (ignored).
 //!
 //! The reply keeps the line as written: the app reads the file when it shows the reply, and the Discord

@@ -1,4 +1,4 @@
-//! OWNER: CoreBots. Frozen system prefix per (thread, compaction epoch).
+//! OWNER: Core. Frozen system prefix per (thread, compaction epoch).
 //!
 //! Section names match the stats sections (`system`, `skills`, `memory`, `history`) so `cache_break` can name them.
 
