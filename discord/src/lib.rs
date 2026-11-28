@@ -27,7 +27,9 @@
 //! start, a long sleep) messages written meanwhile in the main conversation's channel and in the channels with a
 //! conversation are fetched once, each from its own mark (`catch_up`).
 
+mod commands;
 mod images;
+pub use commands::{HostCall, HostCommand, HostOption, add_command};
 pub mod roles;
 pub mod speakers;
 mod split;
@@ -604,6 +606,7 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String, intents: Intents)
         | EventTypeFlags::GUILD_CREATE
         | EventTypeFlags::GUILD_DELETE
         | EventTypeFlags::MESSAGE_CREATE
+        | EventTypeFlags::INTERACTION_CREATE
         | EventTypeFlags::ROLE_DELETE;
     loop {
         let item = tokio::select! {
@@ -639,7 +642,11 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String, intents: Intents)
                     s.error = None;
                 });
                 let live = live.clone();
-                tokio::spawn(async move { after_ready(&core, &live).await });
+                let app = r.application.id;
+                tokio::spawn(async move {
+                    commands::register_commands(&core, &live, app).await;
+                    after_ready(&core, &live).await
+                });
             }
             Event::Resumed => set_status(&core, &live, |s| {
                 s.state = "online".into();
@@ -662,6 +669,9 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String, intents: Intents)
                     guilds.len()
                 };
                 set_status(&core, &live, |s| s.guilds = n);
+            }
+            Event::InteractionCreate(i) => {
+                tokio::spawn(commands::interaction(core.clone(), live.clone(), i.0));
             }
             Event::MessageCreate(m) => {
                 let _ = live.inbox.send((vec![m.message], false));

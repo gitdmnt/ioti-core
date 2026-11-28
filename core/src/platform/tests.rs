@@ -705,6 +705,22 @@ async fn in_a_channel_only_the_owners_command_runs() {
     assert_eq!(replies(&fake)[1].1, "re: /compact");
 }
 
+/// A bot with a role has no owner: even a listed one writing `/compact` in a channel writes a message like any other
+/// (its commands are Discord's own slash commands).
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_role_a_slash_message_is_a_message() {
+    let (core, bot, fake, llm, _dir) = public_setup(echo);
+    let mut aud = by_role(Mode::Mention);
+    aud.owners = vec![OWNER.into()];
+    *fake.audience.lock().unwrap() = aud;
+    let mut own = member(in_channel(10, 7, "50", "/compact"));
+    own.author.id = OWNER.into();
+    receive(&core, bot.id, "discord", vec![own]).await.unwrap();
+    eventually(|| !replies(&fake).is_empty()).await;
+    assert_eq!(replies(&fake)[0].1, "re: /compact", "a turn, not a command");
+    assert!(!llm.seen.lock().unwrap().is_empty());
+}
+
 // ---- listen (P8) --------------------------------------------------------------------------------------------
 
 /// `listen` answers a message not aimed at the bot when the roll (0..100) is below `reply_rate`: 0 never, 100

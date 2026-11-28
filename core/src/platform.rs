@@ -699,20 +699,54 @@ fn spawn_command(
     to: Address,
 ) {
     let (core, p) = (core.clone(), p.clone());
-    let lang = i18n::lang(&core);
     tokio::spawn(async move {
-        let text = if b.app_only() {
-            Msg::SlashAppOnly { name: b.name() }.text(lang)
-        } else {
-            match crate::slash::run(&core, &cx, b, &args).await {
-                Ok(done) => crate::slash::done_text(&done, lang),
-                Err(e) => format!("/{}: {e:#}", b.name()),
-            }
-        };
+        let text = run_command(&core, &cx, b, &args).await;
         if let Err(e) = say(&core, &p, bot_id, &to, &text).await {
             tracing::warn!("{} bot {bot_id} command answer: {e:#}", p.name());
         }
     });
+}
+
+/// Runs the built-in command `b` in `cx` and returns what to answer: its result, or its error.
+pub async fn run_command(
+    core: &Arc<Core>,
+    cx: &crate::slash::CommandCx,
+    b: crate::slash::Builtin,
+    args: &str,
+) -> String {
+    let lang = i18n::lang(core);
+    if b.app_only() {
+        return Msg::SlashAppOnly { name: b.name() }.text(lang);
+    }
+    match crate::slash::run(core, cx, b, args).await {
+        Ok(done) => crate::slash::done_text(&done, lang),
+        Err(e) => format!("/{}: {e:#}", b.name()),
+    }
+}
+
+/// The conversation a command given through the entrance's own command surface (Discord's application commands)
+/// runs in: the one of `channel` (made when there is none yet), or the bot's main conversation when None.
+pub fn command_cx(
+    core: &Core,
+    bot_id: i64,
+    platform: &str,
+    channel: Option<&ChannelRef>,
+) -> anyhow::Result<crate::slash::CommandCx> {
+    let thread_id = match channel {
+        None => main_thread(core, bot_id)?,
+        Some(c) => {
+            let p =
+                get(core, platform).ok_or_else(|| anyhow::anyhow!("no entrance `{platform}`"))?;
+            let ch = thread::Channel {
+                platform: platform.into(),
+                address: c.address.clone(),
+                label: label(c),
+            };
+            let initial: Vec<String> = p.channel_tools().iter().map(|s| s.to_string()).collect();
+            core.channel_thread(bot_id, &ch, &initial)?
+        }
+    };
+    Ok(crate::slash::CommandCx::owner_in(thread_id))
 }
 
 /// Whether the model of the conversation on `thread_id` reads images.
@@ -851,7 +885,8 @@ async fn to_channel(
     };
     let initial: Vec<String> = p.channel_tools().iter().map(|s| s.to_string()).collect();
     let thread_id = core.channel_thread(bot_id, &ch, &initial)?;
-    let owner = listed(&aud.owners, &m.author.id);
+    // Whoever holds the role is no owner: a `/` message is a message like any other.
+    let owner = aud.role.is_none() && listed(&aud.owners, &m.author.id);
     let at = here(m);
     if owner && let Some((b, args)) = crate::slash::builtin(&m.text) {
         let cx = crate::slash::CommandCx::owner_in(thread_id);

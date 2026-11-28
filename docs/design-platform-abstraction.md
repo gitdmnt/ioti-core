@@ -375,7 +375,7 @@ pub(crate) fn turn_ended(core: &Arc<Core>, thread_id: i64, result: Option<(&str,
 1. `blocked` の人の発言を落とす。
 2. フックに見せる (5 章)。`Handled` なら返事を同じチャンネルに送って次の発言へ。
 3. `route` で行き先を決める。
-4. 組み込みコマンド (`slash::builtin`) なら、書き手が持ち主 (`Audience::owners`) のときだけ、`CommandCx` (crate 分割の設計 5.4.5) を渡して実行し、答えを同じチャンネルに送る。`CommandCx::default_scope` は振り分け先の thread の範囲で、`Channel` ならそのチャンネルの thread (`thread::ensure_channel` で得たもの)、`Main` なら既定の会話の thread である。範囲を省いた `/tool` はここに効く。持ち主でない人の組み込みコマンドは、ふつうの発言として次の手順へ進む (話者の設計書 5.3)。
+4. 組み込みコマンド (`slash::builtin`) なら、書き手が持ち主 (`Audience::owners`) のときだけ、`CommandCx` (crate 分割の設計 5.4.5) を渡して実行し、答えを同じチャンネルに送る。`CommandCx::default_scope` は振り分け先の thread の範囲で、`Channel` ならそのチャンネルの thread (`thread::ensure_channel` で得たもの)、`Main` なら既定の会話の thread である。範囲を省いた `/tool` はここに効く。持ち主でない人の組み込みコマンドは、ふつうの発言として次の手順へ進む (話者の設計書 5.3)。ロールを設定したボット (`Audience::role`) には持ち主の区別がないので、`/` で始まる発言はいつもふつうの発言である。組み込みコマンドは Discord のスラッシュコマンドで受ける (4.8)。
 5. 添付の画像を取りに行く (モデルが画像を受けるとき)。
 6. 行き先へ渡す。`Main` は `bots::send_user_input` (origin は入口の名前)、`Channel` は `bots::send_channel_input` (P7。U1 の前の名前は `send_place_input`)、`Ambient` は呼ばれていない発言のバッファ (P8。次にチャンネルの会話へ渡す入力に、届いた順に入る)。
 7. 取れなかった画像やスキルの誤りの知らせを同じチャンネルに送る。
@@ -433,6 +433,32 @@ core は会話の状態を知っているので、状態を見て止める判断
 | `bots::run_turn` の `from_discord`、`forms::discord_hint`、`forms::answer_from_discord` | `origin != "human"` で判定し、名前を `from_chat`、`chat_hint`、`answer_from_chat` にする |
 | `discord::in_discord`、`discord::turn_ended`、`discord::forget_bot`、`discord::bot_updated` (core の中からの呼び出し) | `platform::away`、`platform::turn_ended`、`Platform::bot_removed`、`Platform::bot_changed` |
 
+### 4.8 Discord のスラッシュコマンド
+
+`/tool`、`/compact`、`/memory sync` は、Discord のアプリケーションコマンドとして登録する。
+`/` で始まるふつうの発言を解釈する動き (4.4 の手順 4) は、ロールを設定していないボット (ioti app) のためにそのまま残る。
+ロールを設定したボットでは、その発言はふつうの発言として会話に入る。
+
+登録は `ioti-discord` の `commands.rs` が持つ。
+セッションの開始 (`Ready`) のたびに、組み込みの三つとホストが足したものを、グローバルのコマンドとして一度に送り、前にあったものを置き換える。
+変更があったときだけ送る比較はしない。
+`/tool` は文字列のオプション `args` (範囲と足し引き。省くと一覧)、`/compact` は文字列のオプション `focus`、`/memory` はサブコマンド `sync` を持つ。
+説明は UI の言語 (`i18n::lang`) の日本語か英語である。
+
+interaction (`INTERACTION_CREATE`) は次の順で処理する。
+
+1. 使える人か判定する。発言の `route` と同じ条件である。`blocked_users` の人は断る。`BotConfig.role` があれば、そのロールを持つ人だけで、サーバーでは interaction の `member.roles` (と `@everyone` のサーバー id) を見る。DM の interaction には member がないので、発言の入口と同じ `dm_roles` (`guild_member` の REST) で引く。`role` がなければ `owners` の人だけである。使えない人には本人にだけ見える (ephemeral) 応答で断り、何も実行しない。
+2. 使える人には、実行より先に deferred 応答を返す (Discord は3秒しか待たない。圧縮と記憶の統合は長い)。
+3. 対象の会話は、interaction が来たチャンネルの会話である (`platform::command_cx`。DM ならそのユーザーの DM の会話で、なければ作る)。`role` のないボットの持ち主の DM だけは、発言と同じくメインの会話になる。
+4. 実行は発言の組み込みコマンドと同じ関数 (`slash::run`、`done_text`。`platform::run_command` に共通化した) で、結果の文字列を応答の本文に編集して返す。2000字を超えるときは続きを followup で送る。応答はメンションで誰も呼ばない。
+
+ホストは `ioti_discord::add_command(core, HostCommand)` でコマンドを足せる。
+`HostCommand` は名前、説明、文字列のオプション (`HostOption`。選択肢を持てる) と、`HostCall` を受けて応答の文字列を返す非同期の処理 `run` である。
+`HostCall` は `core`、`bot_id`、対象の会話の `thread_id`、`user_id`、`channel_id`、`guild_id`、オプションの値を持つ。
+`run` は手順 1 の判定を通ったあとに呼ばれ、そのあとは手順 2 から 4 と同じ扱いである。ホストはボットごとの判定を自分で足さなくてよい。
+組み込みと同じ名前 (`tool`、`compact`、`memory`) は足せない。登録は次のセッションの開始で送るので、`start` の前に足す。
+`/model` と `/effort` のような個別のコマンドは、この口を使うホストが書く。ioti-core には入れない。
+
 ## 5. フックの一般化
 
 P6b の `DiscordHook` を、入口によらないフックにする。
@@ -473,7 +499,7 @@ udamanami はいま、生の本文が `!` で始まるかでコマンドを見�
 メンションしてコマンドを打つ人にとって自然な方向の違いなので、生の本文は `Incoming` に持たせない。
 ほかの人へのメンション (`!cclemon <相手>` の相手) は本文に残る。
 
-udamanami のコマンドのうち、Discord の機能そのものを使うもの (ボタンと collector の `cclemon`、ロールの `jail`、スラッシュコマンドの interaction、発言の編集と削除のログ) は、core のフックでは表さない。
+udamanami のコマンドのうち、Discord の機能そのものを使うもの (ボタンと collector の `cclemon`、ロールの `jail`、発言の編集と削除のログ) は、core のフックでは表さない。スラッシュコマンドは `ioti-discord` が登録と interaction の受信を持ち、ホストは名前と処理だけを渡す (4.8)。
 これらはホストが `ioti-discord` を直接使って書く。
 そのために `ioti-discord` は、P11 で次の二つを公開する。
 
@@ -485,7 +511,7 @@ core を通さないので、core のインターフェースに編集やボタ�
 P11 まで使う所がないので、P11 で足す。
 
 この線引きには udamanami 側の費用がある。
-udamanami のスラッシュコマンドとボタンはいま serenity で書かれていて、接続を `ioti-discord` に一本化すると twilight で書き直すことになる。
+udamanami のボタンはいま serenity で書かれていて、接続を `ioti-discord` に一本化すると twilight で書き直すことになる。
 同じトークンで二本の gateway 接続を張るのは避けるので (棚卸しの 1.2)、serenity の接続を残す道はない。
 話者の設計書の決定8 (接続は ioti-core 側が持つ) を選んだ時点でこの費用は決まっていて、この設計で増えるものではない。
 
@@ -512,14 +538,16 @@ udamanami のスラッシュコマンドとボタンはいま serenity で書か
 | 返事に出してよいファイル、埋め込みの展開、画像を集める (P5 の制限) | ○ | | |
 | 返信先、入力中の表示を出す時期、`<no-reply/>` なら送らない | ○ | | |
 | 報告カードとフォームを返信先に投稿する | ○ | | |
-| スラッシュコマンド、ボタン、ロール、発言のログ (udamanami) | | 生の口だけ (P11) | ○ |
+| 組み込みのスラッシュコマンドの登録と interaction の受信、許可の判定 (4.8) | | ○ | |
+| ホスト独自のスラッシュコマンドの中身 (udamanami の `/model` など) | | 口だけ (`add_command`) | ○ |
+| ボタン、ロール、発言のログ (udamanami) | | 生の口だけ (P11) | ○ |
 | dice、calc、var、代筆などの `!` のコマンド (udamanami) | | | ○ (`InputHook`) |
 | 起動 (`Core::open`、`ioti_discord::start`、フックを入れる) | | | ○ |
 
 ホストに残るものをホストごとにまとめる。
 
 - **ioti app**：起動のときに `ioti_discord::start` を呼ぶ。トークン、状態、再接続の Tauri コマンドは `ioti_discord` の関数を呼ぶ。設定画面が `discord_bots` を読み書きする。フックは入れない。
-- **udamanami**：`Core::open` で core を開き、`ioti_discord::start` の前に `platform::set_hook` で `InputHook` を入れる。`!` のコマンドと代筆はフックで、スラッシュコマンド、ボタン、ロール、発言のログは `ioti_discord` の生の口で書く。計算の変数や発言のログはホストの SQLite に持つ (棚卸しの K3、Q4)。
+- **udamanami**：`Core::open` で core を開き、`ioti_discord::start` の前に `platform::set_hook` で `InputHook` を入れる。`!` のコマンドと代筆はフックで、スラッシュコマンドは `ioti_discord::add_command` で足し、ボタン、ロール、発言のログは `ioti_discord` の生の口で書く。計算の変数や発言のログはホストの SQLite に持つ (棚卸しの K3、Q4)。
 
 ## 7. 移行の順序
 

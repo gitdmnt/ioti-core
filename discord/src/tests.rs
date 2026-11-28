@@ -2,7 +2,10 @@ use ioti_router::{Catalog, ScriptedLlm};
 
 use super::*;
 use ioti_core::platform::{HookResult, InputHook};
+use ioti_core::slash::Builtin;
 use ioti_core::thread;
+use twilight_model::application::command::CommandOptionType;
+use twilight_model::application::interaction::Interaction;
 
 const ME: u64 = 900;
 const OWNER: u64 = 100;
@@ -631,4 +634,276 @@ async fn a_reply_carries_its_message_reference() {
     assert!(body.contains(r#""message_id":"77""#), "{body}");
     assert!(body.contains(r#""fail_if_not_exists":false"#), "{body}");
     disconnect(&core, bot.id);
+}
+
+// ---- slash commands ---------------------------------------------------------------------------------------
+
+/// An application command interaction as the gateway sends it, from `user` in channel 50 (of server 3, or a DM).
+fn interaction_json(
+    user: u64,
+    guild: Option<(u64, &[u64])>,
+    name: &str,
+    options: serde_json::Value,
+) -> Interaction {
+    let u = serde_json::json!({"id": user.to_string(), "username": "u", "discriminator": "0", "avatar": null});
+    let mut i = serde_json::json!({
+        "id": "1",
+        "application_id": "900",
+        "token": "tok",
+        "version": 1,
+        "type": 2,
+        "app_permissions": "0",
+        "entitlements": [],
+        "attachment_size_limit": 0,
+        "authorizing_integration_owners": {},
+        "channel": {"id": "50", "type": if guild.is_some() { 0 } else { 1 }, "name": "general"},
+        "data": {"id": "5", "name": name, "type": 1, "options": options},
+    });
+    match guild {
+        Some((g, roles)) => {
+            i["guild_id"] = g.to_string().into();
+            i["member"] = serde_json::json!({
+                "user": u, "roles": roles.iter().map(u64::to_string).collect::<Vec<_>>(),
+                "joined_at": "2026-01-01T00:00:00.000000+00:00", "deaf": false, "mute": false,
+                "flags": 0, "permissions": "0",
+            });
+        }
+        None => i["user"] = u,
+    }
+    serde_json::from_value(i).unwrap()
+}
+
+const ROLE: u64 = 77;
+
+fn role_cfg() -> BotConfig {
+    BotConfig {
+        role: Some(ROLE.to_string()),
+        // An owner has no say in a bot with a role.
+        owners: vec![OWNER.to_string()],
+        ..Default::default()
+    }
+}
+
+/// What `plan` lets run: Some(answer) after running it.
+async fn answer(
+    core: &Arc<Core>,
+    cfg: &BotConfig,
+    i: &Interaction,
+    roles: &[i64],
+) -> Option<String> {
+    match commands::plan(core, cfg, 1, i, roles) {
+        commands::Plan::Run(run) => Some(commands::execute(core, 1, run).await),
+        _ => None,
+    }
+}
+
+#[test]
+fn the_builtin_commands_are_registered() {
+    let (core, _dir) = core();
+    let defs = commands::definitions(&core);
+    let names: Vec<_> = defs.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["tool", "compact", "memory"]);
+    let memory = &defs[2];
+    assert_eq!(memory.options.len(), 1);
+    assert_eq!(memory.options[0].name, "sync");
+    assert_eq!(memory.options[0].kind, CommandOptionType::SubCommand);
+    assert_eq!(defs[0].options[0].name, "args");
+    assert_eq!(defs[1].options[0].name, "focus");
+    // Discord's rules: names are lowercase, descriptions 1 to 100 characters.
+    for c in &defs {
+        assert!(c.name.chars().all(|ch| ch.is_ascii_lowercase()));
+        assert!(
+            (1..=100).contains(&c.description.chars().count()),
+            "{}",
+            c.name
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_roles_holders_run_a_command_in_a_server_or_a_dm() {
+    let (core, _dir) = core();
+    let cfg = role_cfg();
+    let ask = |user, guild: Option<(u64, &[u64])>| {
+        interaction_json(user, guild, "compact", serde_json::json!([]))
+    };
+    // A server: the member's roles come with the interaction.
+    let held = ask(7, Some((3, &[ROLE])));
+    assert_eq!(commands::member_roles(&held), Some(vec![ROLE as i64, 3]));
+    let text = answer(&core, &cfg, &held, &commands::member_roles(&held).unwrap()).await;
+    assert!(text.is_some_and(|t| !t.is_empty()));
+    let without = ask(7, Some((3, &[5])));
+    let roles = commands::member_roles(&without).unwrap();
+    assert!(matches!(
+        commands::plan(&core, &cfg, 1, &without, &roles),
+        commands::Plan::Refuse
+    ));
+    // The owner of a bot with a role is no more than anyone else.
+    let owner = ask(OWNER, Some((3, &[])));
+    let roles = commands::member_roles(&owner).unwrap();
+    assert!(matches!(
+        commands::plan(&core, &cfg, 1, &owner, &roles),
+        commands::Plan::Refuse
+    ));
+    // A DM carries no member: its roles are looked up (`dm_roles`).
+    let dm = ask(7, None);
+    assert_eq!(commands::member_roles(&dm), None);
+    assert!(answer(&core, &cfg, &dm, &[ROLE as i64, 3]).await.is_some());
+    assert!(answer(&core, &cfg, &dm, &[]).await.is_none());
+    // A blocked member stays blocked.
+    let mut blocked = role_cfg();
+    blocked.blocked_users = vec!["7".into()];
+    assert!(
+        answer(&core, &blocked, &held, &[ROLE as i64])
+            .await
+            .is_none()
+    );
+}
+
+/// Each channel's command runs on its own conversation, a DM's on the user's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_runs_in_the_conversation_of_its_channel() {
+    let (core, _dir) = core();
+    let cfg = role_cfg();
+    let i = interaction_json(7, Some((3, &[ROLE])), "tool", serde_json::json!([]));
+    let commands::Plan::Run(run) = commands::plan(&core, &cfg, 1, &i, &[ROLE as i64]) else {
+        panic!("refused");
+    };
+    assert_eq!(run.channel.address, "1/50");
+    assert_eq!(run.channel.group.as_deref(), Some("3"));
+    assert_eq!(run.channel.name, "#general");
+    assert!(!run.main);
+    let text = commands::execute(&core, 1, run).await;
+    assert!(!text.starts_with("/tool:"), "{text}");
+    let dm = interaction_json(7, None, "tool", serde_json::json!([]));
+    let commands::Plan::Run(run) = commands::plan(&core, &cfg, 1, &dm, &[ROLE as i64]) else {
+        panic!("refused");
+    };
+    assert_eq!((run.channel.group.as_deref(), run.main), (None, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_sync_compact_and_tool_arguments_reach_the_builtin() {
+    let (core, _dir) = core();
+    let cfg = role_cfg();
+    let roles = [ROLE as i64];
+    let plan = |name: &str, options| {
+        let i = interaction_json(7, Some((3, &[ROLE])), name, options);
+        match commands::plan(&core, &cfg, 1, &i, &roles) {
+            commands::Plan::Run(r) => r,
+            _ => panic!("refused"),
+        }
+    };
+    let sync = serde_json::json!([{"name": "sync", "type": 1, "options": []}]);
+    assert!(matches!(
+        plan("memory", sync).what,
+        commands::What::Builtin(Builtin::MemorySync, _)
+    ));
+    let tool = serde_json::json!([{"name": "args", "type": 3, "value": "add web_fetch"}]);
+    match plan("tool", tool).what {
+        commands::What::Builtin(Builtin::Tool, a) => assert_eq!(a, "add web_fetch"),
+        _ => panic!(),
+    }
+    let focus = serde_json::json!([{"name": "focus", "type": 3, "value": "the plan"}]);
+    match plan("compact", focus).what {
+        commands::What::Builtin(Builtin::Compact, a) => assert_eq!(a, "the plan"),
+        _ => panic!(),
+    }
+    // `/memory` without `sync` is nothing.
+    let i = interaction_json(7, Some((3, &[ROLE])), "memory", serde_json::json!([]));
+    assert!(matches!(
+        commands::plan(&core, &cfg, 1, &i, &roles),
+        commands::Plan::Unknown
+    ));
+}
+
+/// A bot without a role: its owners only, and the owner's DM is the main conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_role_only_the_owner_runs_a_command() {
+    let (core, _dir) = core();
+    let cfg = cfg(true);
+    let dm = |user| interaction_json(user, None, "tool", serde_json::json!([]));
+    let commands::Plan::Run(run) = commands::plan(&core, &cfg, 1, &dm(OWNER), &[]) else {
+        panic!("refused");
+    };
+    assert!(run.main);
+    assert!(matches!(
+        commands::plan(&core, &cfg, 1, &dm(8), &[]),
+        commands::Plan::Refuse
+    ));
+    let server = interaction_json(OWNER, Some((3, &[])), "tool", serde_json::json!([]));
+    let roles = commands::member_roles(&server).unwrap();
+    let commands::Plan::Run(run) = commands::plan(&core, &cfg, 1, &server, &roles) else {
+        panic!("refused");
+    };
+    assert!(!run.main);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_command_is_registered_with_the_builtins_and_checked_like_them() {
+    let (core, _dir) = core();
+    let seen: Arc<Mutex<Vec<(i64, String, HashMap<String, String>)>>> = Arc::default();
+    let log = seen.clone();
+    let model = HostCommand {
+        name: "model".into(),
+        description: "Pick the model".into(),
+        options: vec![HostOption {
+            name: "name".into(),
+            description: "Which".into(),
+            required: true,
+            choices: vec![
+                ("Fast".into(), "fast".into()),
+                ("Deep".into(), "deep".into()),
+            ],
+        }],
+        run: Arc::new(move |call: HostCall| {
+            log.lock()
+                .unwrap()
+                .push((call.thread_id, call.user_id.clone(), call.options.clone()));
+            Box::pin(async move { Ok(format!("model: {}", call.options["name"])) })
+        }),
+    };
+    add_command(&core, model.clone()).unwrap();
+    assert!(
+        add_command(
+            &core,
+            HostCommand {
+                name: "tool".into(),
+                ..model
+            }
+        )
+        .is_err()
+    );
+    let defs = commands::definitions(&core);
+    let names: Vec<_> = defs.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["tool", "compact", "memory", "model"]);
+    let opt = &defs[3].options[0];
+    assert_eq!(
+        (
+            opt.name.as_str(),
+            opt.required,
+            opt.choices.as_ref().map(Vec::len)
+        ),
+        ("name", Some(true), Some(2))
+    );
+
+    let cfg = role_cfg();
+    let options = serde_json::json!([{"name": "name", "type": 3, "value": "deep"}]);
+    let held = interaction_json(7, Some((3, &[ROLE])), "model", options.clone());
+    let roles = commands::member_roles(&held).unwrap();
+    assert_eq!(
+        answer(&core, &cfg, &held, &roles).await.as_deref(),
+        Some("model: deep")
+    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, "7");
+        assert_eq!(seen[0].2["name"], "deep");
+    }
+    // The same check: nobody without the role reaches it.
+    let outsider = interaction_json(8, Some((3, &[5])), "model", options);
+    let roles = commands::member_roles(&outsider).unwrap();
+    assert!(answer(&core, &cfg, &outsider, &roles).await.is_none());
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
