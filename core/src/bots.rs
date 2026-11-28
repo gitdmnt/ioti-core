@@ -1686,6 +1686,29 @@ for line in sys.stdin:
         assert_eq!(names(&full), tool_names(&core, &bot));
     }
 
+    /// A usage limit wait that starts in a bot's turn is notified once (`app.rs`, from `CoreEvent::LimitWait`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_usage_limit_wait_is_notified_once() {
+        let (core, _llm, _dir) =
+            testutil::core_limited((0..3).map(|_| ScriptedLlm::text(NOOP)).collect(), 3, None);
+        let bot = new_bot(&core);
+        send_user_message(&core, bot.id, "first".into()).unwrap();
+        let notices = || -> i64 {
+            core.db
+                .with(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(DISTINCT dedupe_key) FROM notification_log WHERE kind = 'quota_exhausted'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        eventually(|| notices() == 1).await;
+        eventually(|| get(&core, bot.id).unwrap().status == "idle").await;
+        assert_eq!(notices(), 1);
+    }
+
     /// A routine of the bot goes to its default conversation; the app notifies its result with the bot's name.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_routine_notifies_its_result() {
@@ -1709,7 +1732,7 @@ for line in sys.stdin:
         assert_eq!((r.thread_id, r.bot_id), (bot.thread_id, bot.id));
         assert_eq!(
             crate::routines::list(&core, Some(bot.id)).unwrap(),
-            [r.clone()]
+            std::slice::from_ref(&r)
         );
         let mut events = core.events.subscribe();
         crate::routines::fire(core.clone(), r).await;

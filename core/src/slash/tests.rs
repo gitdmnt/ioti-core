@@ -31,6 +31,33 @@ fn new_bot(core: &Core) -> bots::Bot {
     .unwrap()
 }
 
+/// A conversation of a core-only test: `id` and `thread_id` are its thread.
+struct Conv {
+    id: i64,
+    thread_id: i64,
+}
+
+fn conversation(core: &Core) -> Conv {
+    let t = testutil::conversation(core);
+    Conv {
+        id: t,
+        thread_id: t,
+    }
+}
+
+/// `slash::submit` for the conversation on `t`: a built-in command runs there, anything else goes to it.
+async fn submit_in(core: &Arc<Core>, t: i64, text: String) -> anyhow::Result<Option<Done>> {
+    if let Some((b, args)) = builtin(&text) {
+        return run(core, &CommandCx::owner_in(t), b, args).await.map(Some);
+    }
+    say(core, t, vec![Content::Text { text }])?;
+    Ok(None)
+}
+
+fn say(core: &Arc<Core>, t: i64, content: Vec<Content>) -> anyhow::Result<()> {
+    crate::turns::send_user_input(core, t, content, "human")
+}
+
 fn rows(core: &Core) -> Vec<skills::Skill> {
     core.db.with(|c| skills::list(c)).unwrap()
 }
@@ -153,12 +180,19 @@ fn candidates_are_the_builtins_then_the_skills_the_view_can_call() {
 async fn a_skill_command_puts_the_skill_into_the_turn_before_the_message() {
     let mut script = vec![ScriptedLlm::text("done")];
     script.extend((0..8).map(|_| ScriptedLlm::text(NOOP)));
-    let (core, llm, dir) = testutil::core(script, 200_000);
-    let bot = new_bot(&core);
+    let (core, llm, dir) = testutil::core_only(script, 200_000);
+    let bot = conversation(&core);
     put_skill(&skills::shared_dir(dir.path()), "greet", "");
     skills::sync(&core).unwrap();
 
-    bots::send_user_message(&core, bot.id, "/skill:greet Taro".into()).unwrap();
+    say(
+        &core,
+        bot.thread_id,
+        vec![Content::Text {
+            text: "/skill:greet Taro".into(),
+        }],
+    )
+    .unwrap();
     eventually(|| !llm.seen.lock().unwrap().is_empty()).await;
     let first = llm.seen.lock().unwrap()[0].clone();
     let sent = texts(first.messages.last().unwrap());
@@ -184,9 +218,9 @@ async fn a_skill_command_puts_the_skill_into_the_turn_before_the_message() {
     assert_eq!(read.read_count, 1, "loading it counts as a read");
 
     // A bare name works too, and Discord's messages go the same way.
-    bots::send_user_input(
+    crate::turns::send_user_input(
         &core,
-        bot.id,
+        bot.thread_id,
         vec![Content::Text {
             text: "/greet".into(),
         }],
@@ -207,22 +241,43 @@ async fn a_skill_command_puts_the_skill_into_the_turn_before_the_message() {
 
 #[tokio::test]
 async fn an_unknown_or_switched_off_skill_sends_nothing() {
-    let (core, _llm, dir) = testutil::core(vec![], 200_000);
-    let bot = new_bot(&core);
+    let (core, _llm, dir) = testutil::core_only(vec![], 200_000);
+    let bot = conversation(&core);
     put_skill(&skills::shared_dir(dir.path()), "off", "");
     skills::sync(&core).unwrap();
     let off = rows(&core).into_iter().find(|s| s.name == "off").unwrap();
     skills::set_disabled(&core, off.id, true).unwrap();
 
-    let err = bots::send_user_message(&core, bot.id, "/skill:nope-xyz".into()).unwrap_err();
+    let err = say(
+        &core,
+        bot.thread_id,
+        vec![Content::Text {
+            text: "/skill:nope-xyz".into(),
+        }],
+    )
+    .unwrap_err();
     assert!(
         format!("{err:#}").contains("There is no skill `nope-xyz`"),
         "{err:#}"
     );
-    let err = bots::send_user_message(&core, bot.id, "/skill:off".into()).unwrap_err();
+    let err = say(
+        &core,
+        bot.thread_id,
+        vec![Content::Text {
+            text: "/skill:off".into(),
+        }],
+    )
+    .unwrap_err();
     assert!(format!("{err:#}").contains("switched off"), "{err:#}");
     // A switched-off skill is not taken for a bare name: the text goes out as it is.
-    bots::send_user_message(&core, bot.id, "/off".into()).unwrap();
+    say(
+        &core,
+        bot.thread_id,
+        vec![Content::Text {
+            text: "/off".into(),
+        }],
+    )
+    .unwrap();
     eventually(|| {
         thread::load_live(&core, bot.thread_id)
             .unwrap()
@@ -236,19 +291,26 @@ async fn an_unknown_or_switched_off_skill_sends_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn compact_now_summarizes_with_the_focus_and_starts_an_epoch() {
     let (core, llm, _dir) =
-        testutil::core((0..8).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
-    let bot = new_bot(&core);
+        testutil::core_only((0..8).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+    let bot = conversation(&core);
     assert_eq!(
-        submit(&core, bot.id, "/compact".into()).await.unwrap(),
+        submit_in(&core, bot.thread_id, "/compact".into())
+            .await
+            .unwrap(),
         Some(Done::NothingToCompact)
     );
     assert!(llm.seen.lock().unwrap().is_empty());
 
-    assert_eq!(submit(&core, bot.id, "hello".into()).await.unwrap(), None);
+    assert_eq!(
+        submit_in(&core, bot.thread_id, "hello".into())
+            .await
+            .unwrap(),
+        None
+    );
     eventually(|| llm.seen.lock().unwrap().len() >= 2).await; // turn + memory pass
     let epoch = thread::epoch(&core, bot.thread_id).unwrap();
     assert_eq!(
-        submit(&core, bot.id, "/compact the API plan".into())
+        submit_in(&core, bot.thread_id, "/compact the API plan".into())
             .await
             .unwrap(),
         Some(Done::Compacted)
@@ -278,7 +340,9 @@ async fn compact_now_summarizes_with_the_focus_and_starts_an_epoch() {
         "the command is not part of the conversation"
     );
     assert!(matches!(
-        submit(&core, bot.id, "/settings".into()).await.unwrap(),
+        submit_in(&core, bot.thread_id, "/settings".into())
+            .await
+            .unwrap(),
         Some(Done::Open {
             builtin: Builtin::Settings
         })
@@ -313,11 +377,14 @@ fn discord_answers_are_worded_in_both_languages() {
 /// conversation.
 #[tokio::test(flavor = "multi_thread")]
 async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
-    let (core, llm, dir) = testutil::core(vec![], 200_000);
-    let bot = new_bot(&core);
-    put_skill(&skills::bot_dir(dir.path(), bot.id), "quiz", "");
+    let (core, llm, dir) = testutil::core_only(vec![], 200_000);
+    put_skill(&skills::shared_dir(dir.path()), "quiz", "");
     skills::sync(&core).unwrap();
-    let conv = testutil::channel(&core, bot.id, "c1");
+    let t = testutil::channel_thread(&core, "1/c1");
+    let conv = Conv {
+        id: t,
+        thread_id: t,
+    };
 
     for text in ["/compact", "/memory sync", "/settings"] {
         assert!(
@@ -368,8 +435,10 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
 /// with the known ones; nothing reaches the model or the thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_adds_removes_and_resets_a_scopes_list() {
-    let (core, llm, _dir) = testutil::core(vec![], 200_000);
-    let bot = new_bot(&core);
+    let (core, llm, _dir) = testutil::core_only(vec![], 200_000);
+    testutil::owns(&core);
+    testutil::speakers(&core, &[7]);
+    let bot = conversation(&core);
     let cx = CommandCx::owner_in(bot.thread_id);
     let tool = async |args: &str| match run(&core, &cx, Builtin::Tool, args).await.unwrap() {
         Done::Tool { text } => text,
@@ -415,13 +484,13 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
         !shown.contains("bash,") && shown.contains("- all: ["),
         "{shown}"
     );
-    tool(&format!("bot {} add read skill", bot.id)).await;
+    tool(&format!("own {} add read skill", bot.id)).await;
     assert_eq!(
-        list(ScopeRef::new(crate::bots::KIND, bot.id)),
+        list(testutil::own(bot.id)),
         Some(vec!["read".into(), "skill".into()])
     );
     assert!(
-        tool(&format!("bot {}", bot.id))
+        tool(&format!("own {}", bot.id))
             .await
             .contains("read, skill")
     );
@@ -446,7 +515,7 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
 
     // The app's box runs it in the default conversation.
     assert!(matches!(
-        submit(&core, bot.id, "/tool add read".into())
+        submit_in(&core, bot.thread_id, "/tool add read".into())
             .await
             .unwrap(),
         Some(Done::Tool { .. })
@@ -464,9 +533,12 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
 /// In a channel `/tool` is the owner's only and warns that everyone there gets what is added.
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_in_a_channel_is_the_owners_and_warns() {
-    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-    let bot = new_bot(&core);
-    let conv = testutil::channel(&core, bot.id, "c1");
+    let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+    let t = testutil::channel_thread(&core, "1/c1");
+    let conv = Conv {
+        id: t,
+        thread_id: t,
+    };
     let cx = CommandCx::owner_in(conv.thread_id);
     assert!(
         run_in_channel(&core, &CommandCx { owner: false, ..cx }, "/tool add bash")

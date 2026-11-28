@@ -1312,23 +1312,33 @@ mod tests {
         assert_eq!(thread::visible_text(&ctx.messages[3]), "resumed");
     }
 
-    fn notices(core: &Core) -> i64 {
-        core.db
-            .with(|c| {
-                Ok(c.query_row(
-                    "SELECT COUNT(DISTINCT dedupe_key) FROM notification_log WHERE kind = 'quota_exhausted'",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .unwrap()
+    /// How many usage limit waits started (`CoreEvent::LimitWait::started`, what the app notifies once) among the
+    /// events `rx` has.
+    fn started(rx: &mut crate::events::Receiver) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|ev| matches!(ev, CoreEvent::LimitWait { started: true, .. }))
+            .count()
+    }
+
+    /// `testutil::core_limited` on core's schema only.
+    fn core_limited(
+        turns: Vec<Vec<Content>>,
+        refuse: usize,
+        resets_at: Option<i64>,
+    ) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
+        let inner = Arc::new(ScriptedLlm::new(turns));
+        let (core, dir) = testutil::core_only_on(Arc::new(testutil::Limited {
+            inner: inner.clone(),
+            refuse: std::sync::atomic::AtomicUsize::new(refuse),
+            resets_at,
+        }));
+        (core, inner, dir)
     }
 
     #[tokio::test]
     async fn usage_limit_waits_for_the_reset_then_sends_again() {
         let reset = now_ms() + 300;
-        let (core, llm, dir) =
-            testutil::core_limited(vec![ScriptedLlm::text("hi")], 1, Some(reset));
+        let (core, llm, dir) = core_limited(vec![ScriptedLlm::text("hi")], 1, Some(reset));
         let mut rx = core.events.subscribe();
         let (thread_id, stop, ctx) = run_one(&core, dir.path().to_path_buf(), "hello").await;
         assert_eq!(stop, StopReason::Stop);
@@ -1341,8 +1351,7 @@ mod tests {
         ));
         assert_eq!(llm.seen.lock().unwrap().len(), 1);
         assert_eq!(crate::limits::get(&core, thread_id).unwrap(), None);
-        // The app notifies from the event (`app.rs`).
-        testutil::eventually(|| notices(&core) == 1).await;
+        // The app notifies from the event that started the wait (`app.rs`).
         let mut waits = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             if let CoreEvent::LimitWait { until, started, .. } = ev {
@@ -1354,11 +1363,12 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_reset_retries_and_notifies_once() {
-        let (core, llm, dir) = testutil::core_limited(vec![ScriptedLlm::text("hi")], 3, None);
+        let (core, llm, dir) = core_limited(vec![ScriptedLlm::text("hi")], 3, None);
+        let mut rx = core.events.subscribe();
         let (_, stop, _) = run_one(&core, dir.path().to_path_buf(), "hello").await;
         assert_eq!(stop, StopReason::Stop);
         assert_eq!(llm.seen.lock().unwrap().len(), 1);
-        testutil::eventually(|| notices(&core) == 1).await;
+        assert_eq!(started(&mut rx), 1);
         // The refused requests are in stats.
         let errors: i64 = core
             .db
@@ -1375,7 +1385,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_wait_left_by_the_last_run_is_served_first() {
-        let (core, llm, dir) = testutil::core(vec![ScriptedLlm::text("hi")], 200_000);
+        let (core, llm, dir) = testutil::core_only(vec![ScriptedLlm::text("hi")], 200_000);
+        let mut rx = core.events.subscribe();
         let thread_id = thread::create(&core, None).unwrap();
         let until = now_ms() + 300;
         core.db
@@ -1401,13 +1412,13 @@ mod tests {
         assert!(now_ms() >= until);
         assert_eq!(llm.seen.lock().unwrap().len(), 1);
         assert_eq!(crate::limits::get(&core, thread_id).unwrap(), None);
-        // Resuming a wait notifies nothing new.
-        assert_eq!(notices(&core), 0);
+        // Resuming a wait starts none: the app notifies nothing new.
+        assert_eq!(started(&mut rx), 0);
     }
 
     #[tokio::test]
     async fn cancel_while_waiting_ends_the_wait() {
-        let (core, _llm, dir) = testutil::core_limited(vec![], 1, Some(now_ms() + 3_600_000));
+        let (core, _llm, dir) = core_limited(vec![], 1, Some(now_ms() + 3_600_000));
         let thread_id = thread::create(&core, None).unwrap();
         let msg = user("hello");
         thread::append_message(&core, thread_id, &msg).unwrap();
