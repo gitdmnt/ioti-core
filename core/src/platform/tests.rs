@@ -1062,3 +1062,55 @@ async fn a_routine_of_a_channel_posts_its_reply_there() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(replies(&fake).len(), 1, "nothing more in the channel");
 }
+
+// ---- conversation_search over the channels (thread_scopes) -----------------------------------------------------
+
+/// The shape of the host with no `bot` kind and a role (Manami): channels and DMs link to `all`, so what a member
+/// said in channel A is found from a DM and from channel B, and what someone without the role said is not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_hosts_channels_find_each_other() {
+    use crate::agent::{Tool, ToolCx};
+    let (core, bot, fake, _llm, _dir) = public_setup(echo);
+    *fake.audience.lock().unwrap() = by_role(Mode::Mention);
+    let mut a = member(in_channel(10, 7, "50", "the quarterly zebra budget"));
+    a.channel.group = Some("4".into());
+    receive(&core, bot.id, "discord", vec![a]).await.unwrap();
+    let outsider = in_channel(11, 9, "50", "an outsider walrus plan");
+    receive(&core, bot.id, "discord", vec![outsider])
+        .await
+        .unwrap();
+    let mut b = member(in_channel(12, 7, "60", "hello from b"));
+    b.channel.group = Some("4".into());
+    let mut dm = member(message(13, "7", None, "hello from dm"));
+    dm.channel.id = "70".into();
+    dm.channel.address = "1/70".into();
+    dm.author.speaker = 7;
+    receive(&core, bot.id, "discord", vec![b, dm])
+        .await
+        .unwrap();
+    eventually(|| replies(&fake).len() == 3).await;
+    let (ta, tb, td) = (
+        conversation_of(&core, "1/50"),
+        conversation_of(&core, "1/60"),
+        conversation_of(&core, "1/70"),
+    );
+    let search = async |from: i64, q: &str| {
+        let cx = ToolCx {
+            thread_id: from,
+            cwd: std::env::temp_dir(),
+            cancel: Default::default(),
+            spill_dir: None,
+            model: None,
+        };
+        let out = crate::tools::conversation::Search { core: core.clone() }
+            .call(serde_json::json!({ "query": q }), &cx)
+            .await;
+        assert!(!out.is_error, "{out:?}");
+        format!("{out:?}")
+    };
+    for from in [tb, td] {
+        let out = search(from, "zebra").await;
+        assert!(out.contains(&format!("thread {ta} ")), "{out}");
+        assert!(!search(from, "walrus").await.contains("thread "));
+    }
+}

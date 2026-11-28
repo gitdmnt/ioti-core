@@ -743,7 +743,9 @@ pub fn command_cx(
                 label: label(c),
             };
             let initial: Vec<String> = p.channel_tools().iter().map(|s| s.to_string()).collect();
-            core.channel_thread(bot_id, &ch, &initial)?
+            let t = core.channel_thread(bot_id, &ch, &initial)?;
+            thread::link_channel(core, t, bot_id)?;
+            t
         }
     };
     Ok(crate::slash::CommandCx::owner_in(thread_id))
@@ -885,6 +887,7 @@ async fn to_channel(
     };
     let initial: Vec<String> = p.channel_tools().iter().map(|s| s.to_string()).collect();
     let thread_id = core.channel_thread(bot_id, &ch, &initial)?;
+    thread::link_channel(core, thread_id, bot_id)?;
     // Whoever holds the role is no owner: a `/` message is a message like any other.
     let owner = aud.role.is_none() && listed(&aud.owners, &m.author.id);
     let at = here(m);

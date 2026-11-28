@@ -907,3 +907,10 @@ async fn a_host_command_is_registered_with_the_builtins_and_checked_like_them() 
     assert!(answer(&core, &cfg, &outsider, &roles).await.is_none());
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
+
+/// A channel's default tool list holds conversation_search beside memory_search.
+#[test]
+fn the_default_list_has_conversation_search() {
+    assert!(super::CHANNEL_DEFAULT.contains(&"conversation_search"));
+    assert!(super::CHANNEL_DEFAULT.contains(&"memory_search"));
+}

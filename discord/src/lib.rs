@@ -106,6 +106,7 @@ pub struct ChannelConfig {
 /// web_fetch (of public addresses only, as in every channel), memory and skills. No files, shell, tasks, reports,
 /// forms, routines, letters or skill writing: whoever talks there could use them. The owner adds more by name.
 pub const CHANNEL_DEFAULT: &[&str] = &[
+    "conversation_search",
     "memory_add",
     "memory_get",
     "memory_remove",

@@ -93,6 +93,7 @@ impl Db {
             memories_v2_copy(&tx)?;
         }
         trigram_fill(&tx, &retokenized)?;
+        crate::thread::backfill_scopes(&tx)?;
         tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }

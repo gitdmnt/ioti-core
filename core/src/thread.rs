@@ -579,6 +579,43 @@ pub fn link_scope(
     })
 }
 
+/// Puts the conversation of the channel thread `thread_id` of bot `bot_id` in its scope: the bot's when the host
+/// registers the `bot` kind and has this bot, else `all`. Idempotent; the entrances call it with the thread they got.
+pub fn link_channel(core: &Core, thread_id: i64, bot_id: i64) -> anyhow::Result<()> {
+    let bot = crate::scopes::ScopeRef::new(crate::scopes::BOT, bot_id);
+    let scope = match crate::scopes::check(core, bot) {
+        Ok(()) => bot,
+        Err(_) => crate::scopes::ScopeRef::ALL,
+    };
+    link_scope(core, thread_id, scope)
+}
+
+/// At start: links the conversation threads no scope holds yet (made before `link_scope` was called for them), as
+/// `link_channel` does. The bot comes from the address (`<connection>/<channel>`, the connection being the bot's id);
+/// the host's `bots` table stands for the `bot` kind, which is not registered yet when the database opens.
+pub(crate) fn backfill_scopes(c: &Connection) -> rusqlite::Result<()> {
+    const UNLINKED: &str = "t.platform IS NOT NULL AND NOT EXISTS (SELECT 1 FROM thread_scopes s WHERE s.thread_id = t.id)";
+    if crate::db::has_table(c, "bots")? {
+        c.execute(
+            &format!(
+                "INSERT OR IGNORE INTO thread_scopes (thread_id, scope_kind, scope_id) \
+                 SELECT t.id, 'bot', b.id FROM threads t JOIN bots b \
+                   ON instr(t.address, '/') > 1 AND substr(t.address, 1, instr(t.address, '/') - 1) = CAST(b.id AS TEXT) \
+                 WHERE {UNLINKED}"
+            ),
+            [],
+        )?;
+    }
+    c.execute(
+        &format!(
+            "INSERT OR IGNORE INTO thread_scopes (thread_id, scope_kind, scope_id) \
+             SELECT t.id, 'all', 0 FROM threads t WHERE {UNLINKED}"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
 /// The other threads whose conversation `turn` may read (design-multi-speaker 4.5), optionally those of the scope
 /// `kind` (and `id`); kind `thread` names one thread by its id:
 /// - Those linked (`link_scope`) to a scope `turn` sees for its memory (`memory::scopes`).
@@ -811,5 +848,67 @@ mod tests {
             .filter_map(|r| r.origin)
             .collect();
         assert_eq!(origins.last().map(String::as_str), Some("note"));
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use crate::agent::testutil;
+    use crate::scopes::{ALL, BOT, ScopeRef};
+    use crate::thread;
+
+    fn scopes_of(core: &crate::Core, t: i64) -> Vec<(String, i64)> {
+        core.db
+            .with(|c| {
+                let mut st = c.prepare(
+                    "SELECT scope_kind, scope_id FROM thread_scopes WHERE thread_id = ?1 ORDER BY 1, 2",
+                )?;
+                let rows = st.query_map([t], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    }
+
+    /// A channel's thread goes to its bot's scope when the host registered the kind and has the bot, else to `all`.
+    #[test]
+    fn a_channel_thread_links_to_its_bot_or_all() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 1000);
+        let t = testutil::channel_thread(&core, "1/c1");
+        thread::link_channel(&core, t, 1).unwrap();
+        assert_eq!(scopes_of(&core, t), [(ALL.to_string(), 0)]);
+        let app = testutil::app(&core);
+        let bot = app.bot(&core);
+        let u = testutil::channel_thread(&core, &format!("{}/c2", bot.id));
+        thread::link_channel(&core, u, bot.id).unwrap();
+        thread::link_channel(&core, u, bot.id).unwrap();
+        assert_eq!(scopes_of(&core, u), [(BOT.to_string(), bot.id)]);
+        let _ = ScopeRef::ALL;
+    }
+
+    /// Start-up links the conversation threads no scope holds (not work threads), by the bot of the address, and
+    /// the second run changes nothing.
+    #[test]
+    fn start_links_the_unlinked_conversations_once() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 1000);
+        let t = testutil::channel_thread(&core, "1/c1");
+        let work = thread::create(&core, None).unwrap();
+        let held = testutil::channel_thread(&core, "2/c1");
+        thread::link_scope(&core, held, ScopeRef::new(BOT, 5)).unwrap();
+        core.db
+            .with(|c| {
+                c.execute_batch("CREATE TABLE bots (id INTEGER PRIMARY KEY)")?;
+                c.execute_batch("INSERT INTO bots(id) VALUES (1)")?;
+                thread::backfill_scopes(c)?;
+                thread::backfill_scopes(c)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(scopes_of(&core, t), [(BOT.to_string(), 1)]);
+        assert_eq!(scopes_of(&core, held), [(BOT.to_string(), 5)]);
+        assert!(scopes_of(&core, work).is_empty());
+        let orphan = testutil::channel_thread(&core, "9/c1");
+        core.db.with(|c| Ok(thread::backfill_scopes(c)?)).unwrap();
+        assert_eq!(scopes_of(&core, orphan), [(ALL.to_string(), 0)]);
+        assert_eq!(scopes_of(&core, t), [(BOT.to_string(), 1)]);
     }
 }
