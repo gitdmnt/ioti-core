@@ -981,8 +981,18 @@ fn api_reply(path: &str) -> String {
             r#"{{"id":"{id}","channel_id":"50","author":{user},"content":"{content}","timestamp":"2026-11-26T10:00:00.000000+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0}}"#
         )
     };
+    let member = |id: u64, roles: &str| {
+        format!(
+            r#"{{"user":{{"id":"{id}","username":"u{id}","discriminator":"0","avatar":null,"bot":{}}},"nick":null,"roles":[{roles}],"joined_at":"2020-01-01T00:00:00.000000+00:00","deaf":false,"mute":false,"flags":0}}"#,
+            id == 8
+        )
+    };
     if path.contains("/roles/") {
         String::new()
+    } else if path.contains("/members?") {
+        format!("[{},{}]", member(7, r#""11","12""#), member(8, ""))
+    } else if path.contains("/members/") {
+        member(7, r#""11""#)
     } else if path.ends_with("/messages") {
         msg(31, "sent")
     } else if path.contains("/messages?") {
@@ -1060,6 +1070,39 @@ fn typed_options_are_registered_and_arrive_as_text() {
     assert_eq!(got["who"], "7");
     assert_eq!(got["minutes"], "15");
     assert_eq!(got["where"], "50");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_lists_members_and_reads_one_members_roles() {
+    let (core, _dir) = core();
+    let (_l, log) = with_api(&core).await;
+    let r = rest(&core, 1);
+    let all = r.members("3", 5000, Some("6")).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        (all[0].user_id.as_str(), all[0].name.as_str(), all[0].is_bot),
+        ("7", "u7", false)
+    );
+    assert_eq!(all[0].roles, ["11", "12"]);
+    assert!(all[1].is_bot && all[1].roles.is_empty());
+    let one = r.member("3", "7").await.unwrap();
+    assert_eq!(one.roles, ["11"]);
+    assert!(r.members("x", 10, None).await.is_err(), "not an id");
+    assert!(r.members("3", 10, Some("x")).await.is_err(), "not an id");
+    let log = log.lock().unwrap().clone();
+    assert!(
+        log[0].starts_with("GET /api/v10/guilds/3/members?")
+            && log[0].contains("limit=1000")
+            && log[0].contains("after=6"),
+        "{}",
+        log[0]
+    );
+    assert!(
+        log[1].starts_with("GET /api/v10/guilds/3/members/7"),
+        "{}",
+        log[1]
+    );
+    assert_eq!(log.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

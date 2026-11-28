@@ -32,7 +32,7 @@ mod images;
 mod rest;
 pub use commands::{HostCall, HostCommand, HostOption, OptionKind, add_command};
 pub use rest::{
-    Button, ButtonHandler, ButtonPress, ButtonReply, ButtonStyle, HostMessage, Rest,
+    Button, ButtonHandler, ButtonPress, ButtonReply, ButtonStyle, HostMember, HostMessage, Rest,
     add_button_handler, rest,
 };
 pub mod roles;

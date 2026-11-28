@@ -1,5 +1,5 @@
 //! OWNER: Discord. What a host command (`HostCall::rest`) does in Discord besides answering its interaction: roles
-//! of members, a channel's past messages, messages to any channel, and messages with buttons. The presses come back
+//! of members, the members of a guild, a channel's past messages, messages to any channel, and messages with buttons. The presses come back
 //! through `add_button_handler` (`commands::press`). `Rest` is cheap to clone and lives on after the command
 //! answered (a timeout that edits the buttons away, a sentence that ends later); `rest` finds it again by bot id.
 
@@ -63,6 +63,30 @@ pub struct HostMessage {
     pub timestamp_ms: i64,
 }
 
+/// A member of a guild, as `Rest::members` and `Rest::member` return it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostMember {
+    pub user_id: String,
+    /// The server nickname, else the display name, else the user name.
+    pub name: String,
+    pub is_bot: bool,
+    /// The ids of the roles the member has (not `@everyone`).
+    pub roles: Vec<String>,
+}
+
+impl From<twilight_model::guild::Member> for HostMember {
+    fn from(m: twilight_model::guild::Member) -> Self {
+        HostMember {
+            user_id: m.user.id.to_string(),
+            name: (m.nick.clone())
+                .or_else(|| m.user.global_name.clone())
+                .unwrap_or_else(|| m.user.name.clone()),
+            is_bot: m.user.bot,
+            roles: m.roles.iter().map(|r| r.to_string()).collect(),
+        }
+    }
+}
+
 fn snowflake<M>(s: &str) -> anyhow::Result<Id<M>> {
     s.trim()
         .parse::<u64>()
@@ -121,6 +145,44 @@ impl Rest {
             (snowflake(guild)?, snowflake(user)?, snowflake(role)?);
         retry(|| live.http.remove_guild_member_role(g, u, r)).await?;
         Ok(())
+    }
+
+    /// Up to `limit` (1 to 1000) members of the guild in ascending user id order, those after the user `after` if
+    /// given: page through a large guild by passing the last `user_id` as `after` until fewer than `limit` come back.
+    /// Discord answers this only when the bot's application has the privileged Server Members Intent turned on in
+    /// the developer portal (otherwise this is an error); the gateway connection need not ask for it.
+    pub async fn members(
+        &self,
+        guild: &str,
+        limit: u16,
+        after: Option<&str>,
+    ) -> anyhow::Result<Vec<HostMember>> {
+        let live = self.live()?;
+        let g: Id<GuildMarker> = snowflake(guild)?;
+        let after = after.map(snowflake::<UserMarker>).transpose()?;
+        let limit = limit.clamp(1, 1000);
+        let http = &live.http;
+        let resp = retry(|| {
+            let req = http.guild_members(g).limit(limit);
+            match after {
+                Some(a) => req.after(a),
+                None => req,
+            }
+        })
+        .await?;
+        let list = resp.models().await?;
+        Ok(list.into_iter().map(HostMember::from).collect())
+    }
+
+    /// One member of the guild, with the roles they have. Unlike `members`, this needs no privileged intent.
+    pub async fn member(&self, guild: &str, user: &str) -> anyhow::Result<HostMember> {
+        let live = self.live()?;
+        let (g, u): (Id<GuildMarker>, Id<UserMarker>) = (snowflake(guild)?, snowflake(user)?);
+        let m = retry(|| live.http.guild_member(g, u))
+            .await?
+            .model()
+            .await?;
+        Ok(m.into())
     }
 
     /// Up to `limit` (1 to 100) messages of the channel, newest first, those before the message `before` if given.
