@@ -113,26 +113,26 @@ pub async fn run(
     Ok(text)
 }
 
-/// The tools of `cx`'s conversation, and the lists that narrow them.
+/// The tools registered for `cx`'s conversation, and those of them in effect now.
 async fn show(core: &Arc<Core>, cx: &CommandCx, lang: Lang) -> anyhow::Result<String> {
-    let names = crate::turns::tool_names(core, cx.thread_id).await?;
+    let in_effect = crate::turns::tool_names(core, cx.thread_id).await?;
     let channel = thread::channel(core, cx.thread_id)?;
-    let (_, by) = lists::narrowing(core, &crate::turns::turn_of(cx.thread_id, channel.as_ref()))?;
-    let mut out = vec![
-        Msg::ToolInEffect {
-            names: &names.join(", "),
-        }
-        .text(lang),
-    ];
-    if by.is_empty() {
-        out.push(Msg::ToolUnlimited.text(lang));
-    } else {
-        out.push(Msg::ToolNarrowedBy.text(lang));
-        for (scope, list) in by {
-            out.push(format!("- {}: [{}]", label(scope), list.join(", ")));
-        }
+    let implemented = core
+        .tools
+        .names(core, &crate::turns::turn_of(cx.thread_id, channel.as_ref()))
+        .await;
+    let quoted = |names: &[String]| {
+        names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Ok(Msg::ToolsShown {
+        implemented: &quoted(&implemented),
+        in_effect: &quoted(&in_effect),
     }
-    Ok(out.join("\n"))
+    .text(lang))
 }
 
 /// `thread 42`; `all` for the one scope of its kind.

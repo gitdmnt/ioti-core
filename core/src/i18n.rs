@@ -155,11 +155,10 @@ pub enum Msg<'a> {
         name: &'a str,
     },
     // slash/tool.rs: `/tool`'s answers. `names` are joined with ", "; "" is an empty list.
-    ToolInEffect {
-        names: &'a str,
+    ToolsShown {
+        implemented: &'a str,
+        in_effect: &'a str,
     },
-    ToolUnlimited,
-    ToolNarrowedBy,
     ToolScopeList {
         scope: &'a str,
         names: &'a str,
@@ -304,22 +303,23 @@ impl Msg<'_> {
                 Ja => format!("/{name} はアプリの画面を開くコマンドなので、アプリで使ってください。"),
                 En => format!("/{name} opens a screen of the app; use it there."),
             },
-            ToolInEffect { names: "" } => match lang {
-                Ja => "この会話で使えるツールはありません。".into(),
-                En => "This conversation has no tools.".into(),
-            },
-            ToolInEffect { names } => match lang {
-                Ja => format!("この会話で使えるツール: {names}"),
-                En => format!("Tools of this conversation: {names}"),
-            },
-            ToolUnlimited => match lang {
-                Ja => "この会話が見る範囲には、どれもツールの一覧がありません (制限なし)。".into(),
-                En => "No scope this conversation sees has a tool list (no limit).".into(),
-            },
-            ToolNarrowedBy => match lang {
-                Ja => "次の範囲の一覧で絞っています。".into(),
-                En => "Narrowed by the lists of these scopes:".into(),
-            },
+            ToolsShown {
+                implemented,
+                in_effect,
+            } => {
+                let or_none = |s: &str| match (s.is_empty(), lang) {
+                    (false, _) => s.to_string(),
+                    (true, Ja) => "なし".to_string(),
+                    (true, En) => "none".to_string(),
+                };
+                let (implemented, in_effect) = (or_none(implemented), or_none(in_effect));
+                match lang {
+                    Ja => format!(
+                        "実装されているツール: {implemented}\n現在使用可能なツール: {in_effect}"
+                    ),
+                    En => format!("Implemented tools: {implemented}\nTools in effect: {in_effect}"),
+                }
+            }
             ToolScopeList { scope, names: "" } => match lang {
                 Ja => format!("{scope} の一覧は空で、何も許しません。"),
                 En => format!("The list of {scope} is empty: it allows nothing."),
@@ -431,12 +431,10 @@ mod tests {
                 promoted: 0,
             },
             SlashAppOnly { name: "settings" },
-            ToolInEffect { names: "" },
-            ToolInEffect {
-                names: "read, skill",
+            ToolsShown {
+                implemented: "`read`, `skill`",
+                in_effect: "",
             },
-            ToolUnlimited,
-            ToolNarrowedBy,
             ToolScopeList {
                 scope: "thread 3",
                 names: "",

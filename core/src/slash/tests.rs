@@ -425,6 +425,49 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
     assert!(expand_in_channel(&core, conv.thread_id, true, "/skill:greet").is_ok());
 }
 
+/// `/tool` without arguments: two lines, the registered tools and those in effect, in both languages.
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_without_arguments_shows_implemented_and_in_effect() {
+    let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+    testutil::owns(&core);
+    let bot = conversation(&core);
+    let cx = CommandCx::owner_in(bot.thread_id);
+    let here = ScopeRef::new(crate::scopes::THREAD, bot.thread_id);
+    let show = async |lang| tool::run(&core, &cx, "", lang).await.unwrap();
+    let lines = |s: String| {
+        let l: Vec<String> = s.lines().map(String::from).collect();
+        assert_eq!(l.len(), 2, "{l:?}");
+        l
+    };
+
+    // No limit: both lines name every tool.
+    let en = lines(show(Lang::En).await);
+    let ja = lines(show(Lang::Ja).await);
+    assert!(en[0].starts_with("Implemented tools: `") && en[0].contains("`bash`, "));
+    assert_eq!(
+        en[1],
+        en[0].replace("Implemented tools:", "Tools in effect:")
+    );
+    assert_eq!(
+        ja[1],
+        ja[0].replace("実装されているツール:", "現在使用可能なツール:")
+    );
+    assert!(ja[0].starts_with("実装されているツール: `"));
+
+    // Narrowed by a thread's list.
+    crate::tools::lists::set(&core, here, Some(&["read".into(), "web_fetch".into()])).unwrap();
+    let en = lines(show(Lang::En).await);
+    let ja = lines(show(Lang::Ja).await);
+    assert!(en[0].contains("`bash`"));
+    assert_eq!(en[1], "Tools in effect: `read`, `web_fetch`");
+    assert_eq!(ja[1], "現在使用可能なツール: `read`, `web_fetch`");
+
+    // Nothing allowed.
+    crate::tools::lists::set(&core, here, Some(&[])).unwrap();
+    assert_eq!(lines(show(Lang::En).await)[1], "Tools in effect: none");
+    assert_eq!(lines(show(Lang::Ja).await)[1], "現在使用可能なツール: なし");
+}
+
 /// `/tool` (design-crate-split 5.4.4): without a scope it changes the default one (the thread it was typed in);
 /// `add` on a scope without a list makes a list of that name, `remove` on one starts from every registered name,
 /// removing the last leaves an empty list and only `reset` lifts the limit. Unknown names and kinds are refused
@@ -445,7 +488,7 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
 
     let shown = tool("").await;
     assert!(
-        shown.contains("bash") && shown.contains("no limit"),
+        shown.contains("Tools in effect: ") && shown.contains("`bash`") && !shown.contains("scope"),
         "{shown}"
     );
     let added = tool("add web_fetch").await;
@@ -458,15 +501,16 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
     assert_eq!(list(here), Some(vec!["read".into(), "web_fetch".into()]));
     let shown = tool("").await;
     assert!(
-        shown.contains("Tools of this conversation: read, web_fetch")
-            && shown.contains(&format!("- thread {}: [read, web_fetch]", bot.thread_id)),
+        shown.contains("Implemented tools: ")
+            && shown.contains("`bash`")
+            && shown.ends_with("Tools in effect: `read`, `web_fetch`"),
         "{shown}"
     );
     tool("remove read").await;
     let emptied = tool("remove web_fetch").await;
     assert!(emptied.contains("nothing is allowed"), "{emptied}");
     assert_eq!(list(here), Some(vec![]));
-    assert!(tool("").await.contains("This conversation has no tools."));
+    assert!(tool("").await.ends_with("Tools in effect: none"));
     tool("reset").await;
     assert_eq!(list(here), None);
 
@@ -475,9 +519,11 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
     assert!(removed.contains("every conversation"), "{removed}");
     let all = list(ScopeRef::ALL).unwrap();
     assert!(!all.contains(&"bash".to_string()) && all.contains(&"read".to_string()));
+
     let shown = tool("").await;
+    let in_effect = shown.lines().last().unwrap();
     assert!(
-        !shown.contains("bash,") && shown.contains("- all: ["),
+        !in_effect.contains("`bash`") && in_effect.contains("`read`"),
         "{shown}"
     );
     tool(&format!("own {} add read skill", bot.id)).await;
