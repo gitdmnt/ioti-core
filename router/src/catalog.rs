@@ -433,6 +433,28 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_gemini_image_input_rates_are_per_million_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::load(&dir.path().join("custom.json")).unwrap();
+        for (id, rate) in [
+            ("google/gemini-2.5-flash-image", 0.3),
+            ("google/gemini-3-pro-image-preview", 2.0),
+            ("google/gemini-3.1-flash-image", 0.5),
+            ("google/gemini-3.1-flash-image-preview", 0.5),
+            ("google/gemini-3.1-flash-lite-image", 0.25),
+            ("google/gemini-nano-banana-2.1", 1.5),
+        ] {
+            let model = catalog.get(&format!("openrouter/{id}")).unwrap();
+            assert_eq!(model.cost.input, rate, "{id}");
+            let usage = crate::Usage {
+                input: 1_000_000,
+                ..Default::default()
+            };
+            assert_eq!(crate::wire::cost(&model, &usage, 0).input, rate, "{id}");
+        }
+    }
+
+    #[test]
     fn bundled_image_models_are_marked() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Catalog::load(&dir.path().join("custom.json")).unwrap();
