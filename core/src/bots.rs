@@ -1010,8 +1010,11 @@ impl ScopeKind for BotScope {
 
     /// The turn's bot, for everything.
     fn visible(&self, core: &Core, turn: &tools::Turn<'_>, _: Use) -> anyhow::Result<Vec<Visible>> {
-        let name = get(core, turn.bot_id).map(|b| b.name).unwrap_or_default();
-        Ok(vec![Visible::new(turn.bot_id, name)])
+        let Some(bot_id) = of_thread(core, turn.thread_id) else {
+            return Ok(Vec::new());
+        };
+        let name = get(core, bot_id).map(|b| b.name).unwrap_or_default();
+        Ok(vec![Visible::new(bot_id, name)])
     }
 
     fn section(&self) -> Section {
@@ -1316,10 +1319,9 @@ fn turn_model(core: &Core, setup: &TurnSetup) -> anyhow::Result<ioti_router::Mod
 }
 
 /// The turn of a conversation the tool registry makes the tools for.
-fn tool_turn<'a>(bot: &Bot, conv: &'a Conversation) -> tools::Turn<'a> {
+fn tool_turn(conv: &Conversation) -> tools::Turn<'_> {
     tools::Turn {
         thread_id: conv.thread_id,
-        bot_id: bot.id,
         channel: conv.channel.as_ref(),
         speakers: &[],
     }
@@ -1333,7 +1335,7 @@ fn tools_for(
     bot: &Bot,
     conv: &Conversation,
 ) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
-    let turn = tool_turn(bot, conv);
+    let turn = tool_turn(conv);
     let allowed = tools::lists::allowed(core, &turn)?;
     let mut all = core.tools.for_turn(core, &turn, &allowed);
     let coding = tools::names();
@@ -1349,7 +1351,7 @@ pub(crate) async fn conversation_tool_names(
     let conv = thread::conversation(core, thread_id)?
         .ok_or_else(|| anyhow::anyhow!("thread {thread_id} is no conversation"))?;
     let bot = get(core, conv.bot_id)?;
-    let turn = tool_turn(&bot, &conv);
+    let turn = tool_turn(&conv);
     let allowed = tools::lists::allowed(core, &turn)?;
     let mut names: Vec<String> = tools_for(core, &bot, &conv)?
         .iter()
@@ -1387,7 +1389,7 @@ fn build_context(
 ) -> anyhow::Result<(Context, Vec<Arc<dyn Tool>>)> {
     let tools = tools_for(core, bot, conv)?;
     let skills = tools.iter().any(|t| t.def().name == "skill");
-    let prefix = prefix::for_thread(core, setup, bot.id, conv, skills)?;
+    let prefix = prefix::for_thread(core, setup, conv, skills)?;
     let (_, messages) = thread::load_live(core, conv.thread_id)?;
     Ok((
         Context {
@@ -1501,7 +1503,7 @@ async fn run_turn(
     let setup = core.turn_setup(h.thread_id)?;
     let conv = h.conversation(core)?;
     let in_channel = conv.channel.is_some();
-    let turn = tool_turn(&bot, &conv);
+    let turn = tool_turn(&conv);
 
     let mut replies = Vec::new();
     let mut system = Vec::new();
@@ -1607,7 +1609,7 @@ async fn run_turn(
             core,
             &tools::Turn {
                 speakers: &speakers,
-                ..tool_turn(&bot, &conv)
+                ..tool_turn(&conv)
             },
         )?;
         for t in &mut tools {
@@ -1621,7 +1623,7 @@ async fn run_turn(
     }
     // Only a batch with a message from the user gets a recall, after its inputs (before the skills notice; `recall.rs`).
     if by_user {
-        recall::attach(core, &bot, &said.join("\n"), &mut ctx.messages);
+        recall::attach(core, bot.thread_id, &said.join("\n"), &mut ctx.messages);
     }
     if tools.iter().any(|t| t.def().name == "skill") {
         tell_skills(core, bot.thread_id, skill_view(bot.id), &mut ctx.messages);
@@ -3594,7 +3596,6 @@ for line in sys.stdin:
         core.tools.register_source(Arc::new(Gh));
         let turn = tools::Turn {
             thread_id: 1,
-            bot_id: 1,
             channel: None,
             speakers: &[],
         };

@@ -14,9 +14,6 @@ use crate::tools::lists::Allowed;
 /// The turn a tool is made for.
 pub struct Turn<'a> {
     pub thread_id: i64,
-    /// The thread's bot. ponytail: the memory and task tools are keyed by bot until scopes replace it (S4 of
-    /// design-crate-split 7); the turn's setup (`TurnSetup`) stays out until a tool needs it.
-    pub bot_id: i64,
     /// The thread's channel; None: only the owner writes there.
     pub channel: Option<&'a Channel>,
     /// Who wrote the turn's input (`speakers.id`, the marks of its messages); empty for the owner, and for the

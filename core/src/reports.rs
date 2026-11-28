@@ -1170,7 +1170,7 @@ mod tests {
         let task = tasks::create(&core, bot.id, &TaskInput::brief("A", "go")).unwrap();
         eventually(|| tasks::get(&core, task.id).unwrap().status == "done").await;
         let main = testutil::tools(&core, bot.id);
-        let sub = tools::sub_agent_tools(&core, bot.id, task.id);
+        let sub = tools::sub_agent_tools(&core, task.id);
 
         // Outside the data folder, a name with a space as a screenshot folder may have.
         let shots = tempfile::tempdir().unwrap();
@@ -1286,8 +1286,8 @@ mod tests {
                 && tasks::get(&core, b.id).unwrap().status == "done"
         })
         .await;
-        let sub_a = tools::sub_agent_tools(&core, bot.id, a.id);
-        let sub_b = tools::sub_agent_tools(&core, bot.id, b.id);
+        let sub_a = tools::sub_agent_tools(&core, a.id);
+        let sub_b = tools::sub_agent_tools(&core, b.id);
         let main = testutil::tools(&core, bot.id);
         let theirs = testutil::tools(&core, other.id);
         for removed in ["ask", "queue"] {

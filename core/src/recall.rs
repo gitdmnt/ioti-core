@@ -17,7 +17,6 @@ use std::collections::HashSet;
 
 use ioti_router::{Content, Message};
 
-use crate::bots::Bot;
 use crate::memory::{self, Memory, Scope};
 use crate::tools::Turn;
 use crate::{Core, channel, prefix, slash, stats, thread};
@@ -59,12 +58,12 @@ pub fn typed(content: &[Content]) -> String {
         .join("\n")
 }
 
-/// Searches the conversation's memory for `query` (the user's message) and, when something new turns up, stores
-/// the note in the conversation's thread (`bot.thread_id`) and appends it to `messages` (the turn's live
-/// history). Never fails the turn.
-pub fn attach(core: &Core, bot: &Bot, query: &str, messages: &mut Vec<Message>) {
+/// Searches the memory of the conversation on `thread_id` for `query` (the user's message) and, when something new
+/// turns up, stores the note in the thread and appends it to `messages` (the turn's live history). Never fails the
+/// turn.
+pub fn attach(core: &Core, thread_id: i64, query: &str, messages: &mut Vec<Message>) {
     let r = (|| -> anyhow::Result<Option<Message>> {
-        let prefix = prefix::load(core, bot.thread_id, None)?;
+        let prefix = prefix::load(core, thread_id, None)?;
         let mut skip = prefix
             .as_ref()
             .and_then(|p| p.section("memory"))
@@ -72,51 +71,53 @@ pub fn attach(core: &Core, bot: &Bot, query: &str, messages: &mut Vec<Message>) 
             .unwrap_or_default();
         skip.extend(recalled(messages));
         skip.extend(carded(messages));
-        let scopes = scopes(core, bot)?;
+        let scopes = scopes(core, thread_id)?;
         let found = find_in(core, &scopes, query, &skip)?;
         if found.is_empty() {
             return Ok(None);
         }
         // How many titles went out; `memory::search` has already counted its hits and misses.
-        if let Err(e) =
-            stats::record_memory_op(core, Some(bot.id), "recall", None, found.len() as i64)
-        {
+        let bot = memory::stats_bot(core, &turn_of(thread_id));
+        if let Err(e) = stats::record_memory_op(core, bot, "recall", None, found.len() as i64) {
             tracing::warn!("record_memory_op failed: {e:#}");
         }
         let msg = thread::note(ATTRS, &render(&found));
-        thread::append_input(core, bot.thread_id, &msg, "note")?;
+        thread::append_input(core, thread_id, &msg, "note")?;
         Ok(Some(msg))
     })();
     match r {
         Ok(Some(msg)) => messages.push(msg),
         Ok(None) => {}
-        Err(e) => tracing::warn!("memory recall for bot {}: {e:#}", bot.id),
+        Err(e) => tracing::warn!("memory recall for thread {thread_id}: {e:#}"),
     }
 }
 
-/// Where the recall of the conversation of `bot.thread_id` searches (design-multi-speaker 4.5): the bot's own
-/// memory and that of the projects it leads (`main_scopes`), and in a channel also what the bot keeps about the
-/// people who talked there.
-fn scopes(core: &Core, bot: &Bot) -> anyhow::Result<Vec<Scope>> {
-    let mut s = main_scopes(core, bot.id)?;
-    if crate::thread::has_channel(core, bot.thread_id)? {
-        for speaker in crate::channel::thread_speakers(core, bot.thread_id)? {
+/// The turn the memory of the conversation on `thread_id` is seen in (which memory a turn sees does not depend on
+/// its channel).
+fn turn_of(thread_id: i64) -> Turn<'static> {
+    Turn {
+        thread_id,
+        channel: None,
+        speakers: &[],
+    }
+}
+
+/// Where the recall of the conversation on `thread_id` searches (design-multi-speaker 4.5): what its memory tools
+/// see but the speakers (`main_scopes`), and in a channel also what is kept about the people who talked there.
+fn scopes(core: &Core, thread_id: i64) -> anyhow::Result<Vec<Scope>> {
+    let mut s = main_scopes(core, thread_id)?;
+    if crate::thread::has_channel(core, thread_id)? {
+        for speaker in crate::channel::thread_speakers(core, thread_id)? {
             s.push(channel::speaker_scope(speaker));
         }
     }
     Ok(s)
 }
 
-/// The scopes the memory tools of the bot's default conversation see but the speakers: its own, the shared one and
-/// those of the projects it leads.
-fn main_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
-    let turn = Turn {
-        thread_id: crate::bots::get(core, bot_id)?.thread_id,
-        bot_id,
-        channel: None,
-        speakers: &[],
-    };
-    Ok(memory::scopes(core, &turn)?
+/// The scopes the memory tools of the conversation see but the speakers (in the ioti app: the bot's own, the
+/// shared one and those of the projects it leads).
+fn main_scopes(core: &Core, thread_id: i64) -> anyhow::Result<Vec<Scope>> {
+    Ok(memory::scopes(core, &turn_of(thread_id))?
         .into_iter()
         .filter(|s| s.kind != channel::SPEAKER)
         .collect())
@@ -127,11 +128,11 @@ fn main_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
 /// words is not searched: none.
 pub fn find(
     core: &Core,
-    bot_id: i64,
+    thread_id: i64,
     query: &str,
     skip: &HashSet<i64>,
 ) -> anyhow::Result<Vec<Memory>> {
-    let scopes = main_scopes(core, bot_id)?;
+    let scopes = main_scopes(core, thread_id)?;
     find_in(core, &scopes, query, skip)
 }
 
@@ -162,16 +163,15 @@ fn find_in(
     Ok(out)
 }
 
-/// [`candidates_in`] the scopes of `memory_search` in the main conversation (the bot's and those of the projects
-/// it leads).
+/// [`candidates_in`] the scopes of `memory_search` in the conversation on `thread_id` but the speakers.
 #[cfg(test)]
 fn candidates(
     core: &Core,
-    bot_id: i64,
+    thread_id: i64,
     query: &str,
     skip: &HashSet<i64>,
 ) -> anyhow::Result<Vec<(Memory, f64)>> {
-    let scopes = main_scopes(core, bot_id)?;
+    let scopes = main_scopes(core, thread_id)?;
     candidates_in(core, &scopes, query, skip)
 }
 
@@ -341,7 +341,7 @@ mod tests {
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
-    use crate::bots::{self, BotInput};
+    use crate::bots::{self, Bot, BotInput};
     use crate::memory::NewMemory;
 
     const NOOP: &str = r#"{"ops":[]}"#;
@@ -614,7 +614,13 @@ mod tests {
         };
         let found = find(&core, bot.id, "the zephyr kestrel task", &HashSet::new()).unwrap();
         assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), [about]);
-        let all = candidates(&core, bot.id, "the zephyr kestrel task", &HashSet::new()).unwrap();
+        let all = candidates(
+            &core,
+            bot.thread_id,
+            "the zephyr kestrel task",
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(all.len(), 31, "the task ones match too");
         assert!(
             all.iter()

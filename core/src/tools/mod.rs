@@ -84,33 +84,17 @@ pub fn register_base(reg: &ToolRegistry) {
         make(|core, turn| {
             Some(Arc::new(image::ImageGenerate {
                 core: core.clone(),
-                bot_id: turn.bot_id,
+                bot_id: bot_of(core, turn).unwrap_or_default(),
             }))
         }),
     );
     reg.register(
         "memory_search",
-        make(|core, turn| {
-            memory_tool(
-                turn,
-                memory::Search {
-                    core: core.clone(),
-                    bot_id: turn.bot_id,
-                },
-            )
-        }),
+        make(|core, turn| memory_tool(turn, memory::Search { core: core.clone() })),
     );
     reg.register(
         "memory_get",
-        make(|core, turn| {
-            memory_tool(
-                turn,
-                memory::Get {
-                    core: core.clone(),
-                    bot_id: turn.bot_id,
-                },
-            )
-        }),
+        make(|core, turn| memory_tool(turn, memory::Get { core: core.clone() })),
     );
     reg.register(
         "memory_add",
@@ -118,27 +102,11 @@ pub fn register_base(reg: &ToolRegistry) {
     );
     reg.register(
         "memory_update",
-        make(|core, turn| {
-            memory_tool(
-                turn,
-                memory::Update {
-                    core: core.clone(),
-                    bot_id: turn.bot_id,
-                },
-            )
-        }),
+        make(|core, turn| memory_tool(turn, memory::Update { core: core.clone() })),
     );
     reg.register(
         "memory_remove",
-        make(|core, turn| {
-            memory_tool(
-                turn,
-                memory::Remove {
-                    core: core.clone(),
-                    bot_id: turn.bot_id,
-                },
-            )
-        }),
+        make(|core, turn| memory_tool(turn, memory::Remove { core: core.clone() })),
     );
     reg.register(
         "skill",
@@ -151,7 +119,12 @@ pub fn register_base(reg: &ToolRegistry) {
     );
     reg.register(
         "skill_manage",
-        make(|core, turn| Some(skill_manage_tool(core, turn.bot_id))),
+        make(|core, turn| {
+            Some(skill_manage_tool(
+                core,
+                bot_of(core, turn).unwrap_or_default(),
+            ))
+        }),
     );
     for name in routines::NAMES {
         reg.register(
@@ -159,7 +132,7 @@ pub fn register_base(reg: &ToolRegistry) {
             make(move |core, turn| {
                 Some(Arc::new(routines::Routines {
                     core: core.clone(),
-                    bot_id: turn.bot_id,
+                    bot_id: bot_of(core, turn).unwrap_or_default(),
                     name,
                 }))
             }),
@@ -179,7 +152,7 @@ pub fn register_app(reg: &ToolRegistry) {
             make(move |core, turn| {
                 Some(Arc::new(tasks::Orchestrate {
                     core: core.clone(),
-                    bot_id: turn.bot_id,
+                    bot_id: bot_of(core, turn)?,
                     name,
                 }))
             }),
@@ -190,7 +163,7 @@ pub fn register_app(reg: &ToolRegistry) {
         make(|core, turn| {
             Some(Arc::new(reports::BotReport {
                 core: core.clone(),
-                bot_id: turn.bot_id,
+                bot_id: bot_of(core, turn)?,
             }))
         }),
     );
@@ -199,7 +172,7 @@ pub fn register_app(reg: &ToolRegistry) {
         make(|core, turn| {
             Some(Arc::new(reports::AskUser {
                 core: core.clone(),
-                bot_id: turn.bot_id,
+                bot_id: bot_of(core, turn)?,
             }))
         }),
     );
@@ -209,7 +182,7 @@ pub fn register_app(reg: &ToolRegistry) {
             make(move |core, turn| {
                 Some(Arc::new(projects::Projects {
                     core: core.clone(),
-                    bot_id: turn.bot_id,
+                    bot_id: bot_of(core, turn)?,
                     name,
                 }))
             }),
@@ -220,7 +193,7 @@ pub fn register_app(reg: &ToolRegistry) {
         make(|core, turn| {
             Some(Arc::new(letters::BotList {
                 core: core.clone(),
-                bot_id: turn.bot_id,
+                bot_id: bot_of(core, turn)?,
             }))
         }),
     );
@@ -229,10 +202,17 @@ pub fn register_app(reg: &ToolRegistry) {
         make(|core, turn| {
             Some(Arc::new(letters::BotMessage {
                 core: core.clone(),
-                bot_id: turn.bot_id,
+                bot_id: bot_of(core, turn)?,
             }))
         }),
     );
+}
+
+/// The bot of the turn's thread (the app's `threads.bot_id`). The app's tools are not made for a thread of no bot;
+/// core's still keyed by bot (`image_generate`, `skill_manage`, the routine tools) are, with bot 0, which has
+/// nothing. ponytail: until S8 of design-crate-split 7 gives them the thread's scopes.
+fn bot_of(core: &Core, turn: &Turn<'_>) -> Option<i64> {
+    crate::bots::of_thread(core, turn.thread_id)
 }
 
 /// `f` as a `MakeTool` (a closure passed here gets the signature the trait wants).
@@ -306,14 +286,8 @@ pub fn review_tools(
     vec![
         skill_tool(core, bot, project),
         review_manage_tool(core, bot, task, project),
-        Arc::new(memory::Search {
-            core: core.clone(),
-            bot_id: bot,
-        }),
-        Arc::new(memory::Get {
-            core: core.clone(),
-            bot_id: bot,
-        }),
+        Arc::new(memory::Search { core: core.clone() }),
+        Arc::new(memory::Get { core: core.clone() }),
     ]
 }
 
@@ -338,17 +312,11 @@ impl Tool for Refused {
     }
 }
 
-/// memory_search, memory_get over the owner bot's memories, task_progress, report and task_report for its task (sub-agents).
-pub fn sub_agent_tools(core: &Arc<Core>, bot_id: i64, task_id: i64) -> Vec<Arc<dyn Tool>> {
+/// memory_search, memory_get over the memory the task's thread sees (the owner bot's), task_progress, report and task_report for its task (sub-agents).
+pub fn sub_agent_tools(core: &Arc<Core>, task_id: i64) -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(memory::Search {
-            core: core.clone(),
-            bot_id,
-        }),
-        Arc::new(memory::Get {
-            core: core.clone(),
-            bot_id,
-        }),
+        Arc::new(memory::Search { core: core.clone() }),
+        Arc::new(memory::Get { core: core.clone() }),
         Arc::new(tasks::Progress {
             core: core.clone(),
             task_id,

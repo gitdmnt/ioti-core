@@ -775,22 +775,20 @@ pub(crate) mod testutil {
         (core, llm, dir)
     }
 
-    /// All the registered tools for bot `bot_id` outside a channel (thread 0).
+    /// All the registered tools of the default conversation of bot `bot_id` (thread 0 for no bot).
     pub fn tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn crate::agent::Tool>> {
         let turn = crate::tools::Turn {
-            thread_id: 0,
-            bot_id,
+            thread_id: crate::bots::get(core, bot_id).map_or(0, |b| b.thread_id),
             channel: None,
             speakers: &[],
         };
         core.tools.for_turn(core, &turn, &Default::default())
     }
 
-    /// read, write, edit, bash, grep, glob, web_search, web_fetch from the registry for bot `bot_id` (thread 0).
-    pub fn coding_tools(core: &Arc<Core>, bot_id: i64) -> Vec<Arc<dyn crate::agent::Tool>> {
+    /// read, write, edit, bash, grep, glob, web_search, web_fetch from the registry (thread 0).
+    pub fn coding_tools(core: &Arc<Core>) -> Vec<Arc<dyn crate::agent::Tool>> {
         let turn = crate::tools::Turn {
             thread_id: 0,
-            bot_id,
             channel: None,
             speakers: &[],
         };
@@ -944,7 +942,7 @@ mod tests {
         LoopParams {
             llm: core.llm.clone(),
             model: testutil::model(200_000),
-            tools: testutil::coding_tools(core, 0),
+            tools: testutil::coding_tools(core),
             opts: StreamOptions::default(),
             max_steps: 10,
             tool_cx: ToolCx {

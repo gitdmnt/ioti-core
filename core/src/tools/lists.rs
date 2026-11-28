@@ -122,7 +122,6 @@ pub fn narrowing(core: &Core, turn: &Turn<'_>) -> anyhow::Result<(Allowed, Vec<L
 pub fn turn_of(conv: &Conversation) -> Turn<'_> {
     Turn {
         thread_id: conv.thread_id,
-        bot_id: conv.bot_id,
         channel: conv.channel.as_ref(),
         speakers: &[],
     }

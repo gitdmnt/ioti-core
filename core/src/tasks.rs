@@ -1499,7 +1499,6 @@ fn task_tools(
 ) -> Vec<Arc<dyn Tool>> {
     let turn = tools::Turn {
         thread_id,
-        bot_id: bot.id,
         channel: None,
         speakers: &[],
     };
@@ -1508,7 +1507,7 @@ fn task_tools(
         .filter(|n| bot.tools.is_empty() || bot.tools.contains(n))
         .filter_map(|n| core.tools.make(n, core, &turn))
         .collect();
-    all.extend(tools::sub_agent_tools(core, bot.id, task_id));
+    all.extend(tools::sub_agent_tools(core, task_id));
     all.push(tools::skill_tool(core, bot.id, project_id));
     // In the list from the start, because the list is part of the prompt cache key and the review after the
     // task sends the same one (design-skills 6.4). Only that review runs it.

@@ -833,7 +833,6 @@ async fn selectable_names_are_registered() {
     };
     let turn = |channel| Turn {
         thread_id: 1,
-        bot_id: 1,
         channel,
         speakers: &[],
     };
@@ -865,7 +864,6 @@ fn a_registered_tool_replaces_one_of_the_same_name() {
     );
     let turn = Turn {
         thread_id: 1,
-        bot_id: 1,
         channel: None,
         speakers: &[],
     };

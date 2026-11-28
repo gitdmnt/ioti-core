@@ -79,14 +79,15 @@ impl TurnHooks for App {
         if !origins.contains(&"discord") {
             return None;
         }
-        if bots::get(core, turn.bot_id).ok()?.thread_id != turn.thread_id {
+        let bot_id = bots::of_thread(core, turn.thread_id)?;
+        if bots::get(core, bot_id).ok()?.thread_id != turn.thread_id {
             return None;
         }
         let before = thread::last_user_input(core, turn.thread_id).ok()?;
         if before.is_some_and(|(o, _)| o == "discord") {
             return None;
         }
-        forms::discord_hint(core, turn.bot_id)
+        forms::discord_hint(core, bot_id)
     }
 
     /// The missed action check: only for a turn the user started without a channel (there it would push small talk
@@ -108,7 +109,7 @@ impl TurnHooks for App {
             }
             let bot = Bot {
                 thread_id: turn.thread_id,
-                ..bots::get(core, turn.bot_id).ok()?
+                ..bots::get(core, bots::of_thread(core, turn.thread_id)?).ok()?
             };
             let flagged = action_check(
                 core,

@@ -333,7 +333,9 @@ impl crate::tools::ToolSource for Servers {
         core: &'a Arc<Core>,
         turn: &'a crate::tools::Turn<'a>,
     ) -> futures::future::BoxFuture<'a, crate::tools::Sourced> {
-        Box::pin(configured(core, turn.bot_id, None))
+        // The servers are assigned to bots (the app's); a thread of no bot has none. ponytail: scopes in S8.
+        let bot = crate::bots::of_thread(core, turn.thread_id).unwrap_or(0);
+        Box::pin(configured(core, bot, None))
     }
 }
 

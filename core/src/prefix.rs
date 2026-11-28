@@ -120,7 +120,6 @@ pub fn load(core: &Core, thread_id: i64, epoch: Option<i64>) -> anyhow::Result<O
 pub fn for_thread(
     core: &Core,
     setup: &TurnSetup,
-    bot_id: i64,
     conv: &thread::Conversation,
     skills: bool,
 ) -> anyhow::Result<Prefix> {
@@ -140,7 +139,6 @@ pub fn for_thread(
                     core,
                     &crate::tools::Turn {
                         thread_id: conv.thread_id,
-                        bot_id,
                         channel: None,
                         speakers: &[],
                     },
@@ -173,7 +171,7 @@ pub fn for_thread(
             ("skills".into(), skill_list),
             (
                 "memory".into(),
-                render_memory(core, conv.thread_id, bot_id, &query)?,
+                render_memory(core, conv.thread_id, &query)?,
             ),
             (
                 "history".into(),
@@ -190,7 +188,7 @@ pub fn for_thread(
 #[cfg(test)]
 pub(crate) fn for_bot(core: &Core, bot: &crate::bots::Bot) -> anyhow::Result<Prefix> {
     let conv = thread::conversation(core, bot.thread_id)?.expect("the default conversation");
-    for_thread(core, &core.turn_setup(bot.thread_id)?, bot.id, &conv, true)
+    for_thread(core, &core.turn_setup(bot.thread_id)?, &conv, true)
 }
 
 /// The part of the role prompt of a conversation with a channel (2.4) after the bot's name: where the bot is,
@@ -224,10 +222,9 @@ fn channel_role_prompt(channel: &thread::Channel) -> String {
 }
 
 /// The memory section: the memory of the scopes the conversation sees that go in the prompt (`Section::prefix`).
-fn render_memory(core: &Core, thread_id: i64, bot_id: i64, query: &str) -> anyhow::Result<String> {
+fn render_memory(core: &Core, thread_id: i64, query: &str) -> anyhow::Result<String> {
     let turn = crate::tools::Turn {
         thread_id,
-        bot_id,
         channel: None,
         speakers: &[],
     };
@@ -239,15 +236,15 @@ fn render_memory(core: &Core, thread_id: i64, bot_id: i64, query: &str) -> anyho
 mod tests {
     use super::*;
     use crate::agent::testutil;
-    use crate::bots::{self, Bot, BotInput};
+    use crate::bots::{self, BotInput};
 
     fn texts(p: &Prefix) -> Vec<String> {
         p.blocks.iter().map(|b| b.text.clone()).collect()
     }
 
     /// The prefix of a conversation with a channel, with the `skill` tool.
-    fn for_channel(core: &Core, bot: &Bot, conv: &thread::Conversation) -> anyhow::Result<Prefix> {
-        for_thread(core, &core.turn_setup(conv.thread_id)?, bot.id, conv, true)
+    fn for_channel(core: &Core, conv: &thread::Conversation) -> anyhow::Result<Prefix> {
+        for_thread(core, &core.turn_setup(conv.thread_id)?, conv, true)
     }
 
     /// SOUL.md and USER.md go right after the role prompt, verbatim, and stay frozen for the epoch.
@@ -310,7 +307,7 @@ mod tests {
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
         let conv = testutil::channel(&core, bot.id, "c1");
 
-        let p = for_channel(&core, &bot, &conv).unwrap();
+        let p = for_channel(&core, &conv).unwrap();
         assert_eq!(
             p.hashes.keys().map(String::as_str).collect::<Vec<_>>(),
             ["soul", "system"]

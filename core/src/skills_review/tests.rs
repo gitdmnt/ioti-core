@@ -412,7 +412,7 @@ fn loop_params(core: &Arc<Core>, task: &Task) -> LoopParams {
     LoopParams {
         llm: core.llm.clone(),
         model: testutil::model(200_000),
-        tools: crate::agent::testutil::coding_tools(core, task.bot_id),
+        tools: crate::agent::testutil::coding_tools(core),
         opts: StreamOptions::default(),
         max_steps: 10,
         tool_cx: ToolCx {

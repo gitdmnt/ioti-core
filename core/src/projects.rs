@@ -983,7 +983,10 @@ impl ScopeKind for ProjectScope {
     /// Memory: the projects the turn's bot leads. Skills and tools: the project of the task whose thread it is.
     fn visible(&self, core: &Core, turn: &Turn<'_>, use_: Use) -> anyhow::Result<Vec<Visible>> {
         if use_ == Use::Memory {
-            return Ok(led(core, turn.bot_id)?
+            let Some(bot) = crate::bots::of_thread(core, turn.thread_id) else {
+                return Ok(Vec::new());
+            };
+            return Ok(led(core, bot)?
                 .into_iter()
                 .map(|(id, name)| Visible::new(id, name))
                 .collect());

@@ -1031,7 +1031,8 @@ mod tests {
         let b = bot(&core);
         assert_eq!(add(&core, b.id, "pinned", "Likes green tea"), 1);
         bots::send_user_message(&core, b.id, "hello".into()).unwrap();
-        eventually(|| !llm.seen.lock().unwrap().is_empty()).await;
+        // The turn, its action check and its update pass, which runs in the background.
+        eventually(|| llm.seen.lock().unwrap().len() >= 3).await;
         let epoch = thread::epoch(&core, b.thread_id).unwrap();
         let r = bots::consolidate(&core, b.id).await.unwrap();
         assert_eq!(r.rewritten, 1);

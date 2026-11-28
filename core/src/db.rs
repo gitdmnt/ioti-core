@@ -1598,7 +1598,6 @@ mod tests {
                 let thread_id = crate::bots::get(&core, *bot).unwrap().thread_id;
                 let turn = crate::tools::Turn {
                     thread_id,
-                    bot_id: *bot,
                     channel: None,
                     speakers: &[],
                 };
@@ -1622,7 +1621,6 @@ mod tests {
                 let thread_id = crate::tasks::get(&core, *task).unwrap().thread_id;
                 let turn = crate::tools::Turn {
                     thread_id,
-                    bot_id: *bot,
                     channel: None,
                     speakers: &[],
                 };

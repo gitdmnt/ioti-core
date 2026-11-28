@@ -291,7 +291,9 @@ mod tests {
         core.db
             .with(|c| {
                 c.execute_batch(
-                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'test/m', 0);",
+                    "INSERT INTO bots(id, name, model, created_at) VALUES (1, 'b', 'test/m', 0);
+                     INSERT INTO threads(id, bot_id, created_at) VALUES (1, 1, 0);
+                     UPDATE bots SET thread_id = 1;",
                 )?;
                 Ok(())
             })

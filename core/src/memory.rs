@@ -1100,6 +1100,20 @@ pub fn prefix_scopes(core: &Core, turn: &Turn<'_>) -> anyhow::Result<Vec<Scope>>
         .collect())
 }
 
+/// Where the turn's memory goes by default (`memory_add` without `scope`, the update pass): the first of
+/// `prefix_scopes`, the bot's own memory in the ioti app. None when the turn sees none.
+pub fn own_scope(core: &Core, turn: &Turn<'_>) -> anyhow::Result<Option<Scope>> {
+    Ok(prefix_scopes(core, turn)?.first().copied())
+}
+
+/// The bot the stats count the turn's memory ops for (`memory_ops.bot_id`): that of its own scope, if a bot's.
+pub(crate) fn stats_bot(core: &Core, turn: &Turn<'_>) -> Option<i64> {
+    own_scope(core, turn)
+        .ok()
+        .flatten()
+        .and_then(crate::bots::scope_bot)
+}
+
 /// One section of the memory prompt: estimated tokens rendered, its budget, and what showing every
 /// memory of the section would take (`wanted > used` means some were cut to index lines or left out).
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
@@ -2579,8 +2593,7 @@ mod tests {
         );
         // The memory tools reach them all: the bot's own, the shared one and the speaker's.
         let turn = Turn {
-            thread_id: 0,
-            bot_id: b,
+            thread_id: bots::get(&core, b).unwrap().thread_id,
             channel: None,
             speakers: &[],
         };

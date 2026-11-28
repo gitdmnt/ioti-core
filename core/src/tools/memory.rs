@@ -23,11 +23,10 @@ fn unavailable(e: anyhow::Error) -> ToolOutput {
     ToolOutput::error(format!("Memory unavailable: {e:#}. Try again later."))
 }
 
-/// The turn a memory tool of `bot_id` was called in. Which memory a turn sees does not depend on its channel.
-fn turn(bot_id: i64, cx: &ToolCx) -> Turn<'static> {
+/// The turn a memory tool was called in. Which memory a turn sees does not depend on its channel.
+fn turn(cx: &ToolCx) -> Turn<'static> {
     Turn {
         thread_id: cx.thread_id,
-        bot_id,
         channel: None,
         speakers: &[],
     }
@@ -97,7 +96,6 @@ fn touch(core: &Core, ids: &[i64]) {
 
 pub struct Search {
     pub core: Arc<Core>,
-    pub bot_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -150,7 +148,7 @@ impl Tool for Search {
             };
             let limit = a.limit.unwrap_or(10).clamp(1, 50);
             let mut found = Vec::new();
-            let result = memory::scopes(&self.core, &turn(self.bot_id, cx)).and_then(|scopes| {
+            let result = memory::scopes(&self.core, &turn(cx)).and_then(|scopes| {
                 for s in scopes {
                     found.extend(memory::search(
                         &self.core,
@@ -187,7 +185,6 @@ impl Tool for Search {
 
 pub struct Get {
     pub core: Arc<Core>,
-    pub bot_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -236,7 +233,7 @@ impl Tool for Get {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let m = match owned(&self.core, &turn(self.bot_id, cx), a.id) {
+            let m = match owned(&self.core, &turn(cx), a.id) {
                 Ok(m) => m,
                 Err(e) => return e,
             };
@@ -329,16 +326,16 @@ fn expiry(
 /// Records the memory op in the stats and turns the result into the tool's output.
 fn finish(
     core: &Core,
-    bot_id: i64,
+    turn: &Turn<'_>,
     op: &str,
     visibility: &str,
     result: anyhow::Result<String>,
 ) -> ToolOutput {
     match result {
         Ok(msg) => {
-            if let Err(e) =
-                crate::stats::record_memory_op(core, Some(bot_id), op, Some(visibility), 1)
-            {
+            // The stats count it for the bot whose memory the turn writes by default.
+            let bot = memory::stats_bot(core, turn);
+            if let Err(e) = crate::stats::record_memory_op(core, bot, op, Some(visibility), 1) {
                 tracing::warn!("record_memory_op failed: {e:#}");
             }
             ToolOutput::text(msg)
@@ -349,7 +346,6 @@ fn finish(
 
 pub struct Add {
     pub core: Arc<Core>,
-    pub bot_id: i64,
     /// The kinds the turn may write to, in section order, with their headings (`ScopeKind::offered`).
     pub kinds: Vec<(&'static str, &'static str)>,
 }
@@ -371,7 +367,6 @@ impl Add {
             .collect();
         Self {
             core: core.clone(),
-            bot_id: turn.bot_id,
             kinds,
         }
     }
@@ -442,8 +437,8 @@ fn add_scope(
     a: &AddArgs,
 ) -> Result<Scope, ToolOutput> {
     let Some(arg) = &a.scope else {
-        let own = memory::prefix_scopes(core, turn).map_err(unavailable)?;
-        return own.first().copied().ok_or_else(|| {
+        let own = memory::own_scope(core, turn).map_err(unavailable)?;
+        return own.ok_or_else(|| {
             ToolOutput::error("No memory to store it in by default here. Give `scope`.")
         });
     };
@@ -523,7 +518,7 @@ impl Tool for Add {
                 Ok(e) => e,
                 Err(e) => return ToolOutput::error(format!("{e:#}.")),
             };
-            let scope = match add_scope(core, &turn(self.bot_id, cx), &self.kinds, &a) {
+            let scope = match add_scope(core, &turn(cx), &self.kinds, &a) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
@@ -538,14 +533,13 @@ impl Tool for Add {
                 triggers: a.triggers,
             };
             let r = memory::add(core, scope, &m).map(|id| format!("Stored as #{id}."));
-            finish(core, self.bot_id, "add", &visibility, r)
+            finish(core, &turn(cx), "add", &visibility, r)
         })
     }
 }
 
 pub struct Update {
     pub core: Arc<Core>,
-    pub bot_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -597,7 +591,7 @@ impl Tool for Update {
                 Ok(e) => e,
                 Err(e) => return ToolOutput::error(format!("{e:#}.")),
             };
-            let m = match owned(core, &turn(self.bot_id, cx), a.id) {
+            let m = match owned(core, &turn(cx), a.id) {
                 Ok(m) => m,
                 Err(e) => return e,
             };
@@ -612,14 +606,13 @@ impl Tool for Update {
                 triggers: a.triggers,
             };
             let r = memory::update(core, a.id, &p).map(|()| format!("Updated #{}.", a.id));
-            finish(core, self.bot_id, "replace", &visibility, r)
+            finish(core, &turn(cx), "replace", &visibility, r)
         })
     }
 }
 
 pub struct Remove {
     pub core: Arc<Core>,
-    pub bot_id: i64,
 }
 
 #[derive(Deserialize)]
@@ -657,12 +650,12 @@ impl Tool for Remove {
                 Err(e) => return e,
             };
             let core = &self.core;
-            let m = match owned(core, &turn(self.bot_id, cx), a.id) {
+            let m = match owned(core, &turn(cx), a.id) {
                 Ok(m) => m,
                 Err(e) => return e,
             };
             let r = memory::delete(core, a.id).map(|()| format!("Removed #{}.", a.id));
-            finish(core, self.bot_id, "remove", &m.visibility, r)
+            finish(core, &turn(cx), "remove", &m.visibility, r)
         })
     }
 }
@@ -687,7 +680,7 @@ mod tests {
         .unwrap()
         .id;
         let cx = ToolCx {
-            thread_id: 0,
+            thread_id: bots::get(&core, bot).unwrap().thread_id,
             cwd: std::env::temp_dir(),
             cancel: Default::default(),
             spill_dir: None,
@@ -696,20 +689,13 @@ mod tests {
         let add = Add::new(
             &core,
             &Turn {
-                thread_id: 0,
-                bot_id: bot,
+                thread_id: cx.thread_id,
                 channel: None,
                 speakers: &[],
             },
         );
-        let update = Update {
-            core: core.clone(),
-            bot_id: bot,
-        };
-        let remove = Remove {
-            core: core.clone(),
-            bot_id: bot,
-        };
+        let update = Update { core: core.clone() };
+        let remove = Remove { core: core.clone() };
         let out = add
             .call(
                 json!({"text": "Release is on Friday", "title": "Release date", "expires_in": "7d"}),
@@ -730,16 +716,10 @@ mod tests {
             .await;
         assert!(bad.is_error);
 
-        let search = Search {
-            core: core.clone(),
-            bot_id: bot,
-        };
+        let search = Search { core: core.clone() };
         let out = search.call(json!({"query": "friday"}), &cx).await;
         assert!(!out.is_error, "{out:?}");
-        let get = Get {
-            core: core.clone(),
-            bot_id: bot,
-        };
+        let get = Get { core: core.clone() };
         let out = get.call(json!({"id": m.id}), &cx).await;
         assert!(!out.is_error, "{out:?}");
         let m = memory::get(&core, m.id).unwrap();
@@ -797,10 +777,7 @@ mod tests {
             spill_dir: None,
             model: None,
         };
-        let search = Search {
-            core: core.clone(),
-            bot_id: bot.id,
-        };
+        let search = Search { core: core.clone() };
         let out = search.call(json!({"query": "kestrel"}), &cx).await;
         let text: String = out
             .content
