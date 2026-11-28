@@ -548,7 +548,7 @@ fn summary_text(body: &str) -> anyhow::Result<String> {
     Ok(serde_json::from_str::<Body>(body)?.text)
 }
 
-/// A match of [`search_others`]: a message or a compaction summary of another conversation of the bot.
+/// A match of [`search_threads`]: a message or a compaction summary of another conversation.
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub event_id: i64,
@@ -563,51 +563,77 @@ pub struct Hit {
     pub text: String,
 }
 
-/// The other threads whose conversation the turn on `thread_id` may read (design-multi-speaker 4.5):
-/// - Those of the same bot: `bot` kind's id of each thread (`scopes::turn_bot`); a host with no such kind has one
-///   bot, so every thread. A thread of no bot reads nothing.
-/// - When someone but the owner has written in `thread_id`, only the threads where someone but the owner wrote and
-///   nobody but the speakers of `thread_id` did: what the owner said alone (the main conversation, a DM) or a
-///   person said elsewhere is not shown to people who were not there.
-pub fn readable_threads(core: &Core, thread_id: i64) -> anyhow::Result<Vec<i64>> {
-    let turn = |thread_id| crate::tools::Turn {
-        thread_id,
-        channel: None,
-        speakers: &[],
-    };
-    let hosted = core.scopes.get(crate::scopes::BOT).is_some();
-    let bot = crate::scopes::turn_bot(core, &turn(thread_id));
-    if hosted && bot.is_none() {
+/// Puts the conversation of `thread_id` in `scope` (a bot's, a project's, `all`): whoever sees that scope may search
+/// it (`readable_threads`). Idempotent. The host links its threads to its scopes when it makes them.
+pub fn link_scope(
+    core: &Core,
+    thread_id: i64,
+    scope: crate::scopes::ScopeRef,
+) -> anyhow::Result<()> {
+    core.db.with(|c| {
+        c.execute(
+            "INSERT OR IGNORE INTO thread_scopes (thread_id, scope_kind, scope_id) VALUES (?1, ?2, ?3)",
+            rusqlite::params![thread_id, scope.kind, scope.id],
+        )?;
+        Ok(())
+    })
+}
+
+/// The other threads whose conversation `turn` may read (design-multi-speaker 4.5), optionally those of the scope
+/// `kind` (and `id`); kind `thread` names one thread by its id:
+/// - Those linked (`link_scope`) to a scope `turn` sees for its memory (`memory::scopes`).
+/// - When someone but the owner has written in the turn's thread, only the threads where someone but the owner
+///   wrote and nobody but the speakers of this one did: what the owner said alone (the main conversation, a DM)
+///   or a person said elsewhere is not shown to people who were not there.
+pub fn readable_threads(
+    core: &Core,
+    turn: &crate::tools::Turn<'_>,
+    kind: Option<&str>,
+    id: Option<i64>,
+) -> anyhow::Result<Vec<i64>> {
+    let thread_kind = kind == Some(crate::scopes::THREAD);
+    let scopes: Vec<_> = crate::memory::scopes(core, turn)?
+        .into_iter()
+        .filter(|s| thread_kind || kind.is_none_or(|k| k == s.kind) && id.is_none_or(|i| i == s.id))
+        .collect();
+    if scopes.is_empty() {
         return Ok(Vec::new());
     }
-    let ids: Vec<i64> = core.db.with(|c| {
-        let mut st = c.prepare("SELECT id FROM threads WHERE id != ?1 ORDER BY id")?;
-        let rows = st.query_map([thread_id], |r| r.get(0))?;
+    let any = scopes
+        .iter()
+        .map(|s| s.sql("s"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut ids: Vec<i64> = core.db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "SELECT DISTINCT s.thread_id FROM thread_scopes s WHERE ({any}) AND s.thread_id != ?1 ORDER BY s.thread_id"
+        ))?;
+        let rows = st.query_map([turn.thread_id], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })?;
-    let here = crate::channel::thread_speakers(core, thread_id)?;
+    if thread_kind && let Some(id) = id {
+        ids.retain(|t| *t == id);
+    }
+    let here = crate::channel::thread_speakers(core, turn.thread_id)?;
+    if here.is_empty() {
+        return Ok(ids);
+    }
     let mut out = Vec::new();
     for id in ids {
-        if hosted && crate::scopes::turn_bot(core, &turn(id)) != bot {
-            continue;
+        let there = crate::channel::thread_speakers(core, id)?;
+        if !there.is_empty() && there.iter().all(|s| here.contains(s)) {
+            out.push(id);
         }
-        if !here.is_empty() {
-            let there = crate::channel::thread_speakers(core, id)?;
-            if there.is_empty() || !there.iter().all(|s| here.contains(s)) {
-                continue;
-            }
-        }
-        out.push(id);
     }
     Ok(out)
 }
 
 /// Full-text search ([`crate::memory::FullText`]) over the messages the users and the bot wrote and the compaction
-/// summaries of the other conversations the turn on `thread_id` may read (`readable_threads`), closest first, at
-/// most `limit`. A message kept again after a compaction counts once. Read only.
-pub fn search_others(
+/// summaries of `threads` (`readable_threads`), closest first, at most `limit`. A message kept again after a
+/// compaction counts once. Read only.
+pub fn search_threads(
     core: &Core,
-    thread_id: i64,
+    threads: &[i64],
     query: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<Hit>> {
@@ -615,7 +641,6 @@ pub fn search_others(
     if ft.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let threads = readable_threads(core, thread_id)?;
     if threads.is_empty() {
         return Ok(Vec::new());
     }

@@ -24,6 +24,16 @@ CREATE TABLE IF NOT EXISTS tool_lists (
   PRIMARY KEY (scope_kind, scope_id)
 );
 
+-- The scopes a thread's conversation belongs to (`thread::link_scope`): who may search it with conversation_search.
+-- A thread has any number of scopes (a bot's, a project's, `all`). `scope_id` references nothing:
+-- `scopes::forget` deletes a scope's rows; a thread's rows go with it.
+CREATE TABLE IF NOT EXISTS thread_scopes (
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  scope_kind TEXT NOT NULL,
+  scope_id INTEGER NOT NULL,
+  PRIMARY KEY (scope_kind, scope_id, thread_id)
+);
+
 -- Append-only transcript. kind: 'message' (body = router::Message JSON) | 'summary' (body = {"text": ...}, starts an epoch)
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY,

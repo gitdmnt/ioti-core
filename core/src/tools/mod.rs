@@ -1,5 +1,6 @@
 //! OWNER: Core. Built-in tools (fs, shell, search, web, memory, skills, routines, images) and their registry.
 
+pub mod conversation;
 mod fs;
 mod hashline;
 pub mod image;
@@ -89,6 +90,10 @@ pub fn register_base(reg: &ToolRegistry) {
     reg.register(
         "memory_search",
         make(|core, turn| memory_tool(turn, memory::Search { core: core.clone() })),
+    );
+    reg.register(
+        "conversation_search",
+        make(|core, _| Some(Arc::new(conversation::Search { core: core.clone() }))),
     );
     reg.register(
         "memory_get",

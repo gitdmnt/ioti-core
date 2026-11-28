@@ -463,16 +463,16 @@ udamanami はボットが1つなので、いまと同じになる。
 
 ### 4.5.1 ほかの会話の内容を探す
 
-記憶のほかに、同じボットのほかの会話で話した内容を `memory_search` で探せる。
+記憶のほかに、ほかの会話で話した内容を `conversation_search` で探せる。
 別のチャンネルで話した続きを、いまの会話ですることがあるからである。
 対象は、ほかの thread の発言 (ユーザーとボットのもの。ツールの結果は除く) と、圧縮の要約である。
-ヒットは記憶の行のあとに最大 5 行付き、`(thread #12 #general, 2025-01-02 10:00[, summary][, by s3]) …` と、どの thread のいつの内容かを示す。
-`visibility` を指定した検索には付かない。
+ヒットは `(thread 12 #general, 2025-01-02 10:00[, summary][, by speaker 3]) …` と、どの thread のいつの内容かを示す。
 読むだけで、書き込み先は変わらない。
 
-- **同じボットの thread だけ**：`bot` の範囲 (`scopes::turn_bot`) が同じ thread を対象にする。`bot` の種類がないホスト (udamanami) では DB の全部の thread が一つのボットのものである。
+- **範囲は scope で決まる**：thread と scope の対応は `thread_scopes` (thread, scope_kind, scope_id) に持つ。ホストは thread を作るとき `thread::link_scope` で、その会話が属する scope (ボット、プロジェクト、`all`) に結ぶ。thread は複数の scope に属してよい。対象は、いまのターンが記憶で見える scope (`memory::scopes`) に結ばれた、いまの thread 以外の thread である。ほかのボットの thread は、そのボットの scope が見えないので対象外になる。`scopes::forget` は scope の行を消し、thread の削除は外部キーで行を消す。
+- **`scope` 引数**：`memory_search` と同じ `{kind, id}` を省略可能で取る。省略すると、見える scope すべてから探す。`id` を省略すると、その kind のすべての id から探す。kind `thread` と id は一つの会話を指す。見えない scope を指定すると、該当なしと同じ結果を返し、その scope があるかどうかを漏らさない。`memory_search` も同じ `scope` 引数を取り、どの行も `kind id` を示す。
 - **公開のチャンネルでの絞り込み**：持ち主のほかの話者が一度でも書いた thread では、対象を、持ち主のほかにも誰かが書いていて、そのすべてがその thread の話者でもある thread に絞る (`thread::readable_threads`)。持ち主だけの会話 (メインの会話、DM) と、その場にいない話者の発言は、話者の見えない会話に出さない。持ち主だけの thread では絞らない。
-- **自動想起には入れない**：想起の note は題名だけを出し、`MIN_SCORE` は記憶の行で調整した値であり、会話の本文の一致には合わない。ほかの会話の内容は、ボットが必要と見たときに `memory_search` で引く。
+- **自動想起には入れない**：想起の note は題名だけを出し、`MIN_SCORE` は記憶の行で調整した値であり、会話の本文の一致には合わない。ほかの会話の内容は、ボットが必要と見たときに `conversation_search` で引く。
 
 ### 4.6 統合
 

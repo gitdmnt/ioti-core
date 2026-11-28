@@ -11,7 +11,7 @@ use super::{Turn, parse};
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use crate::memory::{self, Memory, NewMemory, Patch, Scope, TriggerSpec};
 use crate::scopes::{self, Use};
-use crate::{Core, now_ms, thread};
+use crate::{Core, now_ms};
 
 pub const SEARCH: &str = "memory_search";
 pub const GET: &str = "memory_get";
@@ -24,7 +24,7 @@ fn unavailable(e: anyhow::Error) -> ToolOutput {
 }
 
 /// The turn a memory tool was called in. Which memory a turn sees does not depend on its channel.
-fn turn(cx: &ToolCx) -> Turn<'static> {
+pub(super) fn turn(cx: &ToolCx) -> Turn<'static> {
     Turn {
         thread_id: cx.thread_id,
         channel: None,
@@ -32,14 +32,9 @@ fn turn(cx: &ToolCx) -> Turn<'static> {
     }
 }
 
-/// `- (#id, visibility[, kind id][, needs review]) [title] text`; the kind and id for a scope not in the prompt's
-/// memory section (`Section::prefix`: the bot's own memory, the shared one).
-fn line(core: &Core, m: &Memory) -> String {
-    let scope = if scopes::section(core, m.scope.kind).prefix {
-        String::new()
-    } else {
-        format!(", {} {}", m.scope.kind, m.scope.id)
-    };
+/// `- (#id, visibility, kind id[, needs review]) [title] text`: the scope the memory belongs to.
+fn line(m: &Memory) -> String {
+    let scope = format!(", {} {}", m.scope.kind, m.scope.id);
     let stale = if m.stale { ", needs review" } else { "" };
     let title = if m.title.is_empty() {
         String::new()
@@ -102,7 +97,21 @@ pub struct Search {
 struct SearchArgs {
     query: String,
     visibility: Option<String>,
+    scope: Option<ScopeArg>,
     limit: Option<usize>,
+}
+
+/// The `scope` property of the search tools: one scope (`kind` and `id`), or every id of the kind.
+pub(super) fn scope_property() -> Value {
+    json!({
+        "type": "object",
+        "description": "Search one scope only: its `kind` and, for one of its ids, `id`. Default: every scope you see.",
+        "properties": {
+            "kind": { "type": "string" },
+            "id": { "type": "integer" }
+        },
+        "required": ["kind"]
+    })
 }
 
 fn search_schema() -> Value {
@@ -111,6 +120,7 @@ fn search_schema() -> Value {
         "properties": {
             "query": { "type": "string", "description": "Words to look for (full-text search over text and titles)." },
             "visibility": { "type": "string", "enum": memory::VISIBILITIES, "description": "Restrict to one visibility. Default: all." },
+            "scope": scope_property(),
             "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10." }
         },
         "required": ["query"]
@@ -124,12 +134,10 @@ impl Describe for Search {
             description: if channel {
                 "Search your long-term memory (every visibility, including `search` memories that are not in \
                 your prompt), the memory of projects you lead and what you keep about people. Returns \
-                `(#id, visibility[, project 2 | speaker 3]) [title] text` lines. Then, up to 5 lines of what was said in \
-                your other conversations (messages and compaction summaries): `(thread #12 #general, time) text`."
+                `(#id, visibility, kind id) [title] text` lines."
             } else {
                 "Search your long-term memory (every visibility, including `search` memories that are not in \
-                your prompt) and the memory of projects you lead. Returns `(#id, visibility) [title] text` lines. Then, up to 5 lines of what was said in your other \
-                conversations (messages and compaction summaries): `(thread #12 #general, time) text`."
+                your prompt) and the memory of projects you lead. Returns `(#id, visibility, kind id) [title] text` lines."
             }
             .into(),
             parameters: search_schema(),
@@ -151,7 +159,7 @@ impl Tool for Search {
             let limit = a.limit.unwrap_or(10).clamp(1, 50);
             let mut found = Vec::new();
             let result = memory::scopes(&self.core, &turn(cx)).and_then(|scopes| {
-                for s in scopes {
+                for s in scopes.into_iter().filter(|s| wanted(&a.scope, *s)) {
                     found.extend(memory::search(
                         &self.core,
                         s,
@@ -167,82 +175,16 @@ impl Tool for Search {
                     "Memory search failed: {e:#}. Retry with simpler words."
                 ));
             }
-            found.truncate(limit);
-            // Without a visibility filter the other conversations of the bot are searched too.
-            let hits = if a.visibility.is_some() {
-                Vec::new()
-            } else {
-                thread::search_others(&self.core, cx.thread_id, &a.query, THREAD_HITS.min(limit))
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("thread search failed: {e:#}");
-                        Vec::new()
-                    })
-            };
-            if found.is_empty() && hits.is_empty() {
+            if found.is_empty() {
                 return ToolOutput::text(
                     "No memories match. Try other words or drop the `visibility` filter.",
                 );
             }
+            found.truncate(limit);
             touch(&self.core, &found.iter().map(|m| m.id).collect::<Vec<_>>());
-            let terms: Vec<String> = memory::FullText::new(&a.query)
-                .terms()
-                .map(String::from)
-                .collect();
-            ToolOutput::text(
-                found
-                    .iter()
-                    .map(|m| line(&self.core, m))
-                    .chain(hits.iter().map(|h| hit_line(&self.core, h, &terms)))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
+            ToolOutput::text(found.iter().map(line).collect::<Vec<_>>().join("\n"))
         })
     }
-}
-
-/// Thread lines per search, after the memories.
-const THREAD_HITS: usize = 5;
-/// Chars of a thread hit's text around the match.
-const SNIPPET_CHARS: usize = 240;
-
-/// `- (thread #12 #general, 2025-01-02 10:00[, summary][, by <speaker>]) …text around the match…`
-fn hit_line(core: &Core, h: &thread::Hit, terms: &[String]) -> String {
-    let place = h.label.as_deref().filter(|l| !l.is_empty());
-    let place = place.map_or(String::new(), |l| format!(" {l}"));
-    let kind = if h.summary { ", summary" } else { "" };
-    let by = h.speaker.map_or(String::new(), |s| {
-        format!(", by {}", memory::speaker_label(core, s))
-    });
-    format!(
-        "- (thread #{}{place}, {}{kind}{by}) {}",
-        h.thread_id,
-        when(Some(h.created_at)),
-        snippet(&h.text, terms)
-    )
-}
-
-/// `SNIPPET_CHARS` of `text` around the first of `terms` it holds (lowercased), on one line.
-fn snippet(text: &str, terms: &[String]) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let lower: String = text.to_lowercase();
-    let at = terms
-        .iter()
-        .filter_map(|t| lower.find(t.as_str()))
-        .min()
-        .map_or(0, |b| lower[..b].chars().count());
-    let start = at.saturating_sub(SNIPPET_CHARS / 4).min(chars.len());
-    let end = (start + SNIPPET_CHARS).min(chars.len());
-    let body: String = chars[start..end]
-        .iter()
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        "{}{body}{}",
-        if start > 0 { "…" } else { "" },
-        if end < chars.len() { "…" } else { "" }
-    )
 }
 
 pub struct Get {
@@ -262,7 +204,7 @@ fn get_schema() -> Value {
     })
 }
 
-fn when(ms: Option<i64>) -> String {
+pub(super) fn when(ms: Option<i64>) -> String {
     ms.and_then(chrono::DateTime::from_timestamp_millis)
         .map(|d| {
             d.with_timezone(&chrono::Local)
@@ -479,9 +421,15 @@ struct AddArgs {
 }
 
 #[derive(Deserialize)]
-struct ScopeArg {
-    kind: String,
-    id: Option<i64>,
+pub(super) struct ScopeArg {
+    pub kind: String,
+    pub id: Option<i64>,
+}
+
+/// Whether `s` is the scope asked for (`scope` of a search tool): its kind, and its id when given; any when none.
+pub(super) fn wanted(arg: &Option<ScopeArg>, s: Scope) -> bool {
+    arg.as_ref()
+        .is_none_or(|a| a.kind.trim() == s.kind && a.id.is_none_or(|id| id == s.id))
 }
 
 /// Whether `thread_id` is a channel's conversation (not the main one nor a task's).
@@ -831,116 +779,37 @@ mod tests {
         );
     }
 
-    fn text(t: &str) -> ioti_router::Message {
-        ioti_router::Message::User {
-            content: vec![ioti_router::Content::Text { text: t.into() }],
-            timestamp: 0,
-        }
-    }
-
-    fn cx(thread_id: i64) -> ToolCx {
-        ToolCx {
-            thread_id,
-            cwd: std::env::temp_dir(),
-            cancel: Default::default(),
-            spill_dir: None,
-            model: None,
-        }
-    }
-
-    async fn found(core: &Arc<Core>, thread_id: i64, query: &str) -> String {
-        let out = Search { core: core.clone() }
-            .call(json!({"query": query}), &cx(thread_id))
-            .await;
-        assert!(!out.is_error, "{out:?}");
-        format!("{out:?}")
-    }
-
-    /// What was said in one thread is found from another, with the thread's name and the time; a compaction
-    /// summary is found too.
+    /// `scope` narrows memory_search to a kind or an id, and every line names its scope.
     #[tokio::test]
-    async fn search_finds_other_threads_with_their_source() {
+    async fn search_takes_a_scope() {
         let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
-        let main = testutil::conversation(&core);
-        let a = testutil::channel_thread(&core, "1/c1");
-        thread::append_input(
+        let t = testutil::conversation(&core);
+        memory::add(
             &core,
-            a,
-            &text("the quarterly zebra budget is approved"),
-            "human",
+            Scope::ALL,
+            &NewMemory::new("indexed", "a kestrel", "self"),
         )
         .unwrap();
-        let out = found(&core, main, "zebra").await;
-        assert!(out.contains(&format!("thread #{a} #general")), "{out}");
-        assert!(out.contains("quarterly zebra budget"), "{out}");
-        assert!(out.contains(&when(Some(now_ms()))[..10]), "{out}");
-        // Not the thread itself, and not when a visibility is asked for.
-        assert!(!found(&core, a, "zebra").await.contains("thread #"));
-        let out = Search { core: core.clone() }
-            .call(
-                json!({"query": "zebra", "visibility": "indexed"}),
-                &cx(main),
-            )
-            .await;
-        assert!(!format!("{out:?}").contains("thread #"));
-        thread::commit_compaction(&core, a, "They agreed on the walrus plan.", &[]).unwrap();
-        let out = found(&core, main, "walrus").await;
-        assert!(
-            out.contains(&format!("thread #{a} #general")) && out.contains("summary"),
-            "{out}"
-        );
-    }
-
-    /// Another bot's threads are not searched.
-    #[tokio::test]
-    async fn search_leaves_other_bots_threads_out() {
-        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
-        let app = testutil::app(&core);
-        let (one, two) = (app.bot(&core), app.bot(&core));
-        let c = testutil::channel_thread(&core, "1/c1");
-        app.task(c, two.id, None);
-        thread::append_input(&core, c, &text("the quarterly zebra budget"), "human").unwrap();
-        assert!(
-            !found(&core, one.thread_id, "zebra")
-                .await
-                .contains("thread #")
-        );
-        assert!(
-            found(&core, two.thread_id, "zebra")
-                .await
-                .contains("thread #")
-        );
-    }
-
-    /// Where someone but the owner talks, only threads of the people who are there are read.
-    #[tokio::test]
-    async fn search_keeps_private_threads_from_guests() {
-        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
-        let main = testutil::conversation(&core);
-        let (x, y, z) = (
-            testutil::channel_thread(&core, "1/x"),
-            testutil::channel_thread(&core, "1/y"),
-            testutil::channel_thread(&core, "1/z"),
-        );
-        let say = |t, who: Option<i64>, w: &str| {
-            thread::append_input_as(&core, t, &text(&format!("secret {w} talk")), "discord", who)
-                .unwrap()
+        let ask = |args| async {
+            let out = Search { core: core.clone() }
+                .call(
+                    args,
+                    &ToolCx {
+                        thread_id: t,
+                        cwd: std::env::temp_dir(),
+                        cancel: Default::default(),
+                        spill_dir: None,
+                        model: None,
+                    },
+                )
+                .await;
+            format!("{out:?}")
         };
-        thread::append_input(&core, main, &text("secret owner talk"), "human").unwrap();
-        say(x, Some(7), "x");
-        say(y, Some(8), "y");
-        say(z, Some(7), "z");
-        let out = found(&core, x, "secret").await;
-        assert!(out.contains(&format!("thread #{z}")), "{out}");
-        assert!(!out.contains(&format!("thread #{y}")), "{out}");
-        assert!(!out.contains(&format!("thread #{main}")), "{out}");
-        // The owner's own conversation reads them all.
-        let out = found(&core, main, "secret").await;
-        assert!(
-            [x, y, z]
-                .iter()
-                .all(|t| out.contains(&format!("thread #{t}"))),
-            "{out}"
-        );
+        let out = ask(json!({"query": "kestrel"})).await;
+        assert!(out.contains("indexed, all 0)"), "{out}");
+        let out = ask(json!({"query": "kestrel", "scope": {"kind": "all", "id": 0}})).await;
+        assert!(out.contains("a kestrel"), "{out}");
+        let out = ask(json!({"query": "kestrel", "scope": {"kind": "bot"}})).await;
+        assert!(!out.contains("a kestrel"), "{out}");
     }
 }

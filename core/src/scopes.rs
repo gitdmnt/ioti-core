@@ -285,6 +285,10 @@ pub fn forget(core: &Core, scope: ScopeRef) -> anyhow::Result<usize> {
             "DELETE FROM tool_lists WHERE scope_kind = ?1 AND scope_id = ?2",
             rusqlite::params![scope.kind, scope.id],
         )?;
+        c.execute(
+            "DELETE FROM thread_scopes WHERE scope_kind = ?1 AND scope_id = ?2",
+            rusqlite::params![scope.kind, scope.id],
+        )?;
         Ok(())
     })?;
     if let Some(kind) = core.scopes.get(scope.kind) {
