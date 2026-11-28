@@ -242,7 +242,7 @@ pub fn parse<T: DeserializeOwned>(
 }
 
 /// Resolves `path` (relative to `cx.cwd`, or absolute) and rejects anything outside `cx.cwd` (except the
-/// shared USER.md), symlinks included.
+/// shared USER.md and the skill directories of `skill_dirs`), symlinks included.
 fn resolve(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
     resolve_in(cx, path, false)
 }
@@ -293,8 +293,9 @@ fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, Too
             return Ok(real);
         }
     }
-    // The shared USER.md (data dir) is editable too. ponytail: the data dir is derived from the spill dir
-    // (`data_dir/tool-outputs/<thread>`, always set by `agent::run`) instead of a new ToolCx field.
+    // The shared USER.md and the skill directories (data dir) are editable too. ponytail: the data dir is
+    // derived from the spill dir (`data_dir/tool-outputs/<thread>`, always set by `agent::run`) instead of a
+    // new ToolCx field.
     if let Some(data_dir) = cx.spill_dir.as_deref().and_then(|d| d.parent()?.parent()) {
         let data_dir = data_dir
             .canonicalize()
@@ -302,11 +303,26 @@ fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, Too
         if real == crate::persona::user_path(&data_dir) {
             return Ok(real);
         }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if skill_dirs(&data_dir, home.as_deref())
+            .iter()
+            .any(|d| real.starts_with(d.canonicalize().unwrap_or_else(|_| d.clone())))
+        {
+            return Ok(real);
+        }
     }
     Err(ToolOutput::error(format!(
         "`{path}` is outside the working directory {}. Use a path inside it (relative paths resolve against it).",
         root.display()
     )))
+}
+
+/// Skill directories outside the working directory that the file tools may read and write: the skills
+/// shared by every bot and `~/.claude/skills`.
+fn skill_dirs(data_dir: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![crate::skills::shared_dir(data_dir)];
+    dirs.extend(home.map(|h| h.join(".claude/skills")));
+    dirs
 }
 
 /// `path` relative to `cx.cwd` for display.

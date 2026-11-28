@@ -1004,6 +1004,50 @@ async fn the_shared_user_md_is_writable_from_a_bot_workspace() {
 }
 
 #[tokio::test]
+async fn the_shared_skills_are_writable_and_editable_from_a_bot_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("bots/1");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut c = cx(&work);
+    c.spill_dir = Some(dir.path().join("tool-outputs/1"));
+    let skill = "../../skills/tea/SKILL.md";
+    let out = tool("write")
+        .call(json!({"path": skill, "content": "a\nb\n"}), &c)
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    let file = dir.path().join("skills/tea/SKILL.md");
+    let tag = crate::tools::hashline::file_hash(&std::fs::read_to_string(&file).unwrap());
+    let out = tool("edit")
+        .call(
+            json!({"input": format!("[{}#{tag}]\nPUT 2.=2:\n+c\n", file.display())}),
+            &c,
+        )
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nc\n");
+    // The bundled skills next to it stay outside.
+    let out = tool("write")
+        .call(
+            json!({"path": "../../skills-bundled/tea/SKILL.md", "content": "x"}),
+            &c,
+        )
+        .await;
+    assert!(out.is_error, "{}", text(&out));
+}
+
+#[test]
+fn claude_skills_in_home_are_a_skill_dir() {
+    let dirs = super::skill_dirs(Path::new("/d"), Some(Path::new("/h")));
+    assert_eq!(
+        dirs,
+        [
+            PathBuf::from("/d/skills"),
+            PathBuf::from("/h/.claude/skills")
+        ]
+    );
+}
+
+#[tokio::test]
 async fn the_transcript_reads_images_of_tool_outputs_and_bot_folders_only() {
     let dir = tempfile::tempdir().unwrap();
     let (core, _llm, _bot) = image_setup(dir.path(), None);
