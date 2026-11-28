@@ -193,7 +193,7 @@ CREATE TABLE IF NOT EXISTS places (
 
 - `events.speaker_id INTEGER`：その利用者行を書いた話者。NULL は持ち主 (アプリ、または持ち主の DM)。
 - `memories.speaker_id INTEGER`：話者の記憶 (4章)。crate 分割の設計の S4 で、範囲の列 (`scope_kind`、`scope_id`) の `("speaker", id)` に移る (4.2)。
-- `routines.thread_id INTEGER`：ルーティンの宛先の会話。NULL はメインの会話 (7.2)。P9 は U1 のあとなので、最初から thread_id で持つ。crate 分割の設計では、`routines.bot_id` をやめて `routines.thread_id` を NOT NULL の宛先にする (同 5.5、6.3)。
+- `routines.thread_id`：ルーティンの宛先の会話 (7.2)。crate 分割の設計の S4 で、`routines.bot_id` をやめて `routines.thread_id INTEGER NOT NULL` の宛先にした (同 5.5、6.3)。NULL の「メインの会話」はなく、メインの会話のルーティンはメインの会話の thread を指す。
 
 チャンネルの thread は `thread::create(core, "channel", Some(bot_id))` で作る。
 kind を `bot` にしないのは、`bots.rs` の `SELECT` が `t.kind = 'bot'` で JOIN しているからで、同じボットに `bot` の thread が2本あるとボットが2行に増える。
@@ -691,12 +691,12 @@ twilight の `Message` は `member: Option<PartialMember>` を持つので、GUI
 
 ### 7.2 ルーティンと送信待ち
 
-ルーティンには `routines.thread_id` を足し、NULL ならいまと同じくメインの会話へ入れる。
-crate 分割の設計では、宛先は `routines.thread_id` (NOT NULL) だけになり、`routines.bot_id` はなくなる (同 5.5、6.3。利用者の DB の `routines` は 0 行で、移す行はない)。
-チャンネルを宛先にしたルーティン (朝のあいさつなど) は、チャンネルの会話に system 入力として入り、返事はそのチャンネルへ送る。
-結果の通知 (`routines::fire` の `notify::send`) は宛先によらず持ち主に送る。
-crate 分割の設計の後は、core が結果をイベント `CoreEvent::RoutineEnded` で出し、ioti app がそれを OS の通知にする (同 5.5)。
+ルーティンの宛先は `routines.thread_id` (NOT NULL) だけで、`routines.bot_id` はない (crate 分割の設計 5.5、6.3。S4 で入った)。
+メインの会話のルーティンはメインの会話の thread を、チャンネルを宛先にしたルーティン (朝のあいさつなど) はそのチャンネルの会話の thread を指す。
+チャンネルを宛先にしたルーティンは、チャンネルの会話に system 入力として入り、返事はそのチャンネルへ送る (P9)。
+結果は宛先によらず、core がイベント `CoreEvent::RoutineEnded` で出し、ioti app がそれを持ち主への OS の通知にする (同 5.5)。
 ルーティンを作れるのはメインの会話だけで、チャンネルの会話にはルーティンの道具がない (5.2)。
+メインの会話の道具が、宛先の引数 (`channel`) でチャンネルの会話のルーティンも作り、変える。
 
 送信待ち (`queued_inputs`) はアプリの Cmd+Enter のためのもので、メインの会話でしか使わない。
 crate 分割の設計で、送信待ちは thread ごとの列 (`queued_inputs.thread_id`) になる (同 5.6.2)。
@@ -937,9 +937,39 @@ P7 から P11 の core と `ioti-discord` の分担は、入口の設計書 7.4 
 - `call_names` の判定は本文の先頭で比べるので、Discord が本文の頭に何か (返信の引用など) を付けないこと。
 - `reply_rate` の既定 30% と、バッファの 30 件と 2 時間が会話として自然か。
 
-### P9 ルーティンの宛先
+### P9 ルーティンの宛先 (実装済み)
 
 - `routines.thread_id` と、チャンネルの会話への発火 (7.2)。メインの会話のルーティンの道具に宛先の引数を足す。
+- 足すテスト：チャンネルの会話に発火したルーティンの返事がそのチャンネルに行くこと (偽の入口)。メインの会話のルーティンの動作が変わらないこと。
+
+実装は core の `core/src/tools/routines.rs` にある。
+この段で決めた細部を次に書く。
+
+#### 表と発火
+
+- 表は crate 分割の設計の S4 ですでに `routines.thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE` になっていて、`routines.bot_id` はない (同 6.3 の表)。この段では表も移行も変えていない。このタスクで写した実 DB でも `routines` はこの形で、行は 1 つ (メインの会話の thread を指す) だった。その写しで、core の `opens_a_real_copy_with_cores_schema_only` と ioti app の `migrates_a_real_copy` が通った。
+- 発火 (`routines::fire`) は宛先によらず `turns::enqueue(core, thread_id, ..)` で system 入力を積む。チャンネルの会話の thread なら、そのターンの終わりに `turns::run_turn` が `platform::channel_turn_ended` を呼び、返事をそのチャンネルに送る (P7 の送り返しのまま)。ルーティンのために core の発火の側に足したコードはない。
+- ルーティンのターンは、誰の発言も渡していないので、返事は返信 (message reference) にならずふつうに送る (`platform::turn_began` が覚える発言がない)。`<no-reply/>` なら何も送らない。止めたターンと文のないまま失敗したターンも、チャンネルには何も送らない (P7 と同じ)。結果のイベント `CoreEvent::RoutineEnded` の `thread_id` はチャンネルの会話の thread になる。
+- 入力中の表示は出さない。P7 で表示を出すのは、待ち合わせを終えて人の発言を渡すときだけだからである。
+- 話者と一日の上限 (`channel::over`、P5) は、人の発言 (`send_channel_input`) にだけかかり、ルーティンの入力にはかからない。ルーティンは持ち主が決めた回数だけ動くもので、上限が抑えたいのは公開のチャンネルの人がボットを動かす回数だからである。ルーティンの費用は、そのチャンネルの会話の費用として次の人の発言の上限の判定に数えられる。
+
+#### 道具 (`routine_*`)
+
+- 宛先にできるのは、メインの会話と同じ接続のチャンネルの会話である。core は `Setup::conversations` のうちチャンネルのある thread を、`Setup::connection` で接続を引き、その接続の `Setup::main_thread` が道具の会話の thread と同じものに絞る (`Destinations`)。ボットの名前を core に持ち込まず、P7 で足した `channel_thread` と `connection` の逆引きだけで決まる。チャンネルの会話は、そこで誰かが初めてボットに書いたときにできるので、それより前のチャンネルは宛先にできない。
+- チャンネルは、チャンネルの住所 (`threads.address`、Discord では `<サーバー>/<チャンネル>` の id) で名指す。名前 (`#general`) はサーバーをまたいで重なりうるからである。
+- `routine_create` と `routine_update` に任意の `channel` (文字列) を足した。`routine_create` では、省くとメインの会話、住所を渡すとそのチャンネルの会話が宛先になる。`routine_update` では、省くと宛先を変えず、住所を渡すとそのチャンネルへ、空の文字列でメインの会話へ移す。宛先にできない住所は誤りにし、宛先にできるチャンネルの一覧を添える。
+- 「自分のルーティン」(crate 分割の設計 5.5) は、メインの会話の thread とその接続のチャンネルの会話の thread を宛先にするルーティンである。一覧、変更、削除、すぐの実行はこの範囲だけを扱い、ほかの接続のルーティンは「ない」と答える。
+- `routine_list` は、チャンネルを宛先にしたルーティンの行の末尾に `, in `<住所>` <名前>` を足し、チャンネルの会話が1つでもあれば、一覧の最後に宛先にできるチャンネル (`Channels a routine can post in (`channel`): ...`) を1行足す。チャンネルの会話がなければ、出力はこの段の前と1文字も変わらない。メインの会話を宛先にするルーティンの行も変わらない。
+- 道具の引数と説明 (`routine_list`、`routine_create`、`routine_update`、`routine_run`) が変わるので、ルーティンの道具を持つ会話のツール一覧の hash は変わる (7.1 の「ツール一覧を1バイトも変えない」の例外。この段の目的が道具の引数を足すことだからである)。道具の名前と並びは変わらない。ioti app のゴールデン (`src-tauri/src/testdata/u1_golden.json` と `s2_tools_golden.json`) は、道具の hash だけを書き直す (`U1_GOLDEN_WRITE=1 S2_GOLDEN_WRITE=1 cargo test golden`)。一覧のあるチャンネルの会話 (ルーティンの道具がない) の hash は変わらない。
+
+#### 足したテスト
+
+- core の偽の入口 (`platform/tests.rs`)：`a_routine_of_a_channel_posts_its_reply_there`。チャンネルの会話のルーティンの返事がそのチャンネルに返信なしで行き、メインの会話には何も入らず、メインの会話のルーティンはメインの会話で動いてチャンネルに何も送らないこと。
+- 道具 (`tools/routines.rs`)：`a_routine_may_post_in_a_channel_of_the_connection`。`channel` で作ったルーティンが一覧に宛先つきで出て、宛先を省いた変更で宛先が変わらず、空の文字列でメインの会話に戻ること。ほかの接続のチャンネルとそのルーティンには届かないこと。メインの会話のルーティンの道具の既存のテスト (`crud_is_limited_to_the_conversations_own_routines`) と発火のテスト (`fire_tells_its_end_with_a_summary`) は手を入れずに通る。
+
+#### ioti app の側で残ること
+
+- アプリの画面のルーティンの一覧 (`routines::list(core, Some(bot_id))`) はボットのメインの会話のルーティンだけを引くので、チャンネルを宛先にしたルーティンはボットごとの一覧に出ない。アプリの `routines::update` は宛先をボットのメインの会話に移すので、アプリの画面でチャンネルのルーティンを直すと宛先がメインの会話に戻る。どちらも画面の段 (P10) で直す。
 
 ### P10 アプリの画面 (my-harness の側)
 
