@@ -126,23 +126,21 @@ impl Core {
         catalog: Arc<Catalog>,
         hosts: &[&db::Schema],
     ) -> anyhow::Result<Arc<Self>> {
-        let auth = Arc::new(AuthStore::in_memory());
-        let core = Self::with_db(
+        Ok(Self::with_db(
             Db::open_in_memory_with(hosts)?,
             data_dir,
             None,
             llm,
             catalog,
-            auth,
+            Arc::new(AuthStore::in_memory()),
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
-        );
-        Ok(core)
+        ))
     }
 
     /// `open_in_memory` with `home` as `$HOME` (tests of the external skill directories).
     #[cfg(test)]
     pub(crate) fn open_in_memory_at_home(data_dir: PathBuf, home: PathBuf) -> Arc<Self> {
-        let core = Self::with_db(
+        Self::with_db(
             Db::open_in_memory().unwrap(),
             data_dir,
             Some(home),
@@ -150,8 +148,7 @@ impl Core {
             Arc::new(Catalog::from_models(vec![])),
             Arc::new(AuthStore::in_memory()),
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_runtime()),
-        );
-        core
+        )
     }
 
     fn with_db(

@@ -21,13 +21,16 @@ pub const NAME: &str = "image_generate";
 pub const ROLE: &str = "image";
 const MAX_IMAGES: u32 = 4;
 
+/// Reads the model roles when the tool is called.
+pub type RolesOf = Box<dyn Fn(&Core) -> anyhow::Result<Roles> + Send + Sync>;
+
 pub struct ImageGenerate {
     pub core: Arc<Core>,
     /// What the stats row of a drawing counts for (the ioti app: the bot, also when its task draws).
     pub scope: Option<ScopeRef>,
     /// The model roles the `image` role is read from, when the tool is called (core: the conversation's
     /// `TurnSetup::roles`; the ioti app: the bot's).
-    pub roles: Box<dyn Fn(&Core) -> anyhow::Result<Roles> + Send + Sync>,
+    pub roles: RolesOf,
 }
 
 #[derive(Deserialize)]
