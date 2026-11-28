@@ -1,4 +1,4 @@
--- OWNER: Forget. plan holds content only until applied or discarded, then is wiped (set to '{}').
+-- OWNER: Forget (the ioti app's schema, db::APP). plan holds content only until applied or discarded, then is wiped (set to '{}').
 -- After verify, a failed job's plan holds only residual refs ({"residuals":[{kind,id,path}]}), never text.
 -- target is wiped to '' once the job is done or discarded.
 -- state: searching|ready|applying|verifying|done|failed|discarded

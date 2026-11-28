@@ -1,4 +1,4 @@
--- OWNER: StatsNotify. Numbers and ids only; never prompt/response text (keeps forget out of stats).
+-- OWNER: StatsNotify (core's schema, db::CORE: what the agent loop records). Numbers and ids only; never prompt/response text (keeps forget out of stats).
 CREATE TABLE IF NOT EXISTS requests (
   id INTEGER PRIMARY KEY,
   ts INTEGER NOT NULL,
@@ -80,17 +80,3 @@ CREATE TABLE IF NOT EXISTS memory_ops (
   layer TEXT,
   n INTEGER NOT NULL DEFAULT 1
 );
-
-CREATE TABLE IF NOT EXISTS notification_log (
-  id INTEGER PRIMARY KEY,
-  ts INTEGER NOT NULL,
-  kind TEXT NOT NULL,
-  channel TEXT NOT NULL,              -- os|discord
-  bot_id INTEGER,
-  ok INTEGER NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 1,
-  error TEXT,                         -- status/kind only, never message text
-  dedupe_key TEXT                     -- once-per-period alerts (budget, quota, escalation)
-);
-CREATE INDEX IF NOT EXISTS idx_notification_log_ts ON notification_log(ts);
-CREATE INDEX IF NOT EXISTS idx_notification_log_key ON notification_log(dedupe_key);

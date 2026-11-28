@@ -3,47 +3,75 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
-const SCHEMA: &[&str] = &[
-    include_str!("../schema/00_core.sql"),
-    include_str!("../schema/10_bots.sql"),
-    include_str!("../schema/20_projects.sql"),
-    include_str!("../schema/30_stats.sql"),
-    include_str!("../schema/40_forget.sql"),
-    include_str!("../schema/50_skills.sql"),
-    QUEUED_INPUTS,
-];
+/// A crate's schema (design-crate-split 6.2). `Db::open_with` applies core's (`CORE`), then the hosts' in the order
+/// given, all in one transaction. A host's tables may point at core's and at its own, never the other way: core's
+/// tests open a database with `CORE` only.
+pub struct Schema {
+    pub name: &'static str,
+    /// Run before the migration transaction with foreign keys off (a table set aside under another name).
+    pub before: fn(&Connection) -> anyhow::Result<()>,
+    pub sql: &'static [&'static str],
+    /// Columns added after a table first shipped (`CREATE TABLE IF NOT EXISTS` leaves an existing table as it is).
+    /// The table may be another crate's; that crate's code never reads the column.
+    pub added_columns: &'static [(&'static str, &'static str, &'static str)],
+    /// Run in the transaction after `sql` and `added_columns`.
+    pub migrate: fn(&Connection) -> anyhow::Result<()>,
+}
 
-/// Messages the user queued for a busy conversation (Ctrl/Cmd+Enter, `bots::queue_user_message`), oldest first; each starts
-/// a turn of its own once the running one ends. Forget does not search it: a row lives only until that turn.
-/// ponytail: here rather than in `schema/10_bots.sql`, which was outside task #138's scope; move it there.
-const QUEUED_INPUTS: &str = "CREATE TABLE IF NOT EXISTS queued_inputs (
-  id INTEGER PRIMARY KEY,
-  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE, -- the conversation it waits for
-  text TEXT NOT NULL,     -- as typed: shown while it waits, and put back in the box when taken back
-  content TEXT NOT NULL,  -- JSON ioti_router::Content list the turn gets (a skill invocation expanded)
-  created_at INTEGER NOT NULL
-);";
+/// Core's tables (design-crate-split 6.1). `speakers` stays here until S7 moves it to ioti-discord.
+pub const CORE: Schema = Schema {
+    name: "core",
+    before: core_before,
+    sql: &[
+        include_str!("../schema/00_core.sql"),
+        include_str!("../schema/10_threads.sql"),
+        include_str!("../schema/15_speakers.sql"),
+        include_str!("../schema/30_stats.sql"),
+        include_str!("../schema/50_skills.sql"),
+    ],
+    added_columns: ADDED_COLUMNS,
+    migrate: core_migrate,
+};
 
 /// ponytail: one connection behind a mutex; split into a reader pool if UI queries contend with agent writes.
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
 impl Db {
+    /// The ioti app's database: core's schema and the app's (`app::SCHEMA`).
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with(path, &[&crate::app::SCHEMA])
+    }
+
+    /// `open` in memory.
+    pub fn open_in_memory() -> anyhow::Result<Self> {
+        Self::open_in_memory_with(&[&crate::app::SCHEMA])
+    }
+
+    /// Core's schema, then the hosts'.
+    pub fn open_with(path: &Path, hosts: &[&Schema]) -> anyhow::Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        Self::init(conn)
+        Self::init_with(conn, hosts)
     }
 
-    pub fn open_in_memory() -> anyhow::Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+    /// `open_with` in memory.
+    pub fn open_in_memory_with(hosts: &[&Schema]) -> anyhow::Result<Self> {
+        Self::init_with(Connection::open_in_memory()?, hosts)
     }
 
+    #[cfg(test)]
     fn init(conn: Connection) -> anyhow::Result<Self> {
-        m16_set_aside(&conn)?;
-        u1_set_aside(&conn)?;
-        skill_events_v2_set_aside(&conn)?;
-        s4_set_aside(&conn)?;
+        Self::init_with(conn, &[&crate::app::SCHEMA])
+    }
+
+    fn init_with(conn: Connection, hosts: &[&Schema]) -> anyhow::Result<Self> {
+        let schemas: Vec<&Schema> = std::iter::once(&CORE)
+            .chain(hosts.iter().copied())
+            .collect();
+        for s in &schemas {
+            (s.before)(&conn)?;
+        }
         conn.pragma_update(None, "foreign_keys", true)?;
         // Forget is a hard delete: freed pages must not keep plaintext.
         conn.pragma_update(None, "secure_delete", true)?;
@@ -53,14 +81,17 @@ impl Db {
         tx.pragma_update(None, "defer_foreign_keys", true)?;
         let memories_v1 = memories_v2_prepare(&tx)?;
         let retokenized = trigram_prepare(&tx)?;
-        drop_draft_reports(&tx)?;
-        for sql in SCHEMA {
-            tx.execute_batch(sql)?;
+        for s in &schemas {
+            for sql in s.sql {
+                tx.execute_batch(sql)?;
+            }
+            for (table, column, decl) in s.added_columns {
+                if !has_column(&tx, table, column)? {
+                    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+                }
+            }
+            (s.migrate)(&tx)?;
         }
-        m16_copy(&tx)?;
-        skill_events_v2_copy(&tx)?;
-        s4_copy(&tx)?;
-        migrate(&tx)?;
         if memories_v1 {
             memories_v2_copy(&tx)?;
         }
@@ -100,85 +131,38 @@ impl Db {
     }
 }
 
-/// Columns added after a table first shipped (`CREATE TABLE IF NOT EXISTS` leaves existing tables as they are).
+/// The columns added to core's tables after they first shipped.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
-    // Sidebar order; 0 = not yet assigned (set to the id, the former order, right after the migration).
-    ("bots", "sort_order", "INTEGER NOT NULL DEFAULT 0"),
-    ("bots", "tools_tasks_only", "INTEGER NOT NULL DEFAULT 0"),
     ("events", "origin", "TEXT"),
     ("events", "speaker_id", "INTEGER"),
     ("routines", "last_result", "TEXT"),
-    (
-        "bots",
-        "memory_consolidate_pending",
-        "INTEGER NOT NULL DEFAULT 0",
-    ),
     ("memories", "invalidate_checked_at", "INTEGER"),
-    ("tasks", "role", "TEXT"),
-    ("tasks", "effort", "TEXT"),
-    ("bots", "model_roles", "TEXT"),
-    ("tasks", "started_at", "INTEGER"),
     ("quota_snapshots", "limited", "INTEGER NOT NULL DEFAULT 0"),
-    // M16: tasks work in a project worktree and are integrated into its default branch.
-    ("tasks", "isolation", "TEXT NOT NULL DEFAULT 'worktree'"),
-    ("tasks", "worktree", "TEXT"),
-    ("tasks", "branch", "TEXT"),
-    ("tasks", "base_sha", "TEXT"),
-    ("tasks", "base_ref", "TEXT"),
-    ("tasks", "merge_state", "TEXT NOT NULL DEFAULT 'none'"),
-    ("tasks", "merged_sha", "TEXT"),
-    ("tasks", "integrate", "TEXT"),
-    ("tasks", "pr_number", "INTEGER"),
-    ("tasks", "pr_url", "TEXT"),
-    ("tasks", "github_issue", "INTEGER"),
-    ("tasks", "hold", "INTEGER NOT NULL DEFAULT 0"),
-    ("tasks", "scope", "TEXT"),
-    ("user_forms", "answered_via", "TEXT"),
-    ("bots", "avatar_subject", "TEXT NOT NULL DEFAULT ''"),
-    ("bots", "unread", "INTEGER NOT NULL DEFAULT 0"),
-    ("task_reports", "card_event", "INTEGER"),
     ("skills", "origin_dir", "TEXT"),
     ("skills", "stash_dir", "TEXT"),
     ("prefix_snapshots", "skills", "TEXT"),
-    (
-        "projects",
-        "skills_repo_autofix",
-        "INTEGER NOT NULL DEFAULT 1",
-    ),
     // SK-U2: the place a move started from, and when the user opened the line.
     ("skill_events", "moved_from", "TEXT"),
     ("skill_events", "opened_at", "INTEGER"),
     // SK-P1: a repository's skill is fixed in a copy the project keeps (design-skills 7.7).
     ("skills", "repo_hash", "TEXT"),
-    // U1 (design-thread-unification 3.3): the bot a thread belongs to is the host's column (no CREATE has it);
-    // a bot points at its default conversation, a forget job and a skill review at their work threads.
-    (
-        "threads",
-        "bot_id",
-        "INTEGER REFERENCES bots(id) ON DELETE CASCADE",
-    ),
-    ("bots", "thread_id", "INTEGER REFERENCES threads(id)"),
-    (
-        "forget_jobs",
-        "thread_id",
-        "INTEGER REFERENCES threads(id) ON DELETE SET NULL",
-    ),
-    (
-        "skill_reviews",
-        "thread_id",
-        "INTEGER REFERENCES threads(id) ON DELETE SET NULL",
-    ),
 ];
 
-/// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.
-const REMOVED_SETTINGS: &[&str] = &[
-    "max_concurrent_issues",
-    "github_sync_interval_secs",
-    "fallback_models",
-    "escalate_after_min",
-];
+/// Core's tables set aside before the transaction: the old `skill_events` and the S4 shapes.
+fn core_before(conn: &Connection) -> anyhow::Result<()> {
+    skill_events_v2_set_aside(conn)?;
+    s4_set_aside(conn, &S4_TABLES)
+}
 
-fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+/// Core's tables reshaped. The M10 memories and the trigram indexes are `Db::init_with`'s: their steps wrap every
+/// schema's.
+fn core_migrate(conn: &Connection) -> anyhow::Result<()> {
+    skill_events_v2_copy(conn)?;
+    s4_copy(conn)?;
+    s4_requests(conn)
+}
+
+pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
         [table, column],
@@ -186,42 +170,12 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<
     )
 }
 
-fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
         [table],
         |r| r.get(0),
     )
-}
-
-/// M16 (issues removed, projects slimmed): `projects` loses the worker columns and `threads` loses `issue_id`.
-/// A column that is part of a foreign key cannot be dropped, so the old tables are set aside as `*_m15` and
-/// the schema creates the new ones; `m16_copy` then moves the rows over.
-///
-/// Runs before the migration transaction because it needs foreign keys off: with them on, a rename
-/// rewrites the `REFERENCES` of every child table (tasks, events, memories, ...) to follow the old table.
-/// Each rename is atomic, and `m16_copy` keys on the `*_m15` tables, so a crash in between is finished by
-/// the next start.
-fn m16_set_aside(conn: &Connection) -> anyhow::Result<()> {
-    let projects =
-        has_column(conn, "projects", "worker_model")? && !has_table(conn, "projects_m15")?;
-    let threads = has_column(conn, "threads", "issue_id")? && !has_table(conn, "threads_m15")?;
-    if !projects && !threads {
-        return Ok(());
-    }
-    conn.pragma_update(None, "foreign_keys", false)?;
-    conn.pragma_update(None, "legacy_alter_table", true)?;
-    let renamed = (|| -> rusqlite::Result<()> {
-        if projects {
-            conn.execute_batch("ALTER TABLE projects RENAME TO projects_m15")?;
-        }
-        if threads {
-            conn.execute_batch("ALTER TABLE threads RENAME TO threads_m15")?;
-        }
-        Ok(())
-    })();
-    conn.pragma_update(None, "legacy_alter_table", false)?;
-    Ok(renamed?)
 }
 
 /// `skill_events` from task #100 allowed only the actions and actors of the first writes; its action `CHECK` now
@@ -262,130 +216,20 @@ fn skill_events_v2_copy(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Moves the rows of the tables `m16_set_aside` renamed into the new ones (ids kept) and drops the old ones.
-/// Nothing references `*_m15`, so the drops cascade nowhere.
-fn m16_copy(conn: &Connection) -> anyhow::Result<()> {
-    if has_table(conn, "projects_m15")? {
-        // The shipped app never had a project; rows are carried over as far as the new shape allows
-        // (name and path are unique now, so a duplicate is dropped).
-        conn.execute_batch(
-            "INSERT OR IGNORE INTO projects(id, name, path, default_branch, bot_id, created_at)
-               SELECT id, name, path, default_branch, bot_id, created_at FROM projects_m15 ORDER BY id;
-             DROP TABLE projects_m15;",
-        )?;
-    }
-    if has_table(conn, "threads_m15")? {
-        // The threads of before M16 still have `kind`: U1 (`u1_copy`) moves them into the threads of now.
-        conn.execute_batch(
-            "CREATE TABLE threads_u1 AS SELECT id, kind, bot_id, epoch, created_at FROM threads_m15;
-             DROP TABLE threads_m15;",
-        )?;
-    }
-    Ok(())
-}
-
-/// M16: drops what only issues used. Runs after `m16_copy` (no table references `issues` by then).
-fn m16_drop_issues(conn: &Connection) -> anyhow::Result<()> {
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS issue_comments;
-         DROP TABLE IF EXISTS issue_deps;
-         DROP TABLE IF EXISTS issues;
-         DROP TABLE IF EXISTS issue_transitions;
-         DROP INDEX IF EXISTS idx_requests_issue;",
-    )?;
-    for table in ["requests", "tool_calls", "notification_log"] {
-        if has_column(conn, table, "issue_id")? {
-            conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN issue_id"))?;
-        }
-    }
-    // A memory that waited for an issue can no longer be invalidated by it: mark it for review instead.
-    conn.execute_batch(
-        "UPDATE memories SET stale = 1 WHERE id IN (SELECT memory_id FROM memory_triggers WHERE target_kind = 'issue');
-         DELETE FROM memory_triggers WHERE target_kind = 'issue';",
-    )?;
-    for key in REMOVED_SETTINGS {
-        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
-    }
-    Ok(())
-}
-
-/// U1 (design-thread-unification 4.2): threads lose `kind`, places become the channel columns of threads and a
-/// `chat` place's tools a row of `tool_lists`. The old table is set aside as `threads_u1` like `m16_set_aside`
-/// (foreign keys off, so events, tasks, prefix_snapshots, journal, limit_waits and places keep referencing
-/// `threads`); the schema makes the new one and `u1_copy` moves the rows. `threads_u1` marks a migration a crash
-/// left half done.
-fn u1_set_aside(conn: &Connection) -> anyhow::Result<()> {
-    if !has_column(conn, "threads", "kind")? || has_table(conn, "threads_u1")? {
-        return Ok(());
-    }
-    conn.pragma_update(None, "foreign_keys", false)?;
-    conn.pragma_update(None, "legacy_alter_table", true)?;
-    let renamed = conn.execute_batch("ALTER TABLE threads RENAME TO threads_u1");
-    conn.pragma_update(None, "legacy_alter_table", false)?;
-    Ok(renamed?)
-}
-
-/// Moves the rows of `threads_u1` (ids, epochs, owners kept) with their place into the new threads, writes the
-/// default conversations into `bots.thread_id`, empties skill review threads and drops forget threads (there is
-/// no row pointing at them before U1), then drops `places` and `threads_u1`. Runs after `ADDED_COLUMNS`
-/// (`threads.bot_id`, `bots.thread_id`). A database from before places gets an empty one to join.
-fn u1_copy(conn: &Connection) -> anyhow::Result<()> {
-    if !has_table(conn, "threads_u1")? {
-        return Ok(());
-    }
-    if !has_table(conn, "places")? {
-        conn.execute_batch(
-            "CREATE TABLE places (id INTEGER PRIMARY KEY, bot_id INTEGER, thread_id INTEGER, platform TEXT,
-               kind TEXT, channel_id TEXT, name TEXT, tier TEXT)",
-        )?;
-    }
-    let mut chat: Vec<&str> = crate::discord::CHANNEL_DEFAULT.to_vec();
-    chat.sort_unstable();
-    let chat = serde_json::to_string(&chat)?;
-    conn.execute_batch(
-        "INSERT INTO threads(id, bot_id, epoch, platform, address, label, created_at)
-           SELECT t.id, t.bot_id, t.epoch,
-                  p.platform, p.bot_id || '/' || p.channel_id,
-                  CASE WHEN p.id IS NULL THEN ''
-                       WHEN p.kind = 'dm' THEN 'a direct message'
-                       WHEN trim(p.name) = '' THEN 'a channel of a server'
-                       ELSE '#' || ltrim(trim(p.name), '#') END,
-                  t.created_at
-           FROM threads_u1 t LEFT JOIN places p ON p.thread_id = t.id
-           ORDER BY t.id;
-         UPDATE bots SET thread_id = (SELECT MIN(id) FROM threads_u1 WHERE bot_id = bots.id AND kind = 'bot');
-         DELETE FROM events WHERE thread_id IN (SELECT id FROM threads_u1 WHERE kind = 'skill');
-         DELETE FROM prefix_snapshots WHERE thread_id IN (SELECT id FROM threads_u1 WHERE kind = 'skill');
-         DELETE FROM journal WHERE thread_id IN (SELECT id FROM threads_u1 WHERE kind = 'skill');
-         DELETE FROM limit_waits WHERE thread_id IN (SELECT id FROM threads_u1 WHERE kind = 'skill');
-         DELETE FROM threads WHERE id IN (SELECT id FROM threads_u1 WHERE kind = 'forget');",
-    )?;
-    conn.execute(
-        "INSERT INTO tool_lists(scope_kind, scope_id, tools)
-           SELECT 'thread', t.id, ?1
-           FROM threads_u1 t LEFT JOIN places p ON p.thread_id = t.id
-           WHERE t.kind = 'channel' AND p.tier IS NOT 'full'",
-        [chat],
-    )?;
-    conn.execute_batch("DROP TABLE places; DROP TABLE threads_u1;")?;
-    Ok(())
-}
-
 /// S4 (design-crate-split 6.3): the core tables that pointed at the app's tables (bots, projects, tasks, speakers) or
 /// held the app's names in a `CHECK` take the scope columns, and routines and queued inputs a thread. A foreign key
 /// or check cannot be altered, so each old table is set aside as `<table>_s3` like `m16_set_aside` (foreign keys
 /// off and the legacy rename, so the tables pointing at it keep pointing at the name the schema then gives the new
-/// one); `s4_copy` and `s4_copy_to_threads` move the rows over, ids kept. Their indexes, and the memories' FTS
+/// one); `s4_copy` and the app's `s4_copy_to_threads` move the rows over, ids kept. Their indexes, and the memories' FTS
 /// table and triggers, go first: the schema makes them again under the same names (the copy fills the index).
 /// A `<table>_s3` marks a migration a crash left half done.
-const S4_TABLES: [&str; 7] = [
+/// Core's; the app sets aside `routines` and `queued_inputs` (`app::schema`), which pointed at its bots.
+const S4_TABLES: [&str; 5] = [
     "memories",
     "memory_triggers",
     "skills",
     "skill_events",
     "skill_aliases",
-    "routines",
-    "queued_inputs",
 ];
 
 /// Whether `table` has the shape before S4 (a table that is not there has none).
@@ -408,9 +252,9 @@ fn before_s4(conn: &Connection, table: &str) -> anyhow::Result<bool> {
     })
 }
 
-fn s4_set_aside(conn: &Connection) -> anyhow::Result<()> {
+pub(crate) fn s4_set_aside(conn: &Connection, tables: &[&'static str]) -> anyhow::Result<()> {
     let mut old = Vec::new();
-    for table in S4_TABLES {
+    for &table in tables {
         if before_s4(conn, table)? && !has_table(conn, &format!("{table}_s3"))? {
             old.push(table);
         }
@@ -452,7 +296,7 @@ fn s4_set_aside(conn: &Connection) -> anyhow::Result<()> {
 
 /// `INSERT INTO to(cols) SELECT exprs FROM from` over the columns of `to`: `exprs` gives some of them, the others
 /// are copied when `from` has them and take their default when it does not (a table from before a column came).
-fn copy_columns(
+pub(crate) fn copy_columns(
     conn: &Connection,
     from: &str,
     to: &str,
@@ -492,8 +336,8 @@ fn or_null(conn: &Connection, table: &str, col: &str) -> anyhow::Result<String> 
 }
 
 /// Moves the rows of the memory and skill tables `s4_set_aside` put aside (6.3) and drops the old tables. A
-/// memory's scope: a speaker's when it had one, else a project's, else the bot's. Runs before `migrate`, so
-/// `m16_drop_issues` sees the triggers.
+/// memory's scope: a speaker's when it had one, else a project's, else the bot's. Core's migration runs before the
+/// app's, so `m16_drop_issues` sees the triggers.
 fn s4_copy(conn: &Connection) -> anyhow::Result<()> {
     if has_table(conn, "memories_s3")? {
         let speaker = or_null(conn, "memories_s3", "speaker_id")?;
@@ -578,28 +422,6 @@ fn s4_copy(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Moves the routines and queued inputs `s4_set_aside` put aside to their bot's default conversation (5.5) and
-/// drops the old tables. Runs after `u1_copy`, which gives a database from before it `bots.thread_id`.
-fn s4_copy_to_threads(conn: &Connection) -> anyhow::Result<()> {
-    for table in ["routines", "queued_inputs"] {
-        let old = format!("{table}_s3");
-        if has_table(conn, &old)? {
-            copy_columns(
-                conn,
-                &old,
-                table,
-                &[(
-                    "thread_id",
-                    "(SELECT thread_id FROM bots WHERE bots.id = bot_id)".into(),
-                )],
-                "WHERE (SELECT thread_id FROM bots WHERE bots.id = bot_id) IS NOT NULL ORDER BY id",
-            )?;
-            conn.execute_batch(&format!("DROP TABLE {old}"))?;
-        }
-    }
-    Ok(())
-}
-
 /// S4 (5.9): `requests` says what a request worked for as a scope: a project's when it had one, else the bot's;
 /// a request with no thread (an image) counts for its bot.
 /// Nothing points at these columns, so they are added, filled and dropped in place.
@@ -621,22 +443,6 @@ fn s4_requests(conn: &Connection) -> anyhow::Result<()> {
          ALTER TABLE requests DROP COLUMN bot_id;
          ALTER TABLE requests DROP COLUMN project_id;",
     )?;
-    Ok(())
-}
-
-/// Drops tables of unreleased drafts of the reports feature (a `questions` table, and `reports` with a `body`
-/// column) so the schema creates the current ones. They only ever held development data.
-/// ponytail: remove after the next release.
-fn drop_draft_reports(conn: &Connection) -> anyhow::Result<()> {
-    let draft: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info('reports') WHERE name = 'body'",
-        [],
-        |r| r.get(0),
-    )?;
-    if draft {
-        conn.execute_batch("DROP TABLE IF EXISTS report_items; DROP TABLE reports;")?;
-    }
-    conn.execute_batch("DROP TABLE IF EXISTS questions;")?;
     Ok(())
 }
 
@@ -757,26 +563,6 @@ fn memories_v2_copy(conn: &Connection) -> anyhow::Result<()> {
         ])?;
     }
     conn.execute_batch("DROP TABLE memories_v1")?;
-    Ok(())
-}
-
-fn migrate(conn: &Connection) -> anyhow::Result<()> {
-    for (table, column, decl) in ADDED_COLUMNS {
-        if !has_column(conn, table, column)? {
-            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
-        }
-    }
-    // The first SK-P1 marked reviews that might write a task's worktree; nothing writes one now.
-    if has_column(conn, "skill_reviews", "in_turn")? {
-        conn.execute_batch("ALTER TABLE skill_reviews DROP COLUMN in_turn")?;
-    }
-    conn.execute_batch("UPDATE bots SET sort_order = id WHERE sort_order = 0")?;
-    crate::roles::migrate_legacy(conn)?;
-    crate::reports::migrate_m12(conn)?;
-    m16_drop_issues(conn)?;
-    u1_copy(conn)?;
-    s4_copy_to_threads(conn)?;
-    s4_requests(conn)?;
     Ok(())
 }
 
@@ -970,7 +756,7 @@ mod tests {
     #[test]
     fn m16_finishes_after_a_crash_between_rename_and_copy() {
         let conn = m15_db();
-        super::m16_set_aside(&conn).unwrap();
+        crate::app::schema::m16_set_aside(&conn).unwrap();
         assert!(super::has_table(&conn, "threads_m15").unwrap());
         // The next start: nothing to set aside, the copy still runs.
         let db = super::Db::init(conn).unwrap();
@@ -1130,7 +916,7 @@ mod tests {
     #[test]
     fn u1_finishes_after_a_crash_between_rename_and_copy() {
         let conn = p6_db();
-        super::u1_set_aside(&conn).unwrap();
+        crate::app::schema::u1_set_aside(&conn).unwrap();
         assert!(super::has_table(&conn, "threads_u1").unwrap());
         // The next start: nothing to set aside, the copy still runs.
         let db = super::Db::init(conn).unwrap();
@@ -1362,7 +1148,8 @@ mod tests {
     #[test]
     fn s4_finishes_after_a_crash_between_rename_and_copy() {
         let conn = s3_db();
-        super::s4_set_aside(&conn).unwrap();
+        (super::CORE.before)(&conn).unwrap();
+        (crate::app::SCHEMA.before)(&conn).unwrap();
         assert!(
             super::has_table(&conn, "memories_s3").unwrap()
                 && !super::has_table(&conn, "memories").unwrap()
@@ -1436,17 +1223,33 @@ mod tests {
                 })
                 .collect()
         };
-        let s4 = S4Before::read(&Connection::open(&path).unwrap());
-        let mut tables: Option<Vec<(String, i64)>> = None;
+        let (s4, mut shape, mut tables) = {
+            let c = Connection::open(&path).unwrap();
+            // A copy S4 migrated already (the app ran it) has nothing of before S4 to check against.
+            let s4 = super::has_column(&c, "memories", "bot_id")
+                .unwrap()
+                .then(|| S4Before::read(&c));
+            // A copy of the current shape: the start changes neither a table nor a row (S6 split the schema).
+            let current = s4.is_none() && !super::has_column(&c, "threads", "kind").unwrap();
+            let (shape, tables) = (schema_sql(&c), table_counts(&c));
+            (s4, current.then_some(shape), current.then_some(tables))
+        };
         for _ in 0..2 {
             let db = super::Db::open(std::path::Path::new(&path)).unwrap();
-            s4.check(&db);
+            if let Some(s4) = &s4 {
+                s4.check(&db);
+            }
             // The second start changes nothing.
             let now = db.with(|c| Ok(table_counts(c))).unwrap();
             if let Some(first) = &tables {
                 assert_eq!(&now, first);
             }
             tables = Some(now);
+            let now = db.with(|c| Ok(schema_sql(c))).unwrap();
+            if let Some(first) = &shape {
+                assert_eq!(&now, first);
+            }
+            shape = Some(now);
             db.with(|c| {
                 let after: Vec<i64> = KEPT.iter().map(|t| count(c, t)).collect();
                 assert_eq!(before, after, "{KEPT:?}");
@@ -1483,6 +1286,16 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    /// Every table, index and trigger with its SQL, by name.
+    fn schema_sql(c: &Connection) -> Vec<(String, String, Option<String>)> {
+        c.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     }
 
     /// Every table's row count, by name.

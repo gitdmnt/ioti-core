@@ -4,6 +4,8 @@
 //! the unread count and the notifications). `Core::open` registers it, with the app's tools, until S8 moves it to
 //! src-tauri.
 
+pub(crate) mod schema;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -22,6 +24,8 @@ use crate::{
     judge, limits, memory, notify, now_ms, persona, roles, skills, skills_curate, tasks, thread,
     tools, unread,
 };
+
+pub(crate) use schema::SCHEMA;
 
 /// Registers the app's scope kinds (`bot`, `project`, and `speaker` until S7 moves it to ioti-discord), tools, turn
 /// setup, hooks and event handlers on a new Core.
