@@ -3,6 +3,7 @@
 task #293 の成果物である。
 task #298 で、crate を分ける設計 (`docs/design-crate-split.md`、以下「crate 分割の設計」) に合わせて、crate の名前、話者の台帳の持ち主、ツールの一覧の記述を直した。
 コードは変えていない。
+task #366 で P6c と P6d を実装し、実装で決めたことを 10 章に足した。
 読んだコードは `main` の b40e550 (P6 まで入った ioti-core) と、それを使う ioti app (`my-harness` の 1f3e788) の呼び出し側、および udamanami の棚卸し (`udamanami/docs/migration-inventory.md`、ca448b3) である。
 パスの書き方は `docs/design-multi-speaker.md` (以下「話者の設計書」) と同じにする。
 本文で「事実」として書くことはコードで確かめた。
@@ -678,3 +679,49 @@ core と同じワークスペースに置かず、別のリポジトリにする
 - 8 章の段階は、P6 と P7 の間に P6c と P6d が入り (7.2、7.3)、P7 以降は 7.4 の表のとおりに分かれる。
 
 話者の設計書の側には、この文書への参照と、上の読み替えに当たる箇所の注記だけを足した。
+
+## 10. 実装で決めたこと (P6c と P6d、task #366)
+
+P6c と P6d は crate 分割の設計の S7 として入った。
+この設計が決めていなかった細部と、この設計から変えた所を書く。
+
+### 10.1 置き場所
+
+- 入口の層は `core/src/platform.rs`、返事の組み立ては `core/src/reply.rs` (と `core/src/reply/embeds.rs`) にある。Discord の入口は `discord/` の crate (`ioti-discord`、lib 名 `ioti_discord`) にある。`cargo tree -p ioti-core` に twilight は出ない。
+- 報告カードとクイックフォームの投稿 (4.5 の `watch`) と、その文の組み立て (`form_questions`、`report_notice`、`form_notice`、`render_card_notice`) は、`platform.rs` でなく ioti app の側の `forms.rs` に置いた (`forms::post_in_chat`。`app::register` が起こす)。crate 分割の設計 4 章で `forms.rs` と `reports.rs` は ioti app のものなので、core の入口の層に置くと S8 でまた動かすことになるからである。送り先は入口の層の `platform::main_address` (会話が入口にあるときの入口の名前と宛先) で引き、`platform::send_text` で送る。
+- `Platform` の関数は 3 章のとおりボットの id を受ける。ボットの既定の会話の thread は、入口の層の中の一か所 (`platform.rs` の `main_thread`、`bots::get`) で引く。S8 でホストが渡す形に替えるときは、ここだけを直せばよい。
+- `turn_ended` は `turn_ended(core, bot_id, result, turn)` にした。呼ぶのは、ioti app の `TurnHooks::turn_ended` (既定の会話のときだけ) である。返事に出してよいファイルの作業ディレクトリ (`Roots::cwd`) は、ボットの行でなく `TurnSetup::cwd` から読む。
+- 4.7 の「core の中からの呼び出し」の書き直しは `platform::away`、`platform::turn_ended`、`platform::bot_changed` (登録した入口すべての `Platform::bot_changed`)、`platform::bot_removed` (入口すべての `Platform::bot_removed` と、そのボットの `main_reply_to` を消す) である。
+- `Core::discord_hook` の欄は `Core::platforms` (`platform::Platforms`、入口の表、フック、入力中の表示) になった。`DiscordHook` と `HookMessage` は消した (使っているホストはない)。
+- `ChannelKey` の項目は文字列 (`group`、`id`) にした。`Mode` は core の型で、Discord の設定の JSON と同じ綴り (`off`、`mention`、`listen`) で読み書きできる。設定の JSON の型 (`BotConfig`、`ChannelConfig`) は `ioti-discord` にあり、`BotConfig::audience` が `Audience` に写す。
+
+### 10.2 振り分けと受け取り
+
+- 振り分けの場合と結果は P6 のテストと1対1で同じである (`platform/tests.rs`)。Discord スレッドの規則の親からの引き継ぎ (4.2) は、`ChannelRef::parent` に値があるときだけ効く。Discord の発言からは親が分からないので、`ioti-discord` はまだ `parent` を入れない (P7 でチャンネルの情報を引くときに入れる)。`ChannelRef::name` も同じ理由でまだ空である。
+- 呼び名は、ボットのメンションを除いた本文の頭で見る。メンションで始まる発言はもともとメンションで呼ばれているので、結果は変わらない。
+- フックに見せる本文は、5 章のとおりボットのメンションを除いたものである。
+- 渡した発言の印 (`discord_state` の `last_message_id`) は、4.1 のとおり入口が落とさずに core に渡した発言すべてで進める。
+
+### 10.3 話者とロール
+
+- 話者の台帳に載せるのは、会話に届きうる発言の書き手だけにした。DM、公開のサーバー (`guilds`)、ボットへのメンションか返信のどれかである。それ以外 (公開でないサーバーで、ボットに向けていない発言) の書き手は台帳に書かず、`Author::speaker` は 0 で渡す。4.1 は渡す発言すべてを登録すると書いているが、GUILD_MESSAGES のインテントでは、ボットのいるサーバーのすべての発言が届く。会話に関わらない人の表示名を発言のたびに台帳に書くことになるので、避けた。いまの振り分けでは、この線の外の発言は `Ignore` になるか、フックにしか見えない。
+- 台帳への登録は `speakers::register` (なければ足し、あれば表示名と `last_seen_at` を書き直す) である。表示名は、サーバーのニックネーム、表示名 (`global_name`)、ユーザー名の順に、空でない最初のものである。
+- 書き手のロールは、発言の `member.roles` とサーバーの ID (`@everyone`) である。i64 に収まらない ID はログに出して捨てる。ロールは台帳に持たず、`ioti-discord` がプロセスの間だけ、Core と話者ごとに最後の発言のロールを覚える (`roles::seen`)。`discord_role` の種類は、ツールの一覧ではターンの話者それぞれのロールに `group = 話者の番号` を付けて返し、記憶ではターンの話者のロールを重ねずに返し、スキルでは何も返さない。前置きの順序は 45 (`speaker` の 40 の次)、前置きの記憶の節には出さない。名前 (`label`) はロールの ID の文字列である。GUILD_ROLE_DELETE を受けると `scopes::forget(("discord_role", id))` を呼ぶ。
+- いまの振り分けではチャンネルの会話がまだつながっていない (P7) ので、話者のいるターンはまだない。`discord_role` の種類を登録しても、ツールの定義、前置き、記憶のツールの説明は変わらない (`memory_add` が `discord_role` を出すのは、記憶に見えるロールがあるときだけである)。
+
+### 10.4 送る側
+
+- メインの会話の返信先は、設定 `main_reply_to` にボットの id ごとの `{"platform", "channel"}` で持つ (`platform::main_reply_to`、`set_main_reply_to`)。`ioti_discord::register` が、`main_reply_to` にそのボットの項目がなければ `discord_state` の `channel_id` を `<ボットの id>/<チャンネルの id>` の形で写し、写したあと `discord_state` から `channel_id` を消す。これで一度だけになる。再接続のあとの読み直し (`catch_up`) は、`main_reply_to` の Discord のチャンネルを読む。
+- 入力中の表示は、入口の層が thread ごとに覚える。メインの会話に入力を渡したときに `typing(at, true)`、`turn_ended`、入力を渡せなかったとき、会話の列の状態が `idle` か `blocked` になったとき (`turns.rs` の `Handle::set_status_if` が `platform::status_changed` を呼ぶ) に `typing(at, false)` を送る。止めたターンの終わりは、次の入力が待っていれば `waiting` になるので、表示は続く。Discord の側は 8 秒ごとの出し直しと 30 分の打ち切りだけを持ち、ボットの状態を見て止める判断 (20 秒たって `idle` か `blocked` なら止める) はなくした。
+- `fit` は返事を送る直前に `ioti-discord` が呼ぶ (`images::fitted`)。添付の名前は `reply::prepare` が画像の形式 (`ioti_router::sniff_image`) の拡張子で付け、縮めて形式が変わったときは入口が拡張子を付け直す。縮めても `MAX_FILE` に収まらない画像は、いままでは Markdown の画像のまま文に残ったが、いまは印の位置から外れて送られず、「送れなかった画像」の知らせに数える。8 MiB を超えて縮めても収まらない画像だけの違いである。画像でない添付 (埋め込みの長い文) は縮めない。
+
+### 10.5 4.7 の書き直し
+
+- `thread::last_user_input` は `origin NOT IN ('bot', 'system', 'note')`、`turns::send_channel_input` の origin はチャンネルの `platform` (`scopes::intern` で `&'static str` にする)、`forms::discord_hint` と `answer_from_discord` は `chat_hint` と `answer_from_chat` (判定は `origin != "human"`、`answered_via` には最新の発言の origin を書く) にした。ツールの答えと前置きの文は1バイトも変えていない。
+- 表にない所で、チャンネルの量の上限 (`channel::over`) が発言を `origin = 'discord'` で数えていたのを、その thread の `platform` と同じ origin で数える形にした。いまの値では同じ数になる。
+
+### 10.6 スキーマと起動
+
+- `speakers` の `CREATE` は `discord/schema/15_speakers.sql` にあり、`ioti_discord::SCHEMA` (名前 `discord`) で当てる。core は ioti-discord を名指しできないので、`Core::open` が他の crate のスキーマの並び (`hosts`) を受けるようにした。当てる順は core、`hosts`、ioti app (`app::SCHEMA`、S8 までは core の crate の中) である。crate 分割の設計 6.2 の `Core::open(.., setup, &[&ioti_discord::SCHEMA, &app::SCHEMA])` のうち、`setup` と `app::SCHEMA` を渡すのは S8 である。テストとホストの試験のために `Core::open_in_memory_with` も足した (`open_in_memory` は形を変えていない)。
+- ホストは `Core::open(.., &[&ioti_discord::SCHEMA])` の直後、ターンが動く前に `ioti_discord::register(&core)` を呼び、そのあとで `ioti_discord::start` を呼ぶ。`register` は入口と、範囲の種類 `speaker` と `discord_role` を登録し、返信先を一度だけ写す。`speaker` の種類はチャンネルのターンのツールの一覧を絞る安全装置でもあるので、ターンより後に登録すると、その間のターンで話者の一覧が効かない。そのため `start` (いまの ioti app では起動の最後) でなく、開いた直後に登録する。
+- core のテストは ioti-discord を使えないので、`agent::testutil` に代わりのもの (台帳の表の `SPEAKERS`、同じ見出しと規則の `speaker` の種類) を置き、`testutil::core` (ioti app の Core) が両方を入れる。ゴールデン (`u1_golden`、`s2_golden`) は一致したままである。

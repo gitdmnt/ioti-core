@@ -112,7 +112,7 @@ fn day_start(now: i64) -> i64 {
 }
 
 /// The limit a new message of `speaker` in the conversation on `thread_id` at `now` is past, if any: the messages
-/// already in the conversations with a channel (`events` with their speaker and origin `discord`) and the cost of
+/// already in the conversations with a channel (`events` with their speaker, from the channel's entrance) and the cost of
 /// their requests (`requests` of kind `channel`), counted over the Core (design-crate-split 5.6.4). Messages still
 /// waiting for the turn are not counted yet.
 pub fn over(
@@ -126,15 +126,16 @@ pub fn over(
     let (by_speaker, by_channel, cost) = core.db.with(|c| {
         let by_speaker: u32 = match speaker {
             Some(s) => c.query_row(
-                "SELECT COUNT(*) FROM events WHERE speaker_id = ?1 AND origin = 'discord' AND created_at > ?2
-                   AND thread_id IN (SELECT id FROM threads WHERE address IS NOT NULL)",
+                "SELECT COUNT(*) FROM events e JOIN threads t ON t.id = e.thread_id
+                 WHERE e.speaker_id = ?1 AND e.origin = t.platform AND e.created_at > ?2 AND t.address IS NOT NULL",
                 params![s, now - HOUR_MS],
                 |r| r.get(0),
             )?,
             None => 0,
         };
         let by_channel: u32 = c.query_row(
-            "SELECT COUNT(*) FROM events WHERE thread_id = ?1 AND origin = 'discord' AND created_at >= ?2",
+            "SELECT COUNT(*) FROM events WHERE thread_id = ?1 AND created_at >= ?2
+               AND origin = (SELECT platform FROM threads WHERE id = ?1)",
             params![thread_id, today],
             |r| r.get(0),
         )?;
