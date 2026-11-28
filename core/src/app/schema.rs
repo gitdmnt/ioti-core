@@ -94,6 +94,7 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
     }
     conn.execute_batch("UPDATE bots SET sort_order = id WHERE sort_order = 0")?;
     crate::roles::migrate_legacy(conn)?;
+    crate::roles::migrate_own_effort(conn)?;
     crate::reports::migrate_m12(conn)?;
     m16_drop_issues(conn)?;
     u1_copy(conn)?;

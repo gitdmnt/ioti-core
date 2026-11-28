@@ -58,6 +58,7 @@ impl Setup for App {
             name: bot.name,
             title: bot.title,
             model: bot.model,
+            effort: bot.effort,
             roles: bot.model_roles,
         })
     }

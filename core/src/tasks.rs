@@ -1928,8 +1928,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn role_sets_model_and_effort() {
-        let (core, _llm, _dir) =
-            testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(ioti_router::Catalog::from_models(vec![
+            testutil::model(200_000),
+            ioti_router::Model {
+                id: "sub".into(),
+                ..testutil::model(200_000)
+            },
+        ]));
+        let llm = Arc::new(ScriptedLlm::new((0..20).map(|_| ScriptedLlm::text(NOOP))));
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm, catalog).unwrap();
         let bot = new_bot(&core);
         let make = |role: Option<&str>, model: Option<&str>| {
             let input = TaskInput {
@@ -1950,6 +1958,7 @@ mod tests {
             &BotInput {
                 name: "Ann".into(),
                 model: "test/m".into(),
+                effort: Some(ioti_router::Effort::Medium),
                 model_roles: serde_json::from_value(
                     json!({"default": {"effort": "high"}, "fast": {"model": "test/m", "effort": "low"}}),
                 )
@@ -1958,6 +1967,12 @@ mod tests {
             },
         )
         .unwrap();
+        // No role: the `default` role, not the bot's own effort.
+        let t = make(None, None).unwrap();
+        assert_eq!(
+            (t.role.as_deref(), t.effort.as_deref()),
+            (Some("default"), Some("high"))
+        );
         let t = make(Some("slow"), None).unwrap();
         assert_eq!(
             (t.role.as_deref(), t.effort.as_deref()),
@@ -1969,6 +1984,31 @@ mod tests {
         assert_eq!(params.opts.reasoning, Some(ioti_router::Effort::Low));
         assert!(make(Some("nope"), None).is_err());
         assert!(make(Some("fast"), Some("test/missing")).is_err());
+        // A `default` model of its own: the sub-agents move, the bot's turns stay on its model.
+        let bot = bots::update(
+            &core,
+            bot.id,
+            &BotInput {
+                name: "Ann".into(),
+                model: "test/m".into(),
+                effort: Some(ioti_router::Effort::Medium),
+                model_roles: serde_json::from_value(json!({"default": {"model": "test/sub"}}))
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let t = make(None, None).unwrap();
+        assert_eq!(
+            (t.model.as_str(), t.effort.as_deref()),
+            ("test/sub", Some("medium"))
+        );
+        assert_eq!(make(Some("slow"), None).unwrap().model, "test/sub");
+        let setup = core.turn_setup(bot.thread_id).unwrap();
+        assert_eq!(
+            (setup.model.as_str(), setup.effort),
+            ("test/m", Some(ioti_router::Effort::Medium))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

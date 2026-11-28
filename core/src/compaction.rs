@@ -352,10 +352,7 @@ mod tests {
             &BotInput {
                 name: "Ann".into(),
                 model: "test/m".into(),
-                model_roles: serde_json::from_value(
-                    serde_json::json!({"default": {"effort": "high"}}),
-                )
-                .unwrap(),
+                effort: Some(ioti_router::Effort::High),
                 ..Default::default()
             },
         )

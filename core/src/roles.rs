@@ -18,7 +18,7 @@ pub const BUILTIN: [&str; 5] = [DEFAULT, "slow", SMOL, "image", JUDGE];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoleSpec {
-    /// `provider/id`; None = fall back. Always None for `default` (that is the bot's model).
+    /// `provider/id`; None = fall back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// None = fall back (and, at the end of the chain, no reasoning request).
@@ -45,11 +45,15 @@ pub fn decode(json: Option<&str>) -> Roles {
     .unwrap_or_default()
 }
 
-/// Validates a table from the bot editor: trimmed non-empty names, `provider/id` models. A `default`
-/// model is moved into the returned bot model (it is the same field); empty built-in entries are dropped.
+/// Validates the bot's model and a table from the bot editor: trimmed non-empty names, `provider/id` models.
+/// Empty built-in entries are dropped. Returns the table and the trimmed bot model.
 pub fn normalize(roles: &Roles, bot_model: &str) -> anyhow::Result<(Roles, String)> {
+    let model = bot_model.trim().to_string();
+    anyhow::ensure!(
+        model.contains('/'),
+        "model must be `provider/id`, got `{model}`"
+    );
     let mut out = Roles::new();
-    let mut model = bot_model.to_string();
     for (name, spec) in roles {
         let name = name.trim();
         anyhow::ensure!(!name.is_empty(), "role name is empty");
@@ -63,11 +67,6 @@ pub fn normalize(roles: &Roles, bot_model: &str) -> anyhow::Result<(Roles, Strin
                 m.contains('/'),
                 "role `{name}`: model must be `provider/id`, got `{m}`"
             );
-        }
-        if name == DEFAULT
-            && let Some(m) = spec.model.take()
-        {
-            model = m;
         }
         if BUILTIN.contains(&name) && spec == RoleSpec::default() {
             continue;
@@ -89,8 +88,14 @@ pub fn names(roles: &Roles) -> Vec<String> {
     out
 }
 
-/// Resolves `role` against `roles`; errors only for an unknown custom name.
-pub fn resolve_in(roles: &Roles, role: &str, bot_model: &str) -> anyhow::Result<Resolved> {
+/// Resolves `role` against `roles`, each field on its own: the role's, for `judge` then `smol`'s, then `default`'s
+/// (the sub-agents' role), then the bot's own (`bot_model`, `bot_effort`). Errors only for an unknown custom name.
+pub fn resolve_in(
+    roles: &Roles,
+    role: &str,
+    bot_model: &str,
+    bot_effort: Option<Effort>,
+) -> anyhow::Result<Resolved> {
     let spec = roles.get(role);
     anyhow::ensure!(
         spec.is_some() || BUILTIN.contains(&role),
@@ -108,18 +113,14 @@ pub fn resolve_in(roles: &Roles, role: &str, bot_model: &str) -> anyhow::Result<
         effort: spec
             .and_then(|s| s.effort)
             .or_else(|| smol.and_then(|s| s.effort))
-            .or_else(|| def.and_then(|s| s.effort)),
+            .or_else(|| def.and_then(|s| s.effort))
+            .or(bot_effort),
     })
 }
 
 /// `role` of `bot`.
 pub fn for_bot(bot: &Bot, role: &str) -> anyhow::Result<Resolved> {
-    resolve_in(&bot.model_roles, role, &bot.model)
-}
-
-/// Effort of the `default` role: a conversation's own turns use it.
-pub fn default_effort(roles: &Roles) -> Option<Effort> {
-    roles.get(DEFAULT).and_then(|s| s.effort)
+    resolve_in(&bot.model_roles, role, &bot.model, bot.effort)
 }
 
 /// Model and effort for one of the bot's internal background calls: the role's if its model is in the
@@ -130,18 +131,26 @@ pub fn model_for(
     role: &str,
     fallback: &ioti_router::Model,
 ) -> (ioti_router::Model, Option<Effort>) {
-    model_in(core, &bot.model_roles, &bot.model, role, fallback)
+    model_in(
+        core,
+        &bot.model_roles,
+        &bot.model,
+        bot.effort,
+        role,
+        fallback,
+    )
 }
 
-/// `model_for` with `roles` and `model` (a turn's `TurnSetup`).
+/// `model_for` with `roles`, `model` and `effort` (a turn's `TurnSetup`).
 pub fn model_in(
     core: &Core,
     roles: &Roles,
     model: &str,
+    effort: Option<Effort>,
     role: &str,
     fallback: &ioti_router::Model,
 ) -> (ioti_router::Model, Option<Effort>) {
-    resolve_in(roles, role, model)
+    resolve_in(roles, role, model, effort)
         .ok()
         .and_then(|r| Some((core.catalog.get(&r.model)?, r.effort)))
         .unwrap_or_else(|| (fallback.clone(), None))
@@ -161,8 +170,8 @@ pub fn background_opts(answer: u32, effort: Option<Effort>) -> ioti_router::Stre
 }
 
 /// One-time move of the global setting into every bot that has no table yet (`model_roles IS NULL`),
-/// then the setting is deleted. The global `default` model is not copied: the bot's own model is its
-/// default role. Roles that inherited the global default model get it written in, so they keep resolving
+/// then the setting is deleted. The global `default` model is not copied: the bot's own model was its
+/// default role then, and an unset `default` model still falls back to it. Roles that inherited the global default model get it written in, so they keep resolving
 /// to the same model.
 pub(crate) fn migrate_legacy(conn: &Connection) -> anyhow::Result<()> {
     let Some(json) = conn
@@ -206,13 +215,37 @@ pub(crate) fn migrate_legacy(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The bot's own effort leaves the `default` role, which becomes the sub-agents' only: the role's effort was
+/// both the conversation's and the sub-agents', so it is copied into the new `bots.effort` and both stay as they
+/// were. Runs once, when it adds the column (a new database has it from its `CREATE`).
+pub(crate) fn migrate_own_effort(conn: &Connection) -> anyhow::Result<()> {
+    if crate::db::has_column(conn, "bots", "effort")? {
+        return Ok(());
+    }
+    conn.execute_batch("ALTER TABLE bots ADD COLUMN effort TEXT")?;
+    let bots: Vec<(i64, Option<String>)> = {
+        let mut st = conn.prepare("SELECT id, model_roles FROM bots")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (id, json) in bots {
+        if let Some(e) = decode(json.as_deref()).get(DEFAULT).and_then(|s| s.effort) {
+            conn.execute(
+                "UPDATE bots SET effort = ?2 WHERE id = ?1",
+                rusqlite::params![id, e.as_str()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Role descriptions for task creation.
-pub fn describe(roles: &Roles, bot_model: &str) -> String {
+pub fn describe(roles: &Roles, bot_model: &str, bot_effort: Option<Effort>) -> String {
     names(roles)
         .iter()
         .filter(|n| n.as_str() != "image" && n.as_str() != JUDGE)
         .map(|n| {
-            let r = resolve_in(roles, n, bot_model).expect("listed names resolve");
+            let r = resolve_in(roles, n, bot_model, bot_effort).expect("listed names resolve");
             let effort = r.effort.map_or("default effort", effort_name);
             format!("{n} ({}, {effort})", r.model)
         })
@@ -270,26 +303,30 @@ mod tests {
     #[test]
     fn fallbacks() {
         let mut roles = Roles::new();
-        // Nothing configured: the bot's model, no effort.
-        let r = resolve_in(&roles, "slow", "a/bot").unwrap();
+        // Nothing configured: the bot's own model and effort, `default` included.
+        let r = resolve_in(&roles, "slow", "a/bot", None).unwrap();
         assert_eq!(r.model, "a/bot");
         assert_eq!(r.effort, None);
-        assert!(resolve_in(&roles, "nope", "a/bot").is_err());
+        let own = |n| resolve_in(&Roles::new(), n, "a/bot", Some(Effort::Xhigh)).unwrap();
+        assert_eq!(own(DEFAULT).effort, Some(Effort::Xhigh));
+        assert_eq!(own(JUDGE).effort, Some(Effort::Xhigh));
+        assert!(resolve_in(&roles, "nope", "a/bot", None).is_err());
 
         roles.insert(DEFAULT.into(), spec(Some("a/def"), Some(Effort::Medium)));
         roles.insert("smol".into(), spec(Some("a/mini"), None));
         roles.insert("deep".into(), spec(None, Some(Effort::High)));
         roles.insert("slow".into(), spec(Some("  "), None));
-        // The default model moves into the bot's model; empty built-ins are dropped.
-        let (roles, bot_model) = normalize(&roles, "a/bot").unwrap();
-        assert_eq!(bot_model, "a/def");
-        assert_eq!(roles[DEFAULT], spec(None, Some(Effort::Medium)));
+        // The default role keeps its model apart from the bot's; empty built-ins are dropped.
+        let (roles, bot_model) = normalize(&roles, " a/bot ").unwrap();
+        assert_eq!(bot_model, "a/bot");
+        assert_eq!(roles[DEFAULT], spec(Some("a/def"), Some(Effort::Medium)));
         assert!(!roles.contains_key("slow"));
-        let got = |n| resolve_in(&roles, n, &bot_model).unwrap();
+        let got = |n| resolve_in(&roles, n, &bot_model, Some(Effort::Low)).unwrap();
         let want = |m: &str, effort| Resolved {
             model: m.into(),
             effort,
         };
+        assert_eq!(got(DEFAULT), want("a/def", Some(Effort::Medium)));
         assert_eq!(got("slow"), want("a/def", Some(Effort::Medium)));
         assert_eq!(got("smol"), want("a/mini", Some(Effort::Medium)));
         assert_eq!(got("deep"), want("a/def", Some(Effort::High)));
@@ -297,7 +334,8 @@ mod tests {
             names(&roles),
             ["default", "slow", "smol", "image", "judge", "deep"].map(String::from)
         );
-        let d = describe(&roles, &bot_model);
+        let d = describe(&roles, &bot_model, Some(Effort::Low));
+        assert!(d.contains("default (a/def, medium)"), "{d}");
         assert!(d.contains("smol (a/mini, medium)"), "{d}");
         assert!(!d.contains("image"), "{d}");
 
@@ -307,13 +345,15 @@ mod tests {
         };
         assert!(bad(" ", "a/m"));
         assert!(bad("x", "nomodel"));
+        assert!(bad(DEFAULT, "nomodel"));
+        assert!(normalize(&Roles::new(), "nomodel").is_err());
     }
 
     #[test]
     fn judge_inherits_each_field_from_smol_then_default() {
         let mut roles = Roles::new();
         assert_eq!(
-            resolve_in(&roles, JUDGE, "a/bot").unwrap(),
+            resolve_in(&roles, JUDGE, "a/bot", None).unwrap(),
             Resolved {
                 model: "a/bot".into(),
                 effort: None
@@ -322,7 +362,7 @@ mod tests {
         roles.insert(DEFAULT.into(), spec(None, Some(Effort::High)));
         roles.insert(SMOL.into(), spec(Some("a/smol"), Some(Effort::Low)));
         assert_eq!(
-            resolve_in(&roles, JUDGE, "a/bot").unwrap(),
+            resolve_in(&roles, JUDGE, "a/bot", None).unwrap(),
             Resolved {
                 model: "a/smol".into(),
                 effort: Some(Effort::Low)
@@ -330,7 +370,7 @@ mod tests {
         );
         roles.insert(JUDGE.into(), spec(Some("a/judge"), None));
         assert_eq!(
-            resolve_in(&roles, JUDGE, "a/bot").unwrap(),
+            resolve_in(&roles, JUDGE, "a/bot", None).unwrap(),
             Resolved {
                 model: "a/judge".into(),
                 effort: Some(Effort::Low)
@@ -338,10 +378,10 @@ mod tests {
         );
         roles.get_mut(SMOL).unwrap().effort = None;
         assert_eq!(
-            resolve_in(&roles, JUDGE, "a/bot").unwrap().effort,
+            resolve_in(&roles, JUDGE, "a/bot", None).unwrap().effort,
             Some(Effort::High)
         );
-        assert!(!describe(&roles, "a/bot").contains("judge"));
+        assert!(!describe(&roles, "a/bot", None).contains("judge"));
     }
 
     #[test]
@@ -363,14 +403,14 @@ mod tests {
             let roles = |i: usize| decode(Some(&rows[i].1));
             let same = roles(0);
             assert_eq!(same[DEFAULT], spec(None, Some(Effort::Medium)));
-            assert_eq!(resolve_in(&same, "slow", "a/opus").unwrap().model, "a/opus");
+            assert_eq!(resolve_in(&same, "slow", "a/opus", None).unwrap().model, "a/opus");
             assert!(!same.contains_key("image"));
             // A bot on another model keeps the global default model for roles that inherited it.
             let other = roles(1);
             assert_eq!(other["slow"], spec(Some("a/opus"), Some(Effort::Low)));
             assert_eq!(other["smol"], spec(Some("a/mini"), None));
             assert_eq!(other["image"], spec(Some("a/opus"), None));
-            assert_eq!(resolve_in(&other, DEFAULT, "a/sonnet").unwrap().model, "a/sonnet");
+            assert_eq!(resolve_in(&other, DEFAULT, "a/sonnet", None).unwrap().model, "a/sonnet");
             let left: i64 = c.query_row(
                 "SELECT COUNT(*) FROM settings WHERE key = 'model_roles'",
                 [],
@@ -380,5 +420,83 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn own_effort_is_copied_out_of_the_default_role_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ioti.db");
+        let rows = |db: &crate::db::Db, effort: &str| {
+            db.with(|c| {
+                Ok(c.prepare(&format!(
+                    "SELECT model, {effort}, model_roles FROM bots ORDER BY id"
+                ))?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+        };
+        let before = {
+            let db = crate::db::Db::open(&path).unwrap();
+            db.with(|c| {
+                // A database from before `bots.effort`.
+                c.execute_batch(
+                    r#"ALTER TABLE bots DROP COLUMN effort;
+                       INSERT INTO bots(name, model, created_at, model_roles) VALUES
+                         ('high', 'a/opus', 0, '{"default":{"effort":"high"},"smol":{"model":"a/mini","effort":"low"}}'),
+                         ('none', 'a/opus', 0, '{"slow":{"effort":"medium"}}'),
+                         ('null', 'a/opus', 0, NULL);"#,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            rows(&db, "NULL")
+                .into_iter()
+                .map(|(m, _, r)| {
+                    let r = decode(r.as_deref());
+                    // Before, the conversation ran on the bot's model with the default role's effort.
+                    let own = Resolved {
+                        model: m.clone(),
+                        effort: r.get(DEFAULT).and_then(|s| s.effort),
+                    };
+                    let subs: Vec<_> = [DEFAULT, "slow", SMOL, JUDGE]
+                        .map(|n| resolve_in(&r, n, &m, None).unwrap())
+                        .into();
+                    (own, subs)
+                })
+                .collect::<Vec<_>>()
+        };
+        let db = crate::db::Db::open(&path).unwrap();
+        let after = rows(&db, "effort");
+        assert_eq!(after[0].1.as_deref(), Some("high"));
+        assert_eq!(after[1].1, None);
+        assert_eq!(after[2].1, None);
+        for ((own, subs), (m, effort, r)) in before.iter().zip(&after) {
+            let effort = effort.as_deref().and_then(parse_effort);
+            assert_eq!(
+                own,
+                &Resolved {
+                    model: m.clone(),
+                    effort
+                }
+            );
+            let r = decode(r.as_deref());
+            let now: Vec<_> = [DEFAULT, "slow", SMOL, JUDGE]
+                .map(|n| resolve_in(&r, n, m, effort).unwrap())
+                .into();
+            assert_eq!(subs, &now);
+        }
+        // Once: a later start keeps an effort set since.
+        db.with(|c| Ok(c.execute_batch("UPDATE bots SET effort = 'low' WHERE name = 'high'")?))
+            .unwrap();
+        drop(db);
+        let db = crate::db::Db::open(&path).unwrap();
+        assert_eq!(rows(&db, "effort")[0].1.as_deref(), Some("low"));
     }
 }

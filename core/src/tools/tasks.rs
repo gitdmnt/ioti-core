@@ -466,7 +466,7 @@ impl Tool for Orchestrate {
                      `slow` for hard reasoning or design; otherwise omit.",
                     self.description(),
                     bots::get(&self.core, self.bot_id)
-                        .map(|b| roles::describe(&b.model_roles, &b.model))
+                        .map(|b| roles::describe(&b.model_roles, &b.model, b.effort))
                         .unwrap_or_else(|e| format!("unavailable ({e:#})"))
                 ),
                 _ => self.description().into(),

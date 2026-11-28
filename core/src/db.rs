@@ -1281,9 +1281,29 @@ mod tests {
                 .unwrap()
                 .then(|| S4Before::read(&c));
             // A copy of the current shape: the start changes neither a table nor a row (S6 split the schema).
-            let current = s4.is_none() && !super::has_column(&c, "threads", "kind").unwrap();
+            let current = s4.is_none()
+                && !super::has_column(&c, "threads", "kind").unwrap()
+                && super::has_column(&c, "bots", "effort").unwrap();
             let (shape, tables) = (schema_sql(&c), table_counts(&c));
             (s4, current.then_some(shape), current.then_some(tables))
+        };
+        // Before `bots.effort`, the default role's effort was the bot's own too (`roles::migrate_own_effort`).
+        let own_effort = |c: &Connection, column: &str| -> Vec<(i64, Option<String>)> {
+            c.prepare(&format!("SELECT id, {column} FROM bots ORDER BY id"))
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let efforts = {
+            let c = Connection::open(&path).unwrap();
+            let column = if super::has_column(&c, "bots", "effort").unwrap() {
+                "effort"
+            } else {
+                "json_extract(model_roles, '$.default.effort')"
+            };
+            own_effort(&c, column)
         };
         for _ in 0..2 {
             let db = super::Db::open(std::path::Path::new(&path)).unwrap();
@@ -1301,6 +1321,8 @@ mod tests {
                 assert_eq!(&now, first);
             }
             shape = Some(now);
+            db.with(|c| Ok(assert_eq!(own_effort(c, "effort"), efforts)))
+                .unwrap();
             db.with(|c| {
                 let after: Vec<i64> = KEPT.iter().map(|t| count(c, t)).collect();
                 assert_eq!(before, after, "{KEPT:?}");

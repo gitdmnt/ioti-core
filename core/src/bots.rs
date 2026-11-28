@@ -68,8 +68,10 @@ pub struct Bot {
     /// When set, the bot's own thread is a pure orchestrator (memory and task tools only, the M9 default
     /// design) and `tools` apply to its tasks only.
     pub tools_tasks_only: bool,
-    /// Model roles (`roles.rs`). `model` is the `default` role's model; the table holds its effort and the
-    /// other roles.
+    /// Reasoning effort of the bot's own turns; None = no reasoning request.
+    pub effort: Option<ioti_router::Effort>,
+    /// Model roles of its sub-agents and background calls (`roles.rs`); `default` is a task's without a role.
+    /// What a role leaves unset falls back to `model` and `effort`.
     pub model_roles: roles::Roles,
     /// idle|thinking|working|waiting|blocked|limited (waiting for a usage limit to reset, `limits.rs`)
     pub status: String,
@@ -93,12 +95,13 @@ pub struct BotInput {
     pub tools: Vec<String>,
     #[serde(default)]
     pub tools_tasks_only: bool,
-    /// A `default` model here replaces `model` (same field).
+    #[serde(default)]
+    pub effort: Option<ioti_router::Effort>,
     #[serde(default)]
     pub model_roles: roles::Roles,
 }
 
-const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only, b.model_roles, b.avatar_subject, b.unread
+const SELECT: &str = "SELECT b.id, b.name, b.title, b.avatar, b.role_prompt, b.model, b.tools, b.status, t.id, b.created_at, b.tools_tasks_only, b.model_roles, b.avatar_subject, b.unread, b.effort
      FROM bots b JOIN threads t ON t.id = b.thread_id";
 
 fn row(r: &Row) -> rusqlite::Result<Bot> {
@@ -120,17 +123,17 @@ fn row(r: &Row) -> rusqlite::Result<Bot> {
         tools_tasks_only: r.get(10)?,
         model_roles: roles::decode(r.get::<_, Option<String>>(11)?.as_deref()),
         unread: r.get(13)?,
+        effort: r
+            .get::<_, Option<String>>(14)?
+            .as_deref()
+            .and_then(roles::parse_effort),
     })
 }
 
 /// Columns derived from the input: (tools JSON, model, model_roles JSON).
 fn validate(input: &BotInput) -> anyhow::Result<(String, String, String)> {
     anyhow::ensure!(!input.name.trim().is_empty(), "bot name is empty");
-    let (model_roles, model) = roles::normalize(&input.model_roles, input.model.trim())?;
-    anyhow::ensure!(
-        model.contains('/'),
-        "model must be `provider/id`, got `{model}`"
-    );
+    let (model_roles, model) = roles::normalize(&input.model_roles, &input.model)?;
     let known = tools::names();
     if let Some(bad) = input.tools.iter().find(|t| !known.contains(t)) {
         anyhow::bail!("unknown tool `{bad}`; valid: {}", known.join(", "));
@@ -147,16 +150,20 @@ pub fn create(core: &Core, input: &BotInput) -> anyhow::Result<Bot> {
     // dedicated template instead, store it under a settings key (register it in KEYS in
     // src-tauri/src/commands/settings.rs) and read that here.
     let mut input = input.clone();
-    if input.model_roles.is_empty() {
-        input.model_roles = get(core, 1).map(|b| b.model_roles).unwrap_or_default();
+    if input.model_roles.is_empty()
+        && let Ok(first) = get(core, 1)
+    {
+        input.model_roles = first.model_roles;
+        // The table used to hold the bot's own effort too (`roles::migrate_own_effort`): it comes along.
+        input.effort = input.effort.or(first.effort);
     }
     let input = &input;
     let (tools, model, model_roles) = validate(input)?;
     let id = core.db.with(|c| {
         let tx = c.transaction()?;
         tx.execute(
-            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, tools_tasks_only, model_roles, created_at, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM bots))",
-            params![input.name.trim(), input.title, input.avatar, input.role_prompt, model, tools, input.tools_tasks_only, model_roles, now_ms()],
+            "INSERT INTO bots(name, title, avatar, role_prompt, model, tools, tools_tasks_only, model_roles, created_at, sort_order, effort) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM bots), ?10)",
+            params![input.name.trim(), input.title, input.avatar, input.role_prompt, model, tools, input.tools_tasks_only, model_roles, now_ms(), input.effort.map(roles::effort_name)],
         )?;
         let id = tx.last_insert_rowid();
         // The default conversation: no channel, no tool list (design-thread-unification 3.4.4).
@@ -217,8 +224,8 @@ pub fn update(core: &Core, id: i64, input: &BotInput) -> anyhow::Result<Bot> {
     let (tools, model, model_roles) = validate(input)?;
     let n = core.db.with(|c| {
         Ok(c.execute(
-            "UPDATE bots SET name = ?1, title = ?2, avatar = ?3, role_prompt = ?4, model = ?5, tools = ?6, tools_tasks_only = ?7, model_roles = ?8 WHERE id = ?9",
-            params![input.name.trim(), input.title, input.avatar, input.role_prompt, model, tools, input.tools_tasks_only, model_roles, id],
+            "UPDATE bots SET name = ?1, title = ?2, avatar = ?3, role_prompt = ?4, model = ?5, tools = ?6, tools_tasks_only = ?7, model_roles = ?8, effort = ?10 WHERE id = ?9",
+            params![input.name.trim(), input.title, input.avatar, input.role_prompt, model, tools, input.tools_tasks_only, model_roles, id, input.effort.map(roles::effort_name)],
         )?)
     })?;
     anyhow::ensure!(n == 1, "bot {id} does not exist");
@@ -1292,8 +1299,7 @@ fn turn_opts(setup: &TurnSetup, thread_id: i64) -> StreamOptions {
     StreamOptions {
         session_id: Some(format!("thread-{thread_id}")),
         message_cache: Some(ioti_router::CacheTtl::Short),
-        // The conversation's turns run as its `default` role: `setup.model` plus the role's effort.
-        reasoning: roles::default_effort(&setup.roles),
+        reasoning: setup.effort,
         // SOUL.md again at the end of every request: see `persona::render_soul_reminder`.
         tail_reminder: Some(persona::render_soul_reminder(&persona::read_soul_file(
             &setup.soul,
@@ -1797,8 +1803,14 @@ async fn maintain(
     if let Some(turn) = turn {
         // Own prompts (no shared cache), so they run on the cheap role (model and effort). Compaction below
         // stays on the turn's model and request options: it reuses the warm conversation cache.
-        let (smol, effort) =
-            roles::model_in(&core, &setup.roles, &setup.model, roles::SMOL, &model);
+        let (smol, effort) = roles::model_in(
+            &core,
+            &setup.roles,
+            &setup.model,
+            setup.effort,
+            roles::SMOL,
+            &model,
+        );
         // A channel's turn never writes USER.md (design-multi-speaker 4.4).
         if let Err(e) = memory::update_pass_in(&core, bot.id, h.channel, &smol, effort, &turn).await
         {
@@ -2397,6 +2409,21 @@ for line in sys.stdin:
             get(&core, first.id).unwrap().model_roles
         );
         assert!(!copied.model_roles.is_empty());
+        // The bot's own effort comes along with the table it used to be part of.
+        update(
+            &core,
+            first.id,
+            &BotInput {
+                effort: Some(ioti_router::Effort::High),
+                ..mk(
+                    "A",
+                    serde_json::json!({"smol": {"model": "test/s"}, "default": {"effort": "low"}}),
+                )
+            },
+        )
+        .unwrap();
+        let copied = create(&core, &mk("B2", serde_json::json!({}))).unwrap();
+        assert_eq!(copied.effort, Some(ioti_router::Effort::High));
         let own = create(
             &core,
             &mk("C", serde_json::json!({"slow": {"model": "test/x"}})),
@@ -2413,6 +2440,7 @@ for line in sys.stdin:
         let input = BotInput {
             name: "Bo".into(),
             model: "test/m".into(),
+            effort: Some(ioti_router::Effort::Low),
             model_roles: serde_json::from_value(serde_json::json!({
                 "default": {"model": "test/other", "effort": "high"},
                 "smol": {"model": "test/m", "effort": "low"},
@@ -2422,12 +2450,18 @@ for line in sys.stdin:
             ..Default::default()
         };
         let bot = create(&core, &input).unwrap();
-        // The default role's model is the bot's model, stored once.
-        assert_eq!(bot.model, "test/other");
-        assert_eq!(bot.model_roles[roles::DEFAULT].model, None);
+        // The bot's own model and effort and the `default` role (its sub-agents') are kept apart.
+        assert_eq!(bot.model, "test/m");
+        assert_eq!(bot.effort, Some(ioti_router::Effort::Low));
         assert_eq!(
-            turn_opts(&core.turn_setup(bot.thread_id).unwrap(), bot.thread_id).reasoning,
-            Some(ioti_router::Effort::High)
+            bot.model_roles[roles::DEFAULT].model.as_deref(),
+            Some("test/other")
+        );
+        let setup = core.turn_setup(bot.thread_id).unwrap();
+        assert_eq!(setup.model, "test/m");
+        assert_eq!(
+            turn_opts(&setup, bot.thread_id).reasoning,
+            Some(ioti_router::Effort::Low)
         );
         let setup = core.turn_setup(plain.thread_id).unwrap();
         assert_eq!(turn_opts(&setup, plain.thread_id).reasoning, None);
@@ -2439,6 +2473,18 @@ for line in sys.stdin:
                 effort: Some(ioti_router::Effort::High)
             }
         );
+        // Without a `default` role the sub-agents run as the bot itself.
+        let mut own = input.clone();
+        own.model_roles.remove(roles::DEFAULT);
+        let own = update(&core, bot.id, &own).unwrap();
+        assert_eq!(
+            roles::for_bot(&own, "scribe").unwrap(),
+            roles::Resolved {
+                model: "test/m".into(),
+                effort: Some(ioti_router::Effort::Low)
+            }
+        );
+        let bot = update(&core, bot.id, &input).unwrap();
         assert!(roles::for_bot(&plain, "scribe").is_err());
         let def = |b: &Bot| {
             let tools = testutil::tools(&core, b.id);

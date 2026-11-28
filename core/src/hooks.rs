@@ -25,6 +25,9 @@ pub struct TurnSetup {
     pub role_prompt: String,
     /// provider/id
     pub model: String,
+    /// Reasoning effort of the turns; None = no reasoning request.
+    pub effort: Option<ioti_router::Effort>,
+    /// The bot's model roles, for the background calls around the turns.
     pub roles: roles::Roles,
     /// SOUL.md.
     pub soul: PathBuf,
