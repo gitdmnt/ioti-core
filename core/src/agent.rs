@@ -1054,7 +1054,6 @@ pub mod testutil {
 
     /// The tools a Discord channel starts with (ioti-discord's `CHANNEL_DEFAULT`), for core's tests.
     pub const CHANNEL_TOOLS: &[&str] = &[
-        "conversation_search",
         "memory_add",
         "memory_get",
         "memory_remove",
