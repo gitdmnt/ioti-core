@@ -372,7 +372,7 @@ pub(crate) fn turn_ended(core: &Arc<Core>, thread_id: i64, result: Option<(&str,
 3. `route` で行き先を決める。
 4. 組み込みコマンド (`slash::builtin`) なら、書き手が持ち主 (`Audience::owners`) のときだけ、`CommandCx` (crate 分割の設計 5.4.5) を渡して実行し、答えを同じチャンネルに送る。`CommandCx::default_scope` は振り分け先の thread の範囲で、`Channel` ならそのチャンネルの thread (`thread::ensure_channel` で得たもの)、`Main` なら既定の会話の thread である。範囲を省いた `/tool` はここに効く。持ち主でない人の組み込みコマンドは、ふつうの発言として次の手順へ進む (話者の設計書 5.3)。
 5. 添付の画像を取りに行く (モデルが画像を受けるとき)。
-6. 行き先へ渡す。`Main` は `bots::send_user_input` (origin は入口の名前)、`Channel` は `bots::send_channel_input` (P7。U1 の前の名前は `send_place_input`)、`Ambient` は呼ばれていない発言のバッファ (P8)。
+6. 行き先へ渡す。`Main` は `bots::send_user_input` (origin は入口の名前)、`Channel` は `bots::send_channel_input` (P7。U1 の前の名前は `send_place_input`)、`Ambient` は呼ばれていない発言のバッファ (P8。次にチャンネルの会話へ渡す入力に、届いた順に入る)。
 7. 取れなかった画像やスキルの誤りの知らせを同じチャンネルに送る。
 
 話者の設計書で「Discord の受け口 (`inbox`) で行う」とした待ち合わせ (3.4) と、呼ばれていない発言のバッファ (3.6) も `receive` の側 (core) で持つ。
@@ -590,6 +590,9 @@ P8 の再接続の読み直しには一つ注意がある。
 4.1 のとおり入口は渡した発言の印を進めるので、再起動で消えた呼ばれていない発言のバッファを読み直しで取り戻すには、印より前の発言を「文脈だけ」として渡す区別が要る。
 いまは使う所がないので、`Incoming` には足さない。
 P8 でバッファを取り戻す方法を決めるときに、その区別を足すか、バッファを取り戻さないかを決める。
+P8 で、取り戻さないと決めた (`Incoming` に区別は足さない)。
+接続が切れていた間に書かれた発言は印より後なので、読み直しでそのまま届き、バッファに入る。
+理由と細部は話者の設計書の P8 にある。
 
 ### 7.5 この順にする理由
 
