@@ -593,10 +593,10 @@ core は初期の一覧を持たない。
 - **ioti-discord のチャンネルの thread**：ioti-discord の定数 `CHANNEL_DEFAULT` を書く。中身は thread の設計書 3.4.4 の `tools::CHANNEL_DEFAULT` と同じ (`memory_add`、`memory_get`、`memory_remove`、`memory_search`、`memory_update`、`skill`、`web_fetch`、`web_search`)。`thread::ensure_channel` に初期の一覧を引数で渡す。
 - **タスクと振り返りの thread**：書かない。これらのツールは ioti app のタスクの実行が組む (5.1)。
 
-`bots.tools` と `tools_tasks_only` (ボットの設定のコーディングのツール) は、ioti app のボットの設定として残る。
-タスクのツールにはいまのまま効く。
-ボットの会話のツールには、ioti app がボットの設定を変えたときに `("bot", id)` の一覧を書いて効かせる。
-`bots.tools` が空 (全部) で `tools_tasks_only` が 0 なら一覧を書かず、そうでなければ「レジストリの名前から、選ばれていないコーディングのツールを除いた一覧」を書く。
+`bots.tools` と `tools_tasks_only` (ボットの設定のコーディングのツール) は、ioti app のボットの設定として残り、ツールの一覧には移さない。
+タスクのツールにも、ボットの会話のツールにも、いまのまま `bots::bot_allows` が `for_turn` の後で効かせる。
+S8 でボットのモジュールを ioti app に移すときも、この絞り方を一緒に移すだけで形は変えない。
+一覧に書かない理由は、一覧が天井として効くため、チャンネルの会話が設定によらず持つ `web_search` と `web_fetch` (thread の設計書 4.5) まで消え、一覧を書いた後に登録したツールや MCP の名前も入らなくなって、挙動が変わるからである。
 
 #### 5.4.8 U1 との関係
 
@@ -984,7 +984,7 @@ U1 を先に入れ、そのときに 5.4.8 のとおり `threads.tools` でな�
   - `set` が epoch を進める thread は、すべての会話について、話者のいないターンで種類の `visible(.., Use::Tools)` がその ID を返すものである。`all` は全部の会話、`bot` はそのボットの会話、`thread` はその会話になり、`speaker` は話者のいないターンで何も返さないので進めない。作業の thread (タスク、振り返り) はツールを一覧で決めない (5.4.7) ので数えない。
   - `tools::Turn` に `speakers` (そのターンの入力の話者) を足した。チャンネルの会話で、`Input::User` の書き手と発言の印に出る話者を集める。`speaker` の種類は `Use::Tools` でこれを返す。定義は `speakers` が空のターンで決め、話者のいるターンで許されないツールは、MCP のものも含めて `tools::Refused` で包む (5.4.3)。
   - `group` の和集合は、同じ `group` の一覧を先に合わせ (一つでも一覧がなければ制限なし)、そのあとで残りと積集合を取る。`discord_role` はまだないので、テストの中で `group` を付ける種類を登録して確かめた。
-  - ボットの設定 (`Bot.tools`、`tools_tasks_only`) は `("bot", id)` の一覧に移さず、`bots::bot_allows` が `for_turn` の後で効かせるまま残した。5.4.7 のとおり一覧に書くと、チャンネルの会話が設定によらず持つ `web_search` と `web_fetch` (thread の設計書 4.5) も天井の一覧で消え、一覧を書いた後に登録したツールや MCP の名前も入らなくなり、挙動が変わるからである。`bot` の種類は `Use::Tools` でそのボットを返すので、`("bot", id)` の一覧は `/tool` で書けば効く。
+  - ボットの設定 (`Bot.tools`、`tools_tasks_only`) は `("bot", id)` の一覧に移さず、`bots::bot_allows` が `for_turn` の後で効かせるまま残した (5.4.7)。`bot` の種類は `Use::Tools` でそのボットを返すので、`("bot", id)` の一覧は `/tool` で書けば効く。
   - `slash::CommandCx` は `thread_id`、`owner`、`default_scope` を持ち、`CommandCx::owner_in(thread_id)` が持ち主の、その thread を既定にする文脈を作る。`slash::run` は `&CommandCx` を、`run_in_channel` は `&CommandCx` と文を受ける。ioti app が使う `slash::submit(core, bot_id, text)` は形を変えず、ボットの既定の会話の thread を既定の範囲にする (5.4.5 の `submit(core, cx, text)` にするのは、ioti app が既定の範囲を選ぶようになったとき)。Discord の持ち主の DM (`Route::Main`) も既定の会話の thread を既定にする。
   - `/tool` の形：`all` は番号を省ける。`/tool <種類> <番号>` だけならその範囲の一覧を見せる。`add` と `remove` は名前を複数受ける。足せる名前は、打った会話の話者のいないターンで `ToolRegistry::names` が返すもの (登録した名前と、そのとき出どころが返した名前) で、`remove` は一覧にある名前ならレジストリから消えた名前も消せる。`/tool` だけなら、その会話で定義に出るツール (`bots::conversation_tool_names`、ボットの設定も含む) と、効いた一覧を範囲ごとに並べる。チャンネルを持つ thread の範囲に足したときは thread の設計書 3.4.6 の警告を、`all` を変えたときは全部の会話に効くことを添える。
   - 答えは `slash::Done::Tool { text }` で、文はアプリの言語 (`i18n::lang`) の `Msg::Tool*` から作る。モデルを呼ばず、thread にも入れない。
