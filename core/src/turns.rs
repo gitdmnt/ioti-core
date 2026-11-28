@@ -2348,8 +2348,8 @@ mod tests {
                 c.execute(
                     "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?4, 0, 0)",
+                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
+                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?4, 0, 0, 16)",
                     params![crate::now_ms(), other.thread_id, bot.id, channel::LIMITS.cost_per_day],
                 )?;
                 Ok(())

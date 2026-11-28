@@ -614,14 +614,14 @@ mod tests {
             .db
             .with(|c| {
                 Ok(c.query_row(
-                    "SELECT provider, thread_id, input_tokens, cost_total, sections FROM requests",
+                    "SELECT provider, thread_id, input_tokens, cost_known, sections FROM requests",
                     [],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, Option<i64>>(1)?,
                             r.get::<_, i64>(2)?,
-                            r.get::<_, f64>(3)?,
+                            r.get::<_, i64>(3)?,
                             r.get::<_, String>(4)?,
                         ))
                     },
@@ -629,7 +629,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!((row.0.as_str(), row.1, row.2), ("typesafe", None, 120));
-        assert!(row.3 > 0.0);
+        assert_eq!(row.3 & 16, 0);
         assert_eq!(row.4, "{}");
     }
 }

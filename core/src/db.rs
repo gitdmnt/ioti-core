@@ -136,6 +136,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skills", "origin_dir", "TEXT"),
     ("skills", "stash_dir", "TEXT"),
     ("prefix_snapshots", "skills", "TEXT"),
+    ("requests", "cost_known", "INTEGER NOT NULL DEFAULT 0"),
     // SK-U2: the place a move started from, and when the user opened the line.
     ("skill_events", "moved_from", "TEXT"),
     ("skill_events", "opened_at", "INTEGER"),
@@ -696,12 +697,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("harness.db");
         std::fs::copy(&path, &copy).unwrap();
-        let (current, shape, tables) = {
+        let (current, had_known, shape, tables, amounts) = {
             let c = Connection::open(&copy).unwrap();
-            // Of the current shape: S4 and U1 ran (no `memories.bot_id`, no `threads.kind`).
             let current = !super::has_column(&c, "memories", "bot_id").unwrap()
                 && !super::has_column(&c, "threads", "kind").unwrap();
-            (current, schema_sql(&c), table_counts(&c))
+            let had_known = super::has_column(&c, "requests", "cost_known").unwrap();
+            let amounts: (i64, f64, f64) = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(cost_total), 0), COALESCE(SUM(cost_no_cache), 0) FROM requests", [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            (
+                current,
+                had_known,
+                schema_sql(&c),
+                table_counts(&c),
+                amounts,
+            )
         };
         assert!(
             current,
@@ -709,8 +720,26 @@ mod tests {
         );
         super::Db::open(&copy).unwrap();
         let c = Connection::open(&copy).unwrap();
-        assert_eq!(schema_sql(&c), shape);
+        if had_known {
+            assert_eq!(schema_sql(&c), shape);
+        }
         assert_eq!(table_counts(&c), tables);
+        let after: (i64, f64, f64) = c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(cost_total), 0), COALESCE(SUM(cost_no_cache), 0) FROM requests", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(after, amounts);
+        if !had_known {
+            assert_eq!(
+                c.query_row(
+                    "SELECT COUNT(*) FROM requests WHERE cost_known != 0",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+        }
     }
 
     /// Every table, index and trigger with its SQL, by name.

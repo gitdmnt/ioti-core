@@ -329,6 +329,8 @@ pub(super) async fn attempt(
             }
             Some(Ok(ChatStreamEvent::End(end))) => {
                 if let Some(u) = &end.captured_usage {
+                    acc.has_input_usage |= u.prompt_tokens.is_some();
+                    acc.has_output_usage |= u.completion_tokens.is_some();
                     let d = u.prompt_tokens_details.as_ref();
                     let read = d.and_then(|d| d.cached_tokens).unwrap_or(0).max(0) as u64;
                     let write = d.and_then(|d| d.cache_creation_tokens).unwrap_or(0).max(0) as u64;

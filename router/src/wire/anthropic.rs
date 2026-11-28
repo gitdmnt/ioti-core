@@ -395,6 +395,8 @@ pub(super) struct Stream {
 }
 
 fn usage(acc: &mut Acc, u: &Value) {
+    acc.has_input_usage |= u.get("input_tokens").and_then(Value::as_u64).is_some();
+    acc.has_output_usage |= u.get("output_tokens").and_then(Value::as_u64).is_some();
     let n = |k: &str| u.get(k).and_then(Value::as_u64);
     let t = &mut acc.tokens;
     if let Some(v) = n("input_tokens") {

@@ -441,6 +441,8 @@ impl Decoder for Stream {
                     acc.stop = Some(StopReason::Length);
                 }
                 let u = &resp["usage"];
+                acc.has_input_usage |= u.get("input_tokens").and_then(Value::as_u64).is_some();
+                acc.has_output_usage |= u.get("output_tokens").and_then(Value::as_u64).is_some();
                 let n = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
                 let cached = n("/input_tokens_details/cached_tokens");
                 acc.tokens.input = n("/input_tokens").saturating_sub(cached);

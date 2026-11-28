@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS requests (
   sections TEXT NOT NULL DEFAULT '{}',-- JSON {system,tools,memory,history,tool_results: est. tokens}
   prefix_hashes TEXT NOT NULL DEFAULT '{}', -- JSON {section: hash}
   cache_break TEXT,                   -- first section whose hash differs from the previous request on this thread
-  cache_miss_cost REAL NOT NULL DEFAULT 0 -- $ lost because tokens cached by the previous request on this thread were not read
+  cache_miss_cost REAL NOT NULL DEFAULT 0, -- $ lost because tokens cached by the previous request on this thread were not read
+  cost_known INTEGER NOT NULL DEFAULT 0 -- bit mask: input, output, cache read, cache write, total, no-cache, miss
 );
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
 CREATE INDEX IF NOT EXISTS idx_requests_thread ON requests(thread_id, id);

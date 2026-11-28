@@ -134,7 +134,7 @@ async fn sse_fixture_to_events_and_message() {
         (usage.input, usage.output, usage.cache_read),
         (600, 70, 400)
     );
-    assert!((usage.cost.total - (600.0 * 1.0 + 70.0 * 2.0 + 400.0 * 0.5) / 1e6).abs() < 1e-12);
+    assert_eq!(usage.cost.total, None);
     assert_eq!(metrics.http_status, Some(200));
     assert_eq!(metrics.retries, 0);
 

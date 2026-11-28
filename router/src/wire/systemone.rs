@@ -395,7 +395,7 @@ mod tests {
         );
         assert_eq!(out.model.as_deref(), Some("jev-1.14.0"));
         assert_eq!((out.usage.input, out.usage.output), (120, 12));
-        assert!((out.usage.cost.total - 120.0 * 0.042 / 1e6).abs() < 1e-12);
+        assert_eq!(out.usage.cost.total, None);
     }
 
     #[tokio::test]

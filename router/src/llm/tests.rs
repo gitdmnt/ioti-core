@@ -559,14 +559,14 @@ fn cost_uses_per_million_rates_and_1h_write_premium() {
         cost: Cost::default(),
     };
     let c = cost(&m, &usage, 0);
-    approx(c.input, 3.0);
-    approx(c.output, 30.0);
-    approx(c.cache_read, 0.3);
-    approx(c.cache_write, 3.75);
-    approx(c.total, 37.05);
+    approx(c.input.unwrap(), 3.0);
+    approx(c.output.unwrap(), 30.0);
+    approx(c.cache_read.unwrap(), 0.3);
+    approx(c.cache_write.unwrap(), 3.75);
+    approx(c.total.unwrap(), 37.05);
     // Half the writes are 1h: billed at 2x input instead of the 5m write rate.
     let c = cost(&m, &usage, 500_000);
-    approx(c.cache_write, 3.75 / 2.0 + 3.0);
+    approx(c.cache_write.unwrap(), 3.75 / 2.0 + 3.0);
 }
 
 #[test]
@@ -807,7 +807,7 @@ async fn anthropic_messages_text_and_tool_call() {
         (10, 42, 1000, 100)
     );
     approx(
-        usage.cost.total,
+        usage.cost.total.unwrap(),
         (10.0 * 3.0 + 42.0 * 15.0 + 1000.0 * 0.3 + 100.0 * 3.75) / 1e6,
     );
     assert_eq!(metrics.http_status, Some(200));
@@ -924,7 +924,7 @@ async fn openai_completions_text_and_tool_call() {
         (20, 30, 100, 0)
     );
     approx(
-        usage.cost.total,
+        usage.cost.total.unwrap(),
         (20.0 * 3.0 + 30.0 * 15.0 + 100.0 * 0.3) / 1e6,
     );
 
@@ -978,7 +978,7 @@ async fn openai_responses_text_and_tool_call() {
     );
     assert_eq!((usage.input, usage.output, usage.cache_read), (50, 20, 150));
     approx(
-        usage.cost.total,
+        usage.cost.total.unwrap(),
         (50.0 * 3.0 + 20.0 * 15.0 + 150.0 * 0.3) / 1e6,
     );
 
@@ -1031,7 +1031,7 @@ async fn google_generative_ai_text_and_tool_call() {
         (200, 25, 100)
     );
     approx(
-        usage.cost.total,
+        usage.cost.total.unwrap(),
         (200.0 * 3.0 + 25.0 * 15.0 + 100.0 * 0.3) / 1e6,
     );
 
@@ -1510,7 +1510,7 @@ async fn ollama_chat_ndjson() {
     );
     assert_eq!((usage.input, usage.output, usage.cache_read), (30, 12, 20));
     approx(
-        usage.cost.total,
+        usage.cost.total.unwrap(),
         (30.0 * 3.0 + 12.0 * 15.0 + 20.0 * 0.3) / 1e6,
     );
 
@@ -1538,7 +1538,7 @@ async fn openrouter_reasoning_details_round_trip() {
         ),
         chunk(json!({}), json!("tool_calls")),
         json!({"id": "gen-1", "object": "chat.completion.chunk", "model": "anthropic/claude-sonnet-4.5", "choices": [],
-            "usage": {"prompt_tokens": 400, "completion_tokens": 40, "total_tokens": 440, "prompt_tokens_details": {"cached_tokens": 300, "cache_write_tokens": 50}}}),
+            "usage": {"cost": 0.012, "prompt_tokens": 400, "completion_tokens": 40, "total_tokens": 440, "prompt_tokens_details": {"cached_tokens": 300, "cache_write_tokens": 50}}}),
     ]) + "data: [DONE]\n\n";
     let second = sse(&[chunk(
         json!({"role": "assistant", "content": "Sunny."}),
@@ -1594,6 +1594,9 @@ async fn openrouter_reasoning_details_round_trip() {
         ),
         (50, 40, 300, 50)
     );
+    assert_eq!(usage.cost.total, Some(0.012));
+    assert_eq!(usage.cost.input, None);
+    assert_eq!(usage.cost.output, None);
 
     // The next turn replays the details verbatim.
     let Some(Event::Done { message, .. }) = events.last() else {
@@ -1603,6 +1606,7 @@ async fn openrouter_reasoning_details_round_trip() {
     ctx.messages.push(tool_result("toolu_or", "sunny"));
     let events = collect(run_stream(&m, &ctx, &opts, key("or-key"))).await;
     assert_eq!(text_of(&done(&events).0), "Sunny.");
+    assert_eq!(done(&events).1.cost.total, None);
 
     let reqs = seen.lock().unwrap();
     assert_eq!(reqs[0].path, "/api/v1/chat/completions");
@@ -1946,7 +1950,7 @@ async fn openai_images_api_request_and_decode() {
     assert_eq!(out.images.len(), 1);
     assert_eq!(out.images[0].mime_type, "image/png");
     assert_eq!(out.images[0].data, PNG);
-    assert!((out.usage.cost.total - 6.5).abs() < 1e-9, "{:?}", out.usage);
+    assert_eq!(out.usage.cost.total, None);
     let rec = &seen.lock().unwrap()[0];
     assert_eq!(rec.path, "/images/generations");
     assert_eq!(rec.body["model"], "gpt-image-2.5-flare");

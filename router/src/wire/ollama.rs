@@ -158,6 +158,11 @@ impl Decoder for Stream {
             if line.get("done_reason").and_then(Value::as_str) == Some("length") {
                 acc.stop = Some(StopReason::Length);
             }
+            acc.has_input_usage |= line
+                .get("prompt_eval_count")
+                .and_then(Value::as_u64)
+                .is_some();
+            acc.has_output_usage |= line.get("eval_count").and_then(Value::as_u64).is_some();
             let n = |k: &str| line.get(k).and_then(Value::as_u64).unwrap_or(0);
             let cached = n("prompt_eval_cached_count").min(n("prompt_eval_count"));
             acc.tokens.input = n("prompt_eval_count") - cached;

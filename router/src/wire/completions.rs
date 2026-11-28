@@ -446,6 +446,15 @@ impl Decoder for Stream {
             }
         }
         if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
+            acc.has_input_usage |= u.get("prompt_tokens").and_then(Value::as_u64).is_some();
+            acc.has_output_usage |= u.get("completion_tokens").and_then(Value::as_u64).is_some();
+            if let Some(cost) = u
+                .get("cost")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                acc.reported_cost = Some(cost);
+            }
             let n = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
             let prompt = n("/prompt_tokens");
             let read = n("/prompt_tokens_details/cached_tokens");

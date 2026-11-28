@@ -371,19 +371,8 @@ fn error_message(text: &str) -> String {
         .unwrap_or_else(|| text.to_string())
 }
 
-fn cost(model: &Model, u: &Usage) -> Cost {
-    let c = &model.cost;
-    let input = u.input as f64 * c.input / 1e6;
-    let output = u.output as f64 * c.output / 1e6;
-    let cache_read = u.cache_read as f64 * c.cache_read / 1e6;
-    let cache_write = u.cache_write as f64 * c.cache_write / 1e6;
-    Cost {
-        input,
-        output,
-        cache_read,
-        cache_write,
-        total: input + output + cache_read + cache_write,
-    }
+fn cost(_model: &Model, _u: &Usage) -> Cost {
+    Cost::default()
 }
 
 #[derive(PartialEq)]

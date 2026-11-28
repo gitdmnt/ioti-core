@@ -140,7 +140,7 @@ pub fn over(
             |r| r.get(0),
         )?;
         let cost: f64 = c.query_row(
-            "SELECT COALESCE(SUM(cost_total), 0) FROM requests WHERE thread_kind = 'channel' AND ts >= ?1",
+            "SELECT COALESCE(SUM(CASE WHEN cost_known & 16 != 0 THEN cost_total ELSE 0 END), 0) FROM requests WHERE thread_kind = 'channel' AND ts >= ?1",
             [today],
             |r| r.get(0),
         )?;
@@ -371,8 +371,8 @@ mod tests {
                 c.execute(
                     "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
+                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
+                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0, 16)",
                     params![now, b, 1],
                 )?;
                 Ok(())
@@ -388,8 +388,8 @@ mod tests {
                 c.execute(
                     "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0)",
+                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
+                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 16)",
                     params![now, a, 1],
                 )?;
                 Ok(())

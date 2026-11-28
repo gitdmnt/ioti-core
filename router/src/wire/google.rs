@@ -199,6 +199,11 @@ impl Decoder for Stream {
             });
         }
         if let Some(u) = chunk.get("usageMetadata") {
+            acc.has_input_usage |= u.get("promptTokenCount").and_then(Value::as_u64).is_some();
+            acc.has_output_usage |= u
+                .get("candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .is_some();
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
             let prompt = n("promptTokenCount");
             let cached = n("cachedContentTokenCount").min(prompt);

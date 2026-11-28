@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::http::{self, Frames};
-use super::{cost, endpoint, with_cancel};
+use super::{endpoint, with_cancel};
 use crate::auth::ResolvedAuth;
 use crate::{
     AuthStore, Catalog, GeneratedImage, ImageRequest, ImageResult, Model, RequestMetrics, Usage,
@@ -68,7 +68,6 @@ pub(crate) async fn generate(
             .map(|t| format!(": {t}"))
             .unwrap_or_default()
     );
-    out.usage.cost = cost(model, &out.usage, 0);
     out.metrics.duration_ms = started.elapsed().as_millis() as u64;
     Ok(out)
 }
@@ -229,6 +228,12 @@ async fn images_api(
     .await?;
     let v: Value = resp.json().await.context("image response is not JSON")?;
     let mut out = decode_images_response(&v).await?;
+    if openrouter {
+        out.usage.cost.total = v
+            .pointer("/usage/cost")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+    }
     out.metrics = metrics;
     Ok(out)
 }

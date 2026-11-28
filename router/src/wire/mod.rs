@@ -125,6 +125,9 @@ pub(crate) struct Acc {
     /// Arguments delivered as a complete value per tool-call content index.
     args_value: HashMap<usize, Value>,
     pub tokens: Tokens,
+    pub reported_cost: Option<f64>,
+    pub has_input_usage: bool,
+    pub has_output_usage: bool,
     pub stop: Option<StopReason>,
     tool_prefix: String,
     started: Instant,
@@ -139,6 +142,9 @@ impl Acc {
             args: HashMap::new(),
             args_value: HashMap::new(),
             tokens: Tokens::default(),
+            reported_cost: None,
+            has_input_usage: false,
+            has_output_usage: false,
             stop: None,
             tool_prefix: tool_prefix.to_string(),
             started: Instant::now(),
@@ -388,6 +394,30 @@ impl Run {
             cost: Cost::default(),
         };
         usage.cost = cost(&self.model, &usage, t.cache_write_1h);
+        if !acc.has_input_usage {
+            usage.cost.input = None;
+            usage.cost.cache_read = None;
+            usage.cost.cache_write = None;
+            usage.cost.total = None;
+        }
+        if !acc.has_output_usage {
+            usage.cost.output = None;
+            usage.cost.total = None;
+        }
+        if self.model.api == "openrouter"
+            && let Some(total) = acc.reported_cost
+        {
+            usage.cost = Cost {
+                total: Some(total),
+                ..Cost::default()
+            };
+        }
+        if matches!(
+            self.model.provider.as_str(),
+            "github-copilot" | "commandcode" | "opencode-go"
+        ) {
+            usage.cost = Cost::default();
+        }
         let stop_reason = match acc.stop {
             Some(StopReason::Length) => StopReason::Length,
             _ if acc.has_tool_calls() => StopReason::ToolUse,
@@ -647,18 +677,26 @@ pub fn cost(model: &Model, usage: &Usage, cache_write_1h: u64) -> Cost {
         .saturating_add(usage.cache_read)
         .saturating_add(usage.cache_write);
     let rate = crate::catalog::cost_for_prompt(model, prompt);
-    let per = |r: f64, n: u64| r * n as f64 / 1_000_000.0;
+    let per = |r: f64, n: u64| (n == 0 || r > 0.0).then_some(r * n as f64 / 1_000_000.0);
     let write_1h = cache_write_1h.min(usage.cache_write);
-    let mut c = Cost {
-        input: per(rate.input, usage.input),
-        output: per(rate.output, usage.output),
-        cache_read: per(rate.cache_read, usage.cache_read),
-        cache_write: per(rate.cache_write, usage.cache_write - write_1h)
-            + per(rate.input * 2.0, write_1h),
-        total: 0.0,
-    };
-    c.total = c.input + c.output + c.cache_read + c.cache_write;
-    c
+    let input = per(rate.input, usage.input);
+    let output = per(rate.output, usage.output);
+    let cache_read = per(rate.cache_read, usage.cache_read);
+    let cache_write = per(rate.cache_write, usage.cache_write - write_1h)
+        .zip(per(rate.input * 2.0, write_1h))
+        .map(|(a, b)| a + b);
+    let total = input
+        .zip(output)
+        .zip(cache_read)
+        .zip(cache_write)
+        .map(|(((a, b), c), d)| a + b + c + d);
+    Cost {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        total,
+    }
 }
 
 pub(crate) fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {

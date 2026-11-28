@@ -61,7 +61,10 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
         } => (*usage, *stop_reason),
         _ => anyhow::bail!("record_request: message is not an assistant message"),
     };
-    let prompt_tokens = usage.input.saturating_add(usage.cache_read).saturating_add(usage.cache_write);
+    let prompt_tokens = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write);
     let rates = ioti_router::catalog::cost_for_prompt(r.model, prompt_tokens);
     let cost_no_cache = cost_no_cache(&usage, rates.input);
     let error_kind = error_kind(stop_reason, r.metrics.http_status);
@@ -77,7 +80,7 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
         let tx = c.transaction()?;
         let mut epoch = None;
         let mut cache_break = None;
-        let mut miss_cost = 0.0;
+        let mut miss_cost = Some(0.0);
         if let Some(tid) = r.thread_id {
             epoch = tx.query_row("SELECT epoch FROM threads WHERE id = ?1", [tid], |row| row.get::<_, i64>(0)).optional()?;
             let prev: Option<(String, i64, i64)> = tx
@@ -93,44 +96,28 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
                 miss_cost = cache_miss_cost(&usage, (prev_read + prev_write) as u64, rates);
             }
         }
+        let amounts = [usage.cost.input, usage.cost.output, usage.cost.cache_read, usage.cost.cache_write,
+            usage.cost.total, cost_no_cache, miss_cost];
+        let known = amounts.iter().enumerate().fold(0_i64, |mask, (i, v)| mask | ((v.is_some() as i64) << i));
         tx.execute(
             "INSERT INTO requests (ts, thread_id, epoch, thread_kind, scope_kind, scope_id, provider, model, api,
                 stop_reason, error_kind, http_status, retries, duration_ms, ttft_ms,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                 cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total, cost_no_cache,
-                context_window, sections, prefix_hashes, cache_break, cache_miss_cost)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
+                context_window, sections, prefix_hashes, cache_break, cache_miss_cost, cost_known)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)",
             rusqlite::params![
-                ts,
-                r.thread_id,
-                epoch,
-                r.attribution.thread_kind,
-                r.attribution.scope.map(|s| s.kind),
-                r.attribution.scope.map(|s| s.id),
-                r.model.provider,
-                r.model.id,
-                r.model.api,
-                stop,
-                error_kind,
-                r.metrics.http_status,
-                r.metrics.retries,
-                r.metrics.duration_ms as i64,
-                r.metrics.ttft_ms.map(|v| v as i64),
-                usage.input as i64,
-                usage.output as i64,
-                usage.cache_read as i64,
-                usage.cache_write as i64,
-                usage.cost.input,
-                usage.cost.output,
-                usage.cost.cache_read,
-                usage.cost.cache_write,
-                usage.cost.total,
-                cost_no_cache,
-                r.model.context_window as i64,
-                sections,
-                hashes,
-                cache_break,
-                miss_cost,
+                ts, r.thread_id, epoch, r.attribution.thread_kind,
+                r.attribution.scope.map(|s| s.kind), r.attribution.scope.map(|s| s.id),
+                r.model.provider, r.model.id, r.model.api, stop, error_kind,
+                r.metrics.http_status, r.metrics.retries, r.metrics.duration_ms as i64,
+                r.metrics.ttft_ms.map(|v| v as i64), usage.input as i64, usage.output as i64,
+                usage.cache_read as i64, usage.cache_write as i64,
+                amounts[0].unwrap_or_default(), amounts[1].unwrap_or_default(),
+                amounts[2].unwrap_or_default(), amounts[3].unwrap_or_default(),
+                amounts[4].unwrap_or_default(), amounts[5].unwrap_or_default(),
+                r.model.context_window as i64, sections, hashes, cache_break,
+                amounts[6].unwrap_or_default(), known,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -157,13 +144,28 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
 }
 
 /// Prompt tokens (fresh + cache read + cache write) at the plain input rate, plus actual output cost.
-fn cost_no_cache(u: &Usage, input_rate_per_m: f64) -> f64 {
-    (u.input + u.cache_read + u.cache_write) as f64 * input_rate_per_m / 1e6 + u.cost.output
+fn cost_no_cache(u: &Usage, input_rate_per_m: f64) -> Option<f64> {
+    u.cost.input?;
+    u.cost.cache_read?;
+    u.cost.cache_write?;
+    let prompt = u
+        .input
+        .saturating_add(u.cache_read)
+        .saturating_add(u.cache_write);
+    if prompt > 0 && input_rate_per_m <= 0.0 {
+        return None;
+    }
+    u.cost
+        .output
+        .map(|output| prompt as f64 * input_rate_per_m / 1e6 + output)
 }
 
 /// Tokens the previous request left in the cache but this one did not read, priced as the
 /// difference between what they cost now (cache write or plain input) and a cache read.
-fn cache_miss_cost(u: &Usage, prev_cached: u64, rates: ioti_router::ModelCost) -> f64 {
+fn cache_miss_cost(u: &Usage, prev_cached: u64, rates: ioti_router::ModelCost) -> Option<f64> {
+    u.cost.input?;
+    u.cost.cache_read?;
+    u.cost.cache_write?;
     let missed = prev_cached
         .saturating_sub(u.cache_read)
         .min(u.input + u.cache_write);
@@ -172,7 +174,13 @@ fn cache_miss_cost(u: &Usage, prev_cached: u64, rates: ioti_router::ModelCost) -
     } else {
         rates.input
     };
-    missed as f64 * (rate - rates.cache_read).max(0.0) / 1e6
+    if missed == 0 {
+        Some(0.0)
+    } else if rate <= 0.0 || rates.cache_read <= 0.0 {
+        None
+    } else {
+        Some(missed as f64 * (rate - rates.cache_read).max(0.0) / 1e6)
+    }
 }
 
 fn first_changed_section(
@@ -507,14 +515,19 @@ mod tests {
     fn assistant(input: u64, output: u64, read: u64, write: u64, stop: StopReason) -> Message {
         let m = model().cost;
         let cost = Cost {
-            input: input as f64 * m.input / 1e6,
-            output: output as f64 * m.output / 1e6,
-            cache_read: read as f64 * m.cache_read / 1e6,
-            cache_write: write as f64 * m.cache_write / 1e6,
-            total: 0.0,
+            input: Some(input as f64 * m.input / 1e6),
+            output: Some(output as f64 * m.output / 1e6),
+            cache_read: Some(read as f64 * m.cache_read / 1e6),
+            cache_write: Some(write as f64 * m.cache_write / 1e6),
+            total: None,
         };
         let cost = Cost {
-            total: cost.input + cost.output + cost.cache_read + cost.cache_write,
+            total: Some(
+                cost.input.unwrap()
+                    + cost.output.unwrap()
+                    + cost.cache_read.unwrap()
+                    + cost.cache_write.unwrap(),
+            ),
             ..cost
         };
         Message::Assistant {
@@ -563,6 +576,37 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn known_zero_and_unknown_costs_are_distinct_in_storage() {
+        let core = core_only();
+        let mut message = assistant(1, 1, 0, 0, StopReason::Stop);
+        if let Message::Assistant { usage, .. } = &mut message {
+            usage.cost = Cost {
+                total: Some(0.0),
+                ..Default::default()
+            };
+        }
+        let id = record(
+            &core,
+            None,
+            &message,
+            &RequestMetrics::default(),
+            &BTreeMap::new(),
+        );
+        core.db
+            .with(|c| {
+                let (known, total): (i64, f64) = c.query_row(
+                    "SELECT cost_known, cost_total FROM requests WHERE id = ?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(known & 31, 16);
+                assert_eq!(total, 0.0);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

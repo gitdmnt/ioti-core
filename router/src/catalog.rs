@@ -518,18 +518,25 @@ mod tests {
                 ..Default::default()
             };
             let base = crate::wire::cost(&model, &usage, 0);
-            assert_eq!(base.output, model.cost.output, "{id}");
+            assert_eq!(base.output, Some(model.cost.output), "{id}");
             usage.cache_read += 1;
             let high = crate::wire::cost(&model, &usage, 0);
-            assert!((high.input - high_input * 0.1).abs() < 1e-9, "{id}");
-            assert_eq!(high.output, high_output, "{id}");
             assert!(
-                (high.cache_read - high_cache * 0.100001).abs() < 1e-9,
+                (high.input.unwrap() - high_input * 0.1).abs() < 1e-9,
                 "{id}"
             );
+            assert_eq!(high.output, Some(high_output), "{id}");
+            if high_cache == 0.0 {
+                assert_eq!(high.cache_read, None, "{id}");
+            } else {
+                assert!(
+                    (high.cache_read.unwrap() - high_cache * 0.100001).abs() < 1e-9,
+                    "{id}"
+                );
+            }
             let mut custom = model.clone();
             custom.cost.output = 123.0;
-            assert_eq!(crate::wire::cost(&custom, &usage, 0).output, 123.0);
+            assert_eq!(crate::wire::cost(&custom, &usage, 0).output, Some(123.0));
         }
     }
 
@@ -571,7 +578,11 @@ mod tests {
                 input: 1_000_000,
                 ..Default::default()
             };
-            assert_eq!(crate::wire::cost(&model, &usage, 0).input, rate, "{id}");
+            assert_eq!(
+                crate::wire::cost(&model, &usage, 0).input,
+                Some(rate),
+                "{id}"
+            );
         }
     }
 

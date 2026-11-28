@@ -128,17 +128,57 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    /// USD, computed from `Model::cost`.
+    /// USD. A null amount means the price or usage needed to calculate it is unknown.
     pub cost: Cost,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(from = "StoredCost", into = "StoredCost")]
 pub struct Cost {
-    pub input: f64,
-    pub output: f64,
-    pub cache_read: f64,
-    pub cache_write: f64,
-    pub total: f64,
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+    pub total: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCost {
+    #[serde(default)]
+    version: u8,
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+    total: Option<f64>,
+}
+
+impl From<Cost> for StoredCost {
+    fn from(c: Cost) -> Self {
+        Self {
+            version: 1,
+            input: c.input,
+            output: c.output,
+            cache_read: c.cache_read,
+            cache_write: c.cache_write,
+            total: c.total,
+        }
+    }
+}
+
+impl From<StoredCost> for Cost {
+    fn from(c: StoredCost) -> Self {
+        if c.version != 1 {
+            return Self::default();
+        }
+        Self {
+            input: c.input,
+            output: c.output,
+            cache_read: c.cache_read,
+            cache_write: c.cache_write,
+            total: c.total,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -313,4 +353,21 @@ pub enum Event {
         message: Message,
         metrics: RequestMetrics,
     },
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    #[test]
+    fn old_costs_are_unknown_and_new_costs_round_trip() {
+        let old = r#"{"input":0.0,"output":1.0,"cache_read":0.0,"cache_write":0.0,"total":1.0}"#;
+        assert_eq!(serde_json::from_str::<Cost>(old).unwrap(), Cost::default());
+        let cost = Cost {
+            total: Some(0.0),
+            ..Cost::default()
+        };
+        let json = serde_json::to_string(&cost).unwrap();
+        assert_eq!(serde_json::from_str::<Cost>(&json).unwrap(), cost);
+    }
 }
