@@ -900,6 +900,23 @@ pub mod testutil {
         fn main_thread(&self, _: &Core, connection: i64) -> anyhow::Result<i64> {
             Ok(connection)
         }
+
+        /// A channel's conversation is its thread, whatever the connection.
+        fn channel_thread(
+            &self,
+            core: &Core,
+            _: i64,
+            channel: &crate::thread::Channel,
+            initial: &[String],
+        ) -> anyhow::Result<i64> {
+            crate::thread::ensure_channel(core, channel, initial)
+        }
+
+        /// The connection named before the `/` of the channel's address (`<connection>/<channel>`, as Discord's).
+        fn connection(&self, core: &Core, thread_id: i64) -> Option<i64> {
+            let ch = crate::thread::channel(core, thread_id).ok()??;
+            ch.address.split_once('/')?.0.parse().ok()
+        }
     }
 
     /// A conversation of a core-only test: a thread of its own, without a channel.

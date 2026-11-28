@@ -219,6 +219,24 @@ impl Core {
             .main_thread(self, connection)
     }
 
+    /// The conversation with `channel` on the entrances' connection `connection` (`Setup::channel_thread`).
+    pub fn channel_thread(
+        &self,
+        connection: i64,
+        channel: &thread::Channel,
+        initial: &[String],
+    ) -> anyhow::Result<i64> {
+        self.setup
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("no turn setup"))?
+            .channel_thread(self, connection, channel, initial)
+    }
+
+    /// The connection the conversation with a channel on `thread_id` belongs to (`Setup::connection`).
+    pub fn connection_of(&self, thread_id: i64) -> Option<i64> {
+        self.setup.get()?.connection(self, thread_id)
+    }
+
     /// The hooks around the conversations' turns (none set: they do nothing).
     pub fn hooks(&self) -> &dyn TurnHooks {
         match self.hooks.get() {

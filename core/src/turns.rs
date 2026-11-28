@@ -920,6 +920,9 @@ pub async fn run_turn(
     let setup = core.turn_setup(thread_id)?;
     let channel = thread::channel(core, thread_id)?;
     let in_channel = channel.is_some();
+    if in_channel {
+        crate::platform::turn_began(core, thread_id);
+    }
     let turn = turn_of(thread_id, channel.as_ref());
 
     let mut replies = Vec::new();
@@ -1157,6 +1160,9 @@ pub async fn run_turn(
     h.set_status(core, status);
     core.hooks()
         .turn_ended(core, thread_id, Some((&answer, stop)), &messages);
+    if in_channel {
+        crate::platform::channel_turn_ended(core, thread_id, Some((&answer, stop)), &messages);
+    }
     core.emit(CoreEvent::TurnEnded {
         thread_id,
         answer,

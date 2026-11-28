@@ -3,11 +3,16 @@
 //! core sends back (`Address`, `Outgoing`). Core knows no Discord type: Discord's entrance is ioti-discord, which
 //! registers itself here.
 //!
-//! In: `receive` drops the blocked, shows the hook each message, sorts the rest, runs the owner's built-in commands
-//! and passes the main conversation's messages, with their images, as one user input of the bot's thread (origin:
-//! the entrance's name). Channels (`Route::Channel`, `Route::Ambient`) are not connected yet (P7, P8).
+//! In: `receive` drops the blocked, shows the hook each message, sorts the rest and runs the owner's built-in
+//! commands. The main conversation's messages, with their images, go as one user input of the bot's thread (origin:
+//! the entrance's name). A channel's (`Route::Channel`) are marked with who wrote them (`channel::mark`) and wait a
+//! moment for the next ones (`WAIT`, at most `WAIT_MAX` after the first), then go together as one input of the
+//! channel's conversation (`Setup::channel_thread`, design-multi-speaker 3.4). Messages only heard (`Route::Ambient`)
+//! are not kept yet (P8).
 //! Out: the main conversation answers where the owner last wrote (`main_reply_to`) while the newest user input of
-//! its thread came from that entrance; the typing indicator shows from the input until the thread is idle again.
+//! its thread came from that entrance; a channel's conversation answers in its channel, as a reply to the newest
+//! message of the turn when someone wrote there since, and says nothing for `channel::NO_REPLY`. The typing indicator
+//! shows in each from the input until the thread is idle again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,7 +24,8 @@ use ioti_router::{Content, StopReason};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Msg};
-use crate::{Core, reply, thread};
+use crate::turns::Taken;
+use crate::{Core, channel, reply, thread};
 
 /// The setting holding, per bot id, where its main conversation answers (`ReplyTo`).
 pub const MAIN_REPLY_KEY: &str = "main_reply_to";
@@ -27,6 +33,10 @@ const MAX_IMAGE_BYTES: u64 = 20 << 20;
 /// Size budget of one image passed to the model (resized and re-encoded to fit).
 const IMAGE_BUDGET: usize = 750 * 1024;
 const DEFAULT_REPLY_RATE: u8 = 30;
+/// How long a channel's messages wait for the next one after each (design-multi-speaker 3.4).
+const WAIT: Duration = Duration::from_secs(3);
+/// How long they wait at most after the first.
+const WAIT_MAX: Duration = Duration::from_secs(15);
 
 /// One message an entrance received.
 #[derive(Clone, Debug, PartialEq)]
@@ -191,13 +201,25 @@ pub enum HookResult {
     Handled(Option<String>),
 }
 
-/// The Core's entrances, the hook, and the typing indicator each thread shows.
+/// The Core's entrances, the hook, the typing indicator each thread shows, and what the channels' messages and
+/// replies wait for.
 #[derive(Default)]
 pub struct Platforms {
     list: Mutex<HashMap<&'static str, Arc<dyn Platform>>>,
     hook: OnceLock<Arc<dyn InputHook>>,
     /// By thread: the bot, the entrance and where the indicator shows.
     typing: Mutex<HashMap<i64, Typing>>,
+    /// By thread: a channel's messages waiting to go in together (`WAIT`).
+    waiting: Mutex<HashMap<i64, Waiting>>,
+    /// By thread: the newest message of the inputs given to the conversation and not yet taken into a turn.
+    given: Mutex<HashMap<i64, String>>,
+    /// By thread: the newest message of the running turn's inputs (`turn_began`), what its reply refers to.
+    turn_from: Mutex<HashMap<i64, String>>,
+    /// By channel address: the newest message there, None once core sent there since.
+    newest: Mutex<HashMap<String, Option<String>>>,
+    /// The tests' (`WAIT`, `WAIT_MAX`).
+    #[cfg(test)]
+    waits: Mutex<Option<(Duration, Duration)>>,
 }
 
 type Typing = (i64, Arc<dyn Platform>, Address);
@@ -531,31 +553,35 @@ pub async fn receive(
     let p = get(core, platform).ok_or_else(|| anyhow::anyhow!("no entrance `{platform}`"))?;
     let aud = p.audience(bot_id);
     let thread_id = main_thread(core, bot_id)?;
-    let images_ok = core
-        .turn_setup(thread_id)
-        .ok()
-        .and_then(|s| core.catalog.get(&s.model))
-        .is_some_and(|m| m.input.iter().any(|i| i == "image"));
+    let images_ok = takes_images(core, thread_id);
     let lang = i18n::lang(core);
     let mut content = Vec::new();
     let mut commands = Vec::new();
     let (mut skipped, mut last) = (0, None);
     for m in &batch {
+        note_newest(core, m);
         // The hook sees every message of a person, before the channel's mode and the owner list.
         if listed(&aud.blocked, &m.author.id) {
             continue;
         }
         if let Some(reply) = hooked(core, &aud, bot_id, platform, m) {
             if let Some(text) = reply
-                && let Err(e) = send_plain(&p, bot_id, &here(m), &text).await
+                && let Err(e) = say(core, &p, bot_id, &here(m), &text).await
             {
                 tracing::warn!("{platform} bot {bot_id} hook reply: {e:#}");
             }
             continue;
         }
-        // Channels (`Channel`, `Ambient`) are not connected yet (P7, P8).
-        if route(&aud, m, rand::random_range(0..100)) != Route::Main {
-            continue;
+        match route(&aud, m, rand::random_range(0..100)) {
+            Route::Main => {}
+            Route::Channel { addressed, .. } => {
+                if let Err(e) = to_channel(core, bot_id, &p, &aud, m, addressed).await {
+                    tracing::warn!("{platform} bot {bot_id} channel {}: {e:#}", m.channel.id);
+                }
+                continue;
+            }
+            // Messages only heard are not kept yet (P8).
+            Route::Ambient(_) | Route::Ignore => continue,
         }
         last = Some(m);
         // A built-in command (`/compact`, slash.rs) runs on its own and is answered here; it is not a message.
@@ -605,22 +631,9 @@ pub async fn receive(
         }
     }
     for (b, args, to) in commands {
-        let (core, p) = (core.clone(), p.clone());
         // The owner's message to the default conversation (`Route::Main`): `/tool` goes to its thread.
         let cx = crate::slash::CommandCx::owner_in(thread_id);
-        tokio::spawn(async move {
-            let text = if b.app_only() {
-                Msg::SlashAppOnly { name: b.name() }.text(lang)
-            } else {
-                match crate::slash::run(&core, &cx, b, &args).await {
-                    Ok(done) => crate::slash::done_text(&done, lang),
-                    Err(e) => format!("/{}: {e:#}", b.name()),
-                }
-            };
-            if let Err(e) = send_plain(&p, bot_id, &to, &text).await {
-                tracing::warn!("{} bot {bot_id} command answer: {e:#}", p.name());
-            }
-        });
+        spawn_command(core, &p, bot_id, cx, b, args, to);
     }
     if content.is_empty() {
         return Ok(());
@@ -635,6 +648,353 @@ pub async fn receive(
         return Err(e);
     }
     Ok(())
+}
+
+/// Runs the owner's built-in command `b` in `cx` on its own and answers it at `to`.
+fn spawn_command(
+    core: &Arc<Core>,
+    p: &Arc<dyn Platform>,
+    bot_id: i64,
+    cx: crate::slash::CommandCx,
+    b: crate::slash::Builtin,
+    args: String,
+    to: Address,
+) {
+    let (core, p) = (core.clone(), p.clone());
+    let lang = i18n::lang(&core);
+    tokio::spawn(async move {
+        let text = if b.app_only() {
+            Msg::SlashAppOnly { name: b.name() }.text(lang)
+        } else {
+            match crate::slash::run(&core, &cx, b, &args).await {
+                Ok(done) => crate::slash::done_text(&done, lang),
+                Err(e) => format!("/{}: {e:#}", b.name()),
+            }
+        };
+        if let Err(e) = say(&core, &p, bot_id, &to, &text).await {
+            tracing::warn!("{} bot {bot_id} command answer: {e:#}", p.name());
+        }
+    });
+}
+
+/// Whether the model of the conversation on `thread_id` reads images.
+fn takes_images(core: &Core, thread_id: i64) -> bool {
+    core.turn_setup(thread_id)
+        .ok()
+        .and_then(|s| core.catalog.get(&s.model))
+        .is_some_and(|m| m.input.iter().any(|i| i == "image"))
+}
+
+/// Sends `text` like `send_plain`, noting that core spoke last at `to` (the reply to a channel then refers to the
+/// message it answers).
+async fn say(
+    core: &Core,
+    p: &Arc<dyn Platform>,
+    bot_id: i64,
+    to: &Address,
+    text: &str,
+) -> anyhow::Result<()> {
+    spoke(core, &to.channel);
+    send_plain(p, bot_id, to, text).await
+}
+
+// ---- channels -----------------------------------------------------------------------------------------------
+
+/// A channel's messages waiting to go in together.
+struct Waiting {
+    bot_id: i64,
+    platform: Arc<dyn Platform>,
+    at: Address,
+    said: Vec<Said>,
+    first: tokio::time::Instant,
+    due: tokio::time::Instant,
+}
+
+/// One message in a channel as the conversation takes it.
+struct Said {
+    id: String,
+    speaker: Option<i64>,
+    /// Its mark (`channel::mark`), then its images.
+    content: Vec<Content>,
+}
+
+fn note_newest(core: &Core, m: &Incoming) {
+    let mut newest = core.platforms.newest.lock().unwrap();
+    newest.insert(m.channel.address.clone(), Some(m.id.clone()));
+}
+
+fn spoke(core: &Core, address: &str) {
+    let mut newest = core.platforms.newest.lock().unwrap();
+    newest.insert(address.to_string(), None);
+}
+
+/// The channel's name in its conversation's prompt.
+fn label(ch: &ChannelRef) -> String {
+    match (&ch.group, ch.name.trim()) {
+        (None, _) => "a direct message".into(),
+        (Some(_), "") => format!("#{}", ch.id),
+        (Some(_), name) if name.starts_with('#') => name.into(),
+        (Some(_), name) => format!("#{name}"),
+    }
+}
+
+fn waits(_core: &Core) -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(w) = *_core.platforms.waits.lock().unwrap() {
+        return w;
+    }
+    (WAIT, WAIT_MAX)
+}
+
+/// A message of a channel (`Route::Channel`; `addressed`: aimed at the bot) to its conversation: the owner's
+/// built-in command runs there and is answered; anything else is marked with who wrote it and waits for the next
+/// messages (`wait`).
+async fn to_channel(
+    core: &Arc<Core>,
+    bot_id: i64,
+    p: &Arc<dyn Platform>,
+    aud: &Audience,
+    m: &Incoming,
+    addressed: bool,
+) -> anyhow::Result<()> {
+    let ch = thread::Channel {
+        platform: p.name().into(),
+        address: m.channel.address.clone(),
+        label: label(&m.channel),
+    };
+    let initial: Vec<String> = p.channel_tools().iter().map(|s| s.to_string()).collect();
+    let thread_id = core.channel_thread(bot_id, &ch, &initial)?;
+    let owner = listed(&aud.owners, &m.author.id);
+    let at = here(m);
+    if owner && let Some((b, args)) = crate::slash::builtin(&m.text) {
+        let cx = crate::slash::CommandCx::owner_in(thread_id);
+        spawn_command(core, p, bot_id, cx, b, args.to_string(), at);
+        return Ok(());
+    }
+    let mut text = match crate::slash::expand_in_channel(core, thread_id, owner, &m.text) {
+        Ok(t) => t,
+        // The owner's skill is not there or switched off: say so where they wrote.
+        Err(e) => return say(core, p, bot_id, &at, &e).await,
+    };
+    let images_ok = takes_images(core, thread_id);
+    let (mut images, mut skipped) = (Vec::new(), 0);
+    for a in &m.attachments {
+        if !is_image(a) {
+            text.push_str(&format!(
+                "\n[attachment {} ({} bytes)] {}",
+                a.name, a.size, a.url
+            ));
+        } else if !images_ok {
+            skipped += 1;
+        } else {
+            match fetch_image(a).await {
+                Some(img) => images.push(img),
+                None => skipped += 1,
+            }
+        }
+    }
+    if skipped > 0 {
+        let notice = Msg::DiscordImagesSkipped {
+            n: skipped,
+            unsupported: !images_ok,
+        }
+        .text(i18n::lang(core));
+        say(core, p, bot_id, &at, &notice).await?;
+    }
+    if text.trim().is_empty() && images.is_empty() {
+        return Ok(());
+    }
+    let speaker = m.author.speaker;
+    let mut content = vec![Content::Text {
+        text: channel::mark(&m.author.name, speaker, m.at_ms, addressed, &text),
+    }];
+    content.extend(images);
+    let said = Said {
+        id: m.id.clone(),
+        speaker: (speaker > 0).then_some(speaker),
+        content,
+    };
+    wait(core, thread_id, bot_id, p, at, said);
+    Ok(())
+}
+
+/// Holds `said` for the conversation on `thread_id` until no message came there for `WAIT` (at most `WAIT_MAX`
+/// after the first), then gives the messages held as one input (`give`).
+fn wait(
+    core: &Arc<Core>,
+    thread_id: i64,
+    bot_id: i64,
+    p: &Arc<dyn Platform>,
+    at: Address,
+    said: Said,
+) {
+    let (short, max) = waits(core);
+    let now = tokio::time::Instant::now();
+    let mut all = core.platforms.waiting.lock().unwrap();
+    if let Some(w) = all.get_mut(&thread_id) {
+        w.said.push(said);
+        w.due = (now + short).min(w.first + max);
+        return;
+    }
+    let w = Waiting {
+        bot_id,
+        platform: p.clone(),
+        at,
+        said: vec![said],
+        first: now,
+        due: now + short.min(max),
+    };
+    all.insert(thread_id, w);
+    let core = core.clone();
+    core.clone().spawn(async move {
+        loop {
+            let due = match core.platforms.waiting.lock().unwrap().get(&thread_id) {
+                Some(w) => w.due,
+                None => return,
+            };
+            tokio::time::sleep_until(due).await;
+            let ready = {
+                let mut all = core.platforms.waiting.lock().unwrap();
+                match all.get(&thread_id) {
+                    Some(w) if w.due <= tokio::time::Instant::now() => all.remove(&thread_id),
+                    _ => None,
+                }
+            };
+            if let Some(w) = ready {
+                return give(&core, thread_id, w).await;
+            }
+        }
+    });
+}
+
+/// The held messages of a channel as one input of its conversation (design-multi-speaker 3.2, 3.4), less those of
+/// speakers past their limit; past the day's limit the channel is told so once.
+async fn give(core: &Arc<Core>, thread_id: i64, w: Waiting) {
+    let now = crate::now_ms();
+    let said: Vec<Said> = (w.said.into_iter())
+        .filter(|s| {
+            let over = channel::over(core, thread_id, s.speaker, now, &channel::LIMITS);
+            !matches!(over, Ok(Some(channel::Over::Speaker)))
+        })
+        .collect();
+    let Some(last) = said.last() else { return };
+    let (speaker, from) = (last.speaker, last.id.clone());
+    let mut content: Vec<Content> = Vec::new();
+    for c in said.into_iter().flat_map(|s| s.content) {
+        match (content.last_mut(), c) {
+            (Some(Content::Text { text }), Content::Text { text: more }) => {
+                text.push('\n');
+                text.push_str(&more);
+            }
+            (_, c) => content.push(c),
+        }
+    }
+    let given = core.platforms.given.lock().unwrap().insert(thread_id, from);
+    typing_on(core, thread_id, w.bot_id, &w.platform, &w.at);
+    let taken = crate::turns::send_channel_input(core, thread_id, content, speaker);
+    if !matches!(taken, Ok(Taken::Queued)) {
+        typing_off(core, thread_id);
+        let mut all = core.platforms.given.lock().unwrap();
+        match given {
+            Some(g) => all.insert(thread_id, g),
+            None => all.remove(&thread_id),
+        };
+    }
+    let name = w.platform.name();
+    match taken {
+        Ok(Taken::Closed { tell: true }) => {
+            let text = Msg::ChannelClosedToday.text(i18n::lang(core));
+            if let Err(e) = say(core, &w.platform, w.bot_id, &w.at, &text).await {
+                tracing::warn!("{name} bot {} closed notice: {e:#}", w.bot_id);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("{name} bot {} channel input: {e:#}", w.bot_id),
+    }
+}
+
+/// A turn of the conversation with a channel on `thread_id` begins (`turns::run_turn`): its reply refers to the
+/// newest message given to it since the last turn.
+pub(crate) fn turn_began(core: &Core, thread_id: i64) {
+    let from = core.platforms.given.lock().unwrap().remove(&thread_id);
+    let mut turn_from = core.platforms.turn_from.lock().unwrap();
+    match from {
+        Some(f) => turn_from.insert(thread_id, f),
+        None => turn_from.remove(&thread_id),
+    };
+}
+
+/// A turn of the conversation with a channel on `thread_id` ended (`turns::run_turn`; the text is empty for
+/// `channel::NO_REPLY`). Sends its final text, with the images it made (never a local file: `reply::prepare_public`),
+/// to the channel, as a reply to the newest message of the turn when someone wrote there since. Nothing goes out for
+/// a turn that failed without a text or was stopped: the people there cannot see the app.
+pub(crate) fn channel_turn_ended(
+    core: &Arc<Core>,
+    thread_id: i64,
+    result: Option<(&str, StopReason)>,
+    turn: &[ioti_router::Message],
+) {
+    let from = core.platforms.turn_from.lock().unwrap().remove(&thread_id);
+    // Another input waits: the indicator goes on for the next turn.
+    if crate::turns::status(core, thread_id).ok().as_deref() != Some("waiting") {
+        typing_off(core, thread_id);
+    }
+    let text = match result {
+        None | Some((_, StopReason::Aborted)) => return,
+        Some((answer, _)) => answer.trim().to_string(),
+    };
+    if channel::is_no_reply(&text) {
+        return;
+    }
+    let Ok(Some(ch)) = thread::channel(core, thread_id) else {
+        return;
+    };
+    let (Some(p), Some(bot_id)) = (get(core, &ch.platform), core.connection_of(thread_id)) else {
+        return;
+    };
+    let Ok(setup) = core.turn_setup(thread_id) else {
+        return;
+    };
+    let roots = reply::Roots {
+        cwd: setup.cwd,
+        outputs: crate::agent::spill_dir(core, thread_id),
+    };
+    let generated = reply::generated(turn, &roots.outputs);
+    if text.is_empty() && generated.is_empty() {
+        return;
+    }
+    let newest = core.platforms.newest.lock().unwrap().get(&ch.address).cloned();
+    let at = Address {
+        reply_to: from.filter(|f| newest != Some(Some(f.clone()))),
+        channel: ch.address,
+    };
+    spoke(core, &at.channel);
+    let lang = i18n::lang(core);
+    core.spawn(async move {
+        if !p.online(bot_id) {
+            return;
+        }
+        let reply = tokio::task::spawn_blocking(move || {
+            reply::prepare_public(&text, &generated, &roots, lang)
+        })
+        .await;
+        let reply = match reply {
+            Ok(r) => r,
+            Err(e) => return tracing::warn!("{} bot {bot_id} reply images: {e}", p.name()),
+        };
+        let out = Outgoing {
+            text: reply.text,
+            files: (reply.images.into_iter())
+                .map(|i| File {
+                    name: i.name,
+                    data: i.data,
+                })
+                .collect(),
+        };
+        if let Err(e) = p.send(bot_id, &at, out).await {
+            tracing::warn!("{} bot {bot_id} channel reply: {e:#}", p.name());
+        }
+    });
 }
 
 // ---- typing -------------------------------------------------------------------------------------------------

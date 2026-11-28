@@ -283,7 +283,8 @@ fn live(bot_id: i64, http: Client) -> Arc<Live> {
         cancel: CancellationToken::new(),
         status: Mutex::new(Status::default()),
         me: Mutex::new(Id::new_checked(ME)),
-        typing: Mutex::new(None),
+        typing: Mutex::default(),
+        channels: tokio::sync::Mutex::default(),
         send: tokio::sync::Mutex::new(()),
         greet: tokio::sync::Mutex::new(()),
         inbox: tx,
@@ -405,6 +406,11 @@ async fn only_people_a_conversation_hears_are_registered() {
     };
     edit(&core, CONFIG_KEY, bot.id, |e| *e = Some(c)).unwrap();
     let l = live(bot.id, Client::new("t".into()));
+    // Known already, so Discord is not asked.
+    l.channels
+        .lock()
+        .await
+        .insert(Id::new(50), ChannelInfo::default());
     let batch = vec![
         message(10, 7, Some(4), "chatter elsewhere", &[]),
         message(11, 8, Some(3), "in the public server", &[]),

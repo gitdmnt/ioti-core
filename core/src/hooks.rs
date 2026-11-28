@@ -48,6 +48,23 @@ pub trait Setup: Send + Sync {
     /// The thread of the main conversation of connection `connection` of the entrances (`platform::Platform`'s
     /// `bot_id`; the ioti app: the bot's default conversation).
     fn main_thread(&self, core: &Core, connection: i64) -> anyhow::Result<i64>;
+    /// The thread of the conversation with `channel` on connection `connection`, bound to that connection
+    /// (`thread::ensure_channel` with the tool list `initial` when new; the ioti app: a conversation of the bot). Its
+    /// turns run with `turn` and its replies go out through the connection (`connection`). By default the host
+    /// runs no conversation with a channel, and a message for one is dropped.
+    fn channel_thread(
+        &self,
+        _core: &Core,
+        _connection: i64,
+        _channel: &crate::thread::Channel,
+        _initial: &[String],
+    ) -> anyhow::Result<i64> {
+        anyhow::bail!("this host runs no conversation with a channel")
+    }
+    /// The connection of the conversation with a channel on `thread_id` (the one `channel_thread` bound it to).
+    fn connection(&self, _core: &Core, _thread_id: i64) -> Option<i64> {
+        None
+    }
 }
 
 /// A conversation's turn as it ended, for `TurnHooks::after_turn`.

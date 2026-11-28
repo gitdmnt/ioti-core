@@ -53,7 +53,7 @@ use twilight_model::channel::Message as DMessage;
 use twilight_model::channel::message::{AllowedMentions, MessageType};
 use twilight_model::http::attachment::Attachment as Upload;
 use twilight_model::id::Id;
-use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, UserMarker};
+use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, MessageMarker, UserMarker};
 use twilight_model::oauth::Application;
 
 use ioti_core::i18n::{self, Lang, Msg};
@@ -74,6 +74,8 @@ const TYPING_MAX: Duration = Duration::from_secs(30 * 60);
 /// Messages written while the connection was down: at most this many, at most this old.
 const CATCH_UP_LIMIT: u16 = 20;
 const CATCH_UP_MAX_AGE_MS: i64 = 12 * 3_600_000;
+/// The channels' conversations read again after a reconnect: at most this many, the latest written in first.
+const CATCH_UP_CHANNELS: usize = 10;
 /// A reply needing more messages than this goes as one Markdown file.
 const MAX_PARTS: usize = 8;
 const SEND_ATTEMPTS: u32 = 4;
@@ -190,11 +192,25 @@ struct BotState {
     /// The newest message passed to core (snowflakes grow with time, across channels).
     #[serde(default)]
     last_message_id: Option<u64>,
+    /// By channel id: the newest message passed from there, for the channels written in within
+    /// `CATCH_UP_MAX_AGE_MS` (a reconnect reads each again from its own mark).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    channels: HashMap<String, ChannelMark>,
     #[serde(default)]
     greeted: bool,
     /// Hash of the name and avatar last set on the Discord bot user.
     #[serde(default)]
     profile: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct ChannelMark {
+    last_message_id: u64,
+}
+
+/// When a Discord id (a snowflake) was made, in unix ms.
+fn snowflake_ms(id: u64) -> i64 {
+    (id >> 22) as i64 + 1_420_070_400_000
 }
 
 /// What the bot's settings show.
@@ -269,7 +285,10 @@ struct Live {
     cancel: CancellationToken,
     status: Mutex<Status>,
     me: Mutex<Option<Id<UserMarker>>>,
-    typing: Mutex<Option<CancellationToken>>,
+    /// By channel: the typing indicator showing there.
+    typing: Mutex<HashMap<Id<ChannelMarker>, CancellationToken>>,
+    /// By channel: its name and the parent of a Discord thread (`channel_info`), as read once per session.
+    channels: tokio::sync::Mutex<HashMap<Id<ChannelMarker>, ChannelInfo>>,
     /// Keeps the parts of one reply together and replies in order.
     send: tokio::sync::Mutex<()>,
     greet: tokio::sync::Mutex<()>,
@@ -391,6 +410,11 @@ fn channel_of(to: &Address) -> anyhow::Result<Id<ChannelMarker>> {
         .ok_or_else(|| anyhow::anyhow!("not a Discord channel: {}", to.channel))
 }
 
+/// The Discord message of an `Incoming::id`.
+fn message_id(id: &str) -> Option<Id<MessageMarker>> {
+    id.parse().ok().and_then(Id::new_checked)
+}
+
 /// Connects every bot that has a token.
 pub fn start(core: Arc<Core>) {
     core.clone().spawn(async move {
@@ -417,7 +441,8 @@ pub async fn connect(core: &Arc<Core>, bot_id: i64) {
             ..Default::default()
         }),
         me: Mutex::new(None),
-        typing: Mutex::new(None),
+        typing: Mutex::default(),
+        channels: tokio::sync::Mutex::default(),
         send: tokio::sync::Mutex::new(()),
         greet: tokio::sync::Mutex::new(()),
         inbox: tx,
@@ -435,7 +460,7 @@ fn disconnect(core: &Core, bot_id: i64) {
     let old = CONNS.lock().unwrap().remove(&conn_key(core, bot_id));
     if let Some(l) = old {
         l.cancel.cancel();
-        stop_typing(&l);
+        stop_typing(&l, None);
         core.emit(CoreEvent::DiscordChanged { bot_id });
     }
 }
@@ -603,6 +628,8 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String) {
 }
 
 async fn after_ready(core: &Arc<Core>, live: &Arc<Live>) {
+    // Names and threads may have changed while the session was down.
+    live.channels.lock().await.clear();
     if config(core, live.bot_id).owners.is_empty() {
         match live.http.current_user_application().await {
             Ok(r) => match r.model().await {
@@ -717,9 +744,11 @@ async fn greet(core: &Arc<Core>, live: &Live) {
     }
 }
 
-/// After a new session: messages written in the main conversation's channel while the connection was down.
+/// After a new session: messages written while the connection was down in the main conversation's channel and in
+/// the channels with a conversation of the bot, each read from the newest message passed from it.
 async fn catch_up(core: &Arc<Core>, live: &Live) {
-    let channel = (platform::main_reply_to(core, live.bot_id))
+    let st = state(core, live.bot_id);
+    let main = (platform::main_reply_to(core, live.bot_id))
         .filter(|to| to.platform == NAME)
         .and_then(|to| {
             channel_of(&Address {
@@ -728,29 +757,56 @@ async fn catch_up(core: &Arc<Core>, live: &Live) {
             })
             .ok()
         });
-    let after = state(core, live.bot_id).last_message_id;
-    let (Some(channel), Some(after)) = (channel, after.and_then(Id::new_checked)) else {
-        return;
+    let mark = |c: Id<ChannelMarker>| {
+        (st.channels.get(&c.to_string()))
+            .map(|m| m.last_message_id)
+            .or(st.last_message_id)
     };
-    let fetched = async {
-        let r = live
-            .http
-            .channel_messages(channel)
-            .after(after)
-            .limit(CATCH_UP_LIMIT)
-            .await?;
-        anyhow::Ok(r.models().await?)
-    }
-    .await;
-    let mut missed = match fetched {
-        Ok(m) => m,
-        Err(e) => return tracing::warn!("discord bot {} catch up: {e:#}", live.bot_id),
-    };
+    let mut reads: Vec<(Id<ChannelMarker>, u64)> = main
+        .and_then(|c| Some((c, mark(c)?)))
+        .into_iter()
+        .collect();
+    let mut channels: Vec<(Id<ChannelMarker>, u64)> = (st.channels.iter())
+        .filter_map(|(c, m)| Some((c.parse().ok().and_then(Id::new_checked)?, m.last_message_id)))
+        .filter(|(c, _)| Some(*c) != main)
+        .filter(|(c, _)| {
+            let ch = ioti_core::thread::Channel {
+                platform: NAME.into(),
+                address: address(live.bot_id, c.get()),
+                label: String::new(),
+            };
+            matches!(ioti_core::thread::find_channel(core, &ch), Ok(Some(_)))
+        })
+        .collect();
+    channels.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
+    reads.extend(channels.into_iter().take(CATCH_UP_CHANNELS));
     let cutoff = now_ms() - CATCH_UP_MAX_AGE_MS;
-    missed.retain(|m| m.timestamp.as_micros() / 1000 >= cutoff);
-    missed.sort_by_key(|m| m.id);
-    if !missed.is_empty() {
-        let _ = live.inbox.send(missed);
+    for (channel, after) in reads {
+        let Some(after) = Id::new_checked(after) else {
+            continue;
+        };
+        let fetched = async {
+            let r = live
+                .http
+                .channel_messages(channel)
+                .after(after)
+                .limit(CATCH_UP_LIMIT)
+                .await?;
+            anyhow::Ok(r.models().await?)
+        }
+        .await;
+        let mut missed = match fetched {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!("discord bot {} catch up {channel}: {e:#}", live.bot_id);
+                continue;
+            }
+        };
+        missed.retain(|m| m.timestamp.as_micros() / 1000 >= cutoff);
+        missed.sort_by_key(|m| m.id);
+        if !missed.is_empty() {
+            let _ = live.inbox.send(missed);
+        }
     }
 }
 
@@ -836,18 +892,54 @@ fn heard(cfg: &BotConfig, m: &Incoming) -> bool {
             .is_none_or(|g| cfg.guilds.iter().any(|p| p.trim() == g))
 }
 
-/// Passes the new messages of a person to core, noting the newest so a reconnect does not pass them again.
+/// A channel's name and, for a Discord thread, its parent channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ChannelInfo {
+    name: String,
+    parent: Option<Id<ChannelMarker>>,
+}
+
+/// `channel`'s name and parent, read from Discord once per session (not kept when Discord could not be asked).
+async fn channel_info(live: &Live, channel: Id<ChannelMarker>) -> ChannelInfo {
+    let mut known = live.channels.lock().await;
+    if let Some(info) = known.get(&channel) {
+        return info.clone();
+    }
+    let read = async { anyhow::Ok(live.http.channel(channel).await?.model().await?) }.await;
+    let info = match read {
+        Ok(c) => ChannelInfo {
+            name: c.name.unwrap_or_default(),
+            // A channel's own parent is its category, which has no settings.
+            parent: c.parent_id.filter(|_| c.kind.is_thread()),
+        },
+        Err(e) => {
+            tracing::warn!("discord bot {} channel {channel}: {e:#}", live.bot_id);
+            return ChannelInfo::default();
+        }
+    };
+    known.insert(channel, info.clone());
+    info
+}
+
+/// Passes the new messages of a person to core, noting the newest of each channel so a reconnect does not pass them
+/// again. A message of a public server carries its channel's name and a Discord thread's parent.
 async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyhow::Result<()> {
     let cfg = config(core, live.bot_id);
     let me = *live.me.lock().unwrap();
-    let seen = state(core, live.bot_id).last_message_id.unwrap_or(0);
+    let st = state(core, live.bot_id);
+    let global = st.last_message_id.unwrap_or(0);
     let mut passed = Vec::new();
     let mut newest = None;
+    let mut marks: HashMap<String, u64> = HashMap::new();
     for m in &batch {
+        let channel = m.channel_id.to_string();
+        let seen = (st.channels.get(&channel)).map_or(global, |c| c.last_message_id);
         if m.id.get() <= seen || !passes(m, me) {
             continue;
         }
         newest = newest.max(Some(m.id.get()));
+        let mark = marks.entry(channel).or_default();
+        *mark = (*mark).max(m.id.get());
         let mut msg = incoming(live.bot_id, me, m, 0);
         if heard(&cfg, &msg) {
             match speakers::register(core, &msg.author.id, &msg.author.name) {
@@ -858,11 +950,27 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
                 Err(e) => tracing::warn!("discord speaker {}: {e:#}", msg.author.id),
             }
         }
+        let public = (msg.channel.group.as_ref())
+            .is_some_and(|g| cfg.guilds.iter().any(|p| p.trim() == g));
+        if public {
+            let info = channel_info(live, m.channel_id).await;
+            msg.channel.name = (!info.name.is_empty())
+                .then(|| format!("#{}", info.name))
+                .unwrap_or_default();
+            msg.channel.parent = info.parent.map(|p| p.to_string());
+        }
         passed.push(msg);
     }
     if newest.is_some() {
+        let cutoff = now_ms() - CATCH_UP_MAX_AGE_MS;
         edit_state(core, live.bot_id, |s| {
             s.last_message_id = s.last_message_id.max(newest);
+            for (c, id) in marks {
+                let m = s.channels.entry(c).or_default();
+                m.last_message_id = m.last_message_id.max(id);
+            }
+            s.channels
+                .retain(|_, m| snowflake_ms(m.last_message_id) >= cutoff);
         });
     }
     if passed.is_empty() {
@@ -910,7 +1018,11 @@ impl Platform for Discord {
             let core = (self.core.upgrade()).ok_or_else(|| anyhow::anyhow!("the Core is gone"))?;
             let live = live(&core, bot_id)
                 .ok_or_else(|| anyhow::anyhow!("bot {bot_id} is not connected to Discord"))?;
-            send_reply(&live, channel_of(to)?, out, i18n::lang(&core)).await
+            let target = Target {
+                channel: channel_of(to)?,
+                reply: Mutex::new(to.reply_to.as_deref().and_then(message_id)),
+            };
+            send_reply(&live, &target, out, i18n::lang(&core)).await
         })
     }
 
@@ -924,7 +1036,8 @@ impl Platform for Discord {
         match (on, channel_of(at)) {
             (true, Ok(channel)) => start_typing(&core, &live, channel),
             (true, Err(e)) => tracing::warn!("discord typing: {e:#}"),
-            (false, _) => stop_typing(&live),
+            (false, Ok(channel)) => stop_typing(&live, Some(channel)),
+            (false, Err(_)) => {}
         }
     }
 
@@ -944,7 +1057,7 @@ impl Platform for Discord {
 /// Shows the typing indicator in `channel` until core stops it (`Platform::typing`), at most `TYPING_MAX`.
 fn start_typing(core: &Arc<Core>, live: &Arc<Live>, channel: Id<ChannelMarker>) {
     let token = CancellationToken::new();
-    if let Some(old) = live.typing.lock().unwrap().replace(token.clone()) {
+    if let Some(old) = live.typing.lock().unwrap().insert(channel, token.clone()) {
         old.cancel();
     }
     let live = live.clone();
@@ -959,8 +1072,15 @@ fn start_typing(core: &Arc<Core>, live: &Arc<Live>, channel: Id<ChannelMarker>) 
         }
     });
 }
-fn stop_typing(live: &Live) {
-    if let Some(t) = live.typing.lock().unwrap().take() {
+
+/// Stops the typing indicator in `channel` (None: everywhere).
+fn stop_typing(live: &Live, channel: Option<Id<ChannelMarker>>) {
+    let mut typing = live.typing.lock().unwrap();
+    let stopped: Vec<CancellationToken> = match channel {
+        Some(c) => typing.remove(&c).into_iter().collect(),
+        None => typing.drain().map(|(_, t)| t).collect(),
+    };
+    for t in stopped {
         t.cancel();
     }
 }
@@ -978,7 +1098,7 @@ async fn send_text(
         text: reply::unmark(text),
         files: Vec::new(),
     };
-    send_reply(live, channel, out, lang).await
+    send_reply(live, &Target::new(channel), out, lang).await
 }
 
 /// Sends a reply: parts of at most 2,000 characters, each with the images it shows, or one Markdown file
@@ -986,7 +1106,7 @@ async fn send_text(
 /// could not be uploaded (no Attach Files permission, too large) leave a one-line notice. Nobody is pinged.
 async fn send_reply(
     live: &Live,
-    channel: Id<ChannelMarker>,
+    to: &Target,
     out: Outgoing,
     lang: Lang,
 ) -> anyhow::Result<()> {
@@ -1001,20 +1121,20 @@ async fn send_reply(
             reply::unmark(&out.text).into_bytes(),
             1,
         )];
-        match create(live, channel, &caption, file).await {
+        match create(live, to, &caption, file).await {
             Ok(()) => {
                 let all: Vec<usize> = (0..files.len()).collect();
-                lost += send_part(live, channel, "", &all, &files).await?;
-                return images_lost(live, channel, lost, lang).await;
+                lost += send_part(live, to, "", &all, &files).await?;
+                return images_lost(live, to, lost, lang).await;
             }
             // No Attach Files permission in a server channel: fall back to messages.
             Err(e) => tracing::warn!("discord file reply: {e:#}"),
         }
     }
     for p in &parts {
-        lost += send_part(live, channel, &p.content, &p.images, &files).await?;
+        lost += send_part(live, to, &p.content, &p.images, &files).await?;
     }
-    images_lost(live, channel, lost, lang).await
+    images_lost(live, to, lost, lang).await
 }
 
 /// One part of a reply: its text with the first batch of its images, further batches after it. A batch
@@ -1022,7 +1142,7 @@ async fn send_reply(
 /// could not be made to fit (None) are counted by the caller.
 async fn send_part(
     live: &Live,
-    channel: Id<ChannelMarker>,
+    to: &Target,
     content: &str,
     which: &[usize],
     all: &[Option<platform::File>],
@@ -1034,7 +1154,7 @@ async fn send_part(
     let batches = images::batches(&sizes);
     if batches.is_empty() {
         if !content.is_empty() {
-            create(live, channel, content, Vec::new()).await?;
+            create(live, to, content, Vec::new()).await?;
         }
         return Ok(0);
     }
@@ -1047,11 +1167,11 @@ async fn send_part(
                 Upload::from_bytes(f.name.clone(), f.data.clone(), k as u64 + 1)
             })
             .collect();
-        if let Err(e) = create(live, channel, text, files).await {
+        if let Err(e) = create(live, to, text, files).await {
             tracing::warn!("discord images: {e:#}");
             lost += batch.len();
             if !text.is_empty() {
-                create(live, channel, text, Vec::new()).await?;
+                create(live, to, text, Vec::new()).await?;
             }
         }
     }
@@ -1060,14 +1180,14 @@ async fn send_part(
 
 async fn images_lost(
     live: &Live,
-    channel: Id<ChannelMarker>,
+    to: &Target,
     n: usize,
     lang: Lang,
 ) -> anyhow::Result<()> {
     if n > 0 {
         create(
             live,
-            channel,
+            to,
             &Msg::DiscordImagesNotSent { n }.text(lang),
             Vec::new(),
         )
@@ -1076,16 +1196,36 @@ async fn images_lost(
     Ok(())
 }
 
-/// One message (text, attachments or both), retried; nobody is pinged.
+/// Where a reply goes: the channel, and the message the first of its messages replies to (`Address::reply_to`).
+struct Target {
+    channel: Id<ChannelMarker>,
+    reply: Mutex<Option<Id<MessageMarker>>>,
+}
+
+impl Target {
+    fn new(channel: Id<ChannelMarker>) -> Self {
+        Self {
+            channel,
+            reply: Mutex::new(None),
+        }
+    }
+}
+
+/// One message (text, attachments or both), retried; nobody is pinged (not even the author of the message it
+/// replies to). The first message sent to `to` replies to its message, if any; one that is gone is no error.
 async fn create(
     live: &Live,
-    channel: Id<ChannelMarker>,
+    to: &Target,
     content: &str,
     files: Vec<Upload>,
 ) -> anyhow::Result<()> {
     let none = AllowedMentions::default();
+    let reply = *to.reply.lock().unwrap();
     retry(|| {
-        let mut req = (live.http.create_message(channel)).allowed_mentions(Some(&none));
+        let mut req = (live.http.create_message(to.channel)).allowed_mentions(Some(&none));
+        if let Some(m) = reply {
+            req = req.reply(m).fail_if_not_exists(false);
+        }
         if !files.is_empty() {
             req = req.attachments(&files);
         }
@@ -1095,6 +1235,7 @@ async fn create(
         req
     })
     .await?;
+    *to.reply.lock().unwrap() = None;
     Ok(())
 }
 
