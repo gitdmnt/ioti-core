@@ -2392,6 +2392,36 @@ mod tests {
         assert_eq!((all.len(), all[0].used_fraction), (1, 0.3));
     }
 
+    #[test]
+    fn antigravity_cli_quota_keeps_model_groups_distinct() {
+        let core = core_only();
+        let windows = [
+            ("gemini-5h", 0.25),
+            ("gemini-weekly", 0.5),
+            ("3p-5h", 0.0),
+            ("3p-weekly", 1.0),
+        ]
+        .map(|(name, used)| ioti_router::quota::QuotaWindow {
+            provider: "antigravity-cli".into(),
+            window: name.into(),
+            used_fraction: used,
+            resets_at: None,
+            limited: used >= 1.0,
+        });
+        record_quota(&core, &windows).unwrap();
+        let rows = quota(&core).unwrap();
+        assert_eq!(rows.len(), windows.len());
+        for expected in windows {
+            let actual = rows
+                .iter()
+                .find(|row| row.window == expected.window)
+                .unwrap();
+            assert_eq!(actual.provider, expected.provider);
+            assert_eq!(actual.used_fraction, expected.used_fraction);
+            assert_eq!(actual.limited, expected.limited);
+        }
+    }
+
     fn qw(
         window: &str,
         used: f64,

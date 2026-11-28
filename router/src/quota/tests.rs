@@ -220,11 +220,14 @@ fn xai_usage() {
 
 #[test]
 fn antigravity_summary_windows() {
-    let v = json!({"groups": [{"displayName": "Gemini", "buckets": [
-        {"bucketId": "gemini-5h", "remainingFraction": 0.75, "resetTime": "2026-11-25T15:00:00Z"},
-        {"bucketId": "gemini-weekly", "remainingFraction": 0},
+    let v = json!({"groups": [{"displayName": "Gemini Models", "buckets": [
+        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.75, "resetTime": "2026-11-25T15:00:00Z"},
+        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0},
         {"bucketId": "disabled", "remainingFraction": 0, "disabled": true},
         {"bucketId": "unknown", "remainingAmount": 5}
+    ]}, {"displayName": "Claude and GPT models", "buckets": [
+        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1},
+        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.5}
     ]}]});
     assert_eq!(
         parse_antigravity_summary(&v),
@@ -236,6 +239,8 @@ fn antigravity_summary_windows() {
                 parse_iso("2026-11-25T15:00:00Z")
             ),
             w("antigravity-cli", "gemini-weekly", 1.0, None),
+            w("antigravity-cli", "3p-5h", 0.0, None),
+            w("antigravity-cli", "3p-weekly", 0.5, None),
         ]
     );
     assert_eq!(
@@ -249,6 +254,7 @@ fn antigravity_summary_windows() {
 #[tokio::test]
 async fn fetch_antigravity_cli_quota_without_project() {
     let (base, log) = serve(json_handler(|r| match r.path.as_str() {
+        _ if !r.headers.contains("user-agent: antigravity/hub/") => (403, "{}".into()),
         "/v1internal:retrieveUserQuotaSummary" => (
             200,
             json!({"buckets":[{"bucketId":"weekly", "remainingFraction":0.5}]}).to_string(),
@@ -276,6 +282,9 @@ async fn fetch_antigravity_cli_quota_without_project() {
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 1);
     assert!(log[0].headers.contains("authorization: bearer a"));
+    assert_eq!(log[0].method, "POST");
+    assert_eq!(log[0].body, "{}");
+    assert!(log[0].headers.contains("user-agent: antigravity/hub/"));
 }
 
 #[tokio::test]

@@ -25,6 +25,7 @@ use crate::{Content, Context, Message, Model, StreamOptions};
 pub(crate) use anthropic::user_agent as anthropic_user_agent;
 pub(crate) use codex::{account_id as codex_account_id, user_agent as codex_user_agent};
 pub(crate) use copilot::cli_user_agent as copilot_user_agent;
+pub(crate) use google::antigravity_headers;
 pub(crate) use oauth::Net;
 
 /// Refresh OAuth access tokens expiring within this window.
