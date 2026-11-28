@@ -31,13 +31,14 @@ const XAI_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
 
 /// Windows for every logged-in subscription; providers without a quota API are skipped.
 pub async fn fetch_all(auth: &AuthStore) -> Vec<QuotaWindow> {
-    let (a, b, c, d) = futures::join!(
+    let (a, b, c, d, e) = futures::join!(
         fetch_one(auth, "anthropic"),
         fetch_one(auth, "openai-codex"),
         fetch_one(auth, "github-copilot"),
         fetch_one(auth, "xai-oauth"),
+        fetch_one(auth, "antigravity-cli"),
     );
-    [a, b, c, d].into_iter().flatten().collect()
+    [a, b, c, d, e].into_iter().flatten().collect()
 }
 
 async fn fetch_one(auth: &AuthStore, provider: &str) -> Vec<QuotaWindow> {
@@ -54,6 +55,7 @@ async fn fetch_one(auth: &AuthStore, provider: &str) -> Vec<QuotaWindow> {
         "anthropic" => fetch_claude(net, &cred).await,
         "openai-codex" => fetch_codex(net, &cred).await,
         "github-copilot" => fetch_copilot(net, &cred).await,
+        "antigravity-cli" => fetch_antigravity_cli(net, &cred).await,
         _ => fetch_xai(net, &cred).await,
     };
     result.unwrap_or_else(|e| {
@@ -95,6 +97,73 @@ fn slug(s: &str) -> String {
         }
     }
     out.trim_end_matches('-').to_string()
+}
+
+async fn fetch_antigravity_cli(net: &Net, cred: &OAuthCred) -> Result<Vec<QuotaWindow>> {
+    let url = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+    let headers = [bearer(&cred.access)];
+    let body = match &cred.project_id {
+        Some(project) => serde_json::json!({ "project": project }),
+        None => serde_json::json!({}),
+    };
+    let value = net
+        .post_json(url, &headers, &body)
+        .await
+        .map_err(|_| anyhow::anyhow!("Antigravity CLI quota request failed"))?;
+    Ok(parse_antigravity_summary(&value))
+}
+
+fn parse_antigravity_summary(value: &Value) -> Vec<QuotaWindow> {
+    let mut out = Vec::new();
+    let mut add = |bucket: &Value, group: Option<&str>| {
+        if bucket["disabled"].as_bool() == Some(true) {
+            return;
+        }
+        let Some(remaining) = bucket
+            .get("remainingFraction")
+            .and_then(num)
+            .filter(|n| n.is_finite())
+        else {
+            return;
+        };
+        let id = bucket["bucketId"].as_str().filter(|s| !s.is_empty());
+        let name = id.map(slug).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            slug(&format!(
+                "{}-{}",
+                group.unwrap_or(""),
+                bucket["window"]
+                    .as_str()
+                    .or_else(|| bucket["displayName"].as_str())
+                    .unwrap_or("")
+            ))
+        });
+        if name.is_empty() || out.iter().any(|w: &QuotaWindow| w.window == name) {
+            return;
+        }
+        out.push(window(
+            "antigravity-cli",
+            name,
+            1.0 - remaining,
+            bucket["resetTime"].as_str().and_then(parse_iso),
+        ));
+    };
+    let groups = value["groups"].as_array();
+    let grouped = groups.is_some_and(|gs| {
+        gs.iter()
+            .any(|g| g["buckets"].as_array().is_some_and(|b| !b.is_empty()))
+    });
+    if grouped {
+        for group in groups.into_iter().flatten() {
+            for bucket in group["buckets"].as_array().into_iter().flatten() {
+                add(bucket, group["displayName"].as_str());
+            }
+        }
+    } else {
+        for bucket in value["buckets"].as_array().into_iter().flatten() {
+            add(bucket, None);
+        }
+    }
+    out
 }
 
 // ---- Claude ----

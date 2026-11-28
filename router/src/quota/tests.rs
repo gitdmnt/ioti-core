@@ -218,6 +218,66 @@ fn xai_usage() {
     );
 }
 
+#[test]
+fn antigravity_summary_windows() {
+    let v = json!({"groups": [{"displayName": "Gemini", "buckets": [
+        {"bucketId": "gemini-5h", "remainingFraction": 0.75, "resetTime": "2026-11-25T15:00:00Z"},
+        {"bucketId": "gemini-weekly", "remainingFraction": 0},
+        {"bucketId": "disabled", "remainingFraction": 0, "disabled": true},
+        {"bucketId": "unknown", "remainingAmount": 5}
+    ]}]});
+    assert_eq!(
+        parse_antigravity_summary(&v),
+        vec![
+            w(
+                "antigravity-cli",
+                "gemini-5h",
+                0.25,
+                parse_iso("2026-11-25T15:00:00Z")
+            ),
+            w("antigravity-cli", "gemini-weekly", 1.0, None),
+        ]
+    );
+    assert_eq!(
+        parse_antigravity_summary(
+            &json!({"buckets": [{"window":"weekly", "remainingFraction":1}]})
+        ),
+        vec![w("antigravity-cli", "weekly", 0.0, None)]
+    );
+}
+
+#[tokio::test]
+async fn fetch_antigravity_cli_quota_without_project() {
+    let (base, log) = serve(json_handler(|r| match r.path.as_str() {
+        "/v1internal:retrieveUserQuotaSummary" => (
+            200,
+            json!({"buckets":[{"bucketId":"weekly", "remainingFraction":0.5}]}).to_string(),
+        ),
+        _ => (404, "{}".into()),
+    }))
+    .await;
+    let mut store = AuthStore::in_memory();
+    store
+        .net
+        .redirect("https://daily-cloudcode-pa.googleapis.com", &base);
+    store.insert_oauth(
+        "antigravity-cli",
+        crate::auth::OAuthCred {
+            access: "a".into(),
+            refresh: "r".into(),
+            expires: now_ms() + 3_600_000,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        fetch_all(&store).await,
+        vec![w("antigravity-cli", "weekly", 0.5, None)]
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert!(log[0].headers.contains("authorization: bearer a"));
+}
+
 #[tokio::test]
 async fn fetch_all_queries_logged_in_providers() {
     let (base, log) = serve(json_handler(|r| match r.path.as_str() {
