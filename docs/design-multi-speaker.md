@@ -755,7 +755,7 @@ P3 はツールの範囲を `places::Tier` (`chat` と `full`) で入れた。U1
 チャンネルの要約の指示には、誰が何を話したかと話者ごとの約束を残す文を足した (2.4)。
 再起動のときは、途中で止まったチャンネルのターンも `bots::start` が続きから回す。
 チャンネルのターンの後の更新パスが USER.md に書きうる点は P4 で塞いだ。
-Discord につなぐのは P7 なので、それまでチャンネルの会話に外から入力は届かない。
+Discord につなぐのは P7 なので、それまでチャンネルの会話に外から入力は届かない (P7 でつないだ)。
 
 - `places` の表と kind `channel` の thread。
 - `bots::send_place_input(core, place_id, content, speaker)` (取り消さない)、`place_handle`、`CoreEvent::PlaceStatus`、ボットごとの並行数の上限。
@@ -785,7 +785,7 @@ Discord につなぐのは P7 なので、それまでチャンネルの会話�
 
 ### P5 公開のチャンネルの安全装置 (実装済み)
 
-Discord からチャンネルへの送受信は P7 なので、ここで足した関数はまだ Discord からは呼ばれない。
+Discord からチャンネルへの送受信は P7 なので、ここで足した関数はまだ Discord からは呼ばれない (P7 でつないだ)。
 
 - チャンネルの返信は `discord::images::prepare_public` で組む。埋め込み (`![[path]]`) とローカルの画像の Markdown は書かれたまま残し、添付するのは `image_generate` がそのターンに作った画像だけである。P7 の `turn_ended` のチャンネルの分岐がこれを呼ぶ。
 - チャンネルの発言の組み込みコマンドは `slash::run_in_place(core, place_id, owner, text)` が持ち主の発言のときだけ実行する。`/compact` はチャンネルの会話を圧縮し (`bots::compact_place`)、`/memory sync` はボットの記憶を統合する。ほかの人の発言では `None` を返し、ふつうの発言として扱う。スキルの展開は `slash::expand_in_place` が持ち主の発言のときだけ、チャンネルのスキルの見え方 (`bots::place_skill_view`) で行う。印 (`places::mark`) を付ける前に呼ぶ。
@@ -796,7 +796,7 @@ Discord からチャンネルへの送受信は P7 なので、ここで足し�
 
 ### P6 Discord の設定と振り分け (実装済み)
 
-実装は `core/src/discord/mod.rs`。`BotConfig` の Rust の項目名は `owners` (JSON は `allowed_users`)。`route` は乱数 (0 から 99) を引数に取り、`listen` の `reply_rate` と比べる。`take` は `Route::Main` だけを取り込み、`Place` と `Ambient` は P7 と P8 までは捨てる。`HookMessage::mode` は公開のサーバーでだけ `Some` (DM と公開でないサーバーは `None`)。Discord スレッドが親のチャンネルの設定を使う件は、発言から親が分からないので P7 で扱う (今は発言のチャンネル ID だけで引く)。
+実装は `core/src/discord/mod.rs`。`BotConfig` の Rust の項目名は `owners` (JSON は `allowed_users`)。`route` は乱数 (0 から 99) を引数に取り、`listen` の `reply_rate` と比べる。`take` は `Route::Main` だけを取り込み、`Place` と `Ambient` は P7 と P8 までは捨てる。`HookMessage::mode` は公開のサーバーでだけ `Some` (DM と公開でないサーバーは `None`)。Discord スレッドが親のチャンネルの設定を使う件は、発言から親が分からないので P7 で扱う (P7 で `ioti-discord` が `ChannelRef::parent` を入れるようになった)。
 P6 は `ChannelConfig` に `tier` と `image` も足したが、どこからも使われておらず、U1 で消す (ツールの一覧は Discord の設定でなく core の `tool_lists` に持つ。`docs/design-thread-unification.md` 3.4.1)。
 
 - `BotConfig` の新しい項目 (JSON の `allowed_users` は名前を変えない)、`route` (6.2)。
@@ -828,11 +828,57 @@ P6 は `ChannelConfig` に `tier` と `image` も足したが、どこからも�
 
 P7 から P11 の core と `ioti-discord` の分担は、入口の設計書 7.4 の表のとおりである。
 
-### P7 Discord のチャンネルごとの送受信
+### P7 Discord のチャンネルごとの送受信 (実装済み)
 
 - チャンネルの会話への入力 (話者の登録と表示名は `ioti-discord`、印の付与は core)、待ち合わせ (3.4)。
 - `BotState::places`、チャンネルごとの入力中の表示、`turn_ended` の宛先、返信の message reference、チャンネルの `catch_up`。
 - 足すテスト：二つのチャンネルの返事がそれぞれのチャンネルに行くこと。待ち合わせで続けて書かれた発言が1つの入力になること。
+
+実装は core の `core/src/platform.rs` (チャンネルの節) と `ioti-discord` の `discord/src/lib.rs` にある。
+この段で決めた細部を次に書く。
+
+#### チャンネルの会話とつなぎ (core と、会話を持つホスト)
+
+- チャンネルの会話の thread をどのボットのものにするかは、core では決められない (`threads.bot_id` はホストの列である)。そこで `Setup` に `channel_thread(core, connection, channel, initial)` (接続のチャンネルの会話の thread を引き、なければ作ってその接続に結ぶ) と `connection(core, thread_id)` (チャンネルの会話の接続、返事を送るときに使う) を足した。`main_thread` の逆向きと同じ考え方である。既定の実装は「チャンネルの会話を持たない」で、発言はログに出して捨てる。結ばれない thread を core が勝手に作らないためである。
+- ioti app はこの二つをまだ実装していない。実装するまで、アプリではチャンネルの会話は始まらない (いまの実 DB の設定には `guilds` も `member_dms` もないので、挙動は変わらない)。app の側の変更は、`App` に `channel_thread` (`bots::ensure_channel`、`#[cfg(test)]` を外す) と `connection` (`bots::of_thread`) を足すことだけである。
+- チャンネルの会話の名前 (`threads.label`) は `ChannelRef::name` (`#general` の形) から作る。DM は `a direct message`、名前が分からないときは `#<チャンネルの id>` にする。
+
+#### 受け取り (core の `receive`)
+
+- `Route::Channel` の発言は、持ち主の組み込みコマンドならそのチャンネルの会話を範囲にして実行し (`CommandCx::owner_in(チャンネルの thread)`)、答えを同じチャンネルに送る。持ち主のスキルの呼び出しは `slash::expand_in_channel` で展開し、ないスキルの誤りは同じチャンネルに送る。ほかの人のコマンドとスキルはふつうの発言である (P5 と同じ)。
+- 発言は1通ずつ印 (`channel::mark`) で包む。`to="you"` は振り分けの `addressed` に従う。画像でない添付は本文の末尾に `[attachment 名前 (大きさ bytes)] URL` の行として印の中に入れ、画像はその印の直後に並べる。モデルが画像を読めないときや取れなかったときは、メインの会話と同じ知らせを同じチャンネルに送る。
+- 待ち合わせは core のメモリで、チャンネルの会話 (thread) ごとに持つ。最初の発言から 3 秒待ち、発言が来るたびに 3 秒に延ばし、最初の発言から 15 秒で打ち切る。待ち終えたら、溜まった発言を1つの `Input::User` にする。印の文は改行でつなぎ、画像は元の位置に残す。
+- 話者の1時間の上限は、待ち終えたときに発言ごとに確かめ、上限を超えた話者の発言だけを除く。入力の行の `events.speaker_id` は、束ねた発言の最後の書き手にする。行は1つなので、上限 (`channel::over`) が数えるのは「発言の数」ではなく「会話に入った入力の数」になる。上限の目的はボットを動かす回数と費用を抑えることなので、束ねた入力を1回と数えるほうが筋に合う。
+- `send_channel_input` が `Taken::Closed { tell: true }` を返したら、そのチャンネルに「今日はもうここでは話せません。また明日話しましょう。」(`Msg::ChannelClosedToday`) を送る。`tell` が立つのはその日の最初の1回だけである (P5)。`Taken::Ignored` には何も言わない。
+- 入力中の表示は、待ち終えて会話に入力を渡すときに出す。待っている間は出さない。渡せなかったとき (上限) はすぐ止める。
+
+#### 送り返し (core)
+
+- チャンネルの会話のターンの終わりは、`turns::run_turn` が core の `platform::channel_turn_ended` を直接呼ぶ。`TurnHooks::turn_ended` は既定の会話のためにホストが使うもののまま残す。チャンネルの返事は入口の層の仕事で、ホストに委ねる理由がないからである。
+- 宛先は `threads.address` で、接続は `Setup::connection` で引く。返事は `reply::prepare_public` で組む (P5)。最終の文が `<no-reply/>` だけなら何も送らない (`run_turn` が答えを空にし、`channel_turn_ended` も確かめる)。
+- 止めたターン、文のないまま誤りで終わったターン、始まる前に失敗したターンは、チャンネルに何も送らない。そこにいる人はアプリを見られないので、メインの会話の「くわしくはアプリで」は意味をなさないからである。誤りで終わっても文があれば、その文だけを送る。
+- 返信の message reference (6.4) は次の規則にした。ターンが始まるとき、そのターンに入った入力のうちいちばん新しい発言の id を覚える (`platform::turn_began`)。返事を送るとき、そのチャンネルにその発言より後の発言が来ていたか、core がそのチャンネルに何かを送っていたら (コマンドの答え、上限の知らせ、前の返事)、返事をその発言への返信にする。そうでなければ、ふつうに送る。どちらもメモリにだけ持つので、再起動のあとに続きから回ったターンの返事は返信にしない。
+- 入力中の表示は、ターンの終わりに止める。ただし次の入力が待っている (`waiting`) ときは止めない。
+
+#### Discord の側 (`ioti-discord`)
+
+- 公開のサーバー (`guilds`) の発言には、チャンネルの名前と、Discord スレッドなら親のチャンネルの id を入れる (`channel_info`)。Discord に一度だけ聞き (`GET /channels/{id}`)、接続 (session) の間はメモリに覚える。READY のたびに忘れる。親を入れるのはスレッドの種類 (`is_thread`) のときだけである。ふつうのチャンネルの `parent_id` はカテゴリで、設定の鍵ではないからである。公開でないサーバーと DM では聞かない。
+- `discord_state` のボットごとの項目に、チャンネルごとの印 `channels: { "<チャンネルの id>": { "last_message_id": … } }` を足した。設計の `BotState::places` に当たるが、U1 の言葉に合わせて `channels` にした。渡した発言の重複を落とす判定は、そのチャンネルの印 (なければ全体の `last_message_id`) で行う。12 時間 (`CATCH_UP_MAX_AGE_MS`) より古い印は書くときに消す。
+- 再接続のあとの読み直し (`catch_up`) は、メインの会話の返信先のチャンネルと、チャンネルの会話がある (`thread::find_channel`) チャンネルを、それぞれ自分の印から読む。チャンネルは新しく書かれた順に最大 10 個である。メインの返信先も、印があれば自分の印から読む。全体の印から読むと、別のチャンネルの新しい発言を渡したあとでは、そのチャンネルの読み直しが抜けるからである。12 時間より古い発言を落とすのは前と同じで、ボットに向けていない発言は振り分けで `Ignore` になる (呼ばれていない発言のバッファは P8)。
+- 入力中の表示はチャンネルごとに持つ (`Live::typing` をチャンネルの id の表にした)。
+- `Address::reply_to` があれば、返事の最初の発言をその発言への返信にする (`reply`、`fail_if_not_exists(false)`)。消された発言への返信でも送るのに失敗しない。`AllowedMentions` は空のままなので、返信先の人にも通知は飛ばない。
+- 話者の登録と表示名、書き手のロールの ID は S7 (入口の設計書 10.3) で入っていて、この段で変えたところはない。
+
+#### 足したテスト
+
+- core の偽の入口 (`platform/tests.rs`)：`two_channels_answer_each_in_their_own`、`messages_written_together_are_one_input`、`a_reply_refers_to_its_message_when_others_wrote_since`、`no_reply_sends_nothing`、`the_days_limit_is_told_once`、`in_a_channel_only_the_owners_command_runs`。
+- `ioti-discord` (`discord/src/tests.rs`)：`each_channel_keeps_its_own_mark`、`a_reply_carries_its_message_reference`。
+
+#### 実際の Discord で確かめていないこと
+
+- `GET /channels/{id}` がスレッドの `parent_id` と名前を返すこと (twilight の型と Discord の文書からの推測)。
+- 返信の message reference が付いた発言で、返信先の人に通知が飛ばないこと (`AllowedMentions` の `replied_user` が既定の false であることからの推測)。
+- 公開のサーバーでの待ち合わせの長さ (3 秒と 15 秒) が会話として自然か。
 
 ### P8 listen のモード
 

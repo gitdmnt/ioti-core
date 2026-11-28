@@ -10,19 +10,21 @@
 //!   filled in when the token is saved), `server_mentions` (also answer an owner's @mention in a server channel;
 //!   DMs always work) and the public-server settings (`guilds`, `default_mode`, `channels`, `call_names`,
 //!   `member_dms`, `blocked_users`). Read per message and handed to core as its `Audience`, so edits apply at once.
-//! - `discord_state` setting (internal, ids only): per bot, the newest message passed to core, whether the first DM
-//!   was sent and the profile last synced.
+//! - `discord_state` setting (internal, ids only): per bot, the newest message passed to core (overall and of each
+//!   channel written in within `CATCH_UP_MAX_AGE_MS`), whether the first DM was sent and the profile last synced.
 //!
 //! In: each message of a person (not of a bot, not the bot's own, a plain message or a reply, newer than the last
 //! one passed) becomes an `Incoming`: the text without the bot's mention, its attachments, whether it mentions or
-//! replies to the bot, the author's name, speaker (`speakers`) and roles. Core (`platform::receive`) sorts it.
+//! replies to the bot, the author's name, speaker (`speakers`) and roles, and in a public server the channel's name
+//! and a Discord thread's parent (`channel_info`). Core (`platform::receive`) sorts it.
 //! Out: what core sends (`Platform::send`) is split to 2,000 characters, each part with the images it shows
-//! (`images`), or sent as one Markdown file when it takes more than `MAX_PARTS` messages; nobody is pinged. The
-//! typing indicator shows while core says so.
+//! (`images`), or sent as one Markdown file when it takes more than `MAX_PARTS` messages; nobody is pinged. A reply
+//! to a message (`Address::reply_to`) refers to it from its first message. The typing indicator shows in each
+//! channel while core says so.
 //! Connection: twilight-gateway keeps the session (heartbeats, resume, reconnects with backoff) and
 //! twilight-http waits out rate limits; sends retry network errors, 429 and 5xx. After a new session (app
-//! start, a long sleep) messages written in the main conversation's channel meanwhile are fetched once
-//! (`catch_up`).
+//! start, a long sleep) messages written meanwhile in the main conversation's channel and in the channels with a
+//! conversation are fetched once, each from its own mark (`catch_up`).
 
 mod images;
 pub mod roles;
