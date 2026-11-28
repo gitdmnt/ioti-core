@@ -335,8 +335,6 @@ fn channel_of(core: &Core, thread_id: i64) -> anyhow::Result<Channel> {
 pub enum Taken {
     /// It waits for the conversation's next turn.
     Queued,
-    /// Its speaker is past their limit (`channel::Over::Speaker`): no turn, and nothing is said.
-    Ignored,
     /// The channel or the Core is past the day's limit (`channel::Over::Day`): no turn. `tell` is set the first
     /// time of the day, when the platform says once that the bot cannot talk any more today.
     Closed { tell: bool },
@@ -355,9 +353,8 @@ pub fn send_channel_input(
 ) -> anyhow::Result<Taken> {
     let origin = crate::scopes::intern(&channel_of(core, thread_id)?.platform);
     let h = handle(core, thread_id)?;
-    match channel::over(core, thread_id, speaker, now_ms(), &channel::LIMITS)? {
+    match channel::over(core, thread_id, now_ms(), &channel::LIMITS)? {
         None => {}
-        Some(channel::Over::Speaker) => return Ok(Taken::Ignored),
         Some(channel::Over::Day { until }) => {
             let mut told = h.told_closed.lock().unwrap();
             let tell = *told != until;
@@ -2311,10 +2308,9 @@ mod tests {
         assert!(!format!("{:?}", out.content).contains("refused"));
     }
 
-    /// A speaker past the hour's messages starts no turn and is not answered; another speaker still is. A bot past
-    /// the day's cost of its channels closes them, saying so once (design-multi-speaker 5.4).
+    /// A bot past the day's cost of its channels closes them, saying so once (design-multi-speaker 5.4).
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_speaker_past_the_limit_starts_no_turn() {
+    async fn a_bot_past_the_day_cost_starts_no_turn() {
         let (core, llm, _dir) = testutil::core_only(
             vec![ScriptedLlm::text("hi arx"), ScriptedLlm::text(NOOP)],
             200_000,
@@ -2322,31 +2318,11 @@ mod tests {
         let bot = new_bot(&core);
         let p = channel_conv(&core, &bot, "c1", false);
         let other = channel_conv(&core, &bot, "c2", false);
-        // The speaker's messages of the last hour, in another channel of the bot.
-        for _ in 0..channel::LIMITS.speaker_per_hour {
-            thread::append_input_as(
-                &core,
-                other.thread_id,
-                &user("spam".into()),
-                "discord",
-                Some(7),
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            send_channel_input(&core, p.thread_id, said("one more"), Some(7)).unwrap(),
-            Taken::Ignored
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(llm.seen.lock().unwrap().is_empty(), "no turn started");
-        assert!(texts(&core, p.thread_id).is_empty());
-        assert_eq!(channel_status(&core, p.thread_id).unwrap(), "idle");
-
-        let someone_else = vec![Content::Text {
+        let someone = vec![Content::Text {
             text: channel::mark("mei", 8, crate::now_ms(), true, "hello"),
         }];
         assert_eq!(
-            send_channel_input(&core, p.thread_id, someone_else, Some(8)).unwrap(),
+            send_channel_input(&core, p.thread_id, someone, Some(8)).unwrap(),
             Taken::Queued
         );
         // The turn and its update pass.

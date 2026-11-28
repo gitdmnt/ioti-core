@@ -713,7 +713,7 @@ core の中で台帳を読む所は次のとおりである (事実)。
 | `places::mark` | `<msg from="名前" speaker="s3" ...>`。名前は入口が渡し、番号は `speakers.id` | 変わらない。ioti-discord が番号と名前を渡す |
 | `places::speakers_in`、`thread_speakers` | 印と `events.speaker_id` から番号を拾う | 変わらない (台帳を読まない) |
 | `places::speaker_name`、`memory::speaker_label` | 番号から名前 | `speaker` の種類の `visible` が返す `label` を使う |
-| `places::over` | 話者ごとの1時間の発言数 (`events.speaker_id` で数える) | 変わらない |
+| `places::over` | チャンネルの1日の発言数と費用 | 変わらない |
 | `thread.rs` の発言の一覧 | `LEFT JOIN speakers` で名前をつけて画面に返す | 名前は ioti app の画面の側で ioti-discord に引く |
 | `recall.rs` の話者のカード | 番号から記憶を引く | 範囲 `("speaker", id)` で引く |
 | `memory::forget_speaker` | 話者の記憶とカードを消す | core の `forget("speaker", id)` になる |

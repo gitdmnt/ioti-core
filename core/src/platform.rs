@@ -1064,17 +1064,10 @@ fn wait(
     });
 }
 
-/// The held messages of a channel as one input of its conversation (design-multi-speaker 3.2, 3.4), less those of
-/// speakers past their limit, with what was only heard there since the last input (3.6), all in the order they came;
-/// past the day's limit the channel is told so once.
+/// The held messages of a channel as one input of its conversation (design-multi-speaker 3.2, 3.4), with what was only heard there since the last input (3.6), all in the order
+/// they came; past the day's limit the channel is told so once.
 async fn give(core: &Arc<Core>, thread_id: i64, w: Waiting) {
-    let now = crate::now_ms();
-    let said: Vec<Said> = (w.said.into_iter())
-        .filter(|s| {
-            let over = channel::over(core, thread_id, s.speaker, now, &channel::LIMITS);
-            !matches!(over, Ok(Some(channel::Over::Speaker)))
-        })
-        .collect();
+    let said = w.said;
     let Some(last) = said.last() else { return };
     let (speaker, from) = (last.speaker, last.id.clone());
     let heard = take_heard(core, w.bot_id, &w.at.channel).into_iter();

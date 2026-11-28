@@ -3,7 +3,7 @@
 //! A conversation with a channel (`thread::channel`: a server channel, a Discord thread in one, or a DM with someone
 //! other than the owner) runs on a queue of its own (`turns.rs`). Several people speak there: each message reaches
 //! the model in the mark of `mark` (3.2), and the bot answers `NO_REPLY` when it has nothing to say (3.5). How much
-//! the people there may make it talk is bounded per speaker, per channel and over the Core (`LIMITS`, `over`, 5.4,
+//! the people there may make it talk is bounded per channel and over the Core (`LIMITS`, `over`, 5.4,
 //! design-crate-split 5.6.4).
 
 use chrono::{DateTime, FixedOffset};
@@ -77,8 +77,6 @@ pub fn is_no_reply(answer: &str) -> bool {
 /// never permission: the limits count messages and money, the tools stay the conversation's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
-    /// Messages one speaker may send the channels in the last hour; past it they are ignored.
-    pub speaker_per_hour: u32,
     /// Messages a channel may send in a day (Japan time); past it the channel is closed until tomorrow.
     pub channel_per_day: u32,
     /// Dollars the conversations with a channel may cost in a day (Japan time); past it every channel is closed.
@@ -87,7 +85,6 @@ pub struct Limits {
 
 /// The limits until the Discord settings name their own (P6).
 pub const LIMITS: Limits = Limits {
-    speaker_per_hour: 20,
     channel_per_day: 200,
     cost_per_day: 5.0,
 };
@@ -95,8 +92,6 @@ pub const LIMITS: Limits = Limits {
 /// A limit a new message in a channel is past (`over`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Over {
-    /// The speaker's: the bot keeps quiet to them.
-    Speaker,
     /// The channel's or the Core's for the day: the bot says once that it cannot talk any more today, then keeps
     /// quiet in the channel until `until` (the next midnight in Japan, unix ms).
     Day { until: i64 },
@@ -111,28 +106,18 @@ fn day_start(now: i64) -> i64 {
     (now + JST_MS).div_euclid(DAY_MS) * DAY_MS - JST_MS
 }
 
-/// The limit a new message of `speaker` in the conversation on `thread_id` at `now` is past, if any: the messages
-/// already in the conversations with a channel (`events` with their speaker, from the channel's entrance) and the cost of
+/// The limit a new message in the conversation on `thread_id` at `now` is past, if any: the messages
+/// already in the conversations with a channel (`events`, from the channel's entrance) and the cost of
 /// their requests (`requests` of kind `channel`), counted over the Core (design-crate-split 5.6.4). Messages still
 /// waiting for the turn are not counted yet.
 pub fn over(
     core: &Core,
     thread_id: i64,
-    speaker: Option<i64>,
     now: i64,
     limits: &Limits,
 ) -> anyhow::Result<Option<Over>> {
     let today = day_start(now);
-    let (by_speaker, by_channel, cost) = core.db.with(|c| {
-        let by_speaker: u32 = match speaker {
-            Some(s) => c.query_row(
-                "SELECT COUNT(*) FROM events e JOIN threads t ON t.id = e.thread_id
-                 WHERE e.speaker_id = ?1 AND e.origin = t.platform AND e.created_at > ?2 AND t.address IS NOT NULL",
-                params![s, now - HOUR_MS],
-                |r| r.get(0),
-            )?,
-            None => 0,
-        };
+    let (by_channel, cost) = core.db.with(|c| {
         let by_channel: u32 = c.query_row(
             "SELECT COUNT(*) FROM events WHERE thread_id = ?1 AND created_at >= ?2
                AND origin = (SELECT platform FROM threads WHERE id = ?1)",
@@ -144,15 +129,13 @@ pub fn over(
             [today],
             |r| r.get(0),
         )?;
-        Ok((by_speaker, by_channel, cost))
+        Ok((by_channel, cost))
     })?;
     Ok(
         if by_channel >= limits.channel_per_day || cost >= limits.cost_per_day {
             Some(Over::Day {
                 until: today + DAY_MS,
             })
-        } else if by_speaker >= limits.speaker_per_hour {
-            Some(Over::Speaker)
         } else {
             None
         },
@@ -301,11 +284,11 @@ mod tests {
         assert_eq!(day_start(start - 1), start - DAY_MS);
     }
 
-    /// A speaker past the hour's messages is over their own limit; a channel past the day's messages, or the
+    /// A channel past the day's messages, or the
     /// conversations with a channel past the day's cost, closes the channel for the day (counted over the Core,
     /// design-crate-split 5.6.4). The default conversation counts for none.
     #[test]
-    fn limits_count_speakers_channels_and_cost() {
+    fn limits_count_channels_and_cost() {
         let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let main = testutil::conversation(&core);
         let (a, b) = (
@@ -313,7 +296,6 @@ mod tests {
             testutil::channel_thread(&core, "1/c2"),
         );
         let limits = Limits {
-            speaker_per_hour: 3,
             channel_per_day: 5,
             cost_per_day: 1.0,
         };
@@ -325,7 +307,7 @@ mod tests {
             thread::append_input_as(&core, *p, &m, "discord", s).unwrap();
         };
         let now = now_ms();
-        let over = |p: &i64, s: Option<i64>| over(&core, *p, s, now_ms(), &limits).unwrap();
+        let over = |p: &i64| over(&core, *p, now_ms(), &limits).unwrap();
         say(&a, Some(7));
         say(&b, Some(7));
         // The owner's app messages in the main conversation are no channel's.
@@ -341,23 +323,15 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(over(&a, Some(7)), None);
+        assert_eq!(over(&a), None);
         say(&a, Some(7));
-        assert_eq!(over(&a, Some(7)), Some(Over::Speaker), "3 in the channels");
-        assert_eq!(over(&b, Some(7)), Some(Over::Speaker));
-        assert_eq!(over(&a, Some(8)), None);
-        assert_eq!(over(&a, None), None);
         say(&a, Some(8));
         say(&a, Some(9));
-        assert_eq!(over(&a, Some(8)), None);
+        assert_eq!(over(&a), None);
         say(&a, None);
         let until = day_start(now) + DAY_MS;
-        assert_eq!(
-            over(&a, Some(8)),
-            Some(Over::Day { until }),
-            "5 in c1 today"
-        );
-        assert_eq!(over(&b, Some(8)), None);
+        assert_eq!(over(&a), Some(Over::Day { until }), "5 in c1 today");
+        assert_eq!(over(&b), None);
 
         core.db
             .with(|c| {
@@ -379,7 +353,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            over(&b, Some(8)),
+            over(&b),
             None,
             "the main conversation's cost is not counted"
         );
@@ -396,7 +370,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            over(&b, Some(8)),
+            over(&b),
             Some(Over::Day { until }),
             "$1.1 of channels today"
         );
