@@ -98,7 +98,36 @@ fn migrate(conn: &Connection) -> anyhow::Result<()> {
     crate::reports::migrate_m12(conn)?;
     m16_drop_issues(conn)?;
     u1_copy(conn)?;
-    s4_copy_to_threads(conn)
+    s4_copy_to_threads(conn)?;
+    s6_fill_origins(conn)
+}
+
+/// S6: core no longer reads the app's tables to infer the origin of a user row stored without one (`thread::events`),
+/// so such rows (before `events.origin`, and compaction tails) get the origin it used to infer: a task's thread `bot`,
+/// a channel's its platform, a bot's default conversation `human`, else `system`, unless a note or a system input.
+fn s6_fill_origins(conn: &Connection) -> anyhow::Result<()> {
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare(
+            "SELECT e.id, e.body,
+               CASE WHEN EXISTS (SELECT 1 FROM tasks WHERE thread_id = t.id) THEN 'bot'
+                    WHEN t.platform IS NOT NULL THEN t.platform
+                    WHEN EXISTS (SELECT 1 FROM bots WHERE thread_id = t.id) THEN 'human'
+                    ELSE 'system' END
+             FROM events e JOIN threads t ON t.id = e.thread_id
+             WHERE e.origin IS NULL AND e.kind = 'message' AND json_extract(e.body, '$.role') = 'user'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, body, source) in rows {
+        let Ok(msg) = serde_json::from_str(&body) else {
+            continue;
+        };
+        conn.execute(
+            "UPDATE events SET origin = ?1 WHERE id = ?2",
+            rusqlite::params![crate::thread::infer_origin(&source, &msg), id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Settings of the removed issue scheduler and worker, GitHub issue sync and needs_input escalation.

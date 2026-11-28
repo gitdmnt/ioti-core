@@ -1686,6 +1686,23 @@ for line in sys.stdin:
         assert_eq!(names(&full), tool_names(&core, &bot));
     }
 
+    /// A user row of a bot's default conversation stored without an origin reads `human` once the app's schema has
+    /// filled it in (`app::schema`, S6); core alone would call it `system`.
+    #[test]
+    fn a_row_without_origin_gets_the_apps_after_migration() {
+        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let bot = new_bot(&core);
+        thread::append_message(&core, bot.thread_id, &user("legacy".into())).unwrap();
+        let origin = || {
+            thread::events(&core, bot.thread_id, None, 10).unwrap()[0]
+                .origin
+                .clone()
+        };
+        assert_eq!(origin().as_deref(), Some("system"));
+        core.db.with(|c| (crate::app::SCHEMA.migrate)(c)).unwrap();
+        assert_eq!(origin().as_deref(), Some("human"));
+    }
+
     /// A usage limit wait that starts in a bot's turn is notified once (`app.rs`, from `CoreEvent::LimitWait`).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_usage_limit_wait_is_notified_once() {
