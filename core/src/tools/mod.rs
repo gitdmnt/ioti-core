@@ -7,7 +7,7 @@ pub mod letters;
 mod memory;
 mod projects;
 mod registry;
-mod reports;
+pub(crate) mod reports;
 mod routines;
 mod search;
 pub(crate) mod shell;

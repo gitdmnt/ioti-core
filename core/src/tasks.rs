@@ -1880,6 +1880,8 @@ mod tests {
     use crate::bots::{Bot, BotInput};
 
     const NOOP: &str = r#"{"ops":[]}"#;
+    /// The legwork review's verdict that lets a request with decisions through (`legwork.rs`).
+    const PASS: &str = r#"{"exempt":false,"doable":false,"tried":true}"#;
 
     fn new_bot(core: &Core) -> Bot {
         bots::create(
@@ -2551,7 +2553,9 @@ for line in sys.stdin:
             vec![
                 ScriptedLlm::text("Done"),
                 call("r1", &gone),
+                ScriptedLlm::text(PASS),
                 call("r2", &shot),
+                ScriptedLlm::text(PASS),
                 ScriptedLlm::text("Reported."),
             ],
             200_000,
@@ -2587,6 +2591,44 @@ for line in sys.stdin:
         assert_eq!(crate::tools::image::read_output(&core, &copy).unwrap(), png);
     }
 
+    /// A task_report the legwork review sends back reaches no one; the task files again and that one is the card.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_report_sent_back_by_the_legwork_review_is_filed_again() {
+        let ask = |call: &str, question: &str| {
+            ScriptedLlm::tool_call(
+                call,
+                "task_report",
+                json!({"explanation": "DNS を見ました。", "outcome": "o",
+                       "decisions": [{"id": "q", "question": question}]}),
+            )
+        };
+        let (core, _llm, _dir) = testutil::core(
+            vec![
+                ScriptedLlm::text("Need the user"),
+                ask("r1", "管理画面で NS を確認してください"),
+                ScriptedLlm::text(r#"{"exempt":false,"doable":true,"tried":false}"#),
+                bash("d", "true"),
+                ask("r2", "MX を切り替えますか"),
+                ScriptedLlm::text(PASS),
+                ScriptedLlm::text("Reported."),
+            ],
+            200_000,
+        );
+        let bot = new_bot(&core);
+        let t = new_task(&core, &bot, "DNS");
+        eventually(|| status_is(&core, t.id, "done")).await;
+        let queue = reports::list(&core, Some(bot.id), 0).unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].body.decisions[0].question, "MX を切り替えますか");
+        let sent_back = thread::load_live(&core, t.thread_id)
+            .unwrap()
+            .1
+            .iter()
+            .filter(|m| thread::visible_text(m).starts_with(crate::legwork::SENT_BACK))
+            .count();
+        assert_eq!(sent_back, 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_report_card_is_answered_straight_to_the_task() {
         let decide = |call: &str, outcome: &str| {
@@ -2603,10 +2645,12 @@ for line in sys.stdin:
             vec![
                 ScriptedLlm::text("Need a decision"),
                 decide("r1", "Compared stores"),
+                ScriptedLlm::text(PASS),
                 ScriptedLlm::text("Reported."),
                 // The answer reopens the task; it reports again with a decision.
                 ScriptedLlm::text("Half done"),
                 decide("r2", "Used pg"),
+                ScriptedLlm::text(PASS),
                 ScriptedLlm::text("Reported."),
             ],
             200_000,
@@ -2647,7 +2691,7 @@ for line in sys.stdin:
             "{}",
             inputs[0]
         );
-        assert_eq!(llm.seen.lock().unwrap().len(), 3);
+        assert_eq!(llm.seen.lock().unwrap().len(), 4);
         let f = crate::forms::get(&core, form).unwrap();
         assert_eq!(
             (f.entry_id, f.task_id, f.questions[0].id.as_str()),
@@ -3035,6 +3079,7 @@ for line in sys.stdin:
                     "task_report",
                     json!({"outcome": "asked", "decisions": [{"id": "x", "question": "Which?"}]}),
                 ),
+                ScriptedLlm::text(PASS),
                 ScriptedLlm::text("Reported."),
                 // The answer reopens the task.
                 bash(
@@ -3072,7 +3117,7 @@ for line in sys.stdin:
         eventually(|| bot_inputs(&core, &bot).len() == 2).await;
         assert_eq!(git(main, &["log", "--format=%s", "main"]), "two\none\ninit");
         eventually(|| get(&core, t.id).unwrap().worktree.is_none()).await;
-        eventually(|| llm.seen.lock().unwrap().len() == 10).await;
+        eventually(|| llm.seen.lock().unwrap().len() == 11).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

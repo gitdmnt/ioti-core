@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::parse;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use crate::forms::{self, Answer};
+use crate::legwork::{self, Asker};
 use crate::reports::{self, Author, Body, Decision};
 use crate::{Core, tasks};
 
@@ -122,15 +123,29 @@ impl Tool for TaskReport {
         }
     }
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let body: Body = match parse(TASK_REPORT, args, &task_report_schema()) {
                 Ok(b) => b,
                 Err(e) => return e,
             };
-            let filed = reports::validate(&body)
-                .and_then(|b| tasks::file_report(&self.core, self.task_id, b));
-            match filed {
+            let body = match reports::validate(&body) {
+                Ok(b) => b,
+                Err(e) => return ToolOutput::error(format!("{TASK_REPORT} failed: {e:#}")),
+            };
+            if !body.decisions.is_empty()
+                && let Some(refusal) = review(
+                    &self.core,
+                    Asker::Task(self.task_id),
+                    cx,
+                    &body.explanation,
+                    &body.decisions,
+                )
+                .await
+            {
+                return ToolOutput::error(refusal);
+            }
+            match tasks::file_report(&self.core, self.task_id, body) {
                 Ok(()) => ToolOutput::text(
                     "Report filed. End your turn now: reply with `Reported.` only.",
                 ),
@@ -180,7 +195,7 @@ impl Tool for TaskMidReport {
         }
     }
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let a: TaskReportArgs = match parse(REPORT, args, &task_mid_schema()) {
                 Ok(a) => a,
@@ -191,6 +206,18 @@ impl Tool for TaskMidReport {
                 decisions: a.decisions,
                 ..Default::default()
             };
+            if !body.decisions.is_empty()
+                && let Some(refusal) = review(
+                    &self.core,
+                    Asker::Task(self.task_id),
+                    cx,
+                    &body.explanation,
+                    &body.decisions,
+                )
+                .await
+            {
+                return ToolOutput::error(refusal);
+            }
             match reports::submit(&self.core, Author::Task(self.task_id), "ask", &body, "") {
                 Ok(e) => ToolOutput::text(format!(
                     "Shown to the user as report card #{} ({} decision(s)). Do not wait: continue other work or end your turn.",
@@ -262,8 +289,7 @@ impl BotReport {
             .ok_or_else(|| ToolOutput::error(format!("{REPORT} failed: report #{id} not found")))
     }
 
-    fn run(&self, args: Value) -> Result<String, ToolOutput> {
-        let a: BotReportArgs = parse(REPORT, args, &bot_report_schema())?;
+    fn run(&self, a: BotReportArgs) -> Result<String, ToolOutput> {
         let fail = |e: anyhow::Error| ToolOutput::error(format!("{REPORT} failed: {e:#}"));
         let action = a.action.as_deref().unwrap_or("new");
         let need_id = || {
@@ -434,14 +460,43 @@ impl Tool for BotReport {
         }
     }
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            match self.run(args) {
+            let a: BotReportArgs = match parse(REPORT, args, &bot_report_schema()) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            if a.action.as_deref().unwrap_or("new") == "new"
+                && !a.decisions.is_empty()
+                && let Some(refusal) = review(
+                    &self.core,
+                    Asker::Bot(self.bot_id),
+                    cx,
+                    &a.explanation,
+                    &a.decisions,
+                )
+                .await
+            {
+                return ToolOutput::error(refusal);
+            }
+            match self.run(a) {
                 Ok(text) => ToolOutput::text(text),
                 Err(e) => e,
             }
         })
     }
+}
+
+/// The legwork review of a request about to reach the user (`legwork.rs`): the refusal when it goes back.
+async fn review(
+    core: &Core,
+    asker: Asker,
+    cx: &ToolCx,
+    head: &str,
+    decisions: &[Decision],
+) -> Option<String> {
+    let request = legwork::render(head, decisions);
+    legwork::review(core, asker, cx.thread_id, &request, &cx.cancel).await
 }
 
 #[derive(Deserialize)]
@@ -492,8 +547,7 @@ pub struct AskUser {
 }
 
 impl AskUser {
-    fn run(&self, args: Value) -> Result<String, ToolOutput> {
-        let a: AskUserArgs = parse(ASK_USER, args, &ask_user_schema())?;
+    fn run(&self, a: AskUserArgs) -> Result<String, ToolOutput> {
         let fail = |e: anyhow::Error| ToolOutput::error(format!("{ASK_USER} failed: {e:#}"));
         let need_id = || {
             a.id.ok_or_else(|| ToolOutput::error("this action needs `id` (the quick form)."))
@@ -604,9 +658,26 @@ impl Tool for AskUser {
         }
     }
 
-    fn call<'a>(&'a self, args: Value, _cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+    fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            match self.run(args) {
+            let a: AskUserArgs = match parse(ASK_USER, args, &ask_user_schema()) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            if a.action.as_deref().unwrap_or("show") == "show"
+                && !a.questions.is_empty()
+                && let Some(refusal) = review(
+                    &self.core,
+                    Asker::Bot(self.bot_id),
+                    cx,
+                    &a.title,
+                    &a.questions,
+                )
+                .await
+            {
+                return ToolOutput::error(refusal);
+            }
+            match self.run(a) {
                 Ok(text) => ToolOutput::text(text),
                 Err(e) => e,
             }

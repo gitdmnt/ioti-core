@@ -19,6 +19,7 @@ pub mod embed;
 pub mod forms;
 pub mod invalidate;
 pub mod judge;
+pub mod legwork;
 pub mod limits;
 pub mod mcp;
 pub mod mcp_config;
