@@ -712,7 +712,7 @@ P6c と P6d は crate 分割の設計の S7 として入った。
 
 ### 10.4 送る側
 
-- メインの会話の返信先は、設定 `main_reply_to` にボットの id ごとの `{"platform", "channel"}` で持つ (`platform::main_reply_to`、`set_main_reply_to`)。`ioti_discord::register` が、`main_reply_to` にそのボットの項目がなければ `discord_state` の `channel_id` を `<ボットの id>/<チャンネルの id>` の形で写し、写したあと `discord_state` から `channel_id` を消す。これで一度だけになる。再接続のあとの読み直し (`catch_up`) は、`main_reply_to` の Discord のチャンネルを読む。
+- メインの会話の返信先は、設定 `main_reply_to` にボットの id ごとの `{"platform", "channel"}` で持つ (`platform::main_reply_to`、`set_main_reply_to`)。`ioti_discord::register` が、`main_reply_to` にそのボットの項目がなければ `discord_state` の `channel_id` を `<ボットの id>/<チャンネルの id>` の形で写し、写したあと `discord_state` から `channel_id` を消す。これで一度だけになる。再接続のあとの読み直し (`catch_up`) は、`main_reply_to` の Discord のチャンネルを読む (P7 で、チャンネルの会話のあるチャンネルも、チャンネルごとの印から読むようにした)。
 - 入力中の表示は、入口の層が thread ごとに覚える。メインの会話に入力を渡したときに `typing(at, true)`、`turn_ended`、入力を渡せなかったとき、会話の列の状態が `idle` か `blocked` になったとき (`turns.rs` の `Handle::set_status_if` が `platform::status_changed` を呼ぶ) に `typing(at, false)` を送る。止めたターンの終わりは、次の入力が待っていれば `waiting` になるので、表示は続く。Discord の側は 8 秒ごとの出し直しと 30 分の打ち切りだけを持ち、ボットの状態を見て止める判断 (20 秒たって `idle` か `blocked` なら止める) はなくした。
 - `fit` は返事を送る直前に `ioti-discord` が呼ぶ (`images::fitted`)。添付の名前は `reply::prepare` が画像の形式 (`ioti_router::sniff_image`) の拡張子で付け、縮めて形式が変わったときは入口が拡張子を付け直す。縮めても `MAX_FILE` に収まらない画像は、いままでは Markdown の画像のまま文に残ったが、いまは印の位置から外れて送られず、「送れなかった画像」の知らせに数える。8 MiB を超えて縮めても収まらない画像だけの違いである。画像でない添付 (埋め込みの長い文) は縮めない。
 
