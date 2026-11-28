@@ -77,7 +77,7 @@ pub fn attach(core: &Core, thread_id: i64, query: &str, messages: &mut Vec<Messa
             return Ok(None);
         }
         // How many titles went out; `memory::search` has already counted its hits and misses.
-        let bot = memory::stats_bot(core, &turn_of(thread_id));
+        let bot = memory::own_bot(core, &turn_of(thread_id));
         if let Err(e) = stats::record_memory_op(core, bot, "recall", None, found.len() as i64) {
             tracing::warn!("record_memory_op failed: {e:#}");
         }
@@ -340,9 +340,10 @@ mod tests {
     use ioti_router::{Context, ScriptedLlm};
 
     use super::*;
+    use crate::agent::testutil::own;
     use crate::agent::testutil::{self, eventually};
-    use crate::bots::{self, Bot, BotInput};
     use crate::memory::NewMemory;
+    use crate::scopes::{ScopeKind, ScopeRef, Section, Use, Visible};
 
     const NOOP: &str = r#"{"ops":[]}"#;
 
@@ -353,17 +354,49 @@ mod tests {
         Bot,
     ) {
         let (core, llm, dir) =
-            testutil::core((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "Ann".into(),
-                model: "test/m".into(),
-                ..Default::default()
+            testutil::core_only((0..20).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        testutil::owns(&core);
+        let t = testutil::conversation(&core);
+        (
+            core,
+            llm,
+            dir,
+            Bot {
+                id: t,
+                thread_id: t,
             },
         )
-        .unwrap();
-        (core, llm, dir, bot)
+    }
+
+    /// A conversation of a core-only test with a memory of its own (`testutil::own`): `id` and `thread_id` are its
+    /// thread.
+    struct Bot {
+        id: i64,
+        thread_id: i64,
+    }
+
+    /// A kind like the ioti app's `project`: every turn sees the memory of project 5, not in the prompt.
+    struct Led;
+
+    impl ScopeKind for Led {
+        fn name(&self) -> &'static str {
+            "project"
+        }
+
+        fn visible(&self, _: &Core, _: &Turn<'_>, use_: Use) -> anyhow::Result<Vec<Visible>> {
+            Ok(match use_ {
+                Use::Memory => vec![Visible::new(5, "p")],
+                _ => Vec::new(),
+            })
+        }
+
+        fn section(&self) -> Section {
+            Section {
+                order: 30,
+                heading: "a project",
+                prefix: false,
+            }
+        }
     }
 
     fn add(core: &Core, scope: Scope, visibility: &str, text: &str) -> i64 {
@@ -401,7 +434,13 @@ mod tests {
     /// Sends `text` and waits for its turn and the memory pass after it.
     async fn say(core: &std::sync::Arc<Core>, llm: &ScriptedLlm, bot: &Bot, text: &str) {
         let before = llm.seen.lock().unwrap().len();
-        bots::send_user_message(core, bot.id, text.into()).unwrap();
+        crate::turns::send_user_input(
+            core,
+            bot.thread_id,
+            vec![ioti_router::Content::Text { text: text.into() }],
+            "human",
+        )
+        .unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= before + 2).await;
     }
 
@@ -415,40 +454,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_users_message_gets_the_titles_its_words_find() {
         let (core, llm, _dir, bot) = setup();
+        core.scopes.register(std::sync::Arc::new(Led)).unwrap();
         crowd(&core);
-        let pinned = add(
-            &core,
-            crate::bots::scope(bot.id),
-            "pinned",
-            "fact: zephyr is pinned",
-        );
-        let indexed = add(
-            &core,
-            crate::bots::scope(bot.id),
-            "indexed",
-            "fact: zephyr is indexed",
-        );
+        let pinned = add(&core, own(bot.id), "pinned", "fact: zephyr is pinned");
+        let indexed = add(&core, own(bot.id), "indexed", "fact: zephyr is indexed");
         let found: Vec<i64> = (0..7)
-            .map(|i| {
-                add(
-                    &core,
-                    crate::bots::scope(bot.id),
-                    "search",
-                    &format!("zephyr fact {i}"),
-                )
-            })
+            .map(|i| add(&core, own(bot.id), "search", &format!("zephyr fact {i}")))
             .collect();
-        let unrelated = add(&core, crate::bots::scope(bot.id), "search", "kestrel only");
-        core.db
-            .with(|c| {
-                c.execute(
-                    "INSERT INTO projects(name, path, default_branch, bot_id, created_at) VALUES ('p', '/tmp/p', 'main', ?1, 0)",
-                    [bot.id],
-                )?;
-                Ok(c.last_insert_rowid())
-            })
-            .map(|pid| add(&core, crate::projects::scope(pid), "search", "quokka in the project"))
-            .unwrap();
+        let unrelated = add(&core, own(bot.id), "search", "kestrel only");
+        add(
+            &core,
+            ScopeRef::new("project", 5),
+            "search",
+            "quokka in the project",
+        );
 
         say(&core, &llm, &bot, "what about zephyr fact").await;
         let t = turns(&llm);
@@ -507,8 +526,8 @@ mod tests {
             .db
             .with(|c| {
                 Ok(c.query_row(
-                    "SELECT SUM(n) FROM memory_ops WHERE op = 'recall' AND bot_id = ?1",
-                    [bot.id],
+                    "SELECT SUM(n) FROM memory_ops WHERE op = 'recall'",
+                    [],
                     |r| r.get(0),
                 )?)
             })
@@ -528,8 +547,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn system_input_gets_no_recall() {
         let (core, llm, _dir, bot) = setup();
-        add(&core, crate::bots::scope(bot.id), "search", "zephyr fact");
-        bots::enqueue_system_input(&core, bot.id, "Task #1 zephyr finished".into()).unwrap();
+        add(&core, own(bot.id), "search", "zephyr fact");
+        crate::turns::enqueue(
+            &core,
+            bot.thread_id,
+            "Task #1 zephyr finished".into(),
+            None,
+            0,
+        )
+        .unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= 2).await;
         let t = turns(&llm);
         assert!(!t[0].messages.iter().any(is_recall));
@@ -543,7 +569,7 @@ mod tests {
             .map(|i| {
                 add(
                     &core,
-                    crate::bots::scope(bot.id),
+                    own(bot.id),
                     "search",
                     &format!("zephyr kestrel {i} {long}"),
                 )
@@ -563,12 +589,7 @@ mod tests {
         let skip: HashSet<i64> = ids.iter().copied().take(5).collect();
         let rest = find(&core, bot.id, "zephyr kestrel", &skip).unwrap();
         assert_eq!(rest.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ids[5]]);
-        add(
-            &core,
-            crate::bots::scope(bot.id),
-            "pinned",
-            "quokka wombat pinned",
-        );
+        add(&core, own(bot.id), "pinned", "quokka wombat pinned");
         assert!(
             find(&core, bot.id, "quokka wombat", &HashSet::new())
                 .unwrap()
@@ -587,19 +608,9 @@ mod tests {
     fn weak_matches_and_wordless_messages_get_nothing() {
         let (core, _llm, _dir, bot) = setup();
         crowd(&core);
-        let about = add(
-            &core,
-            crate::bots::scope(bot.id),
-            "search",
-            "zephyr kestrel task",
-        );
+        let about = add(&core, own(bot.id), "search", "zephyr kestrel task");
         for i in 0..30 {
-            add(
-                &core,
-                crate::bots::scope(bot.id),
-                "search",
-                &format!("task {i} done"),
-            );
+            add(&core, own(bot.id), "search", &format!("task {i} done"));
         }
         let searches = || -> i64 {
             core.db

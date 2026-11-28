@@ -132,7 +132,7 @@ pub fn register_base(reg: &ToolRegistry) {
             make(move |core, turn| {
                 Some(Arc::new(routines::Routines {
                     core: core.clone(),
-                    bot_id: bot_of(core, turn).unwrap_or_default(),
+                    thread_id: turn.thread_id,
                     name,
                 }))
             }),
@@ -209,7 +209,7 @@ pub fn register_app(reg: &ToolRegistry) {
 }
 
 /// The bot of the turn's thread (the app's `threads.bot_id`). The app's tools are not made for a thread of no bot;
-/// core's still keyed by bot (`image_generate`, `skill_manage`, the routine tools) are, with bot 0, which has
+/// core's still keyed by bot (`image_generate`, `skill_manage`) are, with bot 0, which has
 /// nothing. ponytail: until S8 of design-crate-split 7 gives them the thread's scopes.
 fn bot_of(core: &Core, turn: &Turn<'_>) -> Option<i64> {
     crate::bots::of_thread(core, turn.thread_id)

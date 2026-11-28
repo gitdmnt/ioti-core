@@ -718,7 +718,6 @@ mod tests {
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
-    use crate::bots::{self, BotInput};
 
     const NOOP: &str = r#"{"ops":[]}"#;
 
@@ -736,25 +735,14 @@ mod tests {
         )
     }
 
-    fn bot(core: &Core) -> crate::bots::Bot {
-        bots::create(
+    fn say(core: &std::sync::Arc<Core>, t: i64, text: &str) {
+        crate::turns::send_user_input(
             core,
-            &BotInput {
-                name: "Ann".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
+            t,
+            vec![ioti_router::Content::Text { text: text.into() }],
+            "human",
         )
-        .unwrap()
-    }
-
-    fn add(core: &Core, bot_id: i64, visibility: &str, text: &str) -> i64 {
-        memory::add(
-            core,
-            crate::bots::scope(bot_id),
-            &NewMemory::new(visibility, text, "user"),
-        )
-        .unwrap()
+        .unwrap();
     }
 
     fn system_text(c: &Context) -> String {
@@ -1009,80 +997,65 @@ mod tests {
     async fn runs_after_compaction_before_the_next_epoch() {
         let rewrite =
             serde_json::json!({"ops": [{"op": "rewrite", "id": 1, "text": "Likes sencha"}]});
-        let mut script: Vec<_> = [
-            "hello back",
-            r#"{"reconsider":false}"#,
-            NOOP,
-            "summary one",
-            &rewrite.to_string(),
-        ]
-        .map(ScriptedLlm::text)
-        .into();
+        let mut script: Vec<_> = ["hello back", NOOP, "summary one", &rewrite.to_string()]
+            .map(ScriptedLlm::text)
+            .into();
         script.extend((0..4).map(|_| ScriptedLlm::text(NOOP)));
-        let (core, llm, _dir) = testutil::core(script, 1_000);
-        let b = bot(&core);
-        assert_eq!(add(&core, b.id, "pinned", "Likes green tea"), 1);
-        bots::send_user_message(&core, b.id, "hello".into()).unwrap();
-        eventually(|| llm.seen.lock().unwrap().len() >= 5).await;
+        let (core, llm, _dir) = testutil::core_only(script, 1_000);
+        let (t, _) = conversation(&core);
+        assert_eq!(put(&core, "pinned", "Likes green tea"), 1);
+        say(&core, t, "hello");
+        eventually(|| llm.seen.lock().unwrap().len() >= 4).await;
         eventually(|| memory::get(&core, 1).unwrap().text == "Likes sencha").await;
         {
             let seen = llm.seen.lock().unwrap();
             assert!(
-                system_text(&seen[2]).starts_with("You maintain"),
-                "update pass after action check"
+                system_text(&seen[1]).starts_with("You maintain"),
+                "update pass after the turn"
             );
             assert!(
-                thread::visible_text(seen[3].messages.last().unwrap())
+                thread::visible_text(seen[2].messages.last().unwrap())
                     .starts_with("Context compaction"),
-                "compaction third"
+                "compaction next"
             );
             assert!(
-                system_text(&seen[4]).starts_with("You consolidate"),
+                system_text(&seen[3]).starts_with("You consolidate"),
                 "consolidation last"
             );
             assert!(system_text(&seen[0]).contains("Likes green tea"));
         }
-        bots::send_user_message(&core, b.id, "again".into()).unwrap();
-        eventually(|| llm.seen.lock().unwrap().len() >= 6).await;
-        let next = llm.seen.lock().unwrap()[5].clone();
+        say(&core, t, "again");
+        eventually(|| llm.seen.lock().unwrap().len() >= 5).await;
+        let next = llm.seen.lock().unwrap()[4].clone();
         assert!(system_text(&next).contains("Likes sencha"));
     }
 
-    /// `bots::consolidate` waits for the turn's memory work, and the next turn re-renders the prefix
+    /// `turns::consolidate` waits for the turn's memory work, and the next turn re-renders the prefix
     /// within the same epoch.
     #[tokio::test(flavor = "multi_thread")]
     async fn consolidate_now_rerenders_the_prefix() {
         let rewrite =
             serde_json::json!({"ops": [{"op": "rewrite", "id": 1, "text": "Likes sencha"}]});
-        let script = [
-            "hello back",
-            r#"{"reconsider":false}"#,
-            NOOP,
-            &rewrite.to_string(),
-            "ok",
-            r#"{"reconsider":false}"#,
-            NOOP,
-        ]
-        .map(ScriptedLlm::text);
-        let (core, llm, _dir) = testutil::core(script.into(), 200_000);
-        let b = bot(&core);
-        assert_eq!(add(&core, b.id, "pinned", "Likes green tea"), 1);
-        bots::send_user_message(&core, b.id, "hello".into()).unwrap();
-        // The turn, its action check and its update pass, which runs in the background.
-        eventually(|| llm.seen.lock().unwrap().len() >= 3).await;
-        let epoch = thread::epoch(&core, b.thread_id).unwrap();
-        let r = bots::consolidate(&core, b.id).await.unwrap();
+        let script = ["hello back", NOOP, &rewrite.to_string(), "ok", NOOP].map(ScriptedLlm::text);
+        let (core, llm, _dir) = testutil::core_only(script.into(), 200_000);
+        let (t, _) = conversation(&core);
+        assert_eq!(put(&core, "pinned", "Likes green tea"), 1);
+        say(&core, t, "hello");
+        // The turn and its update pass, which runs in the background.
+        eventually(|| llm.seen.lock().unwrap().len() >= 2).await;
+        let epoch = thread::epoch(&core, t).unwrap();
+        let r = crate::turns::consolidate(&core, t).await.unwrap();
         assert_eq!(r.rewritten, 1);
         {
             let seen = llm.seen.lock().unwrap();
-            assert!(system_text(&seen[2]).starts_with("You maintain"));
-            assert!(system_text(&seen[3]).starts_with("You consolidate"));
+            assert!(system_text(&seen[1]).starts_with("You maintain"));
+            assert!(system_text(&seen[2]).starts_with("You consolidate"));
         }
-        bots::send_user_message(&core, b.id, "again".into()).unwrap();
-        eventually(|| llm.seen.lock().unwrap().len() >= 5).await;
-        let next = llm.seen.lock().unwrap()[4].clone();
+        say(&core, t, "again");
+        eventually(|| llm.seen.lock().unwrap().len() >= 4).await;
+        let next = llm.seen.lock().unwrap()[3].clone();
         assert!(system_text(&next).contains("Likes sencha"));
-        assert_eq!(thread::epoch(&core, b.thread_id).unwrap(), epoch);
+        assert_eq!(thread::epoch(&core, t).unwrap(), epoch);
     }
 
     /// What the bot keeps about speakers is consolidated apart (design-multi-speaker 4.6): its own call, without

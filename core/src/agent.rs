@@ -763,17 +763,28 @@ pub(crate) mod testutil {
         (core, llm, dir)
     }
 
-    /// `core` with core's schema only and nothing of the ioti app registered (`Core::open_core_only`).
+    /// `core` with core's schema only and nothing of the ioti app registered (`Core::open_core_only`); its
+    /// conversations run with `turn_setup`.
     pub fn core_only(
         turns: Vec<Vec<Content>>,
         context_window: u64,
+    ) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
+        core_only_as(turns, context_window, |_| {})
+    }
+
+    /// `core_only` with `turn_setup` changed by `change`.
+    pub fn core_only_as(
+        turns: Vec<Vec<Content>>,
+        context_window: u64,
+        change: impl FnOnce(&mut crate::TurnSetup),
     ) -> (Arc<Core>, Arc<ScriptedLlm>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let llm = Arc::new(ScriptedLlm::new(turns));
         let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
         let core = Core::open_core_only(dir.path().to_path_buf(), llm.clone(), catalog);
-        core.set_setup(Arc::new(Fixed(turn_setup(dir.path()))))
-            .unwrap();
+        let mut setup = turn_setup(dir.path());
+        change(&mut setup);
+        core.set_setup(Arc::new(Fixed(setup))).unwrap();
         (core, llm, dir)
     }
 

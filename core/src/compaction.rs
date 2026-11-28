@@ -137,7 +137,7 @@ pub async fn compact(
         attribution
             .scope
             .and_then(crate::bots::scope_bot)
-            .or_else(|| crate::bots::of_thread(core, thread_id)),
+            .or_else(|| crate::memory::own_bot(core, &crate::turns::turn_of(thread_id, None))),
         "compaction",
         None,
         1,
@@ -197,7 +197,6 @@ mod tests {
 
     use super::*;
     use crate::agent::testutil::{self, eventually};
-    use crate::bots::{self, BotInput};
     use crate::memory;
 
     const NOOP: &str = r#"{"ops":[]}"#;
@@ -229,6 +228,10 @@ mod tests {
             .collect()
     }
 
+    fn say(core: &std::sync::Arc<Core>, t: i64, text: String) -> anyhow::Result<()> {
+        crate::turns::send_user_input(core, t, vec![Content::Text { text }], "human")
+    }
+
     fn is_summary_request(c: &Context) -> bool {
         c.messages
             .last()
@@ -238,33 +241,25 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn prefix_frozen_within_epoch_and_rerendered_after_compaction() {
         let (core, llm, _dir) =
-            testutil::core((0..10).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "Ann".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+            testutil::core_only((0..10).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        let t = testutil::conversation(&core);
         memory::add(
             &core,
-            crate::bots::scope(bot.id),
+            memory::Scope::ALL,
             &memory::NewMemory::new("pinned", "Likes green tea", "user"),
         )
         .unwrap();
 
-        bots::send_user_message(&core, bot.id, "hello".into()).unwrap();
+        say(&core, t, "hello".into()).unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= 2).await; // turn + memory pass
         // Memory added mid-epoch must not change the frozen prefix.
         memory::add(
             &core,
-            crate::bots::scope(bot.id),
+            memory::Scope::ALL,
             &memory::NewMemory::new("pinned", "Likes coffee", "user"),
         )
         .unwrap();
-        bots::send_user_message(&core, bot.id, "again".into()).unwrap();
+        say(&core, t, "again".into()).unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= 4).await;
 
         let turns = bot_turns(&llm);
@@ -281,7 +276,7 @@ mod tests {
         assert!(joined.contains("Likes green tea") && !joined.contains("Likes coffee"));
 
         // Compact with the live context, as the runtime does after a turn.
-        let (_, live) = thread::load_live(&core, bot.thread_id).unwrap();
+        let (_, live) = thread::load_live(&core, t).unwrap();
         let ctx = Context {
             system: turns[1].system.clone(),
             messages: live,
@@ -289,12 +284,12 @@ mod tests {
         };
         let attribution = Attribution {
             thread_kind: "bot".into(),
-            scope: Some(crate::bots::scope(bot.id)),
+            scope: Some(memory::Scope::ALL),
         };
-        let epoch = thread::epoch(&core, bot.thread_id).unwrap();
+        let epoch = thread::epoch(&core, t).unwrap();
         compact(
             &core,
-            bot.thread_id,
+            t,
             &testutil::model(200_000),
             &ctx,
             &StreamOptions::default(),
@@ -303,7 +298,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(thread::epoch(&core, bot.thread_id).unwrap(), epoch + 1);
+        assert_eq!(thread::epoch(&core, t).unwrap(), epoch + 1);
         // The summary request reused the frozen prefix + history.
         let summary_req = llm
             .seen
@@ -319,14 +314,14 @@ mod tests {
             &ctx.messages[..]
         );
 
-        let (summary, live) = thread::load_live(&core, bot.thread_id).unwrap();
+        let (summary, live) = thread::load_live(&core, t).unwrap();
         assert_eq!(summary.as_deref(), Some(NOOP));
         let texts: Vec<String> = live.iter().map(thread::visible_text).collect();
         assert_eq!(texts, vec!["hello", NOOP, "again", NOOP]);
         assert!(matches!(live[0], Message::User { .. }));
 
         let seen_before = llm.seen.lock().unwrap().len();
-        bots::send_user_message(&core, bot.id, "third".into()).unwrap();
+        say(&core, t, "third".into()).unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= seen_before + 2).await;
         let turns = bot_turns(&llm);
         assert_eq!(turns.len(), 3);
@@ -345,20 +340,16 @@ mod tests {
     /// turn's options, so it reads the whole conversation from the provider cache (design-skills 9.2 (6)).
     #[tokio::test(flavor = "multi_thread")]
     async fn summary_request_extends_the_turns_last_request() {
-        let (core, llm, _dir) =
-            testutil::core((0..10).map(|_| ScriptedLlm::text(NOOP)).collect(), 1_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "Ann".into(),
-                model: "test/m".into(),
-                effort: Some(ioti_router::Effort::High),
-                ..Default::default()
+        let (core, llm, _dir) = testutil::core_only_as(
+            (0..10).map(|_| ScriptedLlm::text(NOOP)).collect(),
+            1_000,
+            |s| {
+                s.effort = Some(ioti_router::Effort::High);
             },
-        )
-        .unwrap();
+        );
+        let t = testutil::conversation(&core);
         // Over the threshold (600 tokens of a 1,000-token window), so the turn ends in a compaction.
-        bots::send_user_message(&core, bot.id, "word ".repeat(1_000)).unwrap();
+        say(&core, t, "word ".repeat(1_000)).unwrap();
         eventually(|| llm.seen.lock().unwrap().iter().any(is_summary_request)).await;
 
         let seen = llm.seen.lock().unwrap().clone();
@@ -379,7 +370,7 @@ mod tests {
         assert_eq!(summary_opts.message_cache, turn_opts.message_cache);
         assert_eq!(
             summary_opts.session_id.as_deref(),
-            Some(format!("thread-{}", bot.thread_id).as_str())
+            Some(format!("thread-{}", t).as_str())
         );
         assert_eq!(summary_opts.session_id, turn_opts.session_id);
         assert_eq!(summary_opts.temperature, turn_opts.temperature);

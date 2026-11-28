@@ -1062,8 +1062,9 @@ pub fn own_scope(core: &Core, turn: &Turn<'_>) -> anyhow::Result<Option<Scope>> 
     Ok(prefix_scopes(core, turn)?.first().copied())
 }
 
-/// The bot the stats count the turn's memory ops for (`memory_ops.bot_id`): that of its own scope, if a bot's.
-pub(crate) fn stats_bot(core: &Core, turn: &Turn<'_>) -> Option<i64> {
+/// The bot whose memory is the turn's own (the ioti app's `bot` scope), if any: the stats count the turn's memory
+/// ops for it (`memory_ops.bot_id`).
+pub(crate) fn own_bot(core: &Core, turn: &Turn<'_>) -> Option<i64> {
     own_scope(core, turn)
         .ok()
         .flatten()

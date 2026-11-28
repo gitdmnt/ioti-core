@@ -57,7 +57,7 @@ pub enum CoreEvent {
     /// A routine's run ended (`routines::fire`): `text` is what it reports (`Routine::last_result`).
     RoutineEnded {
         routine_id: i64,
-        /// Where the routine's prompt went; 0 when the bot is gone.
+        /// Where the routine's prompt went.
         thread_id: i64,
         text: String,
         /// It never started, ended early or is still running; false when the turn answered.

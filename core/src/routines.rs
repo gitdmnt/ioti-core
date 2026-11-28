@@ -1,6 +1,7 @@
-//! OWNER: CoreBots. Cron routines: a prompt queued to a thread on schedule (design-crate-split 5.5), its result told
-//! as `CoreEvent::RoutineEnded`. ponytail: the thread is a bot's default conversation and the app names a routine by
-//! its bot (`Routine::bot_id`, `RoutineInput::bot_id`) until S8 keys the turns by thread.
+//! OWNER: CoreBots. Cron routines: a prompt queued to a conversation's thread on schedule (design-crate-split 5.5,
+//! `create_in`, `list_in`, `update_in`), its result told as `CoreEvent::RoutineEnded`. The ioti app names a routine by
+//! its bot (`create`, `list`, `update`: the bot's default conversation, `RoutineInput::bot_id`) until S8 moves those
+//! to the app; `Routine::bot_id` is the bot of the thread's own memory (`memory::own_bot`).
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::i18n::{self, Msg};
-use crate::{Core, CoreEvent, bots, now_ms};
+use crate::{Core, CoreEvent, bots, memory, now_ms};
 
 /// How long a routine waits for the bot's turn before reporting a timeout.
 const RESULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -22,7 +23,7 @@ pub struct Routine {
     pub id: i64,
     /// Where the prompt goes.
     pub thread_id: i64,
-    /// The bot whose default conversation `thread_id` is (the app's).
+    /// The bot whose memory is the thread's own (`memory::own_bot`); 0 for none.
     pub bot_id: i64,
     pub cron: String,
     pub prompt: String,
@@ -34,7 +35,8 @@ pub struct Routine {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoutineInput {
-    /// The bot whose default conversation the prompt goes to.
+    /// The bot whose default conversation the prompt goes to (`create`, `update`; `create_in` and `update_in` take
+    /// the thread instead).
     pub bot_id: i64,
     /// 5-field (`min hour dom mon dow`) or 6/7-field with seconds (local time).
     pub cron: String,
@@ -63,20 +65,27 @@ fn row(r: &Row) -> rusqlite::Result<Routine> {
     Ok(Routine {
         id: r.get(0)?,
         thread_id: r.get(1)?,
-        bot_id: r.get(2)?,
-        cron: r.get(3)?,
-        prompt: r.get(4)?,
-        enabled: r.get(5)?,
-        last_run_at: r.get(6)?,
-        last_result: r.get(7)?,
+        bot_id: 0,
+        cron: r.get(2)?,
+        prompt: r.get(3)?,
+        enabled: r.get(4)?,
+        last_run_at: r.get(5)?,
+        last_result: r.get(6)?,
     })
 }
 
 const SELECT: &str =
-    "SELECT r.id, r.thread_id, COALESCE(b.id, 0), r.cron, r.prompt, r.enabled, r.last_run_at,
-    r.last_result FROM routines r LEFT JOIN bots b ON b.thread_id = r.thread_id";
+    "SELECT r.id, r.thread_id, r.cron, r.prompt, r.enabled, r.last_run_at, r.last_result
+    FROM routines r";
 
-/// The default conversation of the input's bot.
+/// `routine` with the bot of its thread's own memory.
+fn with_bot(core: &Core, mut routine: Routine) -> Routine {
+    routine.bot_id =
+        memory::own_bot(core, &crate::turns::turn_of(routine.thread_id, None)).unwrap_or(0);
+    routine
+}
+
+/// The default conversation of the input's bot. ponytail: the app's, until S8.
 fn thread_of(core: &Core, input: &RoutineInput) -> anyhow::Result<i64> {
     Ok(bots::get(core, input.bot_id)?.thread_id)
 }
@@ -87,9 +96,14 @@ fn validate(input: &RoutineInput) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A routine of the bot's default conversation.
 pub fn create(core: &Core, input: &RoutineInput) -> anyhow::Result<Routine> {
+    create_in(core, thread_of(core, input)?, input)
+}
+
+/// A routine of the conversation on `thread_id` (`input.bot_id` is not read).
+pub fn create_in(core: &Core, thread_id: i64, input: &RoutineInput) -> anyhow::Result<Routine> {
     validate(input)?;
-    let thread_id = thread_of(core, input)?;
     let id = core.db.with(|c| {
         c.execute(
             "INSERT INTO routines(thread_id, cron, prompt, enabled) VALUES (?1, ?2, ?3, ?4)",
@@ -101,28 +115,52 @@ pub fn create(core: &Core, input: &RoutineInput) -> anyhow::Result<Routine> {
 }
 
 pub fn get(core: &Core, id: i64) -> anyhow::Result<Routine> {
-    core.db
+    let r = core
+        .db
         .with(|c| {
             Ok(c.query_row(&format!("{SELECT} WHERE r.id = ?1"), [id], row)
                 .optional()?)
         })?
-        .ok_or_else(|| anyhow::anyhow!("routine {id} does not exist"))
+        .ok_or_else(|| anyhow::anyhow!("routine {id} does not exist"))?;
+    Ok(with_bot(core, r))
 }
 
+/// The routines of the bot's default conversation; every routine for None.
 pub fn list(core: &Core, bot_id: Option<i64>) -> anyhow::Result<Vec<Routine>> {
-    core.db.with(|c| {
+    let thread = bot_id.map(|b| bots::get(core, b).map(|b| b.thread_id));
+    match thread.transpose() {
+        Ok(thread) => list_in(core, thread),
+        // An unknown bot has none.
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// The routines of the conversation on `thread_id`; every routine for None.
+pub fn list_in(core: &Core, thread_id: Option<i64>) -> anyhow::Result<Vec<Routine>> {
+    let all: Vec<Routine> = core.db.with(|c| {
         let mut stmt = c.prepare(&format!(
-            "{SELECT} WHERE ?1 IS NULL OR b.id = ?1 ORDER BY r.id"
+            "{SELECT} WHERE ?1 IS NULL OR r.thread_id = ?1 ORDER BY r.id"
         ))?;
         Ok(stmt
-            .query_map([bot_id], row)?
+            .query_map([thread_id], row)?
             .collect::<rusqlite::Result<_>>()?)
-    })
+    })?;
+    Ok(all.into_iter().map(|r| with_bot(core, r)).collect())
 }
 
+/// Moves the routine to the bot's default conversation with `input`.
 pub fn update(core: &Core, id: i64, input: &RoutineInput) -> anyhow::Result<Routine> {
+    update_in(core, id, thread_of(core, input)?, input)
+}
+
+/// The routine with `input`, of the conversation on `thread_id` (`input.bot_id` is not read).
+pub fn update_in(
+    core: &Core,
+    id: i64,
+    thread_id: i64,
+    input: &RoutineInput,
+) -> anyhow::Result<Routine> {
     validate(input)?;
-    let thread_id = thread_of(core, input)?;
     let n = core.db.with(|c| {
         Ok(c.execute(
             "UPDATE routines SET thread_id = ?1, cron = ?2, prompt = ?3, enabled = ?4 WHERE id = ?5",
@@ -146,7 +184,7 @@ pub fn due(
     since: DateTime<Local>,
     now: DateTime<Local>,
 ) -> anyhow::Result<Vec<Routine>> {
-    Ok(list(core, None)?
+    Ok(list_in(core, None)?
         .into_iter()
         .filter(|r| r.enabled)
         .filter(|r| {
@@ -179,7 +217,7 @@ pub fn start(core: Arc<Core>) {
     });
 }
 
-/// Queues the prompt to the bot, waits for the turn and tells a short summary (`CoreEvent::RoutineEnded`).
+/// Queues the prompt to the routine's conversation, waits for the turn and tells a short summary (`CoreEvent::RoutineEnded`).
 pub async fn fire(core: Arc<Core>, r: Routine) {
     let _ = core.db.with(|c| {
         c.execute(
@@ -190,7 +228,7 @@ pub async fn fire(core: Arc<Core>, r: Routine) {
     });
     let (tx, rx) = oneshot::channel();
     let text = format!("Routine #{} (`{}`):\n{}", r.id, r.cron, r.prompt);
-    let body = match bots::enqueue(&core, r.bot_id, text, Some(tx)) {
+    let body = match crate::turns::enqueue(&core, r.thread_id, text, Some(tx), 0) {
         Err(e) => Err(format!("{e:#}")),
         Ok(()) => Ok(tokio::time::timeout(RESULT_TIMEOUT, rx).await),
     };
@@ -240,32 +278,24 @@ mod tests {
     use ioti_router::ScriptedLlm;
 
     use super::*;
-    use crate::NotificationKind;
     use crate::agent::testutil;
-    use crate::bots::BotInput;
 
     #[test]
     fn crud_and_due() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "A".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let t = testutil::conversation(&core);
         let input = RoutineInput {
-            bot_id: bot.id,
+            bot_id: 0,
             cron: "*/5 * * * *".into(),
             prompt: "check".into(),
             enabled: true,
         };
-        let r = create(&core, &input).unwrap();
+        let r = create_in(&core, t, &input).unwrap();
+        assert_eq!((r.thread_id, r.bot_id), (t, 0));
         assert!(
-            create(
+            create_in(
                 &core,
+                t,
                 &RoutineInput {
                     cron: "every day".into(),
                     ..input.clone()
@@ -279,9 +309,10 @@ mod tests {
         };
         assert_eq!(due(&core, at(9, 0), at(9, 5)).unwrap().len(), 1);
         assert!(due(&core, at(9, 1), at(9, 4)).unwrap().is_empty());
-        update(
+        update_in(
             &core,
             r.id,
+            t,
             &RoutineInput {
                 enabled: false,
                 ..input
@@ -289,31 +320,26 @@ mod tests {
         )
         .unwrap();
         assert!(due(&core, at(9, 0), at(9, 5)).unwrap().is_empty());
-        assert_eq!(list(&core, Some(bot.id)).unwrap().len(), 1);
+        assert_eq!(list_in(&core, Some(t)).unwrap().len(), 1);
+        assert!(list_in(&core, Some(t + 1)).unwrap().is_empty());
         delete(&core, r.id).unwrap();
-        assert!(list(&core, None).unwrap().is_empty());
+        assert!(list_in(&core, None).unwrap().is_empty());
     }
 
+    /// A routine's prompt is queued to its conversation; its end goes out with a short summary of the answer.
     #[tokio::test(flavor = "multi_thread")]
-    async fn fire_notifies_with_summary() {
+    async fn fire_tells_its_end_with_a_summary() {
         let turns = vec![
             ScriptedLlm::text("All green.\n\nDetails follow."),
             ScriptedLlm::text(r#"{"ops":[]}"#),
         ];
-        let (core, _llm, _dir) = testutil::core(turns, 200_000);
-        let bot = bots::create(
+        let (core, _llm, _dir) = testutil::core_only(turns, 200_000);
+        let t = testutil::conversation(&core);
+        let r = create_in(
             &core,
-            &BotInput {
-                name: "A".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let r = create(
-            &core,
+            t,
             &RoutineInput {
-                bot_id: bot.id,
+                bot_id: 0,
                 cron: "0 9 * * *".into(),
                 prompt: "status?".into(),
                 enabled: true,
@@ -322,13 +348,21 @@ mod tests {
         .unwrap();
         let mut events = core.events.subscribe();
         fire(core.clone(), r.clone()).await;
-        let n = loop {
-            if let CoreEvent::Notification(n) = events.recv().await.unwrap() {
-                break n;
+        let (thread_id, text, failed) = loop {
+            if let CoreEvent::RoutineEnded {
+                thread_id,
+                text,
+                failed,
+                ..
+            } = events.recv().await.unwrap()
+            {
+                break (thread_id, text, failed);
             }
         };
-        assert_eq!(n.kind, NotificationKind::RoutineResult);
-        assert_eq!(n.body, "All green.\nDetails follow.");
+        assert_eq!(
+            (thread_id, text.as_str(), failed),
+            (t, "All green.\nDetails follow.", false)
+        );
         assert!(get(&core, r.id).unwrap().last_run_at.is_some());
     }
 }

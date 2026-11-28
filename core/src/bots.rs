@@ -796,7 +796,6 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::agent::Tool;
     use crate::agent::testutil::{self, eventually};
     use crate::app::{ACTION_JUDGE_PROMPT, action_check_needed};
     use crate::channel;
@@ -1685,6 +1684,43 @@ for line in sys.stdin:
         }
         let full = channel_conv(&core, &bot, "c2", true);
         assert_eq!(names(&full), tool_names(&core, &bot));
+    }
+
+    /// A routine of the bot goes to its default conversation; the app notifies its result with the bot's name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_routine_notifies_its_result() {
+        let turns = vec![
+            ScriptedLlm::text("All green.\n\nDetails follow."),
+            ScriptedLlm::text(r#"{"reconsider":false}"#),
+            ScriptedLlm::text(NOOP),
+        ];
+        let (core, _llm, _dir) = testutil::core(turns, 200_000);
+        let bot = new_bot(&core);
+        let r = crate::routines::create(
+            &core,
+            &crate::routines::RoutineInput {
+                bot_id: bot.id,
+                cron: "0 9 * * *".into(),
+                prompt: "status?".into(),
+                enabled: true,
+            },
+        )
+        .unwrap();
+        assert_eq!((r.thread_id, r.bot_id), (bot.thread_id, bot.id));
+        assert_eq!(
+            crate::routines::list(&core, Some(bot.id)).unwrap(),
+            [r.clone()]
+        );
+        let mut events = core.events.subscribe();
+        crate::routines::fire(core.clone(), r).await;
+        let n = loop {
+            if let CoreEvent::Notification(n) = events.recv().await.unwrap() {
+                break n;
+            }
+        };
+        assert_eq!(n.kind, NotificationKind::RoutineResult);
+        assert_eq!(n.body, "All green.\nDetails follow.");
+        assert_eq!(n.bot_id, Some(bot.id));
     }
 
     /// A bot's channel is its own: another bot cannot take it; the bot's conversations are its default one, then its

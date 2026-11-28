@@ -334,7 +334,7 @@ fn finish(
     match result {
         Ok(msg) => {
             // The stats count it for the bot whose memory the turn writes by default.
-            let bot = memory::stats_bot(core, turn);
+            let bot = memory::own_bot(core, turn);
             if let Err(e) = crate::stats::record_memory_op(core, bot, op, Some(visibility), 1) {
                 tracing::warn!("record_memory_op failed: {e:#}");
             }
@@ -664,23 +664,15 @@ impl Tool for Remove {
 mod tests {
     use super::*;
     use crate::agent::testutil;
-    use crate::bots::{self, BotInput};
+    use crate::agent::testutil::own;
 
     #[tokio::test]
     async fn add_get_and_search_bump_usage() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "B".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .id;
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        testutil::owns(&core);
+        let bot = testutil::conversation(&core);
         let cx = ToolCx {
-            thread_id: bots::get(&core, bot).unwrap().thread_id,
+            thread_id: bot,
             cwd: std::env::temp_dir(),
             cancel: Default::default(),
             spill_dir: None,
@@ -703,9 +695,7 @@ mod tests {
             )
             .await;
         assert!(!out.is_error, "{out:?}");
-        let m = memory::list(&core, crate::bots::scope(bot), None)
-            .unwrap()
-            .remove(0);
+        let m = memory::list(&core, own(bot), None).unwrap().remove(0);
         assert_eq!(
             (m.visibility.as_str(), m.title.as_str(), m.source.as_str()),
             ("indexed", "Release date", "self")
@@ -746,32 +736,17 @@ mod tests {
     /// The main conversation finds what the bot keeps about speakers with memory_search, marked by speaker.
     #[tokio::test]
     async fn the_main_conversation_finds_speaker_memory() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let bot = bots::create(
-            &core,
-            &BotInput {
-                name: "B".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        core.db
-            .with(|c| {
-                c.execute(
-                    "INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at) VALUES (7, 'discord', '70', 'arx', 0, 0)",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        testutil::owns(&core);
+        testutil::speakers(&core, &[7]);
+        let t = testutil::conversation(&core);
         let add = |scope, text: &str| {
             memory::add(&core, scope, &NewMemory::new("indexed", text, "self")).unwrap()
         };
-        add(crate::bots::scope(bot.id), "kestrel in the global memory");
+        add(own(t), "kestrel in the global memory");
         add(crate::channel::speaker_scope(7), "kestrel about arx");
         let cx = ToolCx {
-            thread_id: bot.thread_id,
+            thread_id: t,
             cwd: std::env::temp_dir(),
             cancel: Default::default(),
             spill_dir: None,

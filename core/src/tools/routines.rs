@@ -1,7 +1,8 @@
 //! Routine tools (routine_list, routine_create, routine_update, routine_delete, routine_run).
 //!
-//! A bot reaches only its own routines: another bot's routine answers as if it did not exist, so a bot can
-//! neither read nor break it. Deleting cannot be undone, so the result repeats the deleted routine in full.
+//! A conversation reaches only its own routines (`routines::list_in`, those queued to its thread: in the ioti app, the
+//! bot's default conversation's): another's routine answers as if it did not exist, so a bot can neither read nor
+//! break it. Deleting cannot be undone, so the result repeats the deleted routine in full.
 
 use std::sync::Arc;
 
@@ -23,10 +24,10 @@ pub const NAMES: [&str; 5] = [
     "routine_update",
 ];
 
-/// One of the routine tools (`name` in `NAMES`) over the routines of `bot_id`.
+/// One of the routine tools (`name` in `NAMES`) over the routines of the conversation on `thread_id`.
 pub struct Routines {
     pub core: Arc<Core>,
-    pub bot_id: i64,
+    pub thread_id: i64,
     pub name: &'static str,
 }
 
@@ -121,7 +122,7 @@ impl Routines {
     fn own(&self, id: i64) -> Result<Routine, ToolOutput> {
         routines::get(&self.core, id)
             .ok()
-            .filter(|r| r.bot_id == self.bot_id)
+            .filter(|r| r.thread_id == self.thread_id)
             .ok_or_else(|| {
                 ToolOutput::error(format!(
                     "Routine #{id} does not exist. Call routine_list for your routines."
@@ -138,7 +139,7 @@ impl Routines {
                 if let Some(id) = a.id {
                     return Ok(details(&self.own(id)?));
                 }
-                let all = routines::list(&self.core, Some(self.bot_id)).map_err(fail)?;
+                let all = routines::list_in(&self.core, Some(self.thread_id)).map_err(fail)?;
                 if all.is_empty() {
                     return Ok("No routines. Create one with routine_create.".into());
                 }
@@ -147,10 +148,11 @@ impl Routines {
             }
             "routine_create" => {
                 let a: CreateArgs = parse(self.name, args, &schema)?;
-                let r = routines::create(
+                let r = routines::create_in(
                     &self.core,
+                    self.thread_id,
                     &RoutineInput {
-                        bot_id: self.bot_id,
+                        bot_id: 0,
                         cron: a.cron,
                         prompt: a.prompt,
                         enabled: a.enabled,
@@ -162,11 +164,12 @@ impl Routines {
             "routine_update" => {
                 let a: UpdateArgs = parse(self.name, args, &schema)?;
                 let old = self.own(a.id)?;
-                let r = routines::update(
+                let r = routines::update_in(
                     &self.core,
                     a.id,
+                    self.thread_id,
                     &RoutineInput {
-                        bot_id: self.bot_id,
+                        bot_id: 0,
                         cron: a.cron.unwrap_or(old.cron),
                         prompt: a.prompt.unwrap_or(old.prompt),
                         enabled: a.enabled.unwrap_or(old.enabled),
@@ -231,7 +234,6 @@ impl Tool for Routines {
 mod tests {
     use super::*;
     use crate::agent::testutil;
-    use crate::bots::{self, BotInput};
 
     async fn call(tools: &[Arc<dyn Tool>], name: &str, args: Value) -> (String, bool) {
         let cx = ToolCx {
@@ -254,23 +256,18 @@ mod tests {
         (text, out.is_error)
     }
 
+    /// The routine tools of the conversation on `t`.
+    fn tools(core: &Arc<Core>, t: i64) -> Vec<Arc<dyn Tool>> {
+        let turn = crate::turns::turn_of(t, None);
+        core.tools.for_turn(core, &turn, &Default::default())
+    }
+
     #[tokio::test]
-    async fn crud_is_limited_to_the_bots_own_routines() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let mk = |n: &str| {
-            bots::create(
-                &core,
-                &BotInput {
-                    name: n.into(),
-                    model: "test/m".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-        };
-        let (a, b) = (mk("A"), mk("B"));
-        let mine = crate::agent::testutil::tools(&core, a.id);
-        let theirs = crate::agent::testutil::tools(&core, b.id);
+    async fn crud_is_limited_to_the_conversations_own_routines() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let (a, b) = (testutil::conversation(&core), testutil::conversation(&core));
+        let mine = tools(&core, a);
+        let theirs = tools(&core, b);
 
         let (out, err) = call(&mine, "routine_list", json!({})).await;
         assert!(!err && out.starts_with("No routines"), "{out}");
@@ -289,7 +286,7 @@ mod tests {
         .await;
         assert!(!err && out.contains("#1 `0 9 * * 1-5` enabled"), "{out}");
 
-        // The other bot sees and touches nothing of it.
+        // The other conversation sees and touches nothing of it.
         let (out, _) = call(&theirs, "routine_list", json!({})).await;
         assert!(out.starts_with("No routines"), "{out}");
         for name in [
@@ -315,7 +312,7 @@ mod tests {
 
         let (out, err) = call(&mine, "routine_delete", json!({"id": 1})).await;
         assert!(!err && out.contains("morning news"), "{out}");
-        assert!(routines::list(&core, None).unwrap().is_empty());
+        assert!(routines::list_in(&core, None).unwrap().is_empty());
         let (_, err) = call(&mine, "routine_delete", json!({})).await;
         assert!(err);
     }
