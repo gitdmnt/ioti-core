@@ -834,6 +834,7 @@ async fn selectable_names_are_registered() {
         thread_id: 1,
         bot_id: 1,
         channel,
+        speakers: &[],
     };
     let registered = core.tools.names(&core, &turn(None)).await;
     assert!(super::names().iter().all(|n| registered.contains(n)));
@@ -844,7 +845,7 @@ async fn selectable_names_are_registered() {
         }
         let made: Vec<String> = core
             .tools
-            .for_turn(&core, &t, None)
+            .for_turn(&core, &t, &super::lists::Allowed::default())
             .iter()
             .map(|t| t.def().name)
             .collect();
@@ -864,14 +865,15 @@ fn a_registered_tool_replaces_one_of_the_same_name() {
         thread_id: 1,
         bot_id: 1,
         channel: None,
+        speakers: &[],
     };
     core.tools
         .register("read", Arc::new(|_: &Arc<crate::Core>, _: &Turn<'_>| None));
     assert!(core.tools.make("read", &core, &turn).is_none());
-    let allowed = ["read".to_string(), "grep".to_string(), "nope".to_string()];
+    let allowed = super::lists::Allowed(Some(["read", "grep", "nope"].map(String::from).into()));
     let made: Vec<String> = core
         .tools
-        .for_turn(&core, &turn, Some(&allowed))
+        .for_turn(&core, &turn, &allowed)
         .iter()
         .map(|t| t.def().name)
         .collect();

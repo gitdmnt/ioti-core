@@ -1711,6 +1711,7 @@ mod tests {
                     thread_id,
                     bot_id: *bot,
                     channel: None,
+                    speakers: &[],
                 };
                 let mut got: Vec<i64> = crate::memory::scopes(&core, &turn)
                     .unwrap()
@@ -1734,6 +1735,7 @@ mod tests {
                     thread_id,
                     bot_id: *bot,
                     channel: None,
+                    speakers: &[],
                 };
                 let view = crate::skills::View::of_turn(&core, &turn).unwrap();
                 assert_eq!((view.bot, view.project), (Some(*bot), Some(*project)));

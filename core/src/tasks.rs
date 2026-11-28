@@ -1499,6 +1499,7 @@ fn task_tools(
         thread_id,
         bot_id: bot.id,
         channel: None,
+        speakers: &[],
     };
     let mut all: Vec<Arc<dyn Tool>> = tools::names()
         .iter()

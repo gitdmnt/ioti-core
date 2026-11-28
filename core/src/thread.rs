@@ -148,6 +148,16 @@ pub fn conversations(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Conversatio
     })
 }
 
+/// Every bot's conversations.
+pub fn all_conversations(core: &Core) -> anyhow::Result<Vec<Conversation>> {
+    core.db.with(|c| {
+        let mut st = c.prepare(&format!("{CONVERSATION} ORDER BY t.id"))?;
+        let rows = st.query_map([], conversation_row)?;
+        let all: Vec<Option<Conversation>> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(all.into_iter().flatten().collect())
+    })
+}
+
 /// The bot's conversation on `channel.platform` at `channel.address`, made when new with `initial` for its tool
 /// list (design-thread-unification 3.4.4; the entrance decides it). An existing one keeps its list and takes the
 /// new label. Returns its thread.
@@ -157,7 +167,7 @@ pub fn ensure_channel(
     channel: &Channel,
     initial: &[String],
 ) -> anyhow::Result<i64> {
-    let list = list_json(initial)?;
+    let list = crate::tools::lists::list_json(initial)?;
     core.db.with(|c| {
         let tx = c.transaction()?;
         let found: Option<(i64, Option<i64>)> = tx
@@ -207,42 +217,19 @@ pub fn ensure_channel(
 
 /// The tool names the thread allows (`tool_lists`, design-thread-unification 3.4.2); None: no limit.
 pub fn tools(core: &Core, thread_id: i64) -> anyhow::Result<Option<Vec<String>>> {
-    let json: Option<String> = core.db.with(|c| {
-        Ok(c.query_row(
-            "SELECT tools FROM tool_lists WHERE scope_kind = 'thread' AND scope_id = ?1",
-            [thread_id],
-            |r| r.get(0),
-        )
-        .optional()?)
-    })?;
-    Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    crate::tools::lists::get(
+        core,
+        crate::scopes::ScopeRef::new(crate::scopes::THREAD, thread_id),
+    )
 }
 
-/// Writes the thread's tool list (None: no limit). The tools are part of the cache key, so a change starts a
-/// new epoch, which renders the prefix again too (3.4.3); the history stays.
+/// Writes the thread's tool list (None: no limit); `tools::lists::set` for the thread's scope.
 pub fn set_tools(core: &Core, thread_id: i64, names: Option<&[String]>) -> anyhow::Result<()> {
-    let want = names.map(list_json).transpose()?;
-    let now = tools(core, thread_id)?.map(|t| list_json(&t)).transpose()?;
-    if want == now {
-        return Ok(());
-    }
-    epoch(core, thread_id)?;
-    core.db.with(|c| {
-        match &want {
-            Some(list) => c.execute(
-                "INSERT INTO tool_lists(scope_kind, scope_id, tools) VALUES ('thread', ?1, ?2)
-                 ON CONFLICT(scope_kind, scope_id) DO UPDATE SET tools = excluded.tools",
-                params![thread_id, list],
-            )?,
-            None => c.execute(
-                "DELETE FROM tool_lists WHERE scope_kind = 'thread' AND scope_id = ?1",
-                [thread_id],
-            )?,
-        };
-        Ok(())
-    })?;
-    bump_epoch(core, thread_id)?;
-    Ok(())
+    crate::tools::lists::set(
+        core,
+        crate::scopes::ScopeRef::new(crate::scopes::THREAD, thread_id),
+        names,
+    )
 }
 
 /// Deletes the tool lists of the threads `ids_sql` selects (`?1` bound to `arg`), before the threads go: a new
@@ -256,14 +243,6 @@ pub(crate) fn delete_tools(
         &format!("DELETE FROM tool_lists WHERE scope_kind = 'thread' AND scope_id IN ({ids_sql})"),
         [arg],
     )
-}
-
-/// The names sorted and once each, as JSON.
-fn list_json(names: &[String]) -> anyhow::Result<String> {
-    let mut names = names.to_vec();
-    names.sort();
-    names.dedup();
-    Ok(serde_json::to_string(&names)?)
 }
 
 /// Appends a message at the thread's current epoch, indexes its text in events_fts, emits ThreadChanged.

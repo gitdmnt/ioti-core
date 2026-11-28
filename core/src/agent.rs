@@ -769,8 +769,9 @@ pub(crate) mod testutil {
             thread_id: 0,
             bot_id,
             channel: None,
+            speakers: &[],
         };
-        core.tools.for_turn(core, &turn, None)
+        core.tools.for_turn(core, &turn, &Default::default())
     }
 
     /// read, write, edit, bash, grep, glob, web_search, web_fetch from the registry for bot `bot_id` (thread 0).
@@ -779,6 +780,7 @@ pub(crate) mod testutil {
             thread_id: 0,
             bot_id,
             channel: None,
+            speakers: &[],
         };
         [
             "read",

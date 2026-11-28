@@ -1008,11 +1008,13 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
     }
     for (b, args, channel) in commands {
         let (core, live) = (core.clone(), live.clone());
+        // The owner's message to the default conversation (`Route::Main`): `/tool` goes to its thread.
+        let cx = crate::slash::CommandCx::owner_in(bot.thread_id);
         tokio::spawn(async move {
             let text = if b.app_only() {
                 Msg::SlashAppOnly { name: b.name() }.text(lang)
             } else {
-                match crate::slash::run(&core, live.bot_id, b, &args).await {
+                match crate::slash::run(&core, &cx, b, &args).await {
                     Ok(done) => crate::slash::done_text(&done, lang),
                     Err(e) => format!("/{}: {e:#}", b.name()),
                 }

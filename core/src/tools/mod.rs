@@ -4,6 +4,7 @@ mod fs;
 mod hashline;
 pub mod image;
 pub mod letters;
+pub mod lists;
 mod memory;
 mod projects;
 mod registry;

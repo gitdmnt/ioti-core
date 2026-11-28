@@ -114,6 +114,7 @@ fn main_scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<Scope>> {
         thread_id: crate::bots::get(core, bot_id)?.thread_id,
         bot_id,
         channel: None,
+        speakers: &[],
     };
     Ok(memory::scopes(core, &turn)?
         .into_iter()

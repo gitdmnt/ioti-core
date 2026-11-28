@@ -142,6 +142,7 @@ pub fn for_thread(
                         thread_id: conv.thread_id,
                         bot_id,
                         channel: None,
+                        speakers: &[],
                     },
                 )?,
             ),
@@ -228,6 +229,7 @@ fn render_memory(core: &Core, thread_id: i64, bot_id: i64, query: &str) -> anyho
         thread_id,
         bot_id,
         channel: None,
+        speakers: &[],
     };
     let scopes = memory::prefix_scopes(core, &turn)?;
     memory::render(core, &scopes, query, &memory::budget(core))

@@ -9,6 +9,7 @@ use futures::future::BoxFuture;
 use crate::Core;
 use crate::agent::Tool;
 use crate::thread::Channel;
+use crate::tools::lists::Allowed;
 
 /// The turn a tool is made for.
 pub struct Turn<'a> {
@@ -18,6 +19,9 @@ pub struct Turn<'a> {
     pub bot_id: i64,
     /// The thread's channel; None: only the owner writes there.
     pub channel: Option<&'a Channel>,
+    /// Who wrote the turn's input (`speakers.id`, the marks of its messages); empty for the owner, and for the
+    /// tool definitions (design-crate-split 5.4.3).
+    pub speakers: &'a [i64],
 }
 
 /// Makes a tool for a turn. A closure `|core, turn| Some(tool)` is one.
@@ -65,35 +69,37 @@ impl ToolRegistry {
         make.make(core, turn)
     }
 
-    /// The registered tools of the turn that `allowed` names (None: all), in name order.
+    /// The registered tools of the turn that `allowed` permits, in name order.
     pub fn for_turn(
         &self,
         core: &Arc<Core>,
         turn: &Turn<'_>,
-        allowed: Option<&[String]>,
+        allowed: &Allowed,
     ) -> Vec<Arc<dyn Tool>> {
         let makes: Vec<Arc<dyn MakeTool>> = self
             .makes
             .read()
             .unwrap()
             .iter()
-            .filter(|(name, _)| allowed.is_none_or(|a| a.iter().any(|n| n == *name)))
+            .filter(|(name, _)| allowed.permits(name))
             .map(|(_, make)| make.clone())
             .collect();
         makes.iter().filter_map(|m| m.make(core, turn)).collect()
     }
 
-    /// The sources' tools of the turn that `allowed` names (None: all), and the sources' texts for the prompt.
-    /// A list that names registered tools only asks no source.
+    /// The sources' tools of the turn that `allowed` permits, and the sources' texts for the prompt. A list that
+    /// names registered tools only asks no source.
     pub async fn from_sources(
         &self,
         core: &Arc<Core>,
         turn: &Turn<'_>,
-        allowed: Option<&[String]>,
+        allowed: &Allowed,
     ) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
         let sources = {
             let makes = self.makes.read().unwrap();
-            if allowed.is_some_and(|a| a.iter().all(|n| makes.contains_key(n.as_str()))) {
+            if (allowed.0.as_ref())
+                .is_some_and(|a| a.iter().all(|n| makes.contains_key(n.as_str())))
+            {
                 return Default::default();
             }
             self.sources.read().unwrap().clone()
@@ -101,11 +107,7 @@ impl ToolRegistry {
         let (mut tools, mut texts) = (Vec::new(), Vec::new());
         for source in sources {
             let (found, text) = source.tools(core, turn).await;
-            tools.extend(
-                found
-                    .into_iter()
-                    .filter(|t| allowed.is_none_or(|a| a.contains(&t.def().name))),
-            );
+            tools.extend(found.into_iter().filter(|t| allowed.permits(&t.def().name)));
             texts.extend(text);
         }
         (tools, texts)
@@ -120,7 +122,7 @@ impl ToolRegistry {
             .keys()
             .map(|n| n.to_string())
             .collect();
-        let (sourced, _) = self.from_sources(core, turn, None).await;
+        let (sourced, _) = self.from_sources(core, turn, &Allowed::default()).await;
         names.extend(sourced.iter().map(|t| t.def().name));
         names.sort();
         names.dedup();

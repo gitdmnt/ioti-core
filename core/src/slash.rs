@@ -12,6 +12,7 @@ use ioti_router::Content;
 use serde::Serialize;
 
 use crate::i18n::{Lang, Msg};
+use crate::scopes::ScopeRef;
 use crate::skills::{self, Resolved, View};
 use crate::{Core, bots, consolidate};
 
@@ -31,15 +32,19 @@ pub enum Builtin {
     Settings,
     Stats,
     Usage,
+    /// `/tool [<scope_kind> [<scope_id>]] [add|remove <name>… | reset]`: shows or changes a scope's tool list
+    /// (design-crate-split 5.4.4).
+    Tool,
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 5] = [
+    pub const ALL: [Builtin; 6] = [
         Builtin::Compact,
         Builtin::MemorySync,
         Builtin::Settings,
         Builtin::Stats,
         Builtin::Usage,
+        Builtin::Tool,
     ];
 
     /// What follows the `/`; a space separates a subcommand (omp's `/memory sync`).
@@ -50,12 +55,13 @@ impl Builtin {
             Builtin::Settings => "settings",
             Builtin::Stats => "stats",
             Builtin::Usage => "usage",
+            Builtin::Tool => "tool",
         }
     }
 
     /// Takes text after the name.
     pub fn takes_args(self) -> bool {
-        self == Builtin::Compact
+        matches!(self, Builtin::Compact | Builtin::Tool)
     }
 
     /// Opens a screen: nothing to do from Discord.
@@ -199,6 +205,8 @@ pub fn entries(skills: &[skills::Skill], view: View, builtins: bool) -> Vec<Entr
     let mut out: Vec<Entry> = if builtins {
         Builtin::ALL
             .into_iter()
+            // ponytail: the app has no words for `/tool` in its list yet (S8 of design-crate-split 7 adds them).
+            .filter(|b| *b != Builtin::Tool)
             .map(|b| Entry {
                 name: b.name().into(),
                 builtin: Some(b),
@@ -237,72 +245,85 @@ pub enum Done {
     Open {
         builtin: Builtin,
     },
+    /// `/tool`'s answer.
+    Tool {
+        text: String,
+    },
 }
 
-/// Runs a built-in command for the bot. Compaction and consolidation wait behind the running turn.
-pub async fn run(core: &Arc<Core>, bot_id: i64, b: Builtin, args: &str) -> anyhow::Result<Done> {
+/// Where a built-in command runs (design-crate-split 5.4.5): the host or the entrance fills it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandCx {
+    /// The conversation it was typed in.
+    pub thread_id: i64,
+    /// Whether the owner wrote it.
+    pub owner: bool,
+    /// Where `/tool` without a scope goes.
+    pub default_scope: ScopeRef,
+}
+
+impl CommandCx {
+    /// The owner's command in the conversation on `thread_id`, `/tool` going to that thread.
+    pub fn owner_in(thread_id: i64) -> Self {
+        Self {
+            thread_id,
+            owner: true,
+            default_scope: ScopeRef::new(crate::scopes::THREAD, thread_id),
+        }
+    }
+}
+
+/// Runs a built-in command in `cx`'s conversation. Compaction and consolidation wait behind the running turn.
+pub async fn run(core: &Arc<Core>, cx: &CommandCx, b: Builtin, args: &str) -> anyhow::Result<Done> {
     Ok(match b {
         Builtin::Compact => {
             let focus = (!args.trim().is_empty()).then(|| args.trim().to_string());
-            if bots::compact(core, bot_id, focus).await? {
+            if bots::compact_thread(core, cx.thread_id, focus).await? {
                 Done::Compacted
             } else {
                 Done::NothingToCompact
             }
         }
-        Builtin::MemorySync => Done::Consolidated {
-            report: bots::consolidate(core, bot_id).await?,
-        },
+        Builtin::MemorySync => {
+            let bot_id = crate::thread::conversation(core, cx.thread_id)?
+                .ok_or_else(|| anyhow::anyhow!("thread {} is no conversation", cx.thread_id))?
+                .bot_id;
+            Done::Consolidated {
+                report: bots::consolidate(core, bot_id).await?,
+            }
+        }
         Builtin::Settings | Builtin::Stats | Builtin::Usage => Done::Open { builtin: b },
+        Builtin::Tool => Done::Tool {
+            text: tool::run(core, cx, args, crate::i18n::lang(core)).await?,
+        },
     })
 }
 
-/// A message typed to the bot in the app: a built-in command runs (`Some`), anything else goes to the
-/// conversation, with the skill it invokes (`bots::send_user_message`). Discord does the same in `discord::take`.
+/// A message typed to the bot in the app: a built-in command runs (`Some`) in the bot's default conversation, `/tool`
+/// going to its thread, and anything else goes to the conversation, with the skill it invokes
+/// (`bots::send_user_message`). Discord does the same in `discord::take`.
 pub async fn submit(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<Option<Done>> {
     if let Some((b, args)) = builtin(&text) {
-        bots::get(core, bot_id)?;
-        return run(core, bot_id, b, args).await.map(Some);
+        let bot = bots::get(core, bot_id)?;
+        return run(core, &CommandCx::owner_in(bot.thread_id), b, args)
+            .await
+            .map(Some);
     }
     bots::send_user_message(core, bot_id, text)?;
     Ok(None)
 }
 
-/// A message in a channel to the conversation on `thread_id`: the owner's built-in command runs there
-/// (`/compact` compacts that conversation, `/memory sync` consolidates the bot's memory) and `Some` is its result. None, and the message
-/// goes to the conversation, when it is no built-in command or someone else wrote it: they cannot make the
+/// A message in a channel to the conversation `cx.thread_id`: the owner's built-in command runs there (`/compact`
+/// compacts that conversation, `/memory sync` consolidates the bot's memory) and `Some` is its result. None, and the
+/// message goes to the conversation, when it is no built-in command or someone else wrote it: they cannot make the
 /// bot run anything.
 pub async fn run_in_channel(
     core: &Arc<Core>,
-    thread_id: i64,
-    owner: bool,
+    cx: &CommandCx,
     text: &str,
 ) -> Option<anyhow::Result<Done>> {
-    let (b, args) = builtin(text).filter(|_| owner)?;
-    Some(
-        async {
-            Ok(match b {
-                Builtin::Compact => {
-                    let focus = (!args.trim().is_empty()).then(|| args.trim().to_string());
-                    if bots::compact_thread(core, thread_id, focus).await? {
-                        Done::Compacted
-                    } else {
-                        Done::NothingToCompact
-                    }
-                }
-                Builtin::MemorySync => {
-                    let bot_id = crate::thread::conversation(core, thread_id)?
-                        .ok_or_else(|| anyhow::anyhow!("thread {thread_id} is no conversation"))?
-                        .bot_id;
-                    Done::Consolidated {
-                        report: bots::consolidate(core, bot_id).await?,
-                    }
-                }
-                Builtin::Settings | Builtin::Stats | Builtin::Usage => Done::Open { builtin: b },
-            })
-        }
-        .await,
-    )
+    let (b, args) = builtin(text).filter(|_| cx.owner)?;
+    Some(run(core, cx, b, args).await)
 }
 
 /// The text one message in a channel gives the turn, before its mark (`channel::mark`): the owner's skill
@@ -339,8 +360,11 @@ pub fn done_text(done: &Done, lang: Lang) -> String {
             name: builtin.name(),
         }
         .text(lang),
+        Done::Tool { text } => text.clone(),
     }
 }
+
+mod tool;
 
 #[cfg(test)]
 mod tests;

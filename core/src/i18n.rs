@@ -269,6 +269,47 @@ pub enum Msg<'a> {
     SlashAppOnly {
         name: &'a str,
     },
+    // slash/tool.rs: `/tool`'s answers. `names` are joined with ", "; "" is an empty list.
+    ToolInEffect {
+        names: &'a str,
+    },
+    ToolUnlimited,
+    ToolNarrowedBy,
+    ToolScopeList {
+        scope: &'a str,
+        names: &'a str,
+    },
+    ToolScopeNoList {
+        scope: &'a str,
+    },
+    /// `fresh`: the scope had no list.
+    ToolAdded {
+        scope: &'a str,
+        names: &'a str,
+        fresh: bool,
+    },
+    /// `empty`: the list is empty now.
+    ToolRemoved {
+        scope: &'a str,
+        names: &'a str,
+        empty: bool,
+    },
+    ToolReset {
+        scope: &'a str,
+    },
+    ToolAllEverywhere,
+    ToolChannelWarning {
+        names: &'a str,
+    },
+    ToolUnknownKind {
+        kind: &'a str,
+        known: &'a str,
+    },
+    ToolUnknownName {
+        name: &'a str,
+        known: &'a str,
+    },
+    ToolUsage,
     // src-tauri shell.rs
     TrayShow,
     TrayQuit,
@@ -547,6 +588,92 @@ impl Msg<'_> {
                 Ja => format!("/{name} はアプリの画面を開くコマンドなので、アプリで使ってください。"),
                 En => format!("/{name} opens a screen of the app; use it there."),
             },
+            ToolInEffect { names: "" } => match lang {
+                Ja => "この会話で使えるツールはありません。".into(),
+                En => "This conversation has no tools.".into(),
+            },
+            ToolInEffect { names } => match lang {
+                Ja => format!("この会話で使えるツール: {names}"),
+                En => format!("Tools of this conversation: {names}"),
+            },
+            ToolUnlimited => match lang {
+                Ja => "この会話が見る範囲には、どれもツールの一覧がありません (制限なし)。".into(),
+                En => "No scope this conversation sees has a tool list (no limit).".into(),
+            },
+            ToolNarrowedBy => match lang {
+                Ja => "次の範囲の一覧で絞っています。".into(),
+                En => "Narrowed by the lists of these scopes:".into(),
+            },
+            ToolScopeList { scope, names: "" } => match lang {
+                Ja => format!("{scope} の一覧は空で、何も許しません。"),
+                En => format!("The list of {scope} is empty: it allows nothing."),
+            },
+            ToolScopeList { scope, names } => match lang {
+                Ja => format!("{scope} の一覧: {names}"),
+                En => format!("The list of {scope}: {names}"),
+            },
+            ToolScopeNoList { scope } => match lang {
+                Ja => format!("{scope} には一覧がなく、制限していません。"),
+                En => format!("{scope} has no list: no limit."),
+            },
+            ToolAdded {
+                scope,
+                names,
+                fresh,
+            } => {
+                let mut t = match lang {
+                    Ja => format!("{scope} の一覧に {names} を足しました。"),
+                    En => format!("Added {names} to the list of {scope}."),
+                };
+                if fresh {
+                    t.push_str(match lang {
+                        Ja => "この範囲には一覧がなかったので、一覧はこの名前だけになり、ほかのツールはこの範囲で使えなくなりました。",
+                        En => " The scope had no list, so the list holds these names only and the other tools are no longer allowed there.",
+                    });
+                }
+                t
+            }
+            ToolRemoved {
+                scope,
+                names,
+                empty,
+            } => {
+                let mut t = match lang {
+                    Ja => format!("{scope} の一覧から {names} を消しました。"),
+                    En => format!("Removed {names} from the list of {scope}."),
+                };
+                if empty {
+                    t.push_str(&match lang {
+                        Ja => format!("一覧が空になり、この範囲では何も使えません。制限しない状態に戻すには /tool {scope} reset と打ってください。"),
+                        En => format!(" The list is empty: nothing is allowed there. /tool {scope} reset lifts the limit."),
+                    });
+                }
+                t
+            }
+            ToolReset { scope } => match lang {
+                Ja => format!("{scope} の一覧をなくし、制限しない状態に戻しました。"),
+                En => format!("Removed the list of {scope}: no limit."),
+            },
+            ToolAllEverywhere => match lang {
+                Ja => "all の一覧は、どこから打っても全部の会話に効きます。".into(),
+                En => "The list of all applies to every conversation, wherever it is typed.".into(),
+            },
+            ToolChannelWarning { names } => match lang {
+                Ja => format!("このチャンネルで話せる人は全員、{names} を使えるようになりました。"),
+                En => format!("Everyone who can talk in this channel can now use {names}."),
+            },
+            ToolUnknownKind { kind, known } => match lang {
+                Ja => format!("範囲の種類 {kind} はありません。ある種類: {known}"),
+                En => format!("There is no scope kind {kind}. The kinds: {known}"),
+            },
+            ToolUnknownName { name, known } => match lang {
+                Ja => format!("ツール {name} はありません。あるツール: {known}"),
+                En => format!("There is no tool {name}. The tools: {known}"),
+            },
+            ToolUsage => match lang {
+                Ja => "使い方: /tool で今のツールを見る。/tool add <名前> と /tool remove <名前> でこの会話の一覧を変える。範囲を選ぶときは /tool <種類> <番号> add <名前> のように前に書く (all は番号を省ける)。/tool <種類> <番号> reset で一覧をなくす。".into(),
+                En => "Usage: /tool shows the tools. /tool add <name> and /tool remove <name> change this conversation's list. Put a scope in front to pick it, as in /tool <kind> <id> add <name> (all needs no id). /tool <kind> <id> reset removes the list.".into(),
+            },
             DiscordFormWaiting { id, title: "" } => match lang {
                 Ja => format!("質問が届いています (フォーム #{id})"),
                 En => format!("A question is waiting (form #{id})"),
@@ -691,6 +818,53 @@ mod tests {
                 promoted: 0,
             },
             SlashAppOnly { name: "settings" },
+            ToolInEffect { names: "" },
+            ToolInEffect {
+                names: "read, skill",
+            },
+            ToolUnlimited,
+            ToolNarrowedBy,
+            ToolScopeList {
+                scope: "thread 3",
+                names: "",
+            },
+            ToolScopeList {
+                scope: "thread 3",
+                names: "skill",
+            },
+            ToolScopeNoList { scope: "all" },
+            ToolAdded {
+                scope: "bot 1",
+                names: "read",
+                fresh: true,
+            },
+            ToolAdded {
+                scope: "bot 1",
+                names: "read",
+                fresh: false,
+            },
+            ToolRemoved {
+                scope: "bot 1",
+                names: "read",
+                empty: true,
+            },
+            ToolRemoved {
+                scope: "bot 1",
+                names: "read",
+                empty: false,
+            },
+            ToolReset { scope: "all" },
+            ToolAllEverywhere,
+            ToolChannelWarning { names: "bash" },
+            ToolUnknownKind {
+                kind: "x",
+                known: "all, bot",
+            },
+            ToolUnknownName {
+                name: "x",
+                known: "read",
+            },
+            ToolUsage,
             TrayShow,
             TrayQuit,
         ]);

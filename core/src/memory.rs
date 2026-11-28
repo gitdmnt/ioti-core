@@ -2545,6 +2545,7 @@ mod tests {
             thread_id: 0,
             bot_id: b,
             channel: None,
+            speakers: &[],
         };
         assert_eq!(
             scopes(&core, &turn).unwrap(),

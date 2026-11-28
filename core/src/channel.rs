@@ -29,12 +29,15 @@ impl ScopeKind for SpeakerScope {
         SPEAKER
     }
 
-    /// Memory: every speaker something is kept about, whether there or not (5.7.3). Tool lists come with S5.
-    fn visible(&self, core: &Core, _: &Turn<'_>, use_: Use) -> anyhow::Result<Vec<Visible>> {
-        if use_ != Use::Memory {
-            return Ok(Vec::new());
-        }
-        Ok(crate::memory::scope_ids(core, SPEAKER)?
+    /// Memory: every speaker something is kept about, whether there or not (5.7.3). Tools: those who wrote the
+    /// turn's input (5.4.2), none for its tool definitions.
+    fn visible(&self, core: &Core, turn: &Turn<'_>, use_: Use) -> anyhow::Result<Vec<Visible>> {
+        let ids = match use_ {
+            Use::Memory => crate::memory::scope_ids(core, SPEAKER)?,
+            Use::Tools => turn.speakers.to_vec(),
+            Use::Skills => return Ok(Vec::new()),
+        };
+        Ok(ids
             .into_iter()
             .map(|id| Visible::new(id, crate::memory::speaker_label(core, id)))
             .collect())

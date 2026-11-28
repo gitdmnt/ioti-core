@@ -322,9 +322,16 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
 
     for text in ["/compact", "/memory sync", "/settings"] {
         assert!(
-            run_in_channel(&core, conv.thread_id, false, text)
-                .await
-                .is_none(),
+            run_in_channel(
+                &core,
+                &CommandCx {
+                    owner: false,
+                    ..CommandCx::owner_in(conv.thread_id)
+                },
+                text
+            )
+            .await
+            .is_none(),
             "{text}"
         );
     }
@@ -338,10 +345,10 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
     );
     assert!(llm.seen.lock().unwrap().is_empty());
 
-    let done = run_in_channel(&core, conv.thread_id, true, "/compact").await;
+    let done = run_in_channel(&core, &CommandCx::owner_in(conv.thread_id), "/compact").await;
     assert_eq!(done.unwrap().unwrap(), Done::NothingToCompact);
     assert!(
-        run_in_channel(&core, conv.thread_id, true, "hello")
+        run_in_channel(&core, &CommandCx::owner_in(conv.thread_id), "hello")
             .await
             .is_none()
     );

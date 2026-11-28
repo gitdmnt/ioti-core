@@ -1315,23 +1315,44 @@ fn tool_turn<'a>(bot: &Bot, conv: &'a Conversation) -> tools::Turn<'a> {
         thread_id: conv.thread_id,
         bot_id: bot.id,
         channel: conv.channel.as_ref(),
+        speakers: &[],
     }
 }
 
-/// The tools of a conversation (design-thread-unification 3.4.2): those of the tool registry that its thread's tool
-/// list names (all of them without a list) and the bot's settings allow (`bot_allows`).
+/// The tools of a conversation (design-crate-split 5.4): those of the tool registry that the tool lists of the
+/// scopes its definitions see allow (`tools::lists::allowed`, no speakers: 5.4.3) and the bot's settings allow
+/// (`bot_allows`).
 fn tools_for(
     core: &Arc<Core>,
     bot: &Bot,
     conv: &Conversation,
 ) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
-    let list = thread::tools(core, conv.thread_id)?;
-    let mut all = core
-        .tools
-        .for_turn(core, &tool_turn(bot, conv), list.as_deref());
+    let turn = tool_turn(bot, conv);
+    let allowed = tools::lists::allowed(core, &turn)?;
+    let mut all = core.tools.for_turn(core, &turn, &allowed);
     let coding = tools::names();
     all.retain(|t| bot_allows(bot, &coding, &t.def().name, conv.channel.is_some()));
     Ok(all)
+}
+
+/// The names of the tools the conversation on `thread_id` defines (`tools_for` and the sources' tools), sorted.
+pub(crate) async fn conversation_tool_names(
+    core: &Arc<Core>,
+    thread_id: i64,
+) -> anyhow::Result<Vec<String>> {
+    let conv = thread::conversation(core, thread_id)?
+        .ok_or_else(|| anyhow::anyhow!("thread {thread_id} is no conversation"))?;
+    let bot = get(core, conv.bot_id)?;
+    let turn = tool_turn(&bot, &conv);
+    let allowed = tools::lists::allowed(core, &turn)?;
+    let mut names: Vec<String> = tools_for(core, &bot, &conv)?
+        .iter()
+        .chain(&core.tools.from_sources(core, &turn, &allowed).await.0)
+        .map(|t| t.def().name)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 /// Whether the bot's settings let its conversations have tool `name`: a coding tool (`coding`, `tools::names`) only
@@ -1492,6 +1513,8 @@ async fn run_turn(
     // What the user wrote in this batch: the query of the memory recall (`recall.rs`).
     let mut said = Vec::new();
     // In a channel, who already has a speaker card in this epoch (design-multi-speaker 4.5).
+    // Who wrote the batch's messages: the speakers whose tool lists the turn's calls meet (design-crate-split 5.4.2).
+    let mut speakers: Vec<i64> = Vec::new();
     let mut carded = match in_channel {
         true => recall::card_speakers(&thread::load_live(core, bot.thread_id)?.1),
         false => Default::default(),
@@ -1513,6 +1536,9 @@ async fn run_turn(
                         }
                     }
                     for &s in &wrote {
+                        if !speakers.contains(&s) {
+                            speakers.push(s);
+                        }
                         if !carded.contains(&s)
                             && let Some(card) = recall::speaker_card(core, s)?
                         {
@@ -1561,14 +1587,32 @@ async fn run_turn(
     if !needs_model(&ctx.messages) {
         return Ok(());
     }
-    // MCP tools (`<server>__<tool>`, the registry's sources) by the same list (design-thread-unification 3.4.2).
-    let list = thread::tools(core, conv.thread_id)?;
+    // MCP tools (`<server>__<tool>`, the registry's sources) by the same lists (design-thread-unification 3.4.2).
+    let allowed = tools::lists::allowed(core, &turn)?;
     let (extra, _) = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        extra = core.tools.from_sources(core, &turn, list.as_deref()) => extra,
+        extra = core.tools.from_sources(core, &turn, &allowed) => extra,
     };
     ctx.tools.extend(agent::tool_defs(&extra));
     tools.extend(extra);
+    // The speakers' and their roles' lists narrow what runs, not what is defined (design-crate-split 5.4.3).
+    if !speakers.is_empty() {
+        let runs = tools::lists::allowed(
+            core,
+            &tools::Turn {
+                speakers: &speakers,
+                ..tool_turn(&bot, &conv)
+            },
+        )?;
+        for t in &mut tools {
+            if !runs.permits(&t.def().name) {
+                *t = Arc::new(tools::Refused {
+                    inner: t.clone(),
+                    why: "This tool is not available to the people who wrote this turn's messages.",
+                });
+            }
+        }
+    }
     // Only a batch with a message from the user gets a recall, after its inputs (before the skills notice; `recall.rs`).
     if by_user {
         recall::attach(core, &bot, &said.join("\n"), &mut ctx.messages);
@@ -3427,10 +3471,12 @@ for line in sys.stdin:
             thread_id: 1,
             bot_id: 1,
             channel: None,
+            speakers: &[],
         };
         let sourced = async |list: Option<Vec<&str>>| {
-            let list: Option<Vec<String>> = list.map(|l| l.into_iter().map(String::from).collect());
-            let (tools, texts) = core.tools.from_sources(&core, &turn, list.as_deref()).await;
+            let list =
+                tools::lists::Allowed(list.map(|l| l.into_iter().map(String::from).collect()));
+            let (tools, texts) = core.tools.from_sources(&core, &turn, &list).await;
             (
                 tools.iter().map(|t| t.def().name).collect::<Vec<_>>(),
                 texts,

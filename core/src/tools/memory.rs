@@ -29,6 +29,7 @@ fn turn(bot_id: i64, cx: &ToolCx) -> Turn<'static> {
         thread_id: cx.thread_id,
         bot_id,
         channel: None,
+        speakers: &[],
     }
 }
 
@@ -698,6 +699,7 @@ mod tests {
                 thread_id: 0,
                 bot_id: bot,
                 channel: None,
+                speakers: &[],
             },
         );
         let update = Update {
