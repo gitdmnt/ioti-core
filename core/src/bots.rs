@@ -1771,7 +1771,10 @@ async fn run_turn(
     if wait {
         work.await;
     } else {
-        tokio::spawn(work);
+        let mut work = Box::pin(work);
+        if futures::poll!(work.as_mut()).is_pending() {
+            tokio::spawn(work);
+        }
     }
     if let Err(e) = memory::demote_expired(core) {
         tracing::warn!("demote_expired failed: {e:#}");
@@ -1942,6 +1945,44 @@ mod tests {
 
     fn live(core: &Core, bot: &Bot) -> Vec<Message> {
         thread::load_live(core, bot.thread_id).unwrap().1
+    }
+
+    #[tokio::test]
+    async fn post_turn_memory_work_queues_before_requested_consolidation() {
+        let script = ["hello back", r#"{"reconsider":false}"#, NOOP, NOOP].map(ScriptedLlm::text);
+        let (core, llm, _dir) = testutil::core(script.into(), 200_000);
+        let bot = new_bot(&core);
+        memory::add(
+            &core,
+            scope(bot.id),
+            &memory::NewMemory::new("pinned", "Likes tea", "user"),
+        )
+        .unwrap();
+        let h = handle(&core, bot.id);
+        let guard = h.lane.maint.lock().await;
+        run_turn(
+            &core,
+            &h,
+            bot.id,
+            vec![Input::User {
+                content: vec![Content::Text {
+                    text: "hello".into(),
+                }],
+                origin: "human",
+                speaker: None,
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut consolidation = Box::pin(consolidate_between_turns(&core, &h, bot.id));
+        assert!(futures::poll!(consolidation.as_mut()).is_pending());
+        drop(guard);
+        consolidation.await.unwrap();
+        let seen = llm.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen[2].system[0].text.starts_with("You maintain"));
+        assert!(seen[3].system[0].text.starts_with("You consolidate"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

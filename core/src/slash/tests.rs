@@ -151,10 +151,9 @@ fn candidates_are_the_builtins_then_the_skills_the_view_can_call() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_skill_command_puts_the_skill_into_the_turn_before_the_message() {
-    let (core, llm, dir) = testutil::core(
-        vec![ScriptedLlm::text("done"), ScriptedLlm::text(NOOP)],
-        200_000,
-    );
+    let mut script = vec![ScriptedLlm::text("done")];
+    script.extend((0..8).map(|_| ScriptedLlm::text(NOOP)));
+    let (core, llm, dir) = testutil::core(script, 200_000);
     let bot = new_bot(&core);
     put_skill(&skills::shared_dir(dir.path()), "greet", "");
     skills::sync(&core).unwrap();
