@@ -1,6 +1,8 @@
 //! OWNER: Core. Cron routines: a prompt queued to a conversation's thread on schedule (design-crate-split 5.5,
-//! `create_in`, `list_in`, `update_in`), its result told as `CoreEvent::RoutineEnded`. `Routine::bot_id` is the bot of
-//! the thread's own memory (`memory::own_bot`); the ioti app names a routine by its bot (`RoutineInput::bot_id`).
+//! `create_in`, `list_in`, `update_in`), its result told as `CoreEvent::RoutineEnded`. On a channel's conversation
+//! it is a system input there, and that conversation posts its reply in the channel like any other
+//! (design-multi-speaker 7.2). `Routine::bot_id` is the bot of the thread's own memory (`memory::own_bot`); the ioti
+//! app names a routine by its bot (`RoutineInput::bot_id`).
 
 use std::str::FromStr;
 use std::sync::Arc;

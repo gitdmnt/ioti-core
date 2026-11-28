@@ -844,3 +844,59 @@ async fn a_message_read_again_late_is_only_heard() {
         .unwrap();
     assert_eq!(channel::unmark(&input), "while you were away\nhi");
 }
+
+// ---- routines (P9) ------------------------------------------------------------------------------------------
+
+/// A routine of a channel's conversation (design-multi-speaker 7.2) runs there as a system input and its reply is
+/// posted in the channel, not as a reply to anyone; one of the main conversation still runs there and posts
+/// nothing in the channel. Both ends are told as before (`CoreEvent::RoutineEnded`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_of_a_channel_posts_its_reply_there() {
+    use crate::routines::{self, RoutineInput};
+    let (core, bot, fake, llm, _dir) = public_setup(|_| "good morning".into());
+    assert_eq!(bot.thread_id, bot.id, "connection 1's main conversation");
+    let ch = thread::Channel {
+        platform: "discord".into(),
+        address: "1/50".into(),
+        label: "#c50".into(),
+    };
+    let initial: Vec<String> = (testutil::CHANNEL_TOOLS.iter())
+        .map(|s| s.to_string())
+        .collect();
+    let t = core.channel_thread(bot.id, &ch, &initial).unwrap();
+    let input = RoutineInput {
+        bot_id: 0,
+        cron: "0 8 * * *".into(),
+        prompt: "greet everyone".into(),
+        enabled: true,
+    };
+    let mut events = core.events.subscribe();
+    let mut ended = async || loop {
+        if let crate::CoreEvent::RoutineEnded {
+            thread_id, text, ..
+        } = events.recv().await.unwrap()
+        {
+            return (thread_id, text);
+        }
+    };
+
+    let r = routines::create_in(&core, t, &input).unwrap();
+    routines::fire(core.clone(), r).await;
+    assert_eq!(ended().await, (t, "good morning".to_string()));
+    eventually(|| !replies(&fake).is_empty()).await;
+    let to = Address {
+        channel: "1/50".into(),
+        reply_to: None,
+    };
+    assert_eq!(replies(&fake), [(to, "good morning".to_string())]);
+    assert!(texts_of(&core, t)[0].contains("greet everyone"));
+    assert_eq!(llm.seen.lock().unwrap().len(), 1);
+    assert!(texts_of(&core, bot.thread_id).is_empty());
+
+    let r = routines::create_in(&core, bot.thread_id, &input).unwrap();
+    routines::fire(core.clone(), r).await;
+    assert_eq!(ended().await, (bot.thread_id, r#"{"ops":[]}"#.to_string()));
+    assert!(texts_of(&core, bot.thread_id)[0].contains("greet everyone"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(replies(&fake).len(), 1, "nothing more in the channel");
+}
