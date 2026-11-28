@@ -1,6 +1,7 @@
 //! OWNER: RouterAuth. API keys (env + stored) and subscription OAuth credentials with refresh.
 
 mod anthropic;
+mod antigravity_cli;
 mod codex;
 pub mod codex_version;
 mod copilot;
@@ -59,6 +60,13 @@ pub const OAUTH_PROVIDERS: &[OAuthProviderInfo] = &[
         name: "Google Antigravity",
         warning: Some(
             "Google's Antigravity terms do not allow third-party sign-in and Google has suspended accounts that used it. Prefer a Gemini API key.",
+        ),
+    },
+    OAuthProviderInfo {
+        id: "antigravity-cli",
+        name: "Antigravity CLI",
+        warning: Some(
+            "This provider uses Google's Antigravity CLI. Google's guidance on third-party coding agents is inconsistent.",
         ),
     },
     OAuthProviderInfo {
@@ -441,6 +449,7 @@ impl AuthStore {
             "openai-codex" => codex::login(net, ui).await,
             "github-copilot" => copilot::login(net, ui).await,
             "google-antigravity" => google::login(net, ui).await,
+            "antigravity-cli" => antigravity_cli::login(ui).await,
             "xai-oauth" => xai::login(net, ui).await,
             _ => bail!("{provider} has no subscription login; add an API key instead"),
         }
@@ -538,6 +547,7 @@ impl AuthStore {
             "openai-codex" => codex::refresh(net, &cred).await,
             "github-copilot" => Ok(copilot::refresh(&cred)),
             "google-antigravity" => google::refresh(net, &cred).await,
+            "antigravity-cli" => antigravity_cli::refresh(net, &cred).await,
             "xai-oauth" => xai::refresh(net, &cred).await,
             _ => Err(anyhow!("unknown OAuth provider")),
         }
