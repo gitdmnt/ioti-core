@@ -59,7 +59,8 @@ impl Db {
         Self::init_with(Connection::open_in_memory()?, hosts)
     }
 
-    fn init_with(conn: Connection, hosts: &[&Schema]) -> anyhow::Result<Self> {
+    /// Core's schema, then the hosts', on a connection the caller opened (a test's database of an earlier shape).
+    pub fn init_with(conn: Connection, hosts: &[&Schema]) -> anyhow::Result<Self> {
         let schemas: Vec<&Schema> = std::iter::once(&CORE)
             .chain(hosts.iter().copied())
             .collect();
@@ -321,7 +322,7 @@ pub fn copy_columns(
 }
 
 /// The column `col` of `table` as an expression, NULL when the table has no such column.
-fn or_null(conn: &Connection, table: &str, col: &str) -> anyhow::Result<String> {
+pub fn or_null(conn: &Connection, table: &str, col: &str) -> anyhow::Result<String> {
     Ok(if has_column(conn, table, col)? {
         col.to_string()
     } else {
@@ -578,6 +579,58 @@ mod tests {
     #[test]
     fn schema_applies() {
         super::Db::open_in_memory().unwrap();
+    }
+
+    #[test]
+    fn skill_events_get_the_full_action_list_and_keep_their_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        // The task #100 shape: few actions.
+        let old = include_str!("../schema/50_skills.sql")
+            .replace(
+                "CHECK (action IN ('created','patched','merged','archived','restored','reverted','promoted',\n    'purged','external_changed','renamed','stale'))",
+                "CHECK (action IN ('created','patched','promoted','reverted','external_changed'))",
+            );
+        assert!(old.contains(
+            "CHECK (action IN ('created','patched','promoted','reverted','external_changed'))"
+        ));
+        conn.execute_batch(include_str!("../schema/00_core.sql"))
+            .unwrap();
+        conn.execute_batch(&old).unwrap();
+        conn.execute_batch(
+            "INSERT INTO skills(id, kind, scope_kind, scope_id, name, dir, created_at) VALUES (1, 'shared', 'all', 0, 's', '/s', 0);
+             INSERT INTO skill_events(id, ts, skill_id, name, action, actor) VALUES (7, 1, 1, 's', 'created', 'user');
+             INSERT INTO skill_versions(event_id, skill_id, rel_path, existed) VALUES (7, 1, 'SKILL.md', 0);",
+        )
+        .unwrap();
+        let db = super::Db::init_with(conn, &[]).unwrap();
+        db.with(|c| {
+            let sql: String = c.query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'skill_versions'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(sql.contains("REFERENCES skill_events(id)"), "{sql}");
+            assert!(!super::has_table(c, "skill_events_v1")?);
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM skill_versions v JOIN skill_events e ON e.id = v.event_id",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(n, 1);
+            c.execute(
+                "INSERT INTO skill_events(ts, skill_id, name, action, actor) VALUES (2, 1, 's', 'archived', 'curator')",
+                [],
+            )?;
+            let idx: i64 = c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'skill_events_skill' AND tbl_name = 'skill_events'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(idx, 1);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// a foreign key names, and none of the ioti app's.

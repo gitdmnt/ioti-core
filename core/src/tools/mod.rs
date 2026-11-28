@@ -257,7 +257,11 @@ pub fn names() -> Vec<String> {
 }
 
 /// Decodes tool arguments; the error tells the model what was expected.
-pub fn parse<T: DeserializeOwned>(tool: &str, args: Value, schema: &Value) -> Result<T, ToolOutput> {
+pub fn parse<T: DeserializeOwned>(
+    tool: &str,
+    args: Value,
+    schema: &Value,
+) -> Result<T, ToolOutput> {
     serde_json::from_value(args).map_err(|e| {
         ToolOutput::error(format!("Invalid arguments for `{tool}`: {e}. Call it again with arguments matching this schema: {schema}"))
     })

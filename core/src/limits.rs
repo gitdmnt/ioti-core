@@ -14,13 +14,29 @@ use tokio_util::sync::CancellationToken;
 use crate::{Core, CoreEvent, now_ms};
 
 /// Sent this long after the reset, since provider clocks and reset times are a few seconds apart.
-const GRACE_MS: i64 = if cfg!(test) { 0 } else { 30_000 };
+const GRACE_MS: i64 = if cfg!(any(test, feature = "testutil")) {
+    0
+} else {
+    30_000
+};
 /// When the reset time is unknown (or has passed and the window still refuses): try again this often.
-pub const RETRY_MS: i64 = if cfg!(test) { 50 } else { 10 * 60_000 };
+pub const RETRY_MS: i64 = if cfg!(any(test, feature = "testutil")) {
+    50
+} else {
+    10 * 60_000
+};
 /// Shortest wait, so a reset a few seconds ahead never makes a burst of refused requests.
-const MIN_WAIT_MS: i64 = if cfg!(test) { 0 } else { 60_000 };
+const MIN_WAIT_MS: i64 = if cfg!(any(test, feature = "testutil")) {
+    0
+} else {
+    60_000
+};
 /// The sleep wakes this often to check the wall clock (a laptop asleep does not advance tokio's clock).
-const TICK: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+const TICK: Duration = Duration::from_secs(if cfg!(any(test, feature = "testutil")) {
+    0
+} else {
+    30
+});
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LimitWait {
