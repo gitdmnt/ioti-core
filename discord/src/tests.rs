@@ -480,3 +480,91 @@ fn the_roles_of_the_turns_speakers_are_its_role_scopes() {
     assert!(k.visible(&core, &turn(&[]), Use::Tools).unwrap().is_empty());
     assert!(core.scopes.get(roles::KIND).is_some(), "registered");
 }
+
+/// A snowflake made `ago_ms` before now, the `n`th of that millisecond.
+fn snowflake(ago_ms: i64, n: u64) -> u64 {
+    (((now_ms() - ago_ms - 1_420_070_400_000) as u64) << 22) + n
+}
+
+fn in_channel(id: u64, channel: u64, content: &str) -> DMessage {
+    let mut m = serde_json::to_value(message(id, 7, None, content, &[])).unwrap();
+    m["channel_id"] = channel.to_string().into();
+    serde_json::from_value(m).unwrap()
+}
+
+/// Each channel keeps the newest message passed from it: a message read again after a reconnect in one channel is
+/// passed when it is newer than that channel's own mark, though older than another channel's; marks older than the
+/// catch-up's reach go.
+#[tokio::test]
+async fn each_channel_keeps_its_own_mark() {
+    let (core, _dir) = core();
+    let bot = new_bot(&core);
+    edit(&core, CONFIG_KEY, bot.id, |c| *c = Some(cfg(true))).unwrap();
+    let l = live(bot.id, Client::new("t".into()));
+    let (a, b) = (snowflake(60_000, 0), snowflake(1_000, 0));
+    let old = snowflake(CATCH_UP_MAX_AGE_MS + 60_000, 0);
+    take(&core, &l, vec![in_channel(old, 70, "x")])
+        .await
+        .unwrap();
+    take(
+        &core,
+        &l,
+        vec![in_channel(a, 50, "x"), in_channel(b, 60, "x")],
+    )
+    .await
+    .unwrap();
+    let st = state(&core, bot.id);
+    assert_eq!(st.last_message_id, Some(b));
+    let marks: HashMap<String, u64> = (st.channels.iter())
+        .map(|(c, m)| (c.clone(), m.last_message_id))
+        .collect();
+    assert_eq!(marks, HashMap::from([("50".into(), a), ("60".into(), b)]));
+    // Written in channel 50 after `a`, before `b`: read again there, it is new.
+    let between = snowflake(30_000, 0);
+    take(
+        &core,
+        &l,
+        vec![in_channel(between, 50, "x"), in_channel(a, 50, "x")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state(&core, bot.id).channels["50"].last_message_id,
+        between,
+        "passed once, the old one dropped"
+    );
+}
+
+/// A reply to a message refers to it, and cannot fail on a message deleted meanwhile.
+#[tokio::test]
+async fn a_reply_carries_its_message_reference() {
+    let (core, _dir) = core();
+    let bot = new_bot(&core);
+    let (addr, server) = fake_discord().await;
+    let l = live(
+        bot.id,
+        Client::builder()
+            .token("t".into())
+            .proxy(addr, true)
+            .ratelimiter(None)
+            .build(),
+    );
+    CONNS
+        .lock()
+        .unwrap()
+        .insert(conn_key(&core, bot.id), l.clone());
+    let to = Address {
+        channel: address(bot.id, 50),
+        reply_to: Some("77".into()),
+    };
+    let out = Outgoing {
+        text: "hi".into(),
+        files: Vec::new(),
+    };
+    let p = platform::get(&core, NAME).unwrap();
+    p.send(bot.id, &to, out).await.unwrap();
+    let body = server.await.unwrap().remove(0);
+    assert!(body.contains(r#""message_id":"77""#), "{body}");
+    assert!(body.contains(r#""fail_if_not_exists":false"#), "{body}");
+    disconnect(&core, bot.id);
+}

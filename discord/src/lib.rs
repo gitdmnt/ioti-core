@@ -762,10 +762,8 @@ async fn catch_up(core: &Arc<Core>, live: &Live) {
             .map(|m| m.last_message_id)
             .or(st.last_message_id)
     };
-    let mut reads: Vec<(Id<ChannelMarker>, u64)> = main
-        .and_then(|c| Some((c, mark(c)?)))
-        .into_iter()
-        .collect();
+    let mut reads: Vec<(Id<ChannelMarker>, u64)> =
+        main.and_then(|c| Some((c, mark(c)?))).into_iter().collect();
     let mut channels: Vec<(Id<ChannelMarker>, u64)> = (st.channels.iter())
         .filter_map(|(c, m)| Some((c.parse().ok().and_then(Id::new_checked)?, m.last_message_id)))
         .filter(|(c, _)| Some(*c) != main)
@@ -950,13 +948,13 @@ async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyho
                 Err(e) => tracing::warn!("discord speaker {}: {e:#}", msg.author.id),
             }
         }
-        let public = (msg.channel.group.as_ref())
-            .is_some_and(|g| cfg.guilds.iter().any(|p| p.trim() == g));
+        let public =
+            (msg.channel.group.as_ref()).is_some_and(|g| cfg.guilds.iter().any(|p| p.trim() == g));
         if public {
             let info = channel_info(live, m.channel_id).await;
-            msg.channel.name = (!info.name.is_empty())
-                .then(|| format!("#{}", info.name))
-                .unwrap_or_default();
+            if !info.name.is_empty() {
+                msg.channel.name = format!("#{}", info.name);
+            }
             msg.channel.parent = info.parent.map(|p| p.to_string());
         }
         passed.push(msg);
@@ -1104,12 +1102,7 @@ async fn send_text(
 /// Sends a reply: parts of at most 2,000 characters, each with the images it shows, or one Markdown file
 /// with a caption when that takes more than `MAX_PARTS` messages (the images follow it). Images that
 /// could not be uploaded (no Attach Files permission, too large) leave a one-line notice. Nobody is pinged.
-async fn send_reply(
-    live: &Live,
-    to: &Target,
-    out: Outgoing,
-    lang: Lang,
-) -> anyhow::Result<()> {
+async fn send_reply(live: &Live, to: &Target, out: Outgoing, lang: Lang) -> anyhow::Result<()> {
     let _g = live.send.lock().await;
     let parts = images::parts(&out.text, split::LIMIT);
     let files = images::fitted(out.files);
@@ -1178,12 +1171,7 @@ async fn send_part(
     Ok(lost)
 }
 
-async fn images_lost(
-    live: &Live,
-    to: &Target,
-    n: usize,
-    lang: Lang,
-) -> anyhow::Result<()> {
+async fn images_lost(live: &Live, to: &Target, n: usize, lang: Lang) -> anyhow::Result<()> {
     if n > 0 {
         create(
             live,
@@ -1213,12 +1201,7 @@ impl Target {
 
 /// One message (text, attachments or both), retried; nobody is pinged (not even the author of the message it
 /// replies to). The first message sent to `to` replies to its message, if any; one that is gone is no error.
-async fn create(
-    live: &Live,
-    to: &Target,
-    content: &str,
-    files: Vec<Upload>,
-) -> anyhow::Result<()> {
+async fn create(live: &Live, to: &Target, content: &str, files: Vec<Upload>) -> anyhow::Result<()> {
     let none = AllowedMentions::default();
     let reply = *to.reply.lock().unwrap();
     retry(|| {

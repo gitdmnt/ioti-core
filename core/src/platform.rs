@@ -963,7 +963,13 @@ pub(crate) fn channel_turn_ended(
     if text.is_empty() && generated.is_empty() {
         return;
     }
-    let newest = core.platforms.newest.lock().unwrap().get(&ch.address).cloned();
+    let newest = core
+        .platforms
+        .newest
+        .lock()
+        .unwrap()
+        .get(&ch.address)
+        .cloned();
     let at = Address {
         reply_to: from.filter(|f| newest != Some(Some(f.clone()))),
         channel: ch.address,

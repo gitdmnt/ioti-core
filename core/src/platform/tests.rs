@@ -449,3 +449,257 @@ async fn an_owners_command_is_answered_where_it_was_written() {
             .is_empty()
     );
 }
+
+// ---- channels (P7) ------------------------------------------------------------------------------------------
+
+/// Answers a channel's turn with `answer` of the last message the turn reads, any other request (the update pass)
+/// with no change.
+struct Echo {
+    answer: fn(&str) -> String,
+    seen: Mutex<Vec<String>>,
+}
+
+impl ioti_router::Llm for Echo {
+    fn stream(
+        &self,
+        model: &ioti_router::Model,
+        ctx: &ioti_router::Context,
+        opts: &ioti_router::StreamOptions,
+    ) -> ioti_router::EventStream {
+        let channel = ctx
+            .system
+            .iter()
+            .any(|s| s.text.contains("# Who is talking"));
+        let text = match channel {
+            true => {
+                let last = ctx.messages.iter().rev().find_map(|m| match m {
+                    ioti_router::Message::User { .. } => Some(thread::visible_text(m)),
+                    _ => None,
+                });
+                let last = last.unwrap_or_default();
+                self.seen.lock().unwrap().push(last.clone());
+                (self.answer)(&last)
+            }
+            false => r#"{"ops":[]}"#.into(),
+        };
+        ScriptedLlm::new([ScriptedLlm::text(&text)]).stream(model, ctx, opts)
+    }
+}
+
+/// A Core whose bot has the public server 3 (mention mode) on the fake entrance, its channels' turns answered by
+/// `answer`, and a short wait.
+fn public_setup(
+    answer: fn(&str) -> String,
+) -> (Arc<Core>, Bot, Arc<Fake>, Arc<Echo>, tempfile::TempDir) {
+    let llm = Arc::new(Echo {
+        answer,
+        seen: Mutex::default(),
+    });
+    let (core, dir) = testutil::core_only_on(llm.clone());
+    core.set_hooks(Arc::new(Replies)).unwrap();
+    let t = testutil::conversation(&core);
+    let bot = Bot {
+        id: 1,
+        thread_id: t,
+    };
+    let fake = Arc::new(Fake::default());
+    *fake.audience.lock().unwrap() = public(Mode::Mention);
+    register(&core, fake.clone());
+    *core.platforms.waits.lock().unwrap() =
+        Some((Duration::from_millis(150), Duration::from_secs(2)));
+    (core, bot, fake, llm, dir)
+}
+
+/// `to_bot` from speaker `speaker` in channel `channel` (`1/<channel>`) of server 3.
+fn in_channel(id: u64, speaker: i64, channel: &str, text: &str) -> Incoming {
+    let mut m = to_bot(id, &speaker.to_string(), Some("3"), text);
+    m.author.speaker = speaker;
+    m.author.name = format!("p{speaker}");
+    m.channel.id = channel.into();
+    m.channel.address = format!("1/{channel}");
+    m.channel.name = format!("#c{channel}");
+    m
+}
+
+fn conversation_of(core: &Core, address: &str) -> i64 {
+    let ch = thread::Channel {
+        platform: "discord".into(),
+        address: address.into(),
+        label: String::new(),
+    };
+    thread::find_channel(core, &ch).unwrap().unwrap()
+}
+
+fn replies(fake: &Fake) -> Vec<(Address, String)> {
+    let sent = fake.sent.lock().unwrap();
+    sent.iter()
+        .map(|(a, o)| (a.clone(), o.text.clone()))
+        .collect()
+}
+
+fn echo(last: &str) -> String {
+    let said = channel::unmark(last);
+    format!("re: {}", said.trim())
+}
+
+/// Two channels' conversations answer each in their own channel; the main conversation hears none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_channels_answer_each_in_their_own() {
+    let (core, bot, fake, _llm, _dir) = public_setup(echo);
+    let batch = vec![
+        in_channel(10, 7, "50", "apple"),
+        in_channel(11, 8, "60", "banana"),
+    ];
+    receive(&core, bot.id, "discord", batch).await.unwrap();
+    eventually(|| replies(&fake).len() == 2).await;
+    let mut sent = replies(&fake);
+    sent.sort_by(|a, b| a.0.channel.cmp(&b.0.channel));
+    let at = |c: &str| Address {
+        channel: c.into(),
+        reply_to: None,
+    };
+    assert_eq!(
+        sent,
+        [
+            (at("1/50"), "re: apple".to_string()),
+            (at("1/60"), "re: banana".to_string())
+        ],
+        "nobody wrote after them: no reply reference"
+    );
+    let a = conversation_of(&core, "1/50");
+    assert_eq!(thread::channel(&core, a).unwrap().unwrap().label, "#c50");
+    let rows = thread::events(&core, a, None, 10).unwrap();
+    let user = rows.iter().find(|r| r.origin.is_some()).unwrap();
+    assert_eq!(user.origin.as_deref(), Some("discord"));
+    assert!(texts_of(&core, a)[0].starts_with(r#"<msg from="p7" speaker="s7" at="#));
+    assert!(texts_of(&core, a)[0].contains(r#" to="you">"#));
+    assert!(texts_of(&core, bot.thread_id).is_empty());
+    assert_eq!(
+        main_reply_to(&core, bot.id),
+        None,
+        "the main reply channel stays"
+    );
+    eventually(|| fake.typing.lock().unwrap().last() == Some(&false)).await;
+}
+
+fn texts_of(core: &Core, thread_id: i64) -> Vec<String> {
+    let live = thread::load_live(core, thread_id).unwrap().1;
+    live.iter().map(thread::visible_text).collect()
+}
+
+/// Messages written one after another while the bot waits go in as one input, marked each with its writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_written_together_are_one_input() {
+    let (core, bot, fake, llm, _dir) = public_setup(echo);
+    for (id, speaker, text) in [(10, 7, "one"), (11, 8, "two"), (12, 7, "three")] {
+        let m = in_channel(id, speaker, "50", text);
+        receive(&core, bot.id, "discord", vec![m]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eventually(|| !replies(&fake).is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let seen = llm.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "one turn: {seen:?}");
+    let t = conversation_of(&core, "1/50");
+    let inputs: Vec<String> = (texts_of(&core, t).into_iter())
+        .filter(|s| s.starts_with("<msg "))
+        .collect();
+    assert_eq!(inputs.len(), 1, "{inputs:?}");
+    assert_eq!(channel::speakers_in(&inputs[0]), [7, 8]);
+    assert_eq!(channel::unmark(&inputs[0]), "one\ntwo\nthree");
+    assert_eq!(replies(&fake).len(), 1);
+}
+
+/// A reply refers to the newest message of its turn when someone wrote in the channel since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_refers_to_its_message_when_others_wrote_since() {
+    let (core, bot, fake, _llm, _dir) = public_setup(echo);
+    let mut chatter = in_channel(11, 8, "50", "unrelated");
+    chatter.mentioned = false;
+    let batch = vec![in_channel(10, 7, "50", "question"), chatter];
+    receive(&core, bot.id, "discord", batch).await.unwrap();
+    eventually(|| !replies(&fake).is_empty()).await;
+    let (at, text) = replies(&fake)[0].clone();
+    assert_eq!(text, "re: question", "the chatter was not for the bot");
+    assert_eq!(at.reply_to.as_deref(), Some("10"));
+}
+
+/// A turn that answers `<no-reply/>` sends nothing; the mark stays in the thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_reply_sends_nothing() {
+    let (core, bot, fake, _llm, _dir) = public_setup(|_| channel::NO_REPLY.into());
+    let batch = vec![in_channel(10, 7, "50", "hm")];
+    receive(&core, bot.id, "discord", batch).await.unwrap();
+    eventually(|| {
+        thread::find_channel(
+            &core,
+            &thread::Channel {
+                platform: "discord".into(),
+                address: "1/50".into(),
+                label: String::new(),
+            },
+        )
+        .unwrap()
+        .is_some_and(|t| texts_of(&core, t).iter().any(|s| s == channel::NO_REPLY))
+    })
+    .await;
+    eventually(|| fake.typing.lock().unwrap().last() == Some(&false)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fake.sent.lock().unwrap().is_empty(), "{:?}", replies(&fake));
+}
+
+/// Past the day's limit a channel starts no turn and says once that the bot cannot talk any more today.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_days_limit_is_told_once() {
+    let (core, bot, fake, llm, _dir) = public_setup(echo);
+    core.db
+        .with(|c| {
+            c.execute(
+                "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
+                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                   cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
+                 VALUES (?1, ?2, 'channel', 'bot', 1, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?3, 0, 0, 16)",
+                rusqlite::params![crate::now_ms(), bot.thread_id, channel::LIMITS.cost_per_day],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for id in [10, 11] {
+        let m = in_channel(id, 7, "50", "hello?");
+        receive(&core, bot.id, "discord", vec![m]).await.unwrap();
+        // Each waits out on its own.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let closed = Msg::ChannelClosedToday.text(i18n::lang(&core));
+    assert_eq!(
+        replies(&fake),
+        [(
+            Address {
+                channel: "1/50".into(),
+                reply_to: None
+            },
+            closed
+        )]
+    );
+    assert!(llm.seen.lock().unwrap().is_empty(), "no turn");
+    assert_eq!(fake.typing.lock().unwrap().last(), Some(&false));
+}
+
+/// In a channel the owner's built-in command runs on the channel's conversation and is answered there; someone
+/// else's is a message like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_a_channel_only_the_owners_command_runs() {
+    let (core, bot, fake, llm, _dir) = public_setup(echo);
+    let mut own = in_channel(10, 7, "50", "/compact");
+    own.author.id = OWNER.into();
+    receive(&core, bot.id, "discord", vec![own]).await.unwrap();
+    eventually(|| !replies(&fake).is_empty()).await;
+    assert_eq!(replies(&fake)[0].0.channel, "1/50");
+    assert!(llm.seen.lock().unwrap().is_empty(), "no turn");
+    let theirs = in_channel(11, 8, "50", "/compact");
+    receive(&core, bot.id, "discord", vec![theirs])
+        .await
+        .unwrap();
+    eventually(|| replies(&fake).len() == 2).await;
+    assert_eq!(replies(&fake)[1].1, "re: /compact");
+}
