@@ -23,11 +23,34 @@ fn url_and_credentials_validation() {
     );
     assert!(authorization_url(b"https://accounts.google.com/a?client_id=wrong\n").is_err());
     assert!(authorization_code("one\ntwo").is_err());
-    let valid = br#"{"token":{"access_token":"access","refresh_token":"refresh","expiry":"2030-01-01T00:00:00Z"},"id_token_email":"test@example.invalid"}"#;
+    let valid = br#"{"auth_method":"consumer","token":{"access_token":"access","refresh_token":"refresh","expiry":"2030-01-01T00:00:00Z"},"id_token_email":"test@example.invalid"}"#;
     let parsed = parse_credentials(valid).unwrap();
     assert_eq!(parsed.email.as_deref(), Some("test@example.invalid"));
-    assert!(parse_credentials(br#"{"token":{"access_token":"x","refresh_token":"__remote__","expiry":"2030-01-01T00:00:00Z"},"id_token_email":"a"}"#).is_err());
-    assert!(parse_credentials(br#"{"token":{"access_token":"x","refresh_token":"y","expiry":"2030-01-01T00:00:00Z"}}"#).is_err());
+    assert!(parse_credentials(br#"{"auth_method":"consumer","token":{"access_token":"x","refresh_token":"__remote__","expiry":"2030-01-01T00:00:00Z"},"id_token_email":"a"}"#).is_err());
+    assert!(parse_credentials(br#"{"auth_method":"consumer","token":{"access_token":"x","refresh_token":"y","expiry":"2030-01-01T00:00:00Z"}}"#).is_err());
+    assert!(parse_credentials(br#"{"auth_method":"other","token":{"access_token":"x","refresh_token":"y","expiry":"2030-01-01T00:00:00Z"},"id_token_email":"a"}"#).is_err());
+}
+
+#[test]
+fn refresh_rejects_bad_responses_and_identity_changes() {
+    let cred = OAuthCred {
+        refresh: "refresh".into(),
+        account_id: Some("one".into()),
+        ..Default::default()
+    };
+    assert!(refreshed(&serde_json::json!({"access_token":"new"}), &cred).is_err());
+    assert!(refreshed(&serde_json::json!({"access_token":"new", "expires_in":3600, "refresh_token":"__remote__"}), &cred).is_err());
+    let claims = URL_SAFE_NO_PAD.encode(br#"{"sub":"two"}"#);
+    assert!(refreshed(&serde_json::json!({"access_token":"new", "expires_in":3600, "id_token":format!("x.{claims}.x")}), &cred).is_err());
+    assert_eq!(
+        refreshed(
+            &serde_json::json!({"access_token":"new", "expires_in":3600}),
+            &cred
+        )
+        .unwrap()
+        .refresh,
+        "refresh"
+    );
 }
 
 #[cfg(unix)]
@@ -59,7 +82,7 @@ async fn mock_cli_login_and_failures() {
         read code
         [ "$code" = example ] || exit 4
         mkdir -p "$6"
-        printf '%s' '{{"token":{{"access_token":"fake-access","refresh_token":"fake-refresh","expiry":"2030-01-01T00:00:00Z"}},"id_token_email":"fake@example.invalid"}}' > "$6/antigravity-oauth-token"
+        printf '%s' '{{"auth_method":"consumer","token":{{"access_token":"fake-access","refresh_token":"fake-refresh","expiry":"2030-01-01T00:00:00Z"}},"id_token_email":"fake@example.invalid"}}' > "$6/antigravity-oauth-token"
     "#
         ),
     );

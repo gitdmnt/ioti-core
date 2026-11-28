@@ -22,8 +22,8 @@ const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.goo
 const CLIENT_SECRET: &str = "R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY=";
 
 pub(super) async fn login(ui: &dyn LoginUi) -> Result<OAuthCred> {
-    let binary = std::env::var_os("PI_AGY_PATH").unwrap_or_else(|| "agy".into());
-    login_with(Path::new(&binary), ui).await
+    let binary = crate::antigravity_cli_binary::resolve().await?;
+    login_with(&binary, ui).await
 }
 
 async fn login_with(binary: &Path, ui: &dyn LoginUi) -> Result<OAuthCred> {
@@ -65,13 +65,18 @@ async fn login_with(binary: &Path, ui: &dyn LoginUi) -> Result<OAuthCred> {
                     }
                 }
             }
+            let _ = tx.send((index, Vec::new())).await;
         });
     }
     drop(tx);
     let url = tokio::time::timeout(Duration::from_secs(60), async {
         let mut output = [Vec::new(), Vec::new()];
         while let Some((index, chunk)) = rx.recv().await {
-            output[index].extend(chunk);
+            if chunk.is_empty() {
+                output[index].push(b'\n');
+            } else {
+                output[index].extend(chunk);
+            }
             if output[index].len() > 65536 {
                 bail!("Antigravity CLI sign-in output exceeded its limit");
             }
@@ -170,6 +175,9 @@ fn authorization_code(input: &str) -> Result<String> {
 
 fn parse_credentials(bytes: &[u8]) -> Result<OAuthCred> {
     let value: Value = serde_json::from_slice(bytes)?;
+    if value["auth_method"] != "consumer" {
+        bail!("Antigravity CLI requires a consumer login");
+    }
     let token = &value["token"];
     let access = token["access_token"]
         .as_str()
@@ -230,15 +238,55 @@ pub(super) async fn refresh(net: &Net, cred: &OAuthCred) -> Result<OAuthCred> {
         .post_form("https://oauth2.googleapis.com/token", &[], &form)
         .await
         .map_err(|_| anyhow!("Antigravity CLI token refresh failed"))?;
+    refreshed(&response, cred)
+}
+
+fn refreshed(response: &Value, cred: &OAuthCred) -> Result<OAuthCred> {
     let access = response["access_token"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("Invalid token response"))?;
+    let seconds = response["expires_in"]
+        .as_u64()
+        .filter(|n| *n > 0 && *n <= 365 * 24 * 60 * 60)
+        .ok_or_else(|| anyhow!("Invalid token response"))?;
+    let refresh = match response.get("refresh_token") {
+        None => cred.refresh.as_str(),
+        Some(value) => value
+            .as_str()
+            .filter(|s| !s.is_empty() && *s != "__remote__")
+            .ok_or_else(|| anyhow!("Invalid token response"))?,
+    };
+    let claims: Option<Value> = response["id_token"]
+        .as_str()
+        .and_then(|s| s.split('.').nth(1))
+        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .and_then(|v| serde_json::from_slice(&v).ok());
+    let account_id = claims
+        .as_ref()
+        .and_then(|v| v["sub"].as_str())
+        .filter(|s| !s.is_empty());
+    if cred
+        .account_id
+        .as_deref()
+        .zip(account_id)
+        .is_some_and(|(old, new)| old != new)
+    {
+        bail!("Antigravity CLI credential refresh changed account identity");
+    }
     let mut updated = cred.clone();
     updated.access = access.into();
-    if let Some(refresh) = response["refresh_token"].as_str().filter(|s| !s.is_empty()) {
-        updated.refresh = refresh.into();
+    updated.refresh = refresh.into();
+    updated.expires = oauth::now_ms() + (seconds * 1000 - (seconds * 100).min(300_000)) as i64;
+    if let Some(id) = account_id {
+        updated.account_id = Some(id.into());
     }
-    updated.expires = oauth::expires_from(&response, access, 0);
+    if let Some(email) = claims
+        .as_ref()
+        .and_then(|v| v["email"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        updated.email = Some(email.into());
+    }
     Ok(updated)
 }

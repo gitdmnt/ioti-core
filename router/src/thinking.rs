@@ -142,15 +142,24 @@ fn fallback(model: &Model) -> Thinking {
         "google-generative-ai" | "google-vertex" | "google-gemini-cli" => ThinkingMode::Budget,
         _ => ThinkingMode::Effort,
     };
+    let cli = model.provider == "antigravity-cli";
+    let mut efforts = vec![Effort::Low, Effort::Medium, Effort::High];
+    if cli && matches!(model.id.as_str(), "gemini-4-hydrogen" | "gemini-4-neon") {
+        efforts.push(Effort::Xhigh);
+    }
     Thinking {
         mode,
-        efforts: vec![Effort::Low, Effort::Medium, Effort::High],
-        default_level: None,
+        efforts,
+        default_level: cli.then_some(if model.id == "gemini-4-neon" {
+            Effort::High
+        } else {
+            Effort::Medium
+        }),
         effort_map: BTreeMap::new(),
         effort_budgets: BTreeMap::new(),
         effort_routing: BTreeMap::new(),
         supports_display: None,
-        requires_effort: false,
+        requires_effort: cli,
         suppress_when_off: false,
     }
 }

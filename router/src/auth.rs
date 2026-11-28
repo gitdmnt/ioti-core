@@ -298,6 +298,7 @@ pub struct AuthStore {
     secrets: Option<Arc<dyn Secrets>>,
     stored: Mutex<Stored>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) agy: Arc<crate::antigravity_cli::Sessions>,
     pub(crate) net: Net,
     env: EnvFn,
 }
@@ -371,6 +372,7 @@ impl AuthStore {
             secrets,
             stored: Mutex::new(stored),
             refresh_locks: Mutex::default(),
+            agy: Arc::default(),
             net: Net::new(),
             env: Arc::new(|k| std::env::var(k).ok()),
         }
@@ -401,7 +403,11 @@ impl AuthStore {
         self.update(|s| {
             s.api_keys.remove(provider);
             s.oauth.remove(provider);
-        })
+        })?;
+        if provider == "antigravity-cli" {
+            self.agy.clear();
+        }
+        Ok(())
     }
 
     pub fn status(&self) -> Vec<CredentialStatus> {

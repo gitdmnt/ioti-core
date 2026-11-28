@@ -182,6 +182,7 @@ impl Catalog {
             bundled.push(row.model);
         }
         bundled.extend(crate::wire::systemone::models());
+        bundled.extend(crate::antigravity_cli::models());
         let custom = match std::fs::read(custom_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse custom models {}", custom_path.display()))?,

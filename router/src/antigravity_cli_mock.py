@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+import json
+import os
+import socket
+import sys
+import time
+
+args = sys.argv
+root = args[args.index('--gemini-dir') + 1]
+assert args[1:4] == ['acp', '--agent', 'bridge']
+assert os.environ['SSH_TTY'] == 'ioti-agy-file-auth'
+with open(os.path.join(root, 'antigravity-cli', 'antigravity-oauth-token')) as f:
+    assert json.load(f)['token']['access_token'] == 'fake-access'
+port = int(args[args.index('--ide-mcp-port') + 1])
+sock = socket.create_connection(('127.0.0.1', port))
+mcp = sock.makefile('rwb', buffering=0)
+
+def emit(value):
+    raw = (json.dumps(value) + '\n').encode()
+    # Deliberately split frames across simultaneous ACP and MCP traffic.
+    sys.stdout.buffer.write(raw[:5]); sys.stdout.buffer.flush()
+    time.sleep(0.002)
+    sys.stdout.buffer.write(raw[5:]); sys.stdout.buffer.flush()
+
+def rpc(id, result):
+    emit({'jsonrpc': '2.0', 'id': id, 'result': result})
+
+def update(update):
+    emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'mock-session', 'update': update}})
+
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    id = req.get('id')
+    if method == 'initialize':
+        rpc(id, {'protocolVersion': 1, 'agentCapabilities': {}})
+    elif method == 'session/new':
+        assert req['params']['_meta']['antigravity']['systemPrompt']['append'] == 'system'
+        rpc(id, {'sessionId': 'mock-session', 'configOptions': [{'id': 'model', 'type': 'select', 'currentValue': 'gemini-4-carbon-medium', 'options': [{'value': 'gemini-4-carbon-medium', 'name': 'medium'}]}]})
+    elif method == 'session/set_config_option':
+        if req['params']['configId'] == 'model': assert req['params']['value'] == 'gemini-4-carbon-medium'
+        rpc(id, {'configOptions': [{'id': 'model', 'type': 'select', 'currentValue': 'gemini-4-carbon-medium', 'options': [{'value': 'gemini-4-carbon-medium', 'name': 'medium'}]}]})
+    elif method == 'session/prompt':
+        prompt = req['params']['prompt']
+        text = ''.join(p.get('text', '') for p in prompt)
+        if text == 'use tool':
+            mcp.write((json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18'}}) + '\n').encode())
+            assert json.loads(mcp.readline())['result']['capabilities']['tools'] == {}
+            mcp.write((json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}) + '\n').encode())
+            assert json.loads(mcp.readline())['result']['tools'][0]['name'] == 'lookup'
+            update({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'thinking'}})
+            update({'sessionUpdate': 'tool_call', 'title': 'mcp_ide-tools_lookup', 'toolCallId': 'native-id', 'status': 'pending', 'kind': 'other'})
+            mcp.write((json.dumps({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'lookup', 'arguments': {'query': 'abc'}, '_meta': {'antigravity.google/conversation_id': 'mock-session'}}}) + '\n').encode())
+            result = json.loads(mcp.readline())
+            assert result['id'] == 3 and result['result']['content'][0]['text'] == 'tool answer'
+            update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'continued'}})
+            rpc(id, {'stopReason': 'end_turn', 'usage': {'inputTokens': 3, 'outputTokens': 4}})
+        elif text == 'next user':
+            update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'next answer'}})
+            rpc(id, {'stopReason': 'end_turn'})
+        else:
+            update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'replayed'}})
+            rpc(id, {'stopReason': 'end_turn'})

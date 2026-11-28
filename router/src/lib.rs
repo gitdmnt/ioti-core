@@ -1,5 +1,7 @@
 //! Model router: omp catalog, subscription auth and a hand-written wire layer per provider protocol.
 
+mod antigravity_cli;
+mod antigravity_cli_binary;
 pub mod auth;
 pub mod catalog;
 pub mod gemini_cli;

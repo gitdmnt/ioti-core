@@ -34,6 +34,16 @@ impl Router {
 
 impl Llm for Router {
     fn stream(&self, model: &Model, ctx: &Context, opts: &StreamOptions) -> EventStream {
+        if model.provider == "antigravity-cli" && model.api == "antigravity-acp" {
+            let sessions = self.auth.agy.clone();
+            let auth = self.auth.clone();
+            let model = model.clone();
+            let ctx = ctx.clone();
+            let opts = opts.clone();
+            return drive(move |tx| async move {
+                crate::antigravity_cli::stream(sessions, auth, model, ctx, opts, tx).await;
+            });
+        }
         let auth = self.auth.clone();
         let auth_model = model.clone();
         let resolve = async move { auth.resolve(&auth_model).await };
