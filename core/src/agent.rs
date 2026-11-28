@@ -772,7 +772,134 @@ pub(crate) mod testutil {
         let llm = Arc::new(ScriptedLlm::new(turns));
         let catalog = Arc::new(Catalog::from_models(vec![model(context_window)]));
         let core = Core::open_core_only(dir.path().to_path_buf(), llm.clone(), catalog);
+        core.set_setup(Arc::new(Fixed(turn_setup(dir.path()))))
+            .unwrap();
         (core, llm, dir)
+    }
+
+    /// What a conversation of a core-only test runs with (design-crate-split 5.6.1: core's tests give a fixed
+    /// setup): `Ann` on `test/m`, SOUL.md and the working directory under `dir`.
+    pub fn turn_setup(dir: &std::path::Path) -> crate::TurnSetup {
+        crate::TurnSetup {
+            name: "Ann".into(),
+            title: String::new(),
+            role_prompt: String::new(),
+            model: "test/m".into(),
+            effort: None,
+            roles: Default::default(),
+            soul: dir.join("SOUL.md"),
+            cwd: dir.join("work"),
+        }
+    }
+
+    /// Every thread runs with the same setup.
+    pub struct Fixed(pub crate::TurnSetup);
+
+    impl crate::Setup for Fixed {
+        fn turn(&self, _: &Core, _: i64) -> anyhow::Result<crate::TurnSetup> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A conversation of a core-only test: a thread of its own, without a channel.
+    pub fn conversation(core: &Core) -> i64 {
+        crate::thread::create(core, None).unwrap()
+    }
+
+    /// Registers a stand-in for the speaker kind of the speaker table (`discord::speakers`), which core's schema
+    /// lacks, knowing the speakers `known`, without names: every speaker something is kept about for the memory,
+    /// the turn's speakers for its tools.
+    pub fn speakers(core: &Core, known: &[i64]) {
+        struct Speakers(Vec<i64>);
+        impl crate::scopes::ScopeKind for Speakers {
+            fn name(&self) -> &'static str {
+                crate::channel::SPEAKER
+            }
+            fn visible(
+                &self,
+                core: &Core,
+                turn: &crate::tools::Turn<'_>,
+                use_: crate::scopes::Use,
+            ) -> anyhow::Result<Vec<crate::scopes::Visible>> {
+                let ids = match use_ {
+                    crate::scopes::Use::Memory => {
+                        crate::memory::scope_ids(core, crate::channel::SPEAKER)?
+                    }
+                    crate::scopes::Use::Tools => turn.speakers.to_vec(),
+                    crate::scopes::Use::Skills => Vec::new(),
+                };
+                Ok(ids
+                    .into_iter()
+                    .map(|id| {
+                        crate::scopes::Visible::new(id, crate::memory::speaker_label(core, id))
+                    })
+                    .collect())
+            }
+            fn section(&self) -> crate::scopes::Section {
+                crate::scopes::Section {
+                    order: 40,
+                    heading: "what you keep about one person",
+                    prefix: false,
+                }
+            }
+            fn writable(
+                &self,
+                _: &Core,
+                _: &crate::tools::Turn<'_>,
+                id: i64,
+            ) -> anyhow::Result<bool> {
+                Ok(self.0.contains(&id))
+            }
+            fn offered(&self, _: &Core, turn: &crate::tools::Turn<'_>) -> anyhow::Result<bool> {
+                Ok(turn.channel.is_some())
+            }
+            fn forget(&self, core: &Core, id: i64) -> anyhow::Result<()> {
+                crate::recall::delete_cards(core, id)
+            }
+            fn label(&self, _: &Core, id: i64) -> Option<String> {
+                self.0.contains(&id).then(String::new)
+            }
+        }
+        core.scopes
+            .register(Arc::new(Speakers(known.to_vec())))
+            .unwrap();
+    }
+
+    /// The kind of `own`.
+    pub const OWN: &str = "own";
+
+    /// The own memory of the conversation on `thread_id` once `owns` registered its kind.
+    pub fn own(thread_id: i64) -> crate::scopes::ScopeRef {
+        crate::scopes::ScopeRef::new(OWN, thread_id)
+    }
+
+    /// Registers (once) a stand-in for a host's kind like the ioti app's `bot`: every thread sees one memory of its
+    /// own (`own`), in the prompt, before the shared one.
+    pub fn owns(core: &Core) {
+        struct Own;
+        impl crate::scopes::ScopeKind for Own {
+            fn name(&self) -> &'static str {
+                OWN
+            }
+            fn visible(
+                &self,
+                _: &Core,
+                turn: &crate::tools::Turn<'_>,
+                _: crate::scopes::Use,
+            ) -> anyhow::Result<Vec<crate::scopes::Visible>> {
+                Ok(vec![crate::scopes::Visible::new(turn.thread_id, "Ann")])
+            }
+            fn section(&self) -> crate::scopes::Section {
+                crate::scopes::Section {
+                    order: 10,
+                    heading: "your own memory, in all your conversations",
+                    prefix: true,
+                }
+            }
+        }
+        if core.scopes.get(OWN).is_none() {
+            core.scopes.register(Arc::new(Own)).unwrap();
+        }
     }
 
     /// All the registered tools of the default conversation of bot `bot_id` (thread 0 for no bot).

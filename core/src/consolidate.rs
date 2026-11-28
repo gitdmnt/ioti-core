@@ -1,16 +1,20 @@
-//! OWNER: CoreBots. Memory consolidation (M10 P2): one LLM pass per bot that keeps pinned memory small.
+//! OWNER: CoreBots. Memory consolidation (M10 P2): one LLM pass per conversation's own memory that keeps pinned
+//! memory small.
 //!
-//! The pass sees USER.md (and may rewrite it to drop what memories already say, take in user facts found
-//! in memories, or tidy it under its size cap), the bot's pinned and indexed memories (and those of its led projects), the stale ones,
-//! recently expired ones and search memories related to them, and may merge, rewrite, retitle, demote,
+//! A pass is for the memory a conversation sees (design-crate-split 5.6.3): its own (`memory::own_scope`, the bot's
+//! in the ioti app) and the other scopes it sees but the shared one (the projects the bot leads), with what is kept
+//! about people in a call of its own. It sees USER.md (and may rewrite it to drop what memories already say, take in
+//! user facts found in memories, or tidy it under its size cap), the pinned and indexed memories of those scopes, the
+//! stale ones, recently expired ones and search memories related to them, and may merge, rewrite, retitle, demote,
 //! promote or expire them. It never hard-deletes: merged-away memories are demoted to `search` with a
-//! `merged into #id` title. Every run leaves one `search` memory (`source = consolidation`) describing
-//! what it did, and clears `bots.memory_consolidate_pending`.
+//! `merged into #id` title. Every run leaves one `search` memory (`source = consolidation`) in the own memory,
+//! describing what it did.
 //!
-//! When it runs (serialized per bot with the update pass and compaction, see `bots.rs`):
+//! When it runs (serialized with the update pass and compaction of every conversation with the same own memory,
+//! see `bots.rs`):
 //! - right after a compaction, before the new epoch's prefix is rendered;
-//! - when the bot has been idle for an hour and consolidation is pending or pinned memory is over 80%
-//!   of its budget (`due`); the provider cache is cold then, so re-rendering the prefix costs nothing;
+//! - when those conversations have been idle for an hour and pinned memory is over 80% of its budget (`due`); the
+//!   provider cache is cold then, so re-rendering the prefix costs nothing;
 //! - on request (`bots::consolidate`, the "consolidate now" button).
 
 use std::collections::{HashMap, HashSet};
@@ -20,11 +24,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, Attribution};
 use crate::memory::{self, Memory, NewMemory, Patch, Scope};
-use crate::{Core, now_ms, persona, stats, thread};
+use crate::tools::Turn;
+use crate::{Core, TurnSetup, now_ms, persona, stats, thread};
 
-/// Idle time after which a pending bot consolidates.
+/// Idle time after which conversations over their budget consolidate.
 pub const IDLE_MS: i64 = 60 * 60 * 1000;
-/// Pinned usage (share of its budget) above which an idle bot consolidates. Same as `memory::CONSOLIDATE_AT`.
+/// Pinned usage (share of its budget) above which idle conversations consolidate.
 const OVER_AT: f64 = 0.8;
 // ponytail: fixed caps keep the prompt bounded; page through indexed memories if bots outgrow them.
 /// Most recent indexed memories shown per scope.
@@ -50,11 +55,14 @@ pub struct Report {
     pub log_id: i64,
 }
 
-/// Model and effort for the pass: the bot's `smol` role (which falls back to its `default` role). The
-/// setting `memory_model` ("provider/id") overrides the model only.
-pub fn model(core: &Core, bot_id: i64) -> anyhow::Result<(Model, Option<ioti_router::Effort>)> {
-    let bot = crate::bots::get(core, bot_id)?;
-    let smol = crate::roles::for_bot(&bot, crate::roles::SMOL)?;
+/// Model and effort for the pass: the `smol` role of the conversation's setup (which falls back to its `default`
+/// role). The setting `memory_model` ("provider/id") overrides the model only.
+pub fn model(
+    core: &Core,
+    setup: &TurnSetup,
+) -> anyhow::Result<(Model, Option<ioti_router::Effort>)> {
+    let smol =
+        crate::roles::resolve_in(&setup.roles, crate::roles::SMOL, &setup.model, setup.effort)?;
     let model_ref = match core.db.setting::<String>("memory_model")? {
         Some(m) if !m.trim().is_empty() => m,
         _ => smol.model,
@@ -80,35 +88,57 @@ pub fn pinned_usage(core: &Core, scope: Scope) -> anyhow::Result<(usize, usize)>
     Ok((used, cap))
 }
 
-/// The bot's own scope followed by its led projects (most recently active first).
-fn scopes(core: &Core, bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
-    let mut out = vec![(crate::bots::scope(bot_id), "Bot".to_string())];
-    for (pid, name) in crate::projects::led(core, bot_id)? {
-        out.push((crate::projects::scope(pid), format!("Project {name}")));
+/// What the pass of a conversation is for: its own memory and the rest of what it sees but the shared memory (when
+/// it is not the own one) and the people (`main`), and what is kept about people (`speakers`), each with the
+/// heading of its section.
+pub(crate) struct Scopes {
+    pub own: Scope,
+    pub main: Vec<(Scope, String)>,
+    pub speakers: Vec<(Scope, String)>,
+}
+
+/// The turn the memory of the conversation on `thread_id` is seen in.
+fn turn_of(thread_id: i64) -> Turn<'static> {
+    Turn {
+        thread_id,
+        channel: None,
+        speakers: &[],
+    }
+}
+
+/// The scopes the conversation on `thread_id` sees for its memory, in section order (in the ioti app: the bot, the
+/// projects it leads, most recently active first, then the speakers). A section's heading is its kind (`Bot`) for
+/// the own memory, else the kind and the label (`Project ioti-core`, `Speaker s7 (arx)`).
+pub(crate) fn scopes(core: &Core, thread_id: i64) -> anyhow::Result<Scopes> {
+    let turn = turn_of(thread_id);
+    let own = memory::own_scope(core, &turn)?
+        .ok_or_else(|| anyhow::anyhow!("thread {thread_id} sees no memory of its own"))?;
+    let mut out = Scopes {
+        own,
+        main: Vec::new(),
+        speakers: Vec::new(),
+    };
+    for (scope, seen) in crate::scopes::visible(core, &turn, crate::scopes::Use::Memory)? {
+        let mut kind = scope.kind.to_string();
+        kind[..1].make_ascii_uppercase();
+        let heading = match scope == own {
+            true => kind,
+            false => format!("{kind} {}", seen.label),
+        };
+        match scope.kind {
+            _ if scope == own => out.main.insert(0, (scope, heading)),
+            crate::scopes::ALL => {}
+            crate::channel::SPEAKER => out.speakers.push((scope, heading)),
+            _ => out.main.push((scope, heading)),
+        }
     }
     Ok(out)
 }
 
-/// The speakers memories are kept about (design-multi-speaker 4.6, shared by every bot since design-crate-split
-/// 5.7.3), each a section of its own. They are consolidated in a call of their own, without USER.md (`run`).
-fn channel_scopes(core: &Core, _bot_id: i64) -> anyhow::Result<Vec<(Scope, String)>> {
-    Ok(memory::scope_ids(core, crate::channel::SPEAKER)?
-        .into_iter()
-        .map(|speaker| {
-            (
-                crate::channel::speaker_scope(speaker),
-                format!("Speaker {}", memory::speaker_label(core, speaker)),
-            )
-        })
-        .collect())
-}
-
-fn over_budget(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
-    for (scope, _) in scopes(core, bot_id)?
-        .into_iter()
-        .chain(channel_scopes(core, bot_id)?)
-    {
-        let (used, cap) = pinned_usage(core, scope)?;
+fn over_budget(core: &Core, thread_id: i64) -> anyhow::Result<bool> {
+    let s = scopes(core, thread_id)?;
+    for (scope, _) in s.main.iter().chain(&s.speakers) {
+        let (used, cap) = pinned_usage(core, *scope)?;
         if used as f64 > cap as f64 * OVER_AT {
             return Ok(true);
         }
@@ -116,53 +146,50 @@ fn over_budget(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// Last activity in the bot's conversations (ms), if any: the default one and those with a channel, since they
-/// all share the memory (design-thread-unification 2.3, 16).
-pub(crate) fn last_activity(core: &Core, bot_id: i64) -> anyhow::Result<Option<i64>> {
+/// Last activity in `threads` (ms), if any: the conversations that share the memory (design-thread-unification
+/// 2.3, 16).
+pub(crate) fn last_activity(core: &Core, threads: &[i64]) -> anyhow::Result<Option<i64>> {
+    let ids = serde_json::to_string(threads)?;
     core.db.with(|c| {
         Ok(c.query_row(
-            "SELECT MAX(e.created_at) FROM events e JOIN threads t ON t.id = e.thread_id
-             WHERE t.bot_id = ?1 AND (t.address IS NOT NULL OR t.id IN (SELECT thread_id FROM bots WHERE id = ?1))",
-            [bot_id],
+            "SELECT MAX(created_at) FROM events WHERE thread_id IN (SELECT value FROM json_each(?1))",
+            [ids],
             |r| r.get(0),
         )?)
     })
 }
 
-/// Time of the last finished pass, from its log memory.
-fn last_run(core: &Core, bot_id: i64) -> anyhow::Result<Option<i64>> {
+/// Time of the last finished pass, from its log memory in `own`.
+fn last_run(core: &Core, own: Scope) -> anyhow::Result<Option<i64>> {
     core.db.with(|c| {
         Ok(c.query_row(
-            "SELECT MAX(created_at) FROM memories WHERE scope_kind = 'bot' AND scope_id = ?1 AND source = 'consolidation'",
-            [bot_id],
+            "SELECT MAX(created_at) FROM memories WHERE scope_kind = ?1 AND scope_id = ?2 AND source = 'consolidation'",
+            rusqlite::params![own.kind, own.id],
             |r| r.get(0),
         )?)
     })
 }
 
-/// Whether an idle pass should run at `now`. `last_attempt` is the last attempt this process made (failed
-/// passes leave no log memory). Pending bots retry at most hourly; over-budget bots that are not pending
-/// rerun only after new activity, since rerunning on unchanged input would change nothing.
-pub fn due(core: &Core, bot_id: i64, now: i64, last_attempt: Option<i64>) -> anyhow::Result<bool> {
-    let activity = last_activity(core, bot_id)?;
+/// Whether an idle pass of the conversation on `thread_id` should run at `now`, `activity` being the last activity
+/// of the conversations that share its memory (`last_activity`). It runs when they have been idle for an hour and
+/// the pinned memory is over 80% of its budget, after new activity since the last pass (rerunning on unchanged
+/// input would change nothing), or an hour after a pass that failed. `last_attempt` is the last attempt this
+/// process made (failed passes leave no log memory).
+pub fn due(
+    core: &Core,
+    thread_id: i64,
+    activity: Option<i64>,
+    now: i64,
+    last_attempt: Option<i64>,
+) -> anyhow::Result<bool> {
     if activity.is_some_and(|a| now - a < IDLE_MS) {
         return Ok(false);
     }
-    let last = last_attempt.max(last_run(core, bot_id)?);
-    if memory::consolidation_pending(core, bot_id)? {
-        return Ok(last.is_none_or(|l| now - l >= IDLE_MS));
-    }
-    Ok(over_budget(core, bot_id)? && last.is_none_or(|l| activity.is_some_and(|a| a > l)))
-}
-
-fn clear_pending(core: &Core, bot_id: i64) -> anyhow::Result<()> {
-    core.db.with(|c| {
-        c.execute(
-            "UPDATE bots SET memory_consolidate_pending = 0 WHERE id = ?1",
-            [bot_id],
-        )?;
-        Ok(())
-    })
+    let run = last_run(core, scopes(core, thread_id)?.own)?;
+    let failed = last_attempt.is_some_and(|a| run.is_none_or(|r| r < a));
+    let last = last_attempt.max(run);
+    Ok(over_budget(core, thread_id)?
+        && last.is_none_or(|l| activity.is_some_and(|a| a > l) || (failed && now - l >= IDLE_MS)))
 }
 
 const PROMPT: &str = "You consolidate the long-term memory of a persistent assistant. Memories are permanent; \
@@ -223,10 +250,12 @@ show it has been met, expire the memory (or rewrite it if only part became false
 Rules: only use ids listed below; never invent facts; bring pinned usage under 80% of its budget when it is over; \
 reply {\"ops\": []} when the memory is already tidy.";
 
-/// Appends the section of `scope` to `prompt` (and its memories to `shown`); a section other than the bot's own
-/// with no pinned or indexed memory is left out.
+/// Appends the section of `scope` to `prompt` (and its memories to `shown`); a section other than the own memory
+/// (`own`) with no pinned or indexed memory is left out.
+#[allow(clippy::too_many_arguments)]
 fn section(
     core: &Core,
+    own: Scope,
     scope: Scope,
     label: &str,
     prompt: &mut String,
@@ -246,7 +275,7 @@ fn section(
         .cloned()
         .collect();
     let indexed = indexed[indexed.len().saturating_sub(INDEXED_LIMIT)..].to_vec();
-    if scope.kind != crate::bots::KIND && pinned.is_empty() && indexed.is_empty() {
+    if scope != own && pinned.is_empty() && indexed.is_empty() {
         return Ok(());
     }
     let (used, cap) = pinned_usage(core, scope)?;
@@ -367,9 +396,15 @@ fn target_visibility(current: &str, target: Option<String>, down: bool) -> anyho
     Ok(memory::VISIBILITIES[to].to_string())
 }
 
-/// Runs one pass now. Not serialized: the runtime calls it through the bot queue (`bots::consolidate`).
-pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
-    let (model, effort) = model(core, bot_id)?;
+/// Runs one pass for the conversation on `thread_id`, set up as `setup`, now. Not serialized: the runtime calls it
+/// through the conversation's queue (`bots::consolidate`).
+pub async fn run(core: &Core, thread_id: i64, setup: &TurnSetup) -> anyhow::Result<Report> {
+    let (model, effort) = model(core, setup)?;
+    let Scopes {
+        own,
+        main,
+        speakers,
+    } = scopes(core, thread_id)?;
     let now = now_ms();
     let mut shown: HashMap<i64, Memory> = HashMap::new();
     let mut clipped = HashSet::new();
@@ -386,9 +421,10 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     );
     let mut titles = Vec::new();
 
-    for (scope, label) in scopes(core, bot_id)? {
+    for (scope, label) in main {
         section(
             core,
+            own,
             scope,
             &label,
             &mut prompt,
@@ -399,7 +435,7 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     }
 
     // Search memories: stale or recently expired ones first, then those related to the shown titles.
-    let scope = crate::bots::scope(bot_id);
+    let scope = own;
     let mut search: Vec<Memory> = memory::list(core, scope, Some("search"))?
         .into_iter()
         .rev()
@@ -424,7 +460,7 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     let ops = if shown.is_empty() {
         Vec::new()
     } else {
-        ask(core, bot_id, &model, effort, PROMPT, prompt).await?
+        ask(core, own, &model, effort, PROMPT, prompt).await?
     };
     let mut report = Report::default();
     let mut log = Vec::new();
@@ -445,9 +481,10 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
     // The channels' and the speakers' memory: a call of its own that never sees or writes USER.md, so nothing of
     // theirs reaches the owner's profile; merges stay within a section either way (`apply`).
     let (mut shown, mut clipped, mut prompt) = (HashMap::new(), HashSet::new(), String::new());
-    for (scope, label) in channel_scopes(core, bot_id)? {
+    for (scope, label) in speakers {
         section(
             core,
+            own,
             scope,
             &label,
             &mut prompt,
@@ -457,7 +494,7 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
         )?;
     }
     if !shown.is_empty() {
-        for op in ask(core, bot_id, &model, effort, CHANNEL_PROMPT, prompt).await? {
+        for op in ask(core, own, &model, effort, CHANNEL_PROMPT, prompt).await? {
             let applied = match op {
                 Op::UserRewrite { .. } => Err(anyhow::anyhow!("USER.md is not in this pass")),
                 op => apply(core, &shown, &clipped, op, &mut report),
@@ -472,13 +509,13 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
         }
     }
     // USER.md: the pass's rewrite (capped, tidied when over), else a tidy when a manual edit left it over.
-    let change = persona::apply_user_ops(core, bot_id, &model, effort, &user_ops).await?;
+    let change = persona::apply_user_ops(core, own, &model, effort, &user_ops).await?;
     report.rejected += change.rejected;
     report.user_md = change.changed;
     if change.changed {
         log.push("rewrote USER.md".into());
     } else {
-        match persona::tidy_if_over(core, bot_id, &model, effort).await {
+        match persona::tidy_if_over(core, own, &model, effort).await {
             Ok(true) => {
                 report.user_md = true;
                 log.push("tidied USER.md under its size limit".into());
@@ -493,8 +530,13 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
         + report.demoted
         + report.promoted
         + usize::from(report.user_md);
-    if let Err(e) = stats::record_memory_op(core, Some(bot_id), "consolidate", None, applied as i64)
-    {
+    if let Err(e) = stats::record_memory_op(
+        core,
+        crate::bots::scope_bot(own),
+        "consolidate",
+        None,
+        applied as i64,
+    ) {
         tracing::warn!("record_memory_op failed: {e:#}");
     }
     let mut text = format!("Memory consolidation on {}: ", date(now));
@@ -511,14 +553,12 @@ pub async fn run(core: &Core, bot_id: i64) -> anyhow::Result<Report> {
         scope,
         &NewMemory::new("search", &text, "consolidation"),
     )?;
-    // Writes above may have re-marked it; the pass is done either way.
-    clear_pending(core, bot_id)?;
     Ok(report)
 }
 
 async fn ask(
     core: &Core,
-    bot_id: i64,
+    own: Scope,
     model: &Model,
     effort: Option<ioti_router::Effort>,
     system: &str,
@@ -538,7 +578,7 @@ async fn ask(
     let opts = crate::roles::background_opts(8_000, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
-        scope: Some(crate::bots::scope(bot_id)),
+        scope: Some(own),
     };
     let reply = agent::complete(
         core,
@@ -682,6 +722,20 @@ mod tests {
 
     const NOOP: &str = r#"{"ops":[]}"#;
 
+    /// A memory in the own memory of a core-only test's conversation (the shared one: core registers no other kind
+    /// shown in the prompt).
+    fn put(core: &Core, visibility: &str, text: &str) -> i64 {
+        memory::add(core, Scope::ALL, &NewMemory::new(visibility, text, "user")).unwrap()
+    }
+
+    /// A conversation of a core-only test and its setup.
+    fn conversation(core: &Core) -> (i64, TurnSetup) {
+        (
+            testutil::conversation(core),
+            testutil::turn_setup(&core.data_dir),
+        )
+    }
+
     fn bot(core: &Core) -> crate::bots::Bot {
         bots::create(
             core,
@@ -703,18 +757,6 @@ mod tests {
         .unwrap()
     }
 
-    fn set_pending(core: &Core, bot_id: i64, on: bool) {
-        core.db
-            .with(|c| {
-                c.execute(
-                    "UPDATE bots SET memory_consolidate_pending = ?2 WHERE id = ?1",
-                    rusqlite::params![bot_id, on],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-    }
-
     fn system_text(c: &Context) -> String {
         c.system.iter().map(|b| b.text.as_str()).collect()
     }
@@ -732,25 +774,24 @@ mod tests {
             {"op": "promote", "id": a},
             {"op": "demote", "id": ev, "visibility": "pinned"},
         ]});
-        let (core, llm, _dir) = testutil::core(
+        let (core, llm, _dir) = testutil::core_only(
             vec![
                 ScriptedLlm::text(&reply.to_string()),
                 ScriptedLlm::text(NOOP),
             ],
             200_000,
         );
-        let b = bot(&core);
+        let (t, setup) = conversation(&core);
         let ids = [
-            add(&core, b.id, "pinned", "Likes green tea"),
-            add(&core, b.id, "pinned", "Drinks green tea every morning"),
-            add(
+            put(&core, "pinned", "Likes green tea"),
+            put(&core, "pinned", "Drinks green tea every morning"),
+            put(
                 &core,
-                b.id,
                 "indexed",
                 "Kickoff meeting on Monday with the design team",
             ),
-            add(&core, b.id, "indexed", "Was planning a trip to Kyoto"),
-            add(&core, b.id, "search", "Old tea shop list"),
+            put(&core, "indexed", "Was planning a trip to Kyoto"),
+            put(&core, "search", "Old tea shop list"),
         ];
         assert_eq!(ids, [a, dup, ev, old, s]);
         memory::update(
@@ -762,12 +803,9 @@ mod tests {
             },
         )
         .unwrap();
-        set_pending(&core, b.id, true);
-        let before = memory::list(&core, crate::bots::scope(b.id), None)
-            .unwrap()
-            .len();
+        let before = memory::list(&core, Scope::ALL, None).unwrap().len();
 
-        let r = run(&core, b.id).await.unwrap();
+        let r = run(&core, t, &setup).await.unwrap();
         assert_eq!(
             (
                 r.merged,
@@ -789,7 +827,7 @@ mod tests {
             "{prompt}"
         );
 
-        let all = memory::list(&core, crate::bots::scope(b.id), None).unwrap();
+        let all = memory::list(&core, Scope::ALL, None).unwrap();
         assert_eq!(all.len(), before + 1, "nothing deleted, one log added");
         let m = |id| memory::get(&core, id).unwrap();
         assert_eq!(m(a).text, "Likes green tea, every morning");
@@ -812,10 +850,9 @@ mod tests {
             log.text
         );
         assert!(log.text.contains("3 ops rejected"), "{}", log.text);
-        assert!(!memory::consolidation_pending(&core, b.id).unwrap());
 
         // The log of a past run is not fed back to the next one.
-        run(&core, b.id).await.unwrap();
+        run(&core, t, &setup).await.unwrap();
         let prompt = thread::visible_text(&llm.seen.lock().unwrap()[1].messages[0]);
         assert!(!prompt.contains(&format!("#{} ", r.log_id)), "{prompt}");
     }
@@ -828,7 +865,7 @@ mod tests {
             {"op": "expire", "id": 2},
             {"op": "user_rewrite", "text": "- Writes in Japanese\n- Dislikes left borders"},
         ]});
-        let (core, llm, _dir) = testutil::core(
+        let (core, llm, _dir) = testutil::core_only(
             vec![
                 ScriptedLlm::text(&reply.to_string()),
                 ScriptedLlm::text(NOOP),
@@ -836,18 +873,15 @@ mod tests {
             ],
             200_000,
         );
-        let b = bot(&core);
+        let (t, setup) = conversation(&core);
         persona::write_user(&core, "- Writes in Japanese\n")
             .await
             .unwrap();
-        assert_eq!(add(&core, b.id, "pinned", "The user writes in Japanese"), 1);
-        assert_eq!(
-            add(&core, b.id, "pinned", "The user dislikes left borders"),
-            2
-        );
-        add(&core, b.id, "pinned", "Repo lives in ~/programs/x");
+        assert_eq!(put(&core, "pinned", "The user writes in Japanese"), 1);
+        assert_eq!(put(&core, "pinned", "The user dislikes left borders"), 2);
+        put(&core, "pinned", "Repo lives in ~/programs/x");
 
-        let r = run(&core, b.id).await.unwrap();
+        let r = run(&core, t, &setup).await.unwrap();
         assert!(r.user_md);
         let prompt = thread::visible_text(&llm.seen.lock().unwrap()[0].messages[0]);
         assert!(
@@ -875,7 +909,7 @@ mod tests {
         persona::write_user(&core, &"- long line\n".repeat(5))
             .await
             .unwrap();
-        let r = run(&core, b.id).await.unwrap();
+        let r = run(&core, t, &setup).await.unwrap();
         assert!(r.user_md);
         assert_eq!(persona::read_user(&core), "- Writes in Japanese\n");
         assert!(
@@ -887,30 +921,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_setting_overrides_the_bot_model() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let b = bot(&core);
-        assert_eq!(model(&core, b.id).unwrap().0.id, "m");
+    async fn model_setting_overrides_the_setups_model() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let (_, mut setup) = conversation(&core);
+        assert_eq!(model(&core, &setup).unwrap().0.id, "m");
         core.db
             .set_setting("memory_model", &serde_json::json!("nope/x"))
             .unwrap();
-        let e = model(&core, b.id).unwrap_err().to_string();
+        let e = model(&core, &setup).unwrap_err().to_string();
         assert!(e.contains("nope/x") && e.contains("memory_model"), "{e}");
         // The smol role's effort applies even when memory_model overrides the model.
-        let input = BotInput {
-            name: "Ann".into(),
-            model: "test/m".into(),
-            model_roles: serde_json::from_value(
-                serde_json::json!({"smol": {"model": "nope/y", "effort": "low"}}),
-            )
-            .unwrap(),
-            ..Default::default()
-        };
-        bots::update(&core, b.id, &input).unwrap();
+        setup.roles = serde_json::from_value(
+            serde_json::json!({"smol": {"model": "nope/y", "effort": "low"}}),
+        )
+        .unwrap();
         core.db
             .set_setting("memory_model", &serde_json::json!("test/m"))
             .unwrap();
-        let (m, effort) = model(&core, b.id).unwrap();
+        let (m, effort) = model(&core, &setup).unwrap();
         assert_eq!(
             (m.id.as_str(), effort),
             ("m", Some(ioti_router::Effort::Low))
@@ -920,23 +948,26 @@ mod tests {
         assert_eq!(opts.reasoning, Some(ioti_router::Effort::Low));
     }
 
+    /// Idle and over budget: once per new activity, and an hour after a failed pass.
     #[tokio::test]
-    async fn due_when_idle_and_pending_or_over_budget() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
-        let b = bot(&core);
+    async fn due_when_idle_and_over_budget() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let (t, _) = conversation(&core);
+        let activity = || last_activity(&core, &[t]).unwrap();
         let now = now_ms();
-        assert!(!due(&core, b.id, now, None).unwrap(), "nothing to do");
-        set_pending(&core, b.id, true);
-        assert!(due(&core, b.id, now, None).unwrap());
         assert!(
-            !due(&core, b.id, now, Some(now - 60_000)).unwrap(),
-            "retried within the hour"
+            !due(&core, t, activity(), now, None).unwrap(),
+            "nothing to do"
         );
-        assert!(due(&core, b.id, now, Some(now - IDLE_MS)).unwrap());
+        core.db
+            .set_setting("memory_budget_pinned", &serde_json::json!(10))
+            .unwrap();
+        put(&core, "pinned", &"long fact ".repeat(10));
+        assert!(due(&core, t, activity(), now, None).unwrap());
 
         thread::append_input(
             &core,
-            b.thread_id,
+            t,
             &Message::User {
                 content: vec![ioti_router::Content::Text { text: "hi".into() }],
                 timestamp: 0,
@@ -944,25 +975,32 @@ mod tests {
             "human",
         )
         .unwrap();
-        assert!(!due(&core, b.id, now_ms(), None).unwrap(), "not idle");
-        let later = now_ms() + IDLE_MS;
-        assert!(due(&core, b.id, later, None).unwrap());
-
-        // Over budget but not pending: once per new activity.
-        core.db
-            .set_setting("memory_budget_pinned", &serde_json::json!(10))
-            .unwrap();
-        add(&core, b.id, "pinned", &"long fact ".repeat(10));
-        set_pending(&core, b.id, false);
-        assert!(due(&core, b.id, later, None).unwrap());
         assert!(
-            due(&core, b.id, later, Some(now - IDLE_MS)).unwrap(),
+            !due(&core, t, activity(), now_ms(), None).unwrap(),
+            "not idle"
+        );
+        let later = now_ms() + IDLE_MS;
+        assert!(due(&core, t, activity(), later, None).unwrap());
+        assert!(
+            due(&core, t, activity(), later, Some(now - IDLE_MS)).unwrap(),
             "activity since"
         );
         assert!(
-            !due(&core, b.id, later, Some(later - 1)).unwrap(),
-            "no activity since"
+            !due(&core, t, activity(), later, Some(later - 1)).unwrap(),
+            "no activity since, retried within the hour"
         );
+        assert!(
+            due(&core, t, activity(), later + IDLE_MS, Some(later)).unwrap(),
+            "the failed pass again after an hour"
+        );
+        // A pass that went through: nothing again until new activity.
+        memory::add(
+            &core,
+            Scope::ALL,
+            &NewMemory::new("search", "Memory consolidation", "consolidation"),
+        )
+        .unwrap();
+        assert!(!due(&core, t, activity(), later + 2 * IDLE_MS, None).unwrap());
     }
 
     /// After a compaction the pass runs before the new epoch renders, in order update pass, compaction,
@@ -984,10 +1022,9 @@ mod tests {
         let (core, llm, _dir) = testutil::core(script, 1_000);
         let b = bot(&core);
         assert_eq!(add(&core, b.id, "pinned", "Likes green tea"), 1);
-        set_pending(&core, b.id, true);
         bots::send_user_message(&core, b.id, "hello".into()).unwrap();
         eventually(|| llm.seen.lock().unwrap().len() >= 5).await;
-        eventually(|| !memory::consolidation_pending(&core, b.id).unwrap()).await;
+        eventually(|| memory::get(&core, 1).unwrap().text == "Likes sencha").await;
         {
             let seen = llm.seen.lock().unwrap();
             assert!(
@@ -1058,35 +1095,27 @@ mod tests {
             {"op": "merge", "ids": [2, 1], "text": "across sections"},
             {"op": "user_rewrite", "text": "- arx-chan"},
         ]});
-        let (core, llm, _dir) = testutil::core(
+        let (core, llm, _dir) = testutil::core_only(
             vec![
                 ScriptedLlm::text(NOOP),
                 ScriptedLlm::text(&speaker_ops.to_string()),
             ],
             200_000,
         );
-        let b = bot(&core);
+        testutil::speakers(&core, &[7]);
+        let (t, setup) = conversation(&core);
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
-        core.db
-            .with(|c| {
-                c.execute(
-                    "INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at) VALUES (7, 'discord', '70', 'arx', 0, 0)",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
         let about = crate::channel::speaker_scope(7);
         let put = |scope, text: &str| {
             memory::add(&core, scope, &NewMemory::new("pinned", text, "user")).unwrap()
         };
         let ids = [
-            put(crate::bots::scope(b.id), "Likes green tea"),
+            put(Scope::ALL, "Likes green tea"),
             put(about, "call them arx-chan"),
             put(about, "arx likes tea"),
         ];
         assert_eq!(ids, [1, 2, 3]);
-        let report = run(&core, b.id).await.unwrap();
+        let report = run(&core, t, &setup).await.unwrap();
         assert_eq!(
             (report.merged, report.rejected, report.user_md),
             (1, 2, false)
@@ -1097,7 +1126,7 @@ mod tests {
         let prompt = |c: &Context| thread::visible_text(c.messages.last().unwrap());
         assert!(prompt(&seen[0]).contains("Likes green tea") && !prompt(&seen[0]).contains("arx"));
         assert!(
-            prompt(&seen[1]).contains("# Speaker s7 (arx) memories")
+            prompt(&seen[1]).contains("# Speaker s7 memories")
                 && !prompt(&seen[1]).contains("Naoto")
                 && !system_text(&seen[1]).contains("USER.md"),
             "{}",

@@ -154,6 +154,25 @@ impl TurnHooks for App {
         })
     }
 
+    /// The bot's tasks that finished since `since`.
+    fn recent_events(&self, core: &Core, thread_id: i64, since: i64) -> String {
+        let Some(bot_id) = bots::of_thread(core, thread_id) else {
+            return String::new();
+        };
+        let events = tasks::finished_since(core, bot_id, since).unwrap_or_else(|e| {
+            tracing::warn!("bot {bot_id} recent tasks: {e:#}");
+            String::new()
+        });
+        format!(
+            "\n# Recently finished tasks\n\n{}",
+            if events.is_empty() {
+                "(none)\n"
+            } else {
+                &events
+            }
+        )
+    }
+
     /// Tasks that have not started yet get the new name in their instruction.
     fn skill_renamed(&self, core: &Core, skill: &skills::Skill, old: &str) {
         if let Err(e) = tasks::skill_renamed(core, skill, old) {

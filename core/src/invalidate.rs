@@ -1,8 +1,10 @@
 //! OWNER: CoreBots. M10 P3: an LLM judges the free-text `invalidate_note` of memories against the latest
-//! turn and recently finished tasks. A memory whose condition came true is marked stale
-//! (needs review) or demoted to `search`. Nothing is deleted.
+//! turn and what the host tells happened lately (`TurnHooks::recent_events`: the ioti app's recently finished
+//! tasks). A memory whose condition came true is marked stale (needs review) or demoted to `search`. Nothing is
+//! deleted.
 //!
-//! Cheap by design: one call per bot per `memory_invalidate_interval` minutes (default 60, 0 = off),
+//! The memories are those a conversation's consolidation sees but what is kept about people (`consolidate::scopes`).
+//! Cheap by design: one call per own memory per `memory_invalidate_interval` minutes (default 60, 0 = off),
 //! at most `BATCH` memories per call, least recently checked first.
 
 use ioti_router::{Context, Message, Model, SystemBlock};
@@ -10,14 +12,14 @@ use rusqlite::params;
 use serde::Deserialize;
 
 use crate::agent::{self, Attribution};
-use crate::memory::{self, Memory};
+use crate::memory::{self, Memory, Scope};
 use crate::{Core, now_ms, stats, thread};
 
 pub const INTERVAL_KEY: &str = "memory_invalidate_interval";
 const DEFAULT_INTERVAL_MIN: i64 = 60;
 /// Memories judged per call.
 pub const BATCH: usize = 20;
-/// How far back finished tasks are listed on the first check.
+/// How far back the host's events go on the first check.
 const FIRST_LOOKBACK_MS: i64 = 7 * 86_400_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,53 +61,45 @@ fn interval_ms(core: &Core) -> i64 {
         * 60_000
 }
 
-/// `?1` = bot id: the bot's own memories and those of the projects it leads.
-const OWNED: &str = "((scope_kind = 'bot' AND scope_id = ?1) \
-     OR (scope_kind = 'project' AND scope_id IN (SELECT id FROM projects WHERE bot_id = ?1)))";
+/// The memories the check of the conversation on `thread_id` judges, as SQL on `memories` (in the ioti app: the
+/// bot's own memories and those of the projects it leads), and its own memory.
+fn owned(core: &Core, thread_id: i64) -> anyhow::Result<(String, Scope)> {
+    let s = crate::consolidate::scopes(core, thread_id)?;
+    let any: Vec<String> = s
+        .main
+        .iter()
+        .map(|(scope, _)| scope.sql("memories"))
+        .collect();
+    Ok((format!("({})", any.join(" OR ")), s.own))
+}
 
-/// Last check of any memory of the bot, i.e. the last run (the rate limit).
-fn last_run(core: &Core, bot_id: i64) -> anyhow::Result<Option<i64>> {
+/// Last check of any of the memories (`owned`), i.e. the last run (the rate limit).
+fn last_run(core: &Core, owned: &str) -> anyhow::Result<Option<i64>> {
     core.db.with(|c| {
         Ok(c.query_row(
-            &format!("SELECT MAX(invalidate_checked_at) FROM memories WHERE {OWNED}"),
-            [bot_id],
+            &format!("SELECT MAX(invalidate_checked_at) FROM memories WHERE {owned}"),
+            [],
             |r| r.get(0),
         )?)
     })
 }
 
 /// Memories with a note that are still in the prompt and not already flagged, least recently checked first.
-pub fn candidates(core: &Core, bot_id: i64, limit: usize) -> anyhow::Result<Vec<Memory>> {
+pub fn candidates(core: &Core, thread_id: i64, limit: usize) -> anyhow::Result<Vec<Memory>> {
+    let (owned, _) = owned(core, thread_id)?;
+    candidates_in(core, &owned, limit)
+}
+
+fn candidates_in(core: &Core, owned: &str, limit: usize) -> anyhow::Result<Vec<Memory>> {
     let ids: Vec<i64> = core.db.with(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT id FROM memories WHERE {OWNED} AND invalidate_note != '' AND stale = 0 AND visibility != 'search'
-             ORDER BY invalidate_checked_at IS NOT NULL, invalidate_checked_at, id LIMIT ?2"
+            "SELECT id FROM memories WHERE {owned} AND invalidate_note != '' AND stale = 0 AND visibility != 'search'
+             ORDER BY invalidate_checked_at IS NOT NULL, invalidate_checked_at, id LIMIT ?1"
         ))?;
-        let rows = st.query_map(params![bot_id, limit as i64], |r| r.get(0))?;
+        let rows = st.query_map([limit as i64], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })?;
     ids.into_iter().map(|id| memory::get(core, id)).collect()
-}
-
-/// Tasks of the bot that finished at or after `since`.
-fn recent_events(core: &Core, bot_id: i64, since: i64) -> anyhow::Result<String> {
-    core.db.with(|c| {
-        let mut out = String::new();
-        let mut st = c.prepare(
-            "SELECT id, title, status FROM tasks WHERE bot_id = ?1 AND finished_at >= ?2 ORDER BY finished_at LIMIT 50",
-        )?;
-        for r in st.query_map(params![bot_id, since], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })? {
-            let (id, title, status) = r?;
-            out.push_str(&format!("- task #{id} \"{title}\": {status}\n"));
-        }
-        Ok(out)
-    })
 }
 
 fn parse(reply: &str) -> anyhow::Result<Vec<Verdict>> {
@@ -116,11 +110,12 @@ fn parse(reply: &str) -> anyhow::Result<Vec<Verdict>> {
     Ok(serde_json::from_str::<Verdicts>(&reply[start..=end])?.invalid)
 }
 
-/// Judges up to `BATCH` notes of the bot when the interval has passed (`force` skips the interval and the
-/// off switch). Candidates are marked checked before the call, so a failing provider is not retried every turn.
+/// Judges up to `BATCH` notes the conversation on `thread_id` sees when the interval has passed (`force` skips the
+/// interval and the off switch). Candidates are marked checked before the call, so a failing provider is not
+/// retried every turn.
 pub async fn check(
     core: &Core,
-    bot_id: i64,
+    thread_id: i64,
     model: &Model,
     effort: Option<ioti_router::Effort>,
     turn: &[Message],
@@ -131,11 +126,12 @@ pub async fn check(
         return Ok(Report::default());
     }
     let now = now_ms();
-    let last = last_run(core, bot_id)?;
+    let (owned, own) = owned(core, thread_id)?;
+    let last = last_run(core, &owned)?;
     if !force && last.is_some_and(|t| now - t < interval) {
         return Ok(Report::default());
     }
-    let items = candidates(core, bot_id, BATCH)?;
+    let items = candidates_in(core, &owned, BATCH)?;
     if items.is_empty() {
         return Ok(Report::default());
     }
@@ -161,13 +157,11 @@ pub async fn check(
             m.invalidate_note.replace('\n', " ")
         ));
     }
-    let events = recent_events(core, bot_id, last.unwrap_or(now - FIRST_LOOKBACK_MS))?;
-    prompt.push_str("\n# Recently finished tasks\n\n");
-    prompt.push_str(if events.is_empty() {
-        "(none)\n"
-    } else {
-        &events
-    });
+    prompt.push_str(&core.hooks().recent_events(
+        core,
+        thread_id,
+        last.unwrap_or(now - FIRST_LOOKBACK_MS),
+    ));
     prompt.push_str("\n# Latest turn\n\n");
     prompt.push_str(&memory::transcript(turn, 8_000));
 
@@ -185,7 +179,7 @@ pub async fn check(
     let opts = crate::roles::background_opts(500, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
-        scope: Some(crate::bots::scope(bot_id)),
+        scope: Some(own),
     };
     let reply = agent::complete(
         core,
@@ -228,7 +222,8 @@ pub async fn check(
         } else {
             "invalidate_stale"
         };
-        if let Err(e) = stats::record_memory_op(core, Some(bot_id), op, Some(&m.visibility), 1) {
+        let bot = crate::bots::scope_bot(own);
+        if let Err(e) = stats::record_memory_op(core, bot, op, Some(&m.visibility), 1) {
             tracing::warn!("record_memory_op failed: {e:#}");
         }
     }
@@ -238,17 +233,17 @@ pub async fn check(
 /// `check` after an update pass, logging instead of failing.
 pub async fn check_logged(
     core: &Core,
-    bot_id: i64,
+    thread_id: i64,
     model: &Model,
     effort: Option<ioti_router::Effort>,
     turn: &[Message],
 ) {
-    match check(core, bot_id, model, effort, turn, false).await {
+    match check(core, thread_id, model, effort, turn, false).await {
         Ok(r) if r.staled + r.demoted > 0 => {
-            tracing::info!("bot {bot_id} invalidate_note check: {r:?}")
+            tracing::info!("thread {thread_id} invalidate_note check: {r:?}")
         }
         Ok(_) => {}
-        Err(e) => tracing::warn!("bot {bot_id} invalidate_note check failed: {e:#}"),
+        Err(e) => tracing::warn!("thread {thread_id} invalidate_note check failed: {e:#}"),
     }
 }
 
@@ -257,27 +252,19 @@ mod tests {
     use ioti_router::ScriptedLlm;
 
     use super::*;
-    use crate::agent::testutil;
-    use crate::bots::{self, BotInput};
+    use crate::agent::testutil::{self, own};
     use crate::memory::NewMemory;
 
+    /// A conversation of a core-only test with a memory of its own (`testutil::own`).
     fn bot(core: &Core) -> i64 {
-        bots::create(
-            core,
-            &BotInput {
-                name: "B".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .id
+        testutil::owns(core);
+        testutil::conversation(core)
     }
 
     fn noted(core: &Core, b: i64, visibility: &str, text: &str, note: &str) -> i64 {
         memory::add(
             core,
-            crate::bots::scope(b),
+            own(b),
             &NewMemory {
                 invalidate_note: Some(note.into()),
                 ..NewMemory::new(visibility, text, "user")
@@ -297,7 +284,7 @@ mod tests {
     async fn judges_notes_marks_stale_or_demotes_and_rate_limits() {
         // Fresh DB ids are deterministic: 1..=6 in insertion order.
         let first = r#"{"invalid":[{"id":1,"action":"stale"},{"id":2,"action":"demote"},{"id":6,"action":"demote"}]}"#;
-        let (core, llm, _dir) = testutil::core(
+        let (core, llm, _dir) = testutil::core_only(
             vec![
                 ScriptedLlm::text(first),
                 ScriptedLlm::text(r#"{"invalid":[]}"#),
@@ -314,12 +301,8 @@ mod tests {
         );
         let d = noted(&core, b, "indexed", "Staying in Kyoto", "the trip is over");
         let keep = noted(&core, b, "pinned", "Uses Rust", "they switch languages");
-        let plain = memory::add(
-            &core,
-            crate::bots::scope(b),
-            &NewMemory::new("pinned", "No note", "user"),
-        )
-        .unwrap();
+        let plain =
+            memory::add(&core, own(b), &NewMemory::new("pinned", "No note", "user")).unwrap();
         let searched = noted(&core, b, "search", "Old", "anything");
         let foreign = noted(&core, other, "pinned", "Other bot", "never");
         assert_eq!((a, d, keep, plain, searched, foreign), (1, 2, 3, 4, 5, 6));
@@ -372,14 +355,9 @@ mod tests {
 
     #[tokio::test]
     async fn no_candidates_no_call() {
-        let (core, llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, llm, _dir) = testutil::core_only(vec![], 200_000);
         let b = bot(&core);
-        memory::add(
-            &core,
-            crate::bots::scope(b),
-            &NewMemory::new("pinned", "No note", "user"),
-        )
-        .unwrap();
+        memory::add(&core, own(b), &NewMemory::new("pinned", "No note", "user")).unwrap();
         let r = check(&core, b, &testutil::model(200_000), None, &turn("hi"), true)
             .await
             .unwrap();

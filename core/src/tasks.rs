@@ -1870,6 +1870,28 @@ fn user(text: String) -> Message {
     }
 }
 
+/// `- task #id "title": status` lines of the bot's tasks that finished at or after `since`, oldest first, at most
+/// 50 (the check of the memories' conditions, `invalidate.rs`).
+pub(crate) fn finished_since(core: &Core, bot_id: i64, since: i64) -> anyhow::Result<String> {
+    core.db.with(|c| {
+        let mut out = String::new();
+        let mut st = c.prepare(
+            "SELECT id, title, status FROM tasks WHERE bot_id = ?1 AND finished_at >= ?2 ORDER BY finished_at LIMIT 50",
+        )?;
+        for r in st.query_map(params![bot_id, since], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, title, status) = r?;
+            out.push_str(&format!("- task #{id} \"{title}\": {status}\n"));
+        }
+        Ok(out)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

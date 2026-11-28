@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use ioti_router::{Context, Message, Model, SystemBlock};
 
 use crate::agent::{self, Attribution};
+use crate::scopes::ScopeRef;
 use crate::{Core, now_ms, thread};
 
 pub const SOUL_FILE: &str = "SOUL.md";
@@ -160,9 +161,10 @@ fn append(cur: &str, add: &str) -> String {
 
 /// Applies the ops under the USER.md lock. When the result is over `user_max`, one call tidies it
 /// (merge duplicates, drop the least important); if that fails or is still over, nothing is written.
+/// `scope` is the memory the requests count for (`Attribution::scope`).
 pub async fn apply_user_ops(
     core: &Core,
-    bot_id: i64,
+    scope: ScopeRef,
     model: &Model,
     effort: Option<ioti_router::Effort>,
     ops: &[UserOp],
@@ -194,7 +196,7 @@ pub async fn apply_user_ops(
     let max = user_max(core);
     if chars(&next) > max {
         out.tidied = true;
-        match tidy(core, bot_id, model, effort, &next, max).await {
+        match tidy(core, scope, model, effort, &next, max).await {
             Ok(t) if !t.trim().is_empty() && chars(&t) <= max => next = t,
             Ok(_) => {
                 tracing::warn!("USER.md tidy stayed over {max} chars; edit dropped");
@@ -216,7 +218,7 @@ pub async fn apply_user_ops(
 /// Tidies USER.md when it is over the cap (e.g. after a long manual edit). Consolidation calls it.
 pub async fn tidy_if_over(
     core: &Core,
-    bot_id: i64,
+    scope: ScopeRef,
     model: &Model,
     effort: Option<ioti_router::Effort>,
 ) -> anyhow::Result<bool> {
@@ -226,7 +228,7 @@ pub async fn tidy_if_over(
     if chars(&cur) <= max {
         return Ok(false);
     }
-    let t = tidy(core, bot_id, model, effort, &cur, max).await?;
+    let t = tidy(core, scope, model, effort, &cur, max).await?;
     anyhow::ensure!(
         !t.trim().is_empty() && chars(&t) <= max,
         "USER.md tidy stayed over {max} chars"
@@ -243,7 +245,7 @@ Reply with ONLY the new file content, no code fence and no commentary.";
 
 async fn tidy(
     core: &Core,
-    bot_id: i64,
+    scope: ScopeRef,
     model: &Model,
     effort: Option<ioti_router::Effort>,
     text: &str,
@@ -268,7 +270,7 @@ async fn tidy(
     let opts = crate::roles::background_opts(4_000, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
-        scope: Some(crate::bots::scope(bot_id)),
+        scope: Some(scope),
     };
     let reply = agent::complete(
         core,
@@ -325,17 +327,25 @@ mod tests {
             UserOp::Add("- Writes in Japanese".into()),
             UserOp::Add(" ".into()),
         ];
-        let r = apply_user_ops(&core, 1, &m, None, &ops).await.unwrap();
+        let r = apply_user_ops(&core, ScopeRef::ALL, &m, None, &ops)
+            .await
+            .unwrap();
         assert_eq!((r.changed, r.rejected, r.tidied), (true, 1, false));
         let ops = [UserOp::Add("- Likes tabs".into())];
-        apply_user_ops(&core, 1, &m, None, &ops).await.unwrap();
+        apply_user_ops(&core, ScopeRef::ALL, &m, None, &ops)
+            .await
+            .unwrap();
         assert_eq!(read_user(&core), "- Writes in Japanese\n- Likes tabs\n");
         let ops = [UserOp::Rewrite("- Likes tabs".into())];
-        apply_user_ops(&core, 1, &m, None, &ops).await.unwrap();
+        apply_user_ops(&core, ScopeRef::ALL, &m, None, &ops)
+            .await
+            .unwrap();
         assert_eq!(read_user(&core), "- Likes tabs\n");
         // Same content: nothing written.
         let ops = [UserOp::Rewrite("- Likes tabs\n".into())];
-        let r = apply_user_ops(&core, 1, &m, None, &ops).await.unwrap();
+        let r = apply_user_ops(&core, ScopeRef::ALL, &m, None, &ops)
+            .await
+            .unwrap();
         assert!(!r.changed);
     }
 
@@ -354,19 +364,23 @@ mod tests {
         let m = testutil::model(200_000);
         let long = format!("- {}", "y".repeat(60));
         let ops = [UserOp::Add(long.clone())];
-        let r = apply_user_ops(&core, 1, &m, None, &ops).await.unwrap();
+        let r = apply_user_ops(&core, ScopeRef::ALL, &m, None, &ops)
+            .await
+            .unwrap();
         assert_eq!((r.changed, r.tidied), (true, true));
         assert_eq!(read_user(&core), "- short\n");
         let prompt = thread::visible_text(llm.seen.lock().unwrap()[0].messages.last().unwrap());
         assert!(prompt.contains("Limit: 40 characters") && prompt.contains(&long));
         // The tidy reply is still over the cap: nothing is written.
-        let r = apply_user_ops(&core, 1, &m, None, &ops).await.unwrap();
+        let r = apply_user_ops(&core, ScopeRef::ALL, &m, None, &ops)
+            .await
+            .unwrap();
         assert_eq!((r.changed, r.rejected), (false, 1));
         assert_eq!(read_user(&core), "- short\n");
         // A manual edit over the cap is tidied by `tidy_if_over`; under the cap it is left alone.
         write_user(&core, &long).await.unwrap();
-        assert!(tidy_if_over(&core, 1, &m, None).await.unwrap());
+        assert!(tidy_if_over(&core, ScopeRef::ALL, &m, None).await.unwrap());
         assert_eq!(read_user(&core), "- tidy\n");
-        assert!(!tidy_if_over(&core, 1, &m, None).await.unwrap());
+        assert!(!tidy_if_over(&core, ScopeRef::ALL, &m, None).await.unwrap());
     }
 }

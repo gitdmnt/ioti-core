@@ -18,8 +18,6 @@ use crate::{Core, now_ms, persona, stats, thread};
 pub const VISIBILITIES: [&str; 3] = ["pinned", "indexed", "search"];
 /// Indexed memories ranked for the prompt body and shown to the update pass.
 pub const RELEVANT_LIMIT: usize = 30;
-/// Pinned usage (share of its budget) above which consolidation is marked pending.
-const CONSOLIDATE_AT: f64 = 0.8;
 /// Index title length (chars) when a memory has no explicit title.
 const TITLE_CHARS: usize = 80;
 
@@ -390,7 +388,6 @@ pub fn add(core: &Core, scope: Scope, m: &NewMemory) -> anyhow::Result<i64> {
         tx.commit()?;
         Ok(id)
     })?;
-    check_budget(core, scope);
     Ok(id)
 }
 
@@ -482,7 +479,6 @@ pub fn update(core: &Core, id: i64, p: &Patch) -> anyhow::Result<()> {
     if text_changed {
         fire_logged(core, "memory", id, &["changed"]);
     }
-    check_budget(core, m.scope);
     Ok(())
 }
 
@@ -963,46 +959,6 @@ pub fn tokens(s: &str) -> usize {
     s.len().div_ceil(4)
 }
 
-/// Marks consolidation pending for the bot that consolidates the scope (`bots::consolidating_bot`) when its pinned
-/// memory passes 80% of its budget. Logs instead of failing: writes never fail for budget reasons.
-fn check_budget(core: &Core, scope: Scope) {
-    let r = (|| -> anyhow::Result<()> {
-        let b = budget(core);
-        let cap = pinned_cap(core, &b, scope);
-        let Some(bot) = crate::bots::consolidating_bot(core, scope)? else {
-            return Ok(());
-        };
-        let used: usize = list(core, scope, Some("pinned"))?
-            .iter()
-            .map(|m| tokens(&line_full(m)))
-            .sum();
-        if used as f64 > cap as f64 * CONSOLIDATE_AT {
-            core.db.with(|c| {
-                c.execute(
-                    "UPDATE bots SET memory_consolidate_pending = 1 WHERE id = ?1",
-                    [bot],
-                )?;
-                Ok(())
-            })?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = r {
-        tracing::warn!("memory budget check: {e:#}");
-    }
-}
-
-/// Set by writes past 80% of the pinned budget; consolidation (M10 P2) clears it.
-pub fn consolidation_pending(core: &Core, bot_id: i64) -> anyhow::Result<bool> {
-    core.db.with(|c| {
-        Ok(c.query_row(
-            "SELECT memory_consolidate_pending FROM bots WHERE id = ?1",
-            [bot_id],
-            |r| r.get(0),
-        )?)
-    })
-}
-
 // ---------- rendering ----------
 
 fn stale_mark(m: &Memory) -> &'static str {
@@ -1456,12 +1412,12 @@ skip small talk and anything already stored; reply {\"ops\": []} when nothing is
 /// Post-turn update pass of the main conversation: see [`update_pass_in`].
 pub async fn update_pass(
     core: &Core,
-    bot_id: i64,
+    own: Scope,
     model: &Model,
     effort: Option<ioti_router::Effort>,
     turn: &[Message],
 ) -> anyhow::Result<UpdateReport> {
-    update_pass_in(core, bot_id, false, model, effort, turn).await
+    update_pass_in(core, own, false, model, effort, turn).await
 }
 
 /// One memory section the update pass shows: its heading (a channel's sections only), its pinned memories and
@@ -1491,21 +1447,22 @@ fn parse_speaker(v: &Value) -> Option<i64> {
 
 /// Post-turn update pass: one LLM call shown the pinned memories, the indexed ones relevant to the turn and the
 /// stale ones (with ids) plus the turn. Replace, set and remove ops may only target the ids that were shown.
-/// In the main conversation it sees the bot's own memory and USER.md, and user_add/user_rewrite ops edit
+/// `own` is the conversation's own memory (`own_scope`, the bot's in the ioti app), where `add` writes and the
+/// requests count. In the main conversation it sees its own memory and USER.md, and user_add/user_rewrite ops edit
 /// USER.md (`persona::apply_user_ops`, size capped). After the turn of a conversation with a channel (`in_channel`; design-multi-speaker 4.4)
 /// the people talking are not the owner, so it never sees or writes USER.md (user_add/user_rewrite are
 /// rejected); it sees the global memory and what the bot keeps about each speaker of the turn (the marks of
 /// its messages), `add` writes the global memory and `speaker_add` what the bot keeps about a speaker.
 pub async fn update_pass_in(
     core: &Core,
-    bot_id: i64,
+    own: Scope,
     in_channel: bool,
     model: &Model,
     effort: Option<ioti_router::Effort>,
     turn: &[Message],
 ) -> anyhow::Result<UpdateReport> {
     let scopes: Vec<(Scope, String)> = match in_channel {
-        false => vec![(crate::bots::scope(bot_id), String::new())],
+        false => vec![(own, String::new())],
         true => {
             let mut speakers: Vec<i64> = Vec::new();
             for m in turn.iter().filter(|m| matches!(m, Message::User { .. })) {
@@ -1515,10 +1472,7 @@ pub async fn update_pass_in(
                     }
                 }
             }
-            let mut s = vec![(
-                crate::bots::scope(bot_id),
-                "Global memories (every conversation)".to_string(),
-            )];
+            let mut s = vec![(own, "Global memories (every conversation)".to_string())];
             s.extend(speakers.into_iter().map(|speaker| {
                 (
                     crate::channel::speaker_scope(speaker),
@@ -1624,7 +1578,7 @@ pub async fn update_pass_in(
     let opts = crate::roles::background_opts(2_000, effort);
     let attribution = Attribution {
         thread_kind: "memory".into(),
-        scope: Some(crate::bots::scope(bot_id)),
+        scope: Some(own),
     };
     let reply = agent::complete(
         core,
@@ -1640,10 +1594,10 @@ pub async fn update_pass_in(
 
     let mut report = UpdateReport::default();
     let vis_of = |id: i64| get(core, id).ok().map(|m| m.visibility);
-    // Where an add goes: the bot's own memory; a speaker_add (a channel's turn only) what it keeps about a speaker.
+    // Where an add goes: the own memory; a speaker_add (a channel's turn only) what it keeps about a speaker.
     let target = |speaker: Option<&Value>| -> anyhow::Result<Scope> {
         let Some(v) = speaker else {
-            return Ok(crate::bots::scope(bot_id));
+            return Ok(own);
         };
         anyhow::ensure!(in_channel, "speaker_add is for a place's turn");
         // One the speaker kind knows (it has a label).
@@ -1737,9 +1691,13 @@ pub async fn update_pass_in(
                     "replace" => report.replaced += 1,
                     _ => report.removed += 1,
                 }
-                if let Err(e) =
-                    stats::record_memory_op(core, Some(bot_id), name, visibility.as_deref(), 1)
-                {
+                if let Err(e) = stats::record_memory_op(
+                    core,
+                    crate::bots::scope_bot(own),
+                    name,
+                    visibility.as_deref(),
+                    1,
+                ) {
                     tracing::warn!("record_memory_op failed: {e:#}");
                 }
             }
@@ -1753,13 +1711,13 @@ pub async fn update_pass_in(
         return Ok(report);
     }
     let n = user_ops.len();
-    let change = persona::apply_user_ops(core, bot_id, model, effort, &user_ops).await?;
+    let change = persona::apply_user_ops(core, own, model, effort, &user_ops).await?;
     report.rejected += change.rejected;
     report.user_md = change.changed;
     if change.changed
         && let Err(e) = stats::record_memory_op(
             core,
-            Some(bot_id),
+            crate::bots::scope_bot(own),
             "user_md",
             None,
             (n - change.rejected) as i64,
@@ -1853,34 +1811,26 @@ mod tests {
     use ioti_router::ScriptedLlm;
 
     use super::*;
-    use crate::agent::testutil;
-    use crate::bots::{self, BotInput};
+    use crate::agent::testutil::{self, own};
 
-    /// The memory section of `bot_id`'s default conversation (`prefix::render_memory`).
-    fn render_bot(core: &Core, bot_id: i64, query: &str, b: &Budget) -> anyhow::Result<String> {
-        Ok(render_bot_measured(core, bot_id, query, b)?.0)
+    /// The memory section of the conversation on `t` (`prefix::render_memory`): its own memory and the shared one.
+    fn render_bot(core: &Core, t: i64, query: &str, b: &Budget) -> anyhow::Result<String> {
+        Ok(render_bot_measured(core, t, query, b)?.0)
     }
 
     fn render_bot_measured(
         core: &Core,
-        bot_id: i64,
+        t: i64,
         query: &str,
         b: &Budget,
     ) -> anyhow::Result<(String, Usage)> {
-        render_measured(core, &[crate::bots::scope(bot_id), Scope::ALL], query, b)
+        render_measured(core, &[own(t), Scope::ALL], query, b)
     }
 
+    /// A conversation of a core-only test with a memory of its own (`testutil::own`).
     fn bot(core: &Core) -> i64 {
-        bots::create(
-            core,
-            &BotInput {
-                name: "B".into(),
-                model: "test/m".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .id
+        testutil::owns(core);
+        testutil::conversation(core)
     }
 
     fn put(core: &Core, scope: Scope, visibility: &str, text: &str) -> i64 {
@@ -1929,41 +1879,26 @@ mod tests {
 
     #[test]
     fn fts_search_scopes_and_touch() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let (a, b) = (bot(&core), bot(&core));
-        put(&core, crate::bots::scope(a), "pinned", "Likes green tea");
-        let kyoto = put(
-            &core,
-            crate::bots::scope(a),
-            "indexed",
-            "Visited Kyoto in spring",
-        );
-        put(&core, crate::bots::scope(a), "search", "東京に住んでいる");
-        put(
-            &core,
-            crate::bots::scope(b),
-            "indexed",
-            "Kyoto trip planned",
-        );
+        put(&core, own(a), "pinned", "Likes green tea");
+        let kyoto = put(&core, own(a), "indexed", "Visited Kyoto in spring");
+        put(&core, own(a), "search", "東京に住んでいる");
+        put(&core, own(b), "indexed", "Kyoto trip planned");
 
-        let hits = search(&core, crate::bots::scope(a), "kyoto trip", None, 10).unwrap();
+        let hits = search(&core, own(a), "kyoto trip", None, 10).unwrap();
         assert_eq!(ids(&hits), vec![kyoto]);
         assert!(
-            search(&core, crate::bots::scope(a), "kyoto", Some("pinned"), 10)
+            search(&core, own(a), "kyoto", Some("pinned"), 10)
                 .unwrap()
                 .is_empty()
         );
         // Two characters, fewer than a trigram: matched on the text.
-        assert_eq!(
-            search(&core, crate::bots::scope(a), "東京", None, 10)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(search(&core, own(a), "東京", None, 10).unwrap().len(), 1);
         // Titles and invalidate notes are indexed too.
         let titled = add(
             &core,
-            crate::bots::scope(a),
+            own(a),
             &NewMemory {
                 title: Some("Zebra project kickoff".into()),
                 invalidate_note: Some("until the giraffe ships".into()),
@@ -1972,11 +1907,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ids(&search(&core, crate::bots::scope(a), "zebra", None, 10).unwrap()),
+            ids(&search(&core, own(a), "zebra", None, 10).unwrap()),
             [titled]
         );
         assert_eq!(
-            ids(&search(&core, crate::bots::scope(a), "giraffe", None, 10).unwrap()),
+            ids(&search(&core, own(a), "giraffe", None, 10).unwrap()),
             [titled]
         );
 
@@ -1990,68 +1925,33 @@ mod tests {
 
         // FTS follows updates and deletes.
         update(&core, kyoto, &Patch::text("Visited Osaka")).unwrap();
-        assert!(
-            search(&core, crate::bots::scope(a), "kyoto", None, 10)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(search(&core, own(a), "kyoto", None, 10).unwrap().is_empty());
         delete(&core, kyoto).unwrap();
-        assert!(
-            search(&core, crate::bots::scope(a), "osaka", None, 10)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            add(
-                &core,
-                crate::bots::scope(b),
-                &NewMemory::new("bogus", "x", "user")
-            )
-            .is_err()
-        );
+        assert!(search(&core, own(a), "osaka", None, 10).unwrap().is_empty());
+        assert!(add(&core, own(b), &NewMemory::new("bogus", "x", "user")).is_err());
     }
 
     /// Trigram FTS for Japanese words, the text itself for terms shorter than a trigram (ASCII as whole words),
     /// and the content words of a Japanese sentence (the prompt's Relevant memory searches the user's message).
     #[test]
     fn japanese_and_short_terms() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let (a, b) = (bot(&core), bot(&core));
-        let emb = put(
-            &core,
-            crate::bots::scope(a),
-            "indexed",
-            "埋め込みモデルを選んだ",
-        );
+        let emb = put(&core, own(a), "indexed", "埋め込みモデルを選んだ");
         let heat = add(
             &core,
-            crate::bots::scope(a),
+            own(a),
             &NewMemory {
                 title: Some("ヒートマップの色".into()),
                 ..NewMemory::new("indexed", "統計画面の上に置く", "self")
             },
         )
         .unwrap();
-        let mem = put(
-            &core,
-            crate::bots::scope(a),
-            "indexed",
-            "記憶の検索が当たらない",
-        );
-        let sk = put(
-            &core,
-            crate::bots::scope(a),
-            "indexed",
-            "SK-P1 の設計を決めた",
-        );
-        put(
-            &core,
-            crate::bots::scope(a),
-            "indexed",
-            "the task runner asks twice",
-        );
-        put(&core, crate::bots::scope(b), "indexed", "埋め込みと記憶");
-        let found = |q: &str| ids(&search(&core, crate::bots::scope(a), q, None, 10).unwrap());
+        let mem = put(&core, own(a), "indexed", "記憶の検索が当たらない");
+        let sk = put(&core, own(a), "indexed", "SK-P1 の設計を決めた");
+        put(&core, own(a), "indexed", "the task runner asks twice");
+        put(&core, own(b), "indexed", "埋め込みと記憶");
+        let found = |q: &str| ids(&search(&core, own(a), q, None, 10).unwrap());
         assert_eq!(found("埋め込み"), [emb]);
         assert_eq!(found("ヒートマップ"), [heat]);
         assert_eq!(found("記憶"), [mem]);
@@ -2065,7 +1965,7 @@ mod tests {
 
         let ranked = relevant(
             &core,
-            crate::bots::scope(a),
+            own(a),
             "indexed",
             "埋め込みの件と記憶の検索はどうなった",
             2,
@@ -2091,27 +1991,17 @@ mod tests {
     /// a short term counts its idf. The order stays `search`'s.
     #[test]
     fn scores_weigh_rare_words_and_short_terms() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let a = bot(&core);
-        let common = put(&core, crate::bots::scope(a), "search", "common note");
+        let common = put(&core, own(a), "search", "common note");
         for i in 0..20 {
-            put(
-                &core,
-                crate::bots::scope(a),
-                "search",
-                &format!("common note {i}"),
-            );
+            put(&core, own(a), "search", &format!("common note {i}"));
         }
-        let both = put(
-            &core,
-            crate::bots::scope(a),
-            "search",
-            "common zephyr kestrel",
-        );
-        let one = put(&core, crate::bots::scope(a), "search", "common zephyr");
-        let short = put(&core, crate::bots::scope(a), "search", "記憶 の話");
+        let both = put(&core, own(a), "search", "common zephyr kestrel");
+        let one = put(&core, own(a), "search", "common zephyr");
+        let short = put(&core, own(a), "search", "記憶 の話");
         let q = "common zephyr kestrel 記憶";
-        let scored = search_scored(&core, crate::bots::scope(a), q, None, 50).unwrap();
+        let scored = search_scored(&core, own(a), q, None, 50).unwrap();
         let score = |id: i64| scored.iter().find(|(m, _)| m.id == id).unwrap().1;
         assert!(score(both) > score(one), "{scored:?}");
         assert!(score(one) > 1.0 && score(common) < 1e-3, "{scored:?}");
@@ -2126,10 +2016,7 @@ mod tests {
             score(short)
         );
         let order: Vec<i64> = scored.iter().map(|(m, _)| m.id).collect();
-        assert_eq!(
-            ids(&search(&core, crate::bots::scope(a), q, None, 50).unwrap()),
-            order
-        );
+        assert_eq!(ids(&search(&core, own(a), q, None, 50).unwrap()), order);
 
         // A message's content words: its particles, endings and single characters go.
         assert_eq!(content_words("作業して"), ["作業"]);
@@ -2144,11 +2031,11 @@ mod tests {
 
     #[test]
     fn expiry_demotes_instead_of_deleting() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let a = bot(&core);
         let old = add(
             &core,
-            crate::bots::scope(a),
+            own(a),
             &NewMemory {
                 expires_at: Some(now_ms() - 1),
                 ..NewMemory::new("pinned", "working on the zebra report", "self")
@@ -2157,7 +2044,7 @@ mod tests {
         .unwrap();
         let fresh = add(
             &core,
-            crate::bots::scope(a),
+            own(a),
             &NewMemory {
                 expires_at: Some(now_ms() + parse_duration("7d").unwrap()),
                 ..NewMemory::new("pinned", "fresh", "self")
@@ -2169,7 +2056,7 @@ mod tests {
         assert_eq!(get(&core, fresh).unwrap().visibility, "pinned");
         // Still searchable, and not rendered.
         assert_eq!(
-            ids(&search(&core, crate::bots::scope(a), "zebra", None, 10).unwrap()),
+            ids(&search(&core, own(a), "zebra", None, 10).unwrap()),
             [old]
         );
         let text = render_bot(&core, a, "", &Budget::default()).unwrap();
@@ -2184,9 +2071,9 @@ mod tests {
 
     #[test]
     fn triggers_expire_and_review() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let a = bot(&core);
-        let base = put(&core, crate::bots::scope(a), "pinned", "API is v2");
+        let base = put(&core, own(a), "pinned", "API is v2");
         let spec = |target: String, event: &str, action: &str| TriggerSpec {
             target,
             event: event.into(),
@@ -2194,7 +2081,7 @@ mod tests {
         };
         let dependent = add(
             &core,
-            crate::bots::scope(a),
+            own(a),
             &NewMemory {
                 triggers: vec![spec(format!("memory:{base}"), "changed", "review")],
                 ..NewMemory::new("pinned", "client uses API v2 paths", "self")
@@ -2203,7 +2090,7 @@ mod tests {
         .unwrap();
         let gone = add(
             &core,
-            crate::bots::scope(a),
+            own(a),
             &NewMemory {
                 triggers: vec![spec(format!("memory:{base}"), "removed", "expire")],
                 ..NewMemory::new("indexed", "API v2 migration notes", "self")
@@ -2220,7 +2107,7 @@ mod tests {
             assert!(
                 add(
                     &core,
-                    crate::bots::scope(a),
+                    own(a),
                     &NewMemory {
                         triggers: vec![bad],
                         ..NewMemory::new("pinned", "x", "self")
@@ -2250,24 +2137,15 @@ mod tests {
         assert_eq!(get(&core, gone).unwrap().visibility, "search");
     }
 
+    /// The memory of a kind not in the prompt (the ioti app's projects) stays out of it.
     #[test]
     fn project_memory_stays_out_of_the_bot_prefix() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let a = bot(&core);
-        put(&core, crate::bots::scope(a), "pinned", "bot fact");
-        let pid = core
-            .db
-            .with(|c| {
-                c.execute(
-                    "INSERT INTO projects(name, path, default_branch, bot_id, created_at) VALUES ('p', '/tmp/p', 'main', ?1, 0)",
-                    [a],
-                )?;
-                Ok(c.last_insert_rowid())
-            })
-            .unwrap();
+        put(&core, own(a), "pinned", "bot fact");
         put(
             &core,
-            crate::projects::scope(pid),
+            ScopeRef::new("project", 1),
             "pinned",
             "project secret fact",
         );
@@ -2282,22 +2160,20 @@ mod tests {
 
     #[test]
     fn budget_overflow_renders_index_lines() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let a = bot(&core);
         // Each line is about 30 tokens; a 100-token pinned budget fits three.
         let items: Vec<i64> = (0..5)
             .map(|i| {
                 put(
                     &core,
-                    crate::bots::scope(a),
+                    own(a),
                     "pinned",
                     &format!("pinned fact number {i} {}", "x".repeat(90)),
                 )
             })
             .collect();
-        // Under the default budget nothing is pending; writes past 100% of a small one still succeed
-        // and mark consolidation pending.
-        assert!(!consolidation_pending(&core, a).unwrap());
+        // Writes past 100% of a small budget still succeed (consolidation brings it back under, `consolidate::due`).
         let b = Budget {
             pinned: 100,
             ..Budget::default()
@@ -2306,8 +2182,9 @@ mod tests {
             .set_setting("memory_budget_pinned", &b.pinned)
             .unwrap();
         assert_eq!(budget(&core), b);
-        put(&core, crate::bots::scope(a), "indexed", "an indexed event");
-        assert!(consolidation_pending(&core, a).unwrap());
+        put(&core, own(a), "indexed", "an indexed event");
+        let (used, cap) = crate::consolidate::pinned_usage(&core, own(a)).unwrap();
+        assert!(used > cap, "{used} of {cap}");
 
         // Usage makes items 3 and 4 the most valuable, then the most recently updated (0). Items 2 and 1
         // are the lowest priority and overflow into the index.
@@ -2382,26 +2259,18 @@ mod tests {
             r#"{"op":"add","visibility":"bogus","text":"x"}"#.into(),
         ];
         let reply = format!(r#"Sure: {{"ops":[{}]}}"#, ops.join(","));
-        let (core, llm, _dir) = testutil::core(vec![ScriptedLlm::text(&reply)], 200_000);
+        let (core, llm, _dir) = testutil::core_only(vec![ScriptedLlm::text(&reply)], 200_000);
         let b = bot(&core);
-        assert_eq!(
-            put(&core, crate::bots::scope(b), "pinned", "Name is Naoto"),
-            pinned
-        );
+        assert_eq!(put(&core, own(b), "pinned", "Name is Naoto"), pinned);
         for i in 0..RELEVANT_LIMIT + 5 {
-            put(
-                &core,
-                crate::bots::scope(b),
-                "indexed",
-                &format!("event {i}"),
-            );
+            put(&core, own(b), "indexed", &format!("event {i}"));
         }
 
         let turn = vec![Message::User {
             content: vec![ioti_router::Content::Text { text: "hi".into() }],
             timestamp: 0,
         }];
-        let report = update_pass(&core, b, &testutil::model(200_000), None, &turn)
+        let report = update_pass(&core, own(b), &testutil::model(200_000), None, &turn)
             .await
             .unwrap();
         assert_eq!(
@@ -2423,12 +2292,12 @@ mod tests {
             (set.visibility.as_str(), set.title.as_str()),
             ("search", "t")
         );
-        let p = list(&core, crate::bots::scope(b), Some("pinned")).unwrap();
+        let p = list(&core, own(b), Some("pinned")).unwrap();
         assert_eq!(
             (p[0].text.as_str(), p[0].source.as_str()),
             ("Prefers Rust", "update")
         );
-        let trip = search(&core, crate::bots::scope(b), "kyoto", None, 1).unwrap();
+        let trip = search(&core, own(b), "kyoto", None, 1).unwrap();
         assert_eq!(
             (trip[0].visibility.as_str(), trip[0].title.as_str()),
             ("indexed", "Trip")
@@ -2444,12 +2313,12 @@ mod tests {
 
     #[test]
     fn usage_meters_and_trigger_admin() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let a = bot(&core);
-        let p1 = put(&core, crate::bots::scope(a), "pinned", "Likes green tea");
-        put(&core, crate::bots::scope(a), "indexed", "Visited Kyoto");
-        put(&core, crate::bots::scope(a), "search", "Not in the prompt");
-        let u = usage(&core, crate::bots::scope(a)).unwrap();
+        let p1 = put(&core, own(a), "pinned", "Likes green tea");
+        put(&core, own(a), "indexed", "Visited Kyoto");
+        put(&core, own(a), "search", "Not in the prompt");
+        let u = usage(&core, own(a)).unwrap();
         let b = Budget::default();
         assert_eq!(
             (u.pinned.budget, u.index.budget, u.total.budget),
@@ -2466,7 +2335,7 @@ mod tests {
             event: "changed".into(),
             action: "review".into(),
         };
-        let other = put(&core, crate::bots::scope(a), "pinned", "Depends on tea");
+        let other = put(&core, own(a), "pinned", "Depends on tea");
         add_trigger(&core, other, &t).unwrap();
         assert!(
             add_trigger(
@@ -2479,15 +2348,11 @@ mod tests {
             )
             .is_err()
         );
-        let ts = triggers_in(&core, crate::bots::scope(a)).unwrap();
+        let ts = triggers_in(&core, own(a)).unwrap();
         assert_eq!(ts.len(), 1);
         assert_eq!((ts[0].memory_id, ts[0].target_id), (other, p1));
         delete_trigger(&core, ts[0].id).unwrap();
-        assert!(
-            triggers_in(&core, crate::bots::scope(a))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(triggers_in(&core, own(a)).unwrap().is_empty());
     }
 
     /// User facts go to USER.md (not memories); the pass sees USER.md with its size, and over the cap the
@@ -2500,7 +2365,7 @@ mod tests {
             r#"{{"ops":[{{"op":"user_add","text":"- {}"}}]}}"#,
             "z".repeat(80)
         );
-        let (core, llm, _dir) = testutil::core(
+        let (core, llm, _dir) = testutil::core_only(
             vec![
                 ScriptedLlm::text(first),
                 ScriptedLlm::text(&second),
@@ -2517,7 +2382,7 @@ mod tests {
             timestamp: 0,
         }];
         let m = testutil::model(200_000);
-        let report = update_pass(&core, b, &m, None, &turn).await.unwrap();
+        let report = update_pass(&core, own(b), &m, None, &turn).await.unwrap();
         assert_eq!((report.added, report.user_md), (1, true));
         assert_eq!(
             persona::read_user(&core),
@@ -2528,13 +2393,10 @@ mod tests {
             prompt.contains("# USER.md (14 of 3000 characters)\n\n- Name: Naoto"),
             "{prompt}"
         );
-        assert_eq!(
-            list(&core, crate::bots::scope(b), Some("pinned")).unwrap(),
-            vec![]
-        );
+        assert_eq!(list(&core, own(b), Some("pinned")).unwrap(), vec![]);
 
         core.db.set_setting(persona::USER_MAX_KEY, &60).unwrap();
-        let report = update_pass(&core, b, &m, None, &turn).await.unwrap();
+        let report = update_pass(&core, own(b), &m, None, &turn).await.unwrap();
         assert!(report.user_md);
         assert_eq!(
             persona::read_user(&core),
@@ -2544,40 +2406,25 @@ mod tests {
     }
 
     /// A channel of bot `b` and speakers 7 and 9 (design-multi-speaker 4).
-    fn channel_and_speakers(core: &Core, b: i64) -> crate::thread::Conversation {
-        core.db
-            .with(|c| {
-                c.execute_batch(
-                    "INSERT INTO speakers(id, platform, external_id, name, created_at, last_seen_at)
-                     VALUES (7, 'discord', '70', 'arx', 0, 0), (9, 'discord', '90', 'mio', 0, 0);",
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        testutil::channel(core, b, "c1")
+    /// The speakers 7 and 9 (`testutil::speakers`, without names) of the conversation on `t`.
+    fn channel_and_speakers(core: &Core, t: i64) -> i64 {
+        testutil::speakers(core, &[7, 9]);
+        t
     }
 
     /// The bot's scope leaves out the speaker memories, so the main conversation's prefix and lists stay as they
     /// were; each memory knows its scope.
     #[test]
     fn speaker_memories_stay_out_of_the_global_memory() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let b = bot(&core);
         channel_and_speakers(&core, b);
-        let global = put(
-            &core,
-            crate::bots::scope(b),
-            "pinned",
-            "the kestrel global fact",
-        );
+        let global = put(&core, own(b), "pinned", "the kestrel global fact");
         let about = crate::channel::speaker_scope(7);
         let arx = put(&core, about, "pinned", "the kestrel likes arx");
+        assert_eq!(ids(&list(&core, own(b), None).unwrap()), [global]);
         assert_eq!(
-            ids(&list(&core, crate::bots::scope(b), None).unwrap()),
-            [global]
-        );
-        assert_eq!(
-            ids(&search(&core, crate::bots::scope(b), "kestrel", None, 10).unwrap()),
+            ids(&search(&core, own(b), "kestrel", None, 10).unwrap()),
             [global]
         );
         assert_eq!(ids(&list(&core, about, None).unwrap()), [arx]);
@@ -2586,21 +2433,18 @@ mod tests {
         assert!(prefix.contains("global fact") && !prefix.contains("arx"));
         // A memory's JSON names its scope.
         let json = serde_json::to_value(get(&core, global).unwrap()).unwrap();
-        assert_eq!(json["scope"], serde_json::json!({"kind": "bot", "id": b}));
+        assert_eq!(json["scope"], serde_json::json!({"kind": "own", "id": b}));
         assert_eq!(
             serde_json::to_value(about).unwrap(),
             serde_json::json!({"kind": "speaker", "id": 7})
         );
         // The memory tools reach them all: the bot's own, the shared one and the speaker's.
         let turn = Turn {
-            thread_id: bots::get(&core, b).unwrap().thread_id,
+            thread_id: b,
             channel: None,
             speakers: &[],
         };
-        assert_eq!(
-            scopes(&core, &turn).unwrap(),
-            [crate::bots::scope(b), Scope::ALL, about]
-        );
+        assert_eq!(scopes(&core, &turn).unwrap(), [own(b), Scope::ALL, about]);
     }
 
     /// A channel's update pass never reads or writes USER.md: user_add and user_rewrite are rejected. It shows the
@@ -2616,7 +2460,7 @@ mod tests {
             {"op":"speaker_add","speaker":"s7","visibility":"pinned","text":"call them arx-chan"},
             {"op":"speaker_add","speaker":"s9","text":"mio is away"},
             {"op":"speaker_add","speaker":"s42","text":"nobody"}]}"##;
-        let (core, llm, _dir) = testutil::core(vec![ScriptedLlm::text(ops)], 200_000);
+        let (core, llm, _dir) = testutil::core_only(vec![ScriptedLlm::text(ops)], 200_000);
         let b = bot(&core);
         channel_and_speakers(&core, b);
         persona::write_user(&core, "- Name: Naoto\n").await.unwrap();
@@ -2627,7 +2471,7 @@ mod tests {
             timestamp: 0,
         }];
         let m = testutil::model(200_000);
-        let report = update_pass_in(&core, b, true, &m, None, &turn)
+        let report = update_pass_in(&core, own(b), true, &m, None, &turn)
             .await
             .unwrap();
         assert_eq!(
@@ -2642,7 +2486,7 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("# About s7 (arx)") && !prompt.contains("s9"),
+            prompt.contains("# About s7\n") && !prompt.contains("s9"),
             "{prompt}"
         );
         assert!(!request.system[0].text.contains("USER.md"));
@@ -2654,7 +2498,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            texts(crate::bots::scope(b)),
+            texts(own(b)),
             [
                 "the server meets on Fridays",
                 "#general is for dream diaries"
@@ -2671,7 +2515,7 @@ mod tests {
     /// nothing else.
     #[test]
     fn forget_speaker_deletes_their_memories_and_cards() {
-        let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         let b = bot(&core);
         let p = channel_and_speakers(&core, b);
         put(
@@ -2692,15 +2536,10 @@ mod tests {
             "pinned",
             "mio is away",
         );
-        let global = put(
-            &core,
-            crate::bots::scope(b),
-            "pinned",
-            "the server meets on Fridays",
-        );
+        let global = put(&core, own(b), "pinned", "the server meets on Fridays");
         for s in [7, 9] {
             let card = crate::recall::speaker_card(&core, s).unwrap().unwrap();
-            thread::append_input(&core, p.thread_id, &card, "note").unwrap();
+            thread::append_input(&core, p, &card, "note").unwrap();
         }
         assert_eq!(forget_speaker(&core, 7).unwrap(), 2);
         let all = |sql: &str| -> i64 {
@@ -2713,7 +2552,7 @@ mod tests {
             0
         );
         assert!(get(&core, mio).is_ok() && get(&core, global).is_ok());
-        let (_, live) = thread::load_live(&core, p.thread_id).unwrap();
+        let (_, live) = thread::load_live(&core, p).unwrap();
         assert_eq!(crate::recall::card_speakers(&live), [9].into());
     }
 }

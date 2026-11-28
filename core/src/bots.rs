@@ -1232,7 +1232,7 @@ async fn consolidate_between_turns(
     bot_id: i64,
 ) -> Result<consolidate::Report, String> {
     let _serial = h.lane.maint.lock().await;
-    let result = run_consolidation(core, &h.lane, bot_id)
+    let result = run_consolidation(core, &h.lane, h.thread_id)
         .await
         .and_then(|r| {
             let thread_id = get(core, bot_id)?.thread_id;
@@ -1286,7 +1286,7 @@ async fn compact_between_turns(
             focus.as_deref(),
         )
         .await?;
-        if let Err(e) = run_consolidation(core, &h.lane, bot_id).await {
+        if let Err(e) = run_consolidation(core, &h.lane, h.thread_id).await {
             tracing::warn!("bot {bot_id} memory consolidation failed: {e:#}");
         }
         Ok(true)
@@ -1817,11 +1817,21 @@ async fn maintain(
             &model,
         );
         // A channel's turn never writes USER.md (design-multi-speaker 4.4).
-        if let Err(e) = memory::update_pass_in(&core, bot.id, h.channel, &smol, effort, &turn).await
-        {
-            tracing::warn!("bot {} memory update failed: {e:#}", bot.id);
+        let own = h
+            .conversation(&core)
+            .and_then(|conv| memory::own_scope(&core, &tools::lists::turn_of(&conv)));
+        match own {
+            Ok(Some(own)) => {
+                if let Err(e) =
+                    memory::update_pass_in(&core, own, h.channel, &smol, effort, &turn).await
+                {
+                    tracing::warn!("bot {} memory update failed: {e:#}", bot.id);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("bot {} memory update: {e:#}", bot.id),
         }
-        crate::invalidate::check_logged(&core, bot.id, &smol, effort, &turn).await;
+        crate::invalidate::check_logged(&core, h.thread_id, &smol, effort, &turn).await;
     }
     let Some(Compact {
         ctx,
@@ -1844,7 +1854,7 @@ async fn maintain(
     {
         return tracing::warn!("bot {} compaction failed: {e:#}", bot.id);
     }
-    if let Err(e) = run_consolidation(&core, &h.lane, bot.id).await {
+    if let Err(e) = run_consolidation(&core, &h.lane, h.thread_id).await {
         tracing::warn!("bot {} memory consolidation failed: {e:#}", bot.id);
     }
 }
@@ -1853,10 +1863,10 @@ async fn maintain(
 async fn run_consolidation(
     core: &Core,
     lane: &Lane,
-    bot_id: i64,
+    thread_id: i64,
 ) -> anyhow::Result<consolidate::Report> {
     *lane.last_consolidation.lock().unwrap() = Some(now_ms());
-    consolidate::run(core, bot_id).await
+    consolidate::run(core, thread_id, &core.turn_setup(thread_id)?).await
 }
 
 /// Consolidates the bot's memory now (the "consolidate now" button). Queued behind the running turn and
@@ -1885,12 +1895,16 @@ fn queue_idle_consolidations(core: &Arc<Core>) -> anyhow::Result<()> {
         if h.busy.load(Ordering::SeqCst) || h.pending.load(Ordering::SeqCst) > 0 {
             continue;
         }
-        if consolidate::last_activity(core, bot.id)?.is_none_or(|a| now - a >= consolidate::IDLE_MS)
-        {
+        let threads: Vec<i64> = thread::conversations(core, bot.id)?
+            .iter()
+            .map(|c| c.thread_id)
+            .collect();
+        let activity = consolidate::last_activity(core, &threads)?;
+        if activity.is_none_or(|a| now - a >= consolidate::IDLE_MS) {
             h.send(Input::BetweenTurns)?;
         }
         let last = *h.lane.last_consolidation.lock().unwrap();
-        if consolidate::due(core, bot.id, now, last)? {
+        if consolidate::due(core, bot.thread_id, activity, now, last)? {
             // Set now so the next check does not queue it again while it waits.
             *h.lane.last_consolidation.lock().unwrap() = Some(now);
             h.send(Input::Consolidate(None))?;

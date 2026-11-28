@@ -83,6 +83,13 @@ pub trait TurnHooks: Send + Sync {
         Box::pin(async {})
     }
 
+    /// What happened lately, since `since` (ms), that the check of the memories' conditions of the conversation on
+    /// `thread_id` (`invalidate.rs`) weighs besides the turn: sections of its prompt, each from a `#` heading after a
+    /// blank line. Empty: nothing.
+    fn recent_events(&self, _core: &Core, _thread_id: i64, _since: i64) -> String {
+        String::new()
+    }
+
     /// A skill was renamed from `old`; called in the rename, so nothing reads the old name after it.
     fn skill_renamed(&self, _core: &Core, _skill: &skills::Skill, _old: &str) {}
 }
