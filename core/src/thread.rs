@@ -548,6 +548,115 @@ fn summary_text(body: &str) -> anyhow::Result<String> {
     Ok(serde_json::from_str::<Body>(body)?.text)
 }
 
+/// A match of [`search_others`]: a message or a compaction summary of another conversation of the bot.
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub event_id: i64,
+    pub thread_id: i64,
+    /// The thread's channel name (`#general`, `a direct message`); None for a conversation without a channel.
+    pub label: Option<String>,
+    pub created_at: i64,
+    pub summary: bool,
+    /// Who wrote it (`events.speaker_id`); None for the owner, the bot and summaries.
+    pub speaker: Option<i64>,
+    /// The indexed text (`events_fts`), whole.
+    pub text: String,
+}
+
+/// The other threads whose conversation the turn on `thread_id` may read (design-multi-speaker 4.5):
+/// - Those of the same bot: `bot` kind's id of each thread (`scopes::turn_bot`); a host with no such kind has one
+///   bot, so every thread. A thread of no bot reads nothing.
+/// - When someone but the owner has written in `thread_id`, only the threads where someone but the owner wrote and
+///   nobody but the speakers of `thread_id` did: what the owner said alone (the main conversation, a DM) or a
+///   person said elsewhere is not shown to people who were not there.
+pub fn readable_threads(core: &Core, thread_id: i64) -> anyhow::Result<Vec<i64>> {
+    let turn = |thread_id| crate::tools::Turn {
+        thread_id,
+        channel: None,
+        speakers: &[],
+    };
+    let hosted = core.scopes.get(crate::scopes::BOT).is_some();
+    let bot = crate::scopes::turn_bot(core, &turn(thread_id));
+    if hosted && bot.is_none() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = core.db.with(|c| {
+        let mut st = c.prepare("SELECT id FROM threads WHERE id != ?1 ORDER BY id")?;
+        let rows = st.query_map([thread_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
+    let here = crate::channel::thread_speakers(core, thread_id)?;
+    let mut out = Vec::new();
+    for id in ids {
+        if hosted && crate::scopes::turn_bot(core, &turn(id)) != bot {
+            continue;
+        }
+        if !here.is_empty() {
+            let there = crate::channel::thread_speakers(core, id)?;
+            if there.is_empty() || !there.iter().all(|s| here.contains(s)) {
+                continue;
+            }
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
+/// Full-text search ([`crate::memory::FullText`]) over the messages the users and the bot wrote and the compaction
+/// summaries of the other conversations the turn on `thread_id` may read (`readable_threads`), closest first, at
+/// most `limit`. A message kept again after a compaction counts once. Read only.
+pub fn search_others(
+    core: &Core,
+    thread_id: i64,
+    query: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<Hit>> {
+    let ft = crate::memory::FullText::new(query);
+    if ft.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let threads = readable_threads(core, thread_id)?;
+    if threads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let q = ft.sql("events_fts", "e.id", &["f.text"]);
+    let in_list = threads
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    // The kept tail of a compaction repeats earlier rows: ask for more rows than `limit`, keep the first of each text.
+    let rows = core.db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "{} SELECT e.id, e.thread_id, t.label, t.address IS NOT NULL, e.kind, e.created_at, e.speaker_id, f.text
+             FROM events e JOIN events_fts f ON f.rowid = e.id JOIN threads t ON t.id = e.thread_id {}
+             WHERE {} AND e.thread_id IN ({in_list})
+               AND (e.kind = 'summary' OR json_extract(e.body, '$.role') IN ('user', 'assistant'))
+             ORDER BY {}, e.id LIMIT ?1",
+            q.with, q.join, q.filter, q.order
+        ))?;
+        let rows = st.query_map([(limit * 4) as i64], |r| {
+            let has_channel: bool = r.get(3)?;
+            Ok(Hit {
+                event_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                label: has_channel.then(|| r.get(2)).transpose()?,
+                summary: r.get::<_, String>(4)? == "summary",
+                created_at: r.get(5)?,
+                speaker: r.get(6)?,
+                text: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(rows
+        .into_iter()
+        .filter(|h| seen.insert((h.thread_id, h.text.clone())))
+        .take(limit)
+        .collect())
+}
+
 /// The text `events_fts` holds for an event body.
 pub fn index_text(kind: &str, body: &str) -> anyhow::Result<String> {
     Ok(match kind {

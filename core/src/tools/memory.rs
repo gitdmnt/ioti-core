@@ -11,7 +11,7 @@ use super::{Turn, parse};
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use crate::memory::{self, Memory, NewMemory, Patch, Scope, TriggerSpec};
 use crate::scopes::{self, Use};
-use crate::{Core, now_ms};
+use crate::{Core, now_ms, thread};
 
 pub const SEARCH: &str = "memory_search";
 pub const GET: &str = "memory_get";
@@ -124,10 +124,12 @@ impl Describe for Search {
             description: if channel {
                 "Search your long-term memory (every visibility, including `search` memories that are not in \
                 your prompt), the memory of projects you lead and what you keep about people. Returns \
-                `(#id, visibility[, project 2 | speaker 3]) [title] text` lines."
+                `(#id, visibility[, project 2 | speaker 3]) [title] text` lines. Then, up to 5 lines of what was said in \
+                your other conversations (messages and compaction summaries): `(thread #12 #general, time) text`."
             } else {
                 "Search your long-term memory (every visibility, including `search` memories that are not in \
-                your prompt) and the memory of projects you lead. Returns `(#id, visibility) [title] text` lines."
+                your prompt) and the memory of projects you lead. Returns `(#id, visibility) [title] text` lines. Then, up to 5 lines of what was said in your other \
+                conversations (messages and compaction summaries): `(thread #12 #general, time) text`."
             }
             .into(),
             parameters: search_schema(),
@@ -165,22 +167,82 @@ impl Tool for Search {
                     "Memory search failed: {e:#}. Retry with simpler words."
                 ));
             }
-            if found.is_empty() {
+            found.truncate(limit);
+            // Without a visibility filter the other conversations of the bot are searched too.
+            let hits = if a.visibility.is_some() {
+                Vec::new()
+            } else {
+                thread::search_others(&self.core, cx.thread_id, &a.query, THREAD_HITS.min(limit))
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("thread search failed: {e:#}");
+                        Vec::new()
+                    })
+            };
+            if found.is_empty() && hits.is_empty() {
                 return ToolOutput::text(
                     "No memories match. Try other words or drop the `visibility` filter.",
                 );
             }
-            found.truncate(limit);
             touch(&self.core, &found.iter().map(|m| m.id).collect::<Vec<_>>());
+            let terms: Vec<String> = memory::FullText::new(&a.query)
+                .terms()
+                .map(String::from)
+                .collect();
             ToolOutput::text(
                 found
                     .iter()
                     .map(|m| line(&self.core, m))
+                    .chain(hits.iter().map(|h| hit_line(&self.core, h, &terms)))
                     .collect::<Vec<_>>()
                     .join("\n"),
             )
         })
     }
+}
+
+/// Thread lines per search, after the memories.
+const THREAD_HITS: usize = 5;
+/// Chars of a thread hit's text around the match.
+const SNIPPET_CHARS: usize = 240;
+
+/// `- (thread #12 #general, 2025-01-02 10:00[, summary][, by <speaker>]) …text around the match…`
+fn hit_line(core: &Core, h: &thread::Hit, terms: &[String]) -> String {
+    let place = h.label.as_deref().filter(|l| !l.is_empty());
+    let place = place.map_or(String::new(), |l| format!(" {l}"));
+    let kind = if h.summary { ", summary" } else { "" };
+    let by = h.speaker.map_or(String::new(), |s| {
+        format!(", by {}", memory::speaker_label(core, s))
+    });
+    format!(
+        "- (thread #{}{place}, {}{kind}{by}) {}",
+        h.thread_id,
+        when(Some(h.created_at)),
+        snippet(&h.text, terms)
+    )
+}
+
+/// `SNIPPET_CHARS` of `text` around the first of `terms` it holds (lowercased), on one line.
+fn snippet(text: &str, terms: &[String]) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let lower: String = text.to_lowercase();
+    let at = terms
+        .iter()
+        .filter_map(|t| lower.find(t.as_str()))
+        .min()
+        .map_or(0, |b| lower[..b].chars().count());
+    let start = at.saturating_sub(SNIPPET_CHARS / 4).min(chars.len());
+    let end = (start + SNIPPET_CHARS).min(chars.len());
+    let body: String = chars[start..end]
+        .iter()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{}{body}{}",
+        if start > 0 { "…" } else { "" },
+        if end < chars.len() { "…" } else { "" }
+    )
 }
 
 pub struct Get {
@@ -766,6 +828,119 @@ mod tests {
         assert!(
             text.contains("(#2, indexed, speaker 7) kestrel about arx"),
             "{text}"
+        );
+    }
+
+    fn text(t: &str) -> ioti_router::Message {
+        ioti_router::Message::User {
+            content: vec![ioti_router::Content::Text { text: t.into() }],
+            timestamp: 0,
+        }
+    }
+
+    fn cx(thread_id: i64) -> ToolCx {
+        ToolCx {
+            thread_id,
+            cwd: std::env::temp_dir(),
+            cancel: Default::default(),
+            spill_dir: None,
+            model: None,
+        }
+    }
+
+    async fn found(core: &Arc<Core>, thread_id: i64, query: &str) -> String {
+        let out = Search { core: core.clone() }
+            .call(json!({"query": query}), &cx(thread_id))
+            .await;
+        assert!(!out.is_error, "{out:?}");
+        format!("{out:?}")
+    }
+
+    /// What was said in one thread is found from another, with the thread's name and the time; a compaction
+    /// summary is found too.
+    #[tokio::test]
+    async fn search_finds_other_threads_with_their_source() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let main = testutil::conversation(&core);
+        let a = testutil::channel_thread(&core, "1/c1");
+        thread::append_input(
+            &core,
+            a,
+            &text("the quarterly zebra budget is approved"),
+            "human",
+        )
+        .unwrap();
+        let out = found(&core, main, "zebra").await;
+        assert!(out.contains(&format!("thread #{a} #general")), "{out}");
+        assert!(out.contains("quarterly zebra budget"), "{out}");
+        assert!(out.contains(&when(Some(now_ms()))[..10]), "{out}");
+        // Not the thread itself, and not when a visibility is asked for.
+        assert!(!found(&core, a, "zebra").await.contains("thread #"));
+        let out = Search { core: core.clone() }
+            .call(
+                json!({"query": "zebra", "visibility": "indexed"}),
+                &cx(main),
+            )
+            .await;
+        assert!(!format!("{out:?}").contains("thread #"));
+        thread::commit_compaction(&core, a, "They agreed on the walrus plan.", &[]).unwrap();
+        let out = found(&core, main, "walrus").await;
+        assert!(
+            out.contains(&format!("thread #{a} #general")) && out.contains("summary"),
+            "{out}"
+        );
+    }
+
+    /// Another bot's threads are not searched.
+    #[tokio::test]
+    async fn search_leaves_other_bots_threads_out() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let app = testutil::app(&core);
+        let (one, two) = (app.bot(&core), app.bot(&core));
+        let c = testutil::channel_thread(&core, "1/c1");
+        app.task(c, two.id, None);
+        thread::append_input(&core, c, &text("the quarterly zebra budget"), "human").unwrap();
+        assert!(
+            !found(&core, one.thread_id, "zebra")
+                .await
+                .contains("thread #")
+        );
+        assert!(
+            found(&core, two.thread_id, "zebra")
+                .await
+                .contains("thread #")
+        );
+    }
+
+    /// Where someone but the owner talks, only threads of the people who are there are read.
+    #[tokio::test]
+    async fn search_keeps_private_threads_from_guests() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
+        let main = testutil::conversation(&core);
+        let (x, y, z) = (
+            testutil::channel_thread(&core, "1/x"),
+            testutil::channel_thread(&core, "1/y"),
+            testutil::channel_thread(&core, "1/z"),
+        );
+        let say = |t, who: Option<i64>, w: &str| {
+            thread::append_input_as(&core, t, &text(&format!("secret {w} talk")), "discord", who)
+                .unwrap()
+        };
+        thread::append_input(&core, main, &text("secret owner talk"), "human").unwrap();
+        say(x, Some(7), "x");
+        say(y, Some(8), "y");
+        say(z, Some(7), "z");
+        let out = found(&core, x, "secret").await;
+        assert!(out.contains(&format!("thread #{z}")), "{out}");
+        assert!(!out.contains(&format!("thread #{y}")), "{out}");
+        assert!(!out.contains(&format!("thread #{main}")), "{out}");
+        // The owner's own conversation reads them all.
+        let out = found(&core, main, "secret").await;
+        assert!(
+            [x, y, z]
+                .iter()
+                .all(|t| out.contains(&format!("thread #{t}"))),
+            "{out}"
         );
     }
 }
