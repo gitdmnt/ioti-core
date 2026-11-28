@@ -156,7 +156,7 @@ fn core_migrate(conn: &Connection) -> anyhow::Result<()> {
     s4_requests(conn)
 }
 
-pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+pub fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
         [table, column],
@@ -164,7 +164,7 @@ pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> rusqli
     )
 }
 
-pub(crate) fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+pub fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
         [table],
@@ -246,7 +246,7 @@ fn before_s4(conn: &Connection, table: &str) -> anyhow::Result<bool> {
     })
 }
 
-pub(crate) fn s4_set_aside(conn: &Connection, tables: &[&'static str]) -> anyhow::Result<()> {
+pub fn s4_set_aside(conn: &Connection, tables: &[&'static str]) -> anyhow::Result<()> {
     let mut old = Vec::new();
     for &table in tables {
         if before_s4(conn, table)? && !has_table(conn, &format!("{table}_s3"))? {
@@ -290,7 +290,7 @@ pub(crate) fn s4_set_aside(conn: &Connection, tables: &[&'static str]) -> anyhow
 
 /// `INSERT INTO to(cols) SELECT exprs FROM from` over the columns of `to`: `exprs` gives some of them, the others
 /// are copied when `from` has them and take their default when it does not (a table from before a column came).
-pub(crate) fn copy_columns(
+pub fn copy_columns(
     conn: &Connection,
     from: &str,
     to: &str,

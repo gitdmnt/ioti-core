@@ -4,7 +4,7 @@ mod fs;
 mod hashline;
 pub mod image;
 pub mod lists;
-mod memory;
+pub mod memory;
 mod registry;
 mod routines;
 mod search;
@@ -140,7 +140,7 @@ pub fn register_base(reg: &ToolRegistry) {
 }
 
 /// `f` as a `MakeTool` (a closure passed here gets the signature the trait wants).
-fn make(
+pub fn make(
     f: impl Fn(&Arc<Core>, &Turn<'_>) -> Option<Arc<dyn Tool>> + Send + Sync + 'static,
 ) -> Arc<dyn MakeTool> {
     Arc::new(f)
@@ -257,7 +257,7 @@ pub fn names() -> Vec<String> {
 }
 
 /// Decodes tool arguments; the error tells the model what was expected.
-fn parse<T: DeserializeOwned>(tool: &str, args: Value, schema: &Value) -> Result<T, ToolOutput> {
+pub fn parse<T: DeserializeOwned>(tool: &str, args: Value, schema: &Value) -> Result<T, ToolOutput> {
     serde_json::from_value(args).map_err(|e| {
         ToolOutput::error(format!("Invalid arguments for `{tool}`: {e}. Call it again with arguments matching this schema: {schema}"))
     })

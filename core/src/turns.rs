@@ -45,7 +45,7 @@ const IDLE_CHECK: Duration = Duration::from_secs(300);
 /// Turns the Core runs at once in conversations with a channel (design-multi-speaker 2.3, design-crate-split 5.6.4).
 const CHANNEL_TURNS: usize = 2;
 
-pub(crate) enum Input {
+pub enum Input {
     /// A user message: `origin` is `human` (typed in the app) or `discord`.
     User {
         content: Vec<Content>,
@@ -77,7 +77,7 @@ pub(crate) enum Input {
 }
 
 /// The queue of one conversation and the task that runs its turns one at a time.
-pub(crate) struct Handle {
+pub struct Handle {
     thread_id: i64,
     /// The conversation has a channel: its memory pass never writes USER.md.
     channel: bool,
@@ -113,7 +113,7 @@ struct Lane {
 }
 
 impl Handle {
-    pub(crate) fn send(&self, input: Input) -> anyhow::Result<()> {
+    pub fn send(&self, input: Input) -> anyhow::Result<()> {
         if !matches!(input, Input::Queued) {
             self.pending.fetch_add(1, Ordering::SeqCst);
         }
@@ -185,7 +185,7 @@ pub fn turn_of(thread_id: i64, channel: Option<&Channel>) -> tools::Turn<'_> {
 }
 
 /// The queue of the conversation on `thread_id`, started on first use; an error for no thread.
-pub(crate) fn handle(core: &Arc<Core>, thread_id: i64) -> anyhow::Result<Arc<Handle>> {
+pub fn handle(core: &Arc<Core>, thread_id: i64) -> anyhow::Result<Arc<Handle>> {
     if let Some(h) = runtime(&mut RUNTIMES.lock().unwrap(), core)
         .threads
         .get(&thread_id)
@@ -742,7 +742,7 @@ async fn compact_between_turns(
     })
 }
 
-pub(crate) fn turn_opts(setup: &TurnSetup, thread_id: i64) -> StreamOptions {
+pub fn turn_opts(setup: &TurnSetup, thread_id: i64) -> StreamOptions {
     StreamOptions {
         session_id: Some(format!("thread-{thread_id}")),
         message_cache: Some(ioti_router::CacheTtl::Short),
@@ -764,7 +764,7 @@ fn turn_model(core: &Core, setup: &TurnSetup) -> anyhow::Result<ioti_router::Mod
 
 /// The tools of a conversation (design-crate-split 5.4): those of the tool registry that the tool lists of the
 /// scopes its definitions see allow (`tools::lists::allowed`, no speakers: 5.4.3), less those its setup takes away.
-pub(crate) fn tools_for(
+pub fn tools_for(
     core: &Arc<Core>,
     setup: &TurnSetup,
     turn: &tools::Turn<'_>,
@@ -805,7 +805,7 @@ fn attribution(core: &Core, turn: &tools::Turn<'_>) -> anyhow::Result<Attributio
 }
 
 /// Frozen prefix + live history of the conversation. Returns the context and the tools it was built with.
-pub(crate) fn build_context(
+pub fn build_context(
     core: &Arc<Core>,
     setup: &TurnSetup,
     turn: &tools::Turn<'_>,
@@ -910,7 +910,7 @@ fn watch_status(
     })
 }
 
-pub(crate) async fn run_turn(
+pub async fn run_turn(
     core: &Arc<Core>,
     h: &Arc<Handle>,
     batch: Vec<Input>,
@@ -1305,7 +1305,7 @@ fn queue_idle_consolidations(core: &Arc<Core>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn user(text: String) -> Message {
+pub fn user(text: String) -> Message {
     Message::User {
         content: vec![Content::Text { text }],
         timestamp: now_ms(),

@@ -105,7 +105,7 @@ impl Scope {
         (s.kind, s.id)
     }
 
-    pub(crate) fn from_columns(kind: &str, id: i64) -> Self {
+    pub fn from_columns(kind: &str, id: i64) -> Self {
         match kind {
             crate::scopes::PROJECT => Scope::Project(id),
             crate::scopes::BOT => Scope::Bot(id),
@@ -329,7 +329,7 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -1000,7 +1000,7 @@ impl Resolved<'_> {
     }
 }
 
-pub(crate) fn in_view(s: &Skill, view: View) -> bool {
+pub fn in_view(s: &Skill, view: View) -> bool {
     match s.scope() {
         Scope::All => true,
         Scope::Project(id) => view.project == Some(id),

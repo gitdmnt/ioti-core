@@ -73,7 +73,7 @@ pub fn get(core: &Core, thread_id: i64) -> anyhow::Result<Option<LimitWait>> {
 }
 
 /// `get` on a connection already held.
-pub(crate) fn get_in(c: &Connection, thread_id: i64) -> anyhow::Result<Option<LimitWait>> {
+pub fn get_in(c: &Connection, thread_id: i64) -> anyhow::Result<Option<LimitWait>> {
     let mut stmt = c.prepare_cached(
         "SELECT thread_id, provider, window, resets_at, until, since, error FROM limit_waits WHERE thread_id = ?1",
     )?;
@@ -137,7 +137,7 @@ pub(crate) fn enter(
 }
 
 /// Ends the wait of `thread_id` (the request went through, or the turn was cancelled).
-pub(crate) fn clear(core: &Core, thread_id: i64) -> anyhow::Result<()> {
+pub fn clear(core: &Core, thread_id: i64) -> anyhow::Result<()> {
     let n = core
         .db
         .with(|c| Ok(c.execute("DELETE FROM limit_waits WHERE thread_id = ?1", [thread_id])?))?;

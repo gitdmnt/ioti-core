@@ -25,7 +25,7 @@ const SECTION_ORDER: &[&str] = &[
 ];
 
 /// Rate-limit header key prefix -> dimension name reported by `rate_limits`.
-const RATE_LIMIT_DIMENSIONS: &[(&str, &str)] = &[
+pub const RATE_LIMIT_DIMENSIONS: &[(&str, &str)] = &[
     ("requests", "requests"),
     ("tokens", "tokens"),
     ("input-tokens", "input_tokens"),

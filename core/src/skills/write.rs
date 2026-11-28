@@ -514,7 +514,7 @@ fn target_view(target: Target, actor: Actor) -> View {
 
 /// The words of a name and description, for the 6.7 overlap: ASCII words, and pairs of characters for the
 /// runs of other letters (Japanese has no spaces between words).
-pub(crate) fn words(text: &str) -> HashSet<String> {
+pub fn words(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     let lower = text.to_lowercase();
     let mut run = String::new();
@@ -549,7 +549,7 @@ pub(crate) fn words(text: &str) -> HashSet<String> {
     out
 }
 
-pub(crate) fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+pub fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     let union = a.union(b).count();
     if union == 0 {
         return 0.0;

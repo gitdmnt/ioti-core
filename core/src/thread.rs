@@ -437,7 +437,7 @@ fn source_of(c: &Connection, thread_id: i64) -> anyhow::Result<String> {
 
 /// Origin of a user-role row stored without one (older rows, compaction tails); `source` is the thread's
 /// (`source_of`).
-pub(crate) fn infer_origin(source: &str, msg: &Message) -> String {
+pub fn infer_origin(source: &str, msg: &Message) -> String {
     if is_note(msg) {
         return "note".into();
     }

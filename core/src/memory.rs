@@ -613,14 +613,14 @@ const MEMORY_TEXT: &[&str] = &["m.text", "m.title", "m.invalidate_note"];
 /// holds any of the terms. Terms of 3 or more characters go to FTS5, which matches them as substrings and
 /// ranks by bm25; shorter ones (`記憶`, `SK`), which no trigram holds, are checked on the text itself: ASCII
 /// ones as whole words (`SK` not in `task`), others as substrings.
-pub(crate) struct FullText {
+pub struct FullText {
     long: Vec<String>,
     short: Vec<String>,
 }
 
 /// SQL of a [`FullText`] query: `with` starts the statement, `join` follows the searched table, `filter`
 /// goes in WHERE, `order` leads ORDER BY (FTS matches by bm25, then rows by how many short terms they hold).
-pub(crate) struct FullTextSql {
+pub struct FullTextSql {
     pub with: String,
     pub join: String,
     pub filter: String,
@@ -628,7 +628,7 @@ pub(crate) struct FullTextSql {
 }
 
 impl FullText {
-    pub(crate) fn new(q: &str) -> Self {
+    pub fn new(q: &str) -> Self {
         let mut terms: Vec<String> = Vec::new();
         for word in words(q) {
             for t in std::iter::once(word.to_string()).chain(word_pieces(word)) {
@@ -643,7 +643,7 @@ impl FullText {
         Self { long, short }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.long.is_empty() && self.short.is_empty()
     }
 
@@ -654,7 +654,7 @@ impl FullText {
 
     /// `table` is the FTS5 table, `rowid` the searched rows' id expression and `cols` the text columns
     /// short terms are looked for in. Terms are alphanumeric, so they are inlined as SQL literals.
-    pub(crate) fn sql(&self, table: &str, rowid: &str, cols: &[&str]) -> FullTextSql {
+    pub fn sql(&self, table: &str, rowid: &str, cols: &[&str]) -> FullTextSql {
         let hits = self
             .short
             .iter()
