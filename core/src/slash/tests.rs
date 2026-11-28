@@ -362,3 +362,129 @@ async fn in_a_channel_only_the_owner_runs_commands_and_skills() {
     skills::sync(&core).unwrap();
     assert!(expand_in_channel(&core, &conv, true, "/skill:greet").is_ok());
 }
+
+/// `/tool` (design-crate-split 5.4.4): without a scope it changes the default one (the thread it was typed in);
+/// `add` on a scope without a list makes a list of that name, `remove` on one starts from every registered name,
+/// removing the last leaves an empty list and only `reset` lifts the limit. Unknown names and kinds are refused
+/// with the known ones; nothing reaches the model or the thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_adds_removes_and_resets_a_scopes_list() {
+    let (core, llm, _dir) = testutil::core(vec![], 200_000);
+    let bot = new_bot(&core);
+    let cx = CommandCx::owner_in(bot.thread_id);
+    let tool = async |args: &str| match run(&core, &cx, Builtin::Tool, args).await.unwrap() {
+        Done::Tool { text } => text,
+        other => panic!("{other:?}"),
+    };
+    let list = |scope| crate::tools::lists::get(&core, scope).unwrap();
+    let here = ScopeRef::new(crate::scopes::THREAD, bot.thread_id);
+
+    let shown = tool("").await;
+    assert!(
+        shown.contains("bash") && shown.contains("no limit"),
+        "{shown}"
+    );
+    let added = tool("add web_fetch").await;
+    assert!(
+        added.contains("the other tools are no longer allowed"),
+        "{added}"
+    );
+    assert_eq!(list(here), Some(vec!["web_fetch".into()]));
+    tool("add read").await;
+    assert_eq!(list(here), Some(vec!["read".into(), "web_fetch".into()]));
+    let shown = tool("").await;
+    assert!(
+        shown.contains("Tools of this conversation: read, web_fetch")
+            && shown.contains(&format!("- thread {}: [read, web_fetch]", bot.thread_id)),
+        "{shown}"
+    );
+    tool("remove read").await;
+    let emptied = tool("remove web_fetch").await;
+    assert!(emptied.contains("nothing is allowed"), "{emptied}");
+    assert_eq!(list(here), Some(vec![]));
+    assert!(tool("").await.contains("This conversation has no tools."));
+    tool("reset").await;
+    assert_eq!(list(here), None);
+
+    // An explicit scope; `all` needs no id and says it applies everywhere.
+    let removed = tool("all remove bash").await;
+    assert!(removed.contains("every conversation"), "{removed}");
+    let all = list(ScopeRef::ALL).unwrap();
+    assert!(!all.contains(&"bash".to_string()) && all.contains(&"read".to_string()));
+    let shown = tool("").await;
+    assert!(
+        !shown.contains("bash,") && shown.contains("- all: ["),
+        "{shown}"
+    );
+    tool(&format!("bot {} add read skill", bot.id)).await;
+    assert_eq!(
+        list(ScopeRef::new(crate::bots::KIND, bot.id)),
+        Some(vec!["read".into(), "skill".into()])
+    );
+    assert!(
+        tool(&format!("bot {}", bot.id))
+            .await
+            .contains("read, skill")
+    );
+    assert!(tool("speaker 7").await.contains("no list"));
+    tool("all reset").await;
+    assert_eq!(list(ScopeRef::ALL), None);
+
+    let unknown = tool("add nope").await;
+    assert!(
+        unknown.contains("no tool nope") && unknown.contains("web_fetch"),
+        "{unknown}"
+    );
+    let unknown = tool("planet 3 add read").await;
+    assert!(
+        unknown.contains("no scope kind planet") && unknown.contains("thread"),
+        "{unknown}"
+    );
+    assert!(tool("thread add read").await.starts_with("Usage"));
+    assert!(tool("add").await.starts_with("Usage"));
+    assert!(tool("reset read").await.starts_with("Usage"));
+    assert_eq!(list(here), None);
+
+    // The app's box runs it in the default conversation.
+    assert!(matches!(
+        submit(&core, bot.id, "/tool add read".into())
+            .await
+            .unwrap(),
+        Some(Done::Tool { .. })
+    ));
+    assert_eq!(list(here), Some(vec!["read".into()]));
+    assert!(llm.seen.lock().unwrap().is_empty());
+    assert!(
+        thread::load_live(&core, bot.thread_id)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+}
+
+/// In a channel `/tool` is the owner's only and warns that everyone there gets what is added.
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_in_a_channel_is_the_owners_and_warns() {
+    let (core, _llm, _dir) = testutil::core(vec![], 200_000);
+    let bot = new_bot(&core);
+    let conv = testutil::channel(&core, bot.id, "c1");
+    let cx = CommandCx::owner_in(conv.thread_id);
+    assert!(
+        run_in_channel(&core, &CommandCx { owner: false, ..cx }, "/tool add bash")
+            .await
+            .is_none()
+    );
+    let Some(Ok(Done::Tool { text })) = run_in_channel(&core, &cx, "/tool add bash").await else {
+        panic!()
+    };
+    assert!(
+        text.contains("Everyone who can talk in this channel can now use bash"),
+        "{text}"
+    );
+    assert!(
+        thread::tools(&core, conv.thread_id)
+            .unwrap()
+            .unwrap()
+            .contains(&"bash".into())
+    );
+}

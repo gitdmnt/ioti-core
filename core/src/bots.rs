@@ -3192,6 +3192,44 @@ for line in sys.stdin:
         }
     }
 
+    /// A speaker's tool list narrows what their turn runs, not what it defines (design-crate-split 5.4.3): the
+    /// definitions stay those of the channel's list, and a call of a tool the speaker may not use is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_speakers_list_refuses_calls_and_keeps_the_definitions() {
+        let llm = Arc::new(ScriptedLlm::new(
+            [
+                ScriptedLlm::tool_call("c1", "memory_search", serde_json::json!({"query": "x"})),
+                ScriptedLlm::text("done"),
+            ]
+            .into_iter()
+            .chain((0..4).map(|_| ScriptedLlm::text(NOOP)))
+            .collect::<Vec<_>>(),
+        ));
+        let (core, _dir) = core_with(llm.clone());
+        let bot = new_bot(&core);
+        let p = channel_conv(&core, &bot, "c1", false);
+        tools::lists::set(
+            &core,
+            crate::scopes::ScopeRef::new(channel::SPEAKER, 7),
+            Some(&["web_fetch".into()]),
+        )
+        .unwrap();
+        send_channel_input(&core, p.thread_id, said("look it up"), Some(7)).unwrap();
+        let refused = "not available to the people who wrote";
+        eventually(|| {
+            texts(&core, p.thread_id)
+                .iter()
+                .any(|t| t.contains(refused))
+        })
+        .await;
+        let first = llm.seen.lock().unwrap()[0].clone();
+        let defined: Vec<&str> = first.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(
+            defined.contains(&"memory_search") && defined.contains(&"skill"),
+            "{defined:?}"
+        );
+    }
+
     /// Messages in a channel never cancel the running turn: they wait and go into the next turn together.
     #[tokio::test(flavor = "multi_thread")]
     async fn channel_messages_wait_for_the_turn_and_are_batched() {
