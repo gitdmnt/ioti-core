@@ -324,7 +324,7 @@ impl BotReport {
                         None => String::new(),
                     }
                 );
-                if crate::discord::in_discord(&self.core, self.bot_id) {
+                if crate::platform::away(&self.core, self.bot_id) {
                     out.push_str(
                         " The user is in Discord: the card is posted there with numbered questions and lettered \
                          options, and they may reply in words. When they do, see report {\"action\": \"list\"} for \
@@ -373,7 +373,7 @@ impl BotReport {
                 let form = e.form_id.ok_or_else(|| {
                     ToolOutput::error(format!("{REPORT} failed: report #{id} has no form"))
                 })?;
-                let f = forms::answer_from_discord(&self.core, self.bot_id, form, &a.answers)
+                let f = forms::answer_from_chat(&self.core, self.bot_id, form, &a.answers)
                     .map_err(|err| {
                         let mut text =
                             format!("{REPORT} failed: {err:#}. Nothing was recorded.");
@@ -575,7 +575,7 @@ impl AskUser {
                     f.id,
                     f.questions.len()
                 );
-                if crate::discord::in_discord(&self.core, self.bot_id) {
+                if crate::platform::away(&self.core, self.bot_id) {
                     out.push_str(
                         " The user is in Discord: the form is posted there with numbered questions and lettered \
                          options, and they may reply in words. When they do, see ask_user {\"action\": \"list\"} \
@@ -602,7 +602,7 @@ impl AskUser {
                          \"answer\", \"id\": {e}, ...}}."
                     )));
                 }
-                forms::answer_from_discord(&self.core, self.bot_id, id, &a.answers).map_err(|e| {
+                forms::answer_from_chat(&self.core, self.bot_id, id, &a.answers).map_err(|e| {
                     let mut text = format!("{ASK_USER} failed: {e:#}. Nothing was recorded.");
                     match forms::get(&self.core, id) {
                         Ok(f) if f.status == "open" => text.push_str(

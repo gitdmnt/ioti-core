@@ -209,7 +209,7 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
         .collect();
     crate::turns::drop_threads(core, &conversations);
     crate::tasks::abort_bot(core, id);
-    crate::discord::forget_bot(core, id);
+    crate::platform::bot_removed(core, id);
     let threads: Vec<i64> = core.db.with(|c| {
         let tx = c.transaction()?;
         let ids = tx

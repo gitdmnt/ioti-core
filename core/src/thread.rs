@@ -248,12 +248,13 @@ fn append(
     Ok(id)
 }
 
-/// Where the user last wrote in the thread and when: the newest user input typed by the user, in the app
-/// (`human`) or in Discord (`discord`). System inputs, routines and reports do not count.
+/// Where the user last wrote in the thread and when: the newest user input a person wrote, in the app (`human`)
+/// or on an entrance (its name, `discord`). Orchestrator messages, system inputs (routines, reports) and notes do
+/// not count.
 pub fn last_user_input(core: &Core, thread_id: i64) -> anyhow::Result<Option<(String, i64)>> {
     core.db.with(|c| {
         Ok(c.query_row(
-            "SELECT origin, created_at FROM events WHERE thread_id = ?1 AND origin IN ('human', 'discord') ORDER BY id DESC LIMIT 1",
+            "SELECT origin, created_at FROM events WHERE thread_id = ?1 AND origin NOT IN ('bot', 'system', 'note') ORDER BY id DESC LIMIT 1",
             [thread_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

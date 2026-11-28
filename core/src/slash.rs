@@ -296,7 +296,7 @@ pub async fn run(core: &Arc<Core>, cx: &CommandCx, b: Builtin, args: &str) -> an
 
 /// A message typed to the bot in the app: a built-in command runs (`Some`) in the bot's default conversation, `/tool`
 /// going to its thread, and anything else goes to the conversation, with the skill it invokes
-/// (`bots::send_user_message`). Discord does the same in `discord::take`.
+/// (`bots::send_user_message`). An entrance does the same in `platform::receive`.
 pub async fn submit(core: &Arc<Core>, bot_id: i64, text: String) -> anyhow::Result<Option<Done>> {
     if let Some((b, args)) = builtin(&text) {
         let bot = bots::get(core, bot_id)?;

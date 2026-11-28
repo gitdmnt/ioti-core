@@ -1,36 +1,29 @@
-//! OWNER: Discord. Two-way Discord: a bot with its own Discord bot token talks in Discord under its own
-//! name and avatar, in its main thread, as if the user typed in the app.
+//! OWNER: Discord. Discord's entrance (`platform::Platform`, design-platform-abstraction): a bot with its own
+//! Discord bot token talks in Discord under its own name and avatar.
 //!
 //! - Token: in the credential store (`AuthStore`: Keychain in release builds, auth.json in debug) as the
 //!   API key of provider `discord-bot-<bot id>`. Checked with Discord before it is stored.
 //! - `discord_bots` setting (UI): per bot id, `allowed_users` (Discord user ids; the application owner is
 //!   filled in when the token is saved), `server_mentions` (also answer an owner's @mention in a server channel;
 //!   DMs always work) and the public-server settings (`guilds`, `default_mode`, `channels`, `call_names`,
-//!   `member_dms`, `blocked_users`; `route` sorts each message, design-multi-speaker 6.2). Read per message, so
-//!   edits apply at once. Only the owner's main-conversation messages are taken so far; channels come with P7.
-//! - `discord_state` setting (internal, ids only): per bot, the channel the user last wrote from, the newest
-//!   message taken, whether the first DM was sent and the profile last synced.
+//!   `member_dms`, `blocked_users`). Read per message and handed to core as its `Audience`, so edits apply at once.
+//! - `discord_state` setting (internal, ids only): per bot, the newest message passed to core, whether the first DM
+//!   was sent and the profile last synced.
 //!
-//! In: a message from an allowed user (a DM, or a server message mentioning the bot) becomes a user input of
-//! the bot's thread with origin `discord`; images go along when the model takes images. Like a message typed
-//! in the app it interrupts the running turn and runs next.
-//! Out: the conversation answers where the user last wrote. After each turn, when the newest user input of
-//! the thread came from Discord, the final text goes to that channel, split to 2,000 characters (tool calls
-//! stay in the app; a typing indicator shows while the bot works). Images the reply shows (Markdown images
-//! of local files, images `image_generate` saved in the turn) go as attachments of the part showing them
-//! (`images`). Files the reply embeds (`![[path]]`) go in a code block, or attached when long (`embeds`).
-//! A report card (the explanation and its form) that opens while the conversation is here is posted as text with numbered questions and lettered options, and the user may answer in words;
-//! the bot records the answer with `report` answer, and a task's answer then goes to the task by itself. When
-//! the conversation moves here while reports are unanswered, a short note names them (`forms::discord_hint`);
-//! the bot fetches them with `report` list. A quick form (`ask_user`) is posted the same way, and the bot
-//! records its answer with `ask_user` answer.
+//! In: each message of a person (not of a bot, not the bot's own, a plain message or a reply, newer than the last
+//! one passed) becomes an `Incoming`: the text without the bot's mention, its attachments, whether it mentions or
+//! replies to the bot, the author's name, speaker (`speakers`) and roles. Core (`platform::receive`) sorts it.
+//! Out: what core sends (`Platform::send`) is split to 2,000 characters, each part with the images it shows
+//! (`images`), or sent as one Markdown file when it takes more than `MAX_PARTS` messages; nobody is pinged. The
+//! typing indicator shows while core says so.
 //! Connection: twilight-gateway keeps the session (heartbeats, resume, reconnects with backoff) and
 //! twilight-http waits out rate limits; sends retry network errors, 429 and 5xx. After a new session (app
-//! start, a long sleep) messages written in that channel meanwhile are fetched once (`catch_up`).
+//! start, a long sleep) messages written in the main conversation's channel meanwhile are fetched once
+//! (`catch_up`).
 
-mod embeds;
 mod images;
-pub(crate) mod speakers;
+pub mod roles;
+pub mod speakers;
 mod split;
 
 use std::collections::{HashMap, HashSet};
@@ -39,7 +32,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use ioti_router::{Content, StopReason};
+use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -51,7 +44,6 @@ use twilight_gateway::{
 use twilight_http::Client;
 use twilight_http::error::ErrorType;
 use twilight_http::response::Response;
-use twilight_model::channel::Attachment;
 use twilight_model::channel::Message as DMessage;
 use twilight_model::channel::message::{AllowedMentions, MessageType};
 use twilight_model::http::attachment::Attachment as Upload;
@@ -59,10 +51,12 @@ use twilight_model::id::Id;
 use twilight_model::id::marker::{ApplicationMarker, ChannelMarker, UserMarker};
 use twilight_model::oauth::Application;
 
-use crate::events::RecvError;
 use crate::i18n::{self, Lang, Msg};
-use crate::{Core, CoreEvent, bots, forms, now_ms, reports};
+use crate::platform::{self, Address, Audience, ChannelRule, Incoming, Mode, Outgoing, Platform};
+use crate::{Core, CoreEvent, bots, now_ms, reply};
 
+/// The entrance's name: `threads.platform`, `speakers.platform` and the origin of what it passes.
+pub const NAME: &str = "discord";
 pub const CONFIG_KEY: &str = "discord_bots";
 const STATE_KEY: &str = "discord_state";
 /// View Channels, Send Messages, Embed Links, Attach Files, Read Message History.
@@ -75,27 +69,11 @@ const CATCH_UP_LIMIT: u16 = 20;
 const CATCH_UP_MAX_AGE_MS: i64 = 12 * 3_600_000;
 /// A reply needing more messages than this goes as one Markdown file.
 const MAX_PARTS: usize = 8;
-const MAX_IMAGE_BYTES: u64 = 20 << 20;
-/// Size budget of one image passed to the model (resized and re-encoded to fit).
-const IMAGE_BUDGET: usize = 750 * 1024;
 const SEND_ATTEMPTS: u32 = 4;
 
 /// Credential store provider id holding the bot's Discord token.
 pub fn token_key(bot_id: i64) -> String {
     format!("discord-bot-{bot_id}")
-}
-
-/// What a public channel does with messages (design-multi-speaker 6.2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// Ignores everything.
-    Off,
-    /// Answers messages aimed at the bot.
-    #[default]
-    Mention,
-    /// Also reads the others, and answers some of them (`reply_rate`).
-    Listen,
 }
 
 /// Per-channel settings of a public server; what is missing falls back to the bot's defaults.
@@ -172,12 +150,37 @@ impl Default for BotConfig {
     }
 }
 
+impl BotConfig {
+    /// The settings as core reads them.
+    pub fn audience(&self) -> Audience {
+        Audience {
+            owners: self.owners.clone(),
+            blocked: self.blocked_users.clone(),
+            owner_mentions: self.server_mentions,
+            public_groups: self.guilds.clone(),
+            default_mode: self.default_mode,
+            channels: (self.channels.iter())
+                .map(|(id, c)| {
+                    let rule = ChannelRule {
+                        mode: c.mode,
+                        reply_rate: c.reply_rate,
+                    };
+                    (id.clone(), rule)
+                })
+                .collect(),
+            call_names: self.call_names.clone(),
+            member_dms: self.member_dms,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct BotState {
-    /// Where the user last wrote from: replies go there.
-    #[serde(default)]
+    /// Where the user last wrote from, before core kept it (`platform::main_reply_to`): copied there once and
+    /// dropped (`register`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     channel_id: Option<u64>,
-    /// The newest message taken (snowflakes grow with time, across channels).
+    /// The newest message passed to core (snowflakes grow with time, across channels).
     #[serde(default)]
     last_message_id: Option<u64>,
     #[serde(default)]
@@ -303,10 +306,54 @@ pub fn status(core: &Core, bot_id: i64) -> Status {
     }
 }
 
-/// Connects every bot that has a token, and announces forms and queued reports to Discord.
+/// Registers Discord's entrance and its scope kinds (`speaker`, `discord_role`) on a new Core, before any turn runs;
+/// moves the reply channel of the main conversations into core's keeping once. `start` connects.
+pub fn register(core: &Arc<Core>) {
+    platform::register(
+        core,
+        Arc::new(Discord {
+            core: Arc::downgrade(core),
+        }),
+    );
+    for kind in [
+        Arc::new(speakers::SpeakerScope) as Arc<dyn crate::scopes::ScopeKind>,
+        Arc::new(roles::RoleScope),
+    ] {
+        if let Err(e) = core.scopes.register(kind) {
+            tracing::warn!("discord: {e:#}");
+        }
+    }
+    let old: Vec<(i64, u64)> = (map::<BotState>(core, STATE_KEY).into_iter())
+        .filter_map(|(bot, s)| Some((bot.parse().ok()?, s.channel_id?)))
+        .collect();
+    for (bot_id, channel) in old {
+        if platform::main_reply_to(core, bot_id).is_none() {
+            let to = platform::ReplyTo {
+                platform: NAME.into(),
+                channel: address(bot_id, channel),
+            };
+            platform::set_main_reply_to(core, bot_id, Some(to));
+        }
+        edit_state(core, bot_id, |s| s.channel_id = None);
+    }
+}
+
+/// `threads.address` and the reply channel of a Discord channel: the connection (the bot) and the channel id.
+fn address(bot_id: i64, channel: u64) -> String {
+    format!("{bot_id}/{channel}")
+}
+
+/// The channel of an address (`address`).
+fn channel_of(to: &Address) -> anyhow::Result<Id<ChannelMarker>> {
+    let id = to.channel.rsplit('/').next().unwrap_or_default();
+    id.parse()
+        .ok()
+        .and_then(Id::new_checked)
+        .ok_or_else(|| anyhow::anyhow!("not a Discord channel: {}", to.channel))
+}
+
+/// Connects every bot that has a token.
 pub fn start(core: Arc<Core>) {
-    let events = core.events.subscribe();
-    core.spawn(watch(Arc::downgrade(&core), events));
     core.clone().spawn(async move {
         for bot in bots::list(&core).unwrap_or_default() {
             connect(&core, bot.id).await;
@@ -387,7 +434,7 @@ pub fn remove_token(core: &Core, bot_id: i64) -> anyhow::Result<()> {
 }
 
 /// The bot was deleted: drops its connection, token and settings.
-pub fn forget_bot(core: &Core, bot_id: i64) {
+fn forget_bot(core: &Core, bot_id: i64) {
     disconnect(core, bot_id);
     let r = core
         .auth
@@ -447,7 +494,8 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String) {
         | EventTypeFlags::RESUMED
         | EventTypeFlags::GUILD_CREATE
         | EventTypeFlags::GUILD_DELETE
-        | EventTypeFlags::MESSAGE_CREATE;
+        | EventTypeFlags::MESSAGE_CREATE
+        | EventTypeFlags::ROLE_DELETE;
     let mut guilds = HashSet::new();
     loop {
         let item = tokio::select! {
@@ -498,6 +546,8 @@ async fn run(core: Weak<Core>, live: Arc<Live>, token: String) {
             Event::MessageCreate(m) => {
                 let _ = live.inbox.send(vec![m.message]);
             }
+            // What is kept about the role, and its tool list, go with it (design-crate-split 5.7.4).
+            Event::RoleDelete(r) => roles::deleted(&core, r.role_id.get()),
             Event::GatewayClose(frame) => {
                 let fatal = matches!(shard.state(), ShardState::FatallyClosed);
                 let reason = frame.map(|f| close_reason(f.code));
@@ -613,14 +663,11 @@ async fn greet(core: &Arc<Core>, live: &Live) {
             lang,
         )
         .await?;
-        anyhow::Ok(channel.id)
+        anyhow::Ok(())
     }
     .await;
     match sent {
-        Ok(channel) => edit_state(core, live.bot_id, |s| {
-            s.greeted = true;
-            s.channel_id.get_or_insert(channel.get());
-        }),
+        Ok(_) => edit_state(core, live.bot_id, |s| s.greeted = true),
         Err(e) => {
             tracing::warn!("discord bot {} first DM: {e:#}", live.bot_id);
             set_status(core, live, |s| {
@@ -630,13 +677,19 @@ async fn greet(core: &Arc<Core>, live: &Live) {
     }
 }
 
-/// After a new session: messages written in the reply channel while the connection was down.
+/// After a new session: messages written in the main conversation's channel while the connection was down.
 async fn catch_up(core: &Arc<Core>, live: &Live) {
-    let st = state(core, live.bot_id);
-    let (Some(channel), Some(after)) = (
-        st.channel_id.and_then(Id::new_checked),
-        st.last_message_id.and_then(Id::new_checked),
-    ) else {
+    let channel = (platform::main_reply_to(core, live.bot_id))
+        .filter(|to| to.platform == NAME)
+        .and_then(|to| {
+            channel_of(&Address {
+                channel: to.channel,
+                reply_to: None,
+            })
+            .ok()
+        });
+    let after = state(core, live.bot_id).last_message_id;
+    let (Some(channel), Some(after)) = (channel, after.and_then(Id::new_checked)) else {
         return;
     };
     let fetched = async {
@@ -663,7 +716,7 @@ async fn catch_up(core: &Arc<Core>, live: &Live) {
 
 // ---- in ---------------------------------------------------------------------------------------------
 
-/// Takes messages in arrival order (image downloads must not reorder them).
+/// Passes messages in arrival order (image downloads must not reorder them).
 async fn inbox(core: Weak<Core>, live: Arc<Live>, mut rx: mpsc::UnboundedReceiver<Vec<DMessage>>) {
     while let Some(batch) = rx.recv().await {
         let Some(core) = core.upgrade() else { break };
@@ -674,205 +727,6 @@ async fn inbox(core: Weak<Core>, live: Arc<Live>, mut rx: mpsc::UnboundedReceive
             tracing::warn!("discord bot {} message: {e:#}", live.bot_id);
         }
     }
-}
-
-/// A channel: a server channel, or the DM of a non-owner (design-multi-speaker 2.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChannelKey {
-    pub guild_id: Option<u64>,
-    pub channel_id: u64,
-}
-
-/// Where a message goes (design-multi-speaker 6.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route {
-    Ignore,
-    /// The main conversation.
-    Main,
-    /// Starts a turn in the channel's conversation.
-    Channel {
-        channel: ChannelKey,
-        addressed: bool,
-    },
-    /// Only context of the channel.
-    Ambient(ChannelKey),
-}
-
-fn listed(list: &[String], id: u64) -> bool {
-    let id = id.to_string();
-    list.iter().any(|u| u.trim() == id)
-}
-
-fn is_blocked(cfg: &BotConfig, m: &DMessage) -> bool {
-    listed(&cfg.blocked_users, m.author.id.get())
-}
-
-/// The mode of a channel of a public server; None when the server is not public.
-fn channel_mode(cfg: &BotConfig, m: &DMessage) -> Option<Mode> {
-    let guild = m.guild_id?.to_string();
-    if !cfg.guilds.iter().any(|g| g.trim() == guild) {
-        return None;
-    }
-    let channel = cfg.channels.get(&m.channel_id.to_string());
-    Some(channel.and_then(|c| c.mode).unwrap_or(cfg.default_mode))
-}
-
-/// The bot's mention, a reply to the bot, or a message starting with one of its call names.
-fn addressed(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage) -> bool {
-    let Some(me) = me else { return false };
-    m.mentions.iter().any(|u| u.id == me)
-        || m.referenced_message
-            .as_ref()
-            .is_some_and(|r| r.author.id == me)
-        || cfg
-            .call_names
-            .iter()
-            .map(|n| n.trim())
-            .any(|n| !n.is_empty() && m.content.trim_start().starts_with(n))
-}
-
-const DEFAULT_REPLY_RATE: u8 = 30;
-
-/// `roll` is a number in 0..100 drawn for this message (`reply_rate` is compared with it).
-fn route(cfg: &BotConfig, me: Option<Id<UserMarker>>, m: &DMessage, roll: u8) -> Route {
-    if m.author.bot || Some(m.author.id) == me || is_blocked(cfg, m) {
-        return Route::Ignore;
-    }
-    if !matches!(m.kind, MessageType::Regular | MessageType::Reply) {
-        return Route::Ignore;
-    }
-    let owner = listed(&cfg.owners, m.author.id.get());
-    let Some(guild) = m.guild_id else {
-        let channel = ChannelKey {
-            guild_id: None,
-            channel_id: m.channel_id.get(),
-        };
-        return if owner {
-            Route::Main
-        } else if cfg.member_dms {
-            Route::Channel {
-                channel,
-                addressed: true,
-            }
-        } else {
-            Route::Ignore
-        };
-    };
-    let Some(mode) = channel_mode(cfg, m) else {
-        let mentioned = me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me));
-        return if owner && cfg.server_mentions && mentioned {
-            Route::Main
-        } else {
-            Route::Ignore
-        };
-    };
-    let channel = ChannelKey {
-        guild_id: Some(guild.get()),
-        channel_id: m.channel_id.get(),
-    };
-    let to_bot = addressed(cfg, me, m);
-    match mode {
-        Mode::Off => Route::Ignore,
-        _ if to_bot => Route::Channel {
-            channel,
-            addressed: true,
-        },
-        Mode::Mention => Route::Ignore,
-        Mode::Listen => {
-            let rate = cfg
-                .channels
-                .get(&m.channel_id.to_string())
-                .and_then(|c| c.reply_rate)
-                .unwrap_or(DEFAULT_REPLY_RATE);
-            if roll < rate {
-                Route::Channel {
-                    channel,
-                    addressed: false,
-                }
-            } else {
-                Route::Ambient(channel)
-            }
-        }
-    }
-}
-
-/// A message shown to the `DiscordHook`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HookMessage {
-    pub id: u64,
-    pub channel_id: u64,
-    /// None in a DM.
-    pub guild_id: Option<u64>,
-    pub author_id: u64,
-    pub author_name: String,
-    /// The text as written, the bot's mention included.
-    pub content: String,
-    pub mentions_bot: bool,
-    /// The channel's mode when its server is public (`guilds`); None in a DM or another server. The hook may
-    /// leave `Off` channels alone.
-    pub mode: Option<Mode>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum HookResult {
-    /// Goes on as usual.
-    Pass,
-    /// The hook dealt with it: the message reaches neither the thread nor any buffer. `Some` is sent to the same
-    /// channel through the normal send path.
-    Handled(Option<String>),
-}
-
-/// Sees each message of a person before the channel's mode and the owner list are looked at (so it works in
-/// any channel, mentioned or not), after the messages of bots, of the bot itself and of `blocked_users` are
-/// dropped. Set once
-/// with `set_hook`. Runs on the inbox task: keep it short.
-pub trait DiscordHook: Send + Sync {
-    fn on_message(&self, bot_id: i64, msg: &HookMessage) -> HookResult;
-}
-
-/// Installs the hook (the first call wins). The ioti app installs none.
-pub fn set_hook(core: &Core, hook: Arc<dyn DiscordHook>) {
-    let _ = core.discord_hook.set(hook);
-}
-
-/// Some(reply) when the hook handled `m`.
-fn hooked(
-    core: &Core,
-    cfg: &BotConfig,
-    bot_id: i64,
-    me: Option<Id<UserMarker>>,
-    m: &DMessage,
-) -> Option<Option<String>> {
-    let hook = core.discord_hook.get()?;
-    if m.author.bot
-        || Some(m.author.id) == me
-        || !matches!(m.kind, MessageType::Regular | MessageType::Reply)
-    {
-        return None;
-    }
-    let msg = HookMessage {
-        id: m.id.get(),
-        channel_id: m.channel_id.get(),
-        guild_id: m.guild_id.map(|g| g.get()),
-        author_id: m.author.id.get(),
-        author_name: m.author.name.clone(),
-        content: m.content.clone(),
-        mentions_bot: me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me)),
-        mode: channel_mode(cfg, m),
-    };
-    match hook.on_message(bot_id, &msg) {
-        HookResult::Pass => None,
-        HookResult::Handled(reply) => Some(reply),
-    }
-}
-
-/// Sends `text` to a channel as the bot, like any reply (split, nobody pinged). For the hook's own replies
-/// and for later messages (a timer, a jail release).
-pub async fn send_to(core: &Core, bot_id: i64, channel_id: u64, text: &str) -> anyhow::Result<()> {
-    let live = live(core, bot_id)
-        .ok_or_else(|| anyhow::anyhow!("bot {bot_id} is not connected to Discord"))?;
-    let channel = Id::new_checked(channel_id).ok_or_else(|| anyhow::anyhow!("bad channel id"))?;
-    send_text(&live, channel, text, i18n::lang(core)).await
 }
 
 /// The text without the bot's own mention.
@@ -886,168 +740,175 @@ fn clean_text(m: &DMessage, me: Option<Id<UserMarker>>) -> String {
     text.trim().to_string()
 }
 
-fn is_image(a: &Attachment) -> bool {
-    match &a.content_type {
-        Some(t) => t.starts_with("image/"),
-        None => {
-            let name = a.filename.to_ascii_lowercase();
-            [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-                .iter()
-                .any(|e| name.ends_with(e))
-        }
+/// A message core may see: a person's (not a bot's, not the bot's own), a plain message or a reply.
+fn passes(m: &DMessage, me: Option<Id<UserMarker>>) -> bool {
+    !m.author.bot
+        && Some(m.author.id) != me
+        && matches!(m.kind, MessageType::Regular | MessageType::Reply)
+}
+
+/// `m` as core takes it, from `speaker` (the speaker table's id, 0 when not registered).
+fn incoming(bot_id: i64, me: Option<Id<UserMarker>>, m: &DMessage, speaker: i64) -> Incoming {
+    let mentioned = me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me));
+    let reply_to_bot = (m.referenced_message.as_ref()).is_some_and(|r| Some(r.author.id) == me);
+    let nick = m.member.as_ref().and_then(|p| p.nick.clone());
+    let name = (nick.or_else(|| m.author.global_name.clone()))
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| m.author.name.clone());
+    Incoming {
+        id: m.id.to_string(),
+        at_ms: m.timestamp.as_micros() / 1000,
+        channel: platform::ChannelRef {
+            group: m.guild_id.map(|g| g.to_string()),
+            id: m.channel_id.to_string(),
+            address: address(bot_id, m.channel_id.get()),
+            parent: None,
+            name: String::new(),
+        },
+        author: platform::Author {
+            id: m.author.id.to_string(),
+            name,
+            speaker,
+            roles: roles::of(m),
+        },
+        text: clean_text(m, me),
+        attachments: (m.attachments.iter())
+            .map(|a| platform::Attachment {
+                name: a.filename.clone(),
+                mime: a.content_type.clone(),
+                size: a.size,
+                url: a.url.clone(),
+            })
+            .collect(),
+        mentioned,
+        reply_to_bot,
     }
 }
 
-async fn fetch_image(a: &Attachment) -> Option<Content> {
-    if a.size > MAX_IMAGE_BYTES {
-        return None;
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .ok()?;
-    let resp = client
-        .get(&a.url)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let bytes = resp.bytes().await.ok()?;
-    let img = tokio::task::spawn_blocking(move || {
-        ioti_web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET)
-    })
-    .await
-    .ok()??;
-    Some(Content::Image {
-        mime_type: img.mime_type,
-        data: base64::engine::general_purpose::STANDARD.encode(img.buffer),
-    })
+/// Whether the author goes in the speaker table: someone a conversation can hear (a DM, a public server, or a
+/// message to the bot). The others of the servers the bot is in are not written down.
+fn heard(cfg: &BotConfig, m: &Incoming) -> bool {
+    m.mentioned
+        || m.reply_to_bot
+        || m.channel
+            .group
+            .as_ref()
+            .is_none_or(|g| cfg.guilds.iter().any(|p| p.trim() == g))
 }
 
+/// Passes the new messages of a person to core, noting the newest so a reconnect does not pass them again.
 async fn take(core: &Arc<Core>, live: &Arc<Live>, batch: Vec<DMessage>) -> anyhow::Result<()> {
     let cfg = config(core, live.bot_id);
     let me = *live.me.lock().unwrap();
     let seen = state(core, live.bot_id).last_message_id.unwrap_or(0);
-    let bot = bots::get(core, live.bot_id)?;
-    let images_ok =
-        (core.catalog.get(&bot.model)).is_some_and(|m| m.input.iter().any(|i| i == "image"));
-    let mut content = Vec::new();
-    let mut commands = Vec::new();
-    let (mut skipped, mut last) = (0, None);
-    let mut handled = 0;
+    let mut passed = Vec::new();
+    let mut newest = None;
     for m in &batch {
-        if m.id.get() <= seen {
+        if m.id.get() <= seen || !passes(m, me) {
             continue;
         }
-        // The hook sees every message of a person, before the channel's mode and the allow list.
-        if is_blocked(&cfg, m) {
-            continue;
-        }
-        if let Some(reply) = hooked(core, &cfg, live.bot_id, me, m) {
-            handled = handled.max(m.id.get());
-            if let Some(text) = reply {
-                let lang = i18n::lang(core);
-                if let Err(e) = send_text(live, m.channel_id, &text, lang).await {
-                    tracing::warn!("discord bot {} hook reply: {e:#}", live.bot_id);
+        newest = newest.max(Some(m.id.get()));
+        let mut msg = incoming(live.bot_id, me, m, 0);
+        if heard(&cfg, &msg) {
+            match speakers::register(core, &msg.author.id, &msg.author.name) {
+                Ok(id) => {
+                    msg.author.speaker = id;
+                    roles::seen(core, id, &msg.author.roles);
                 }
-            }
-            continue;
-        }
-        // Channels (`Channel`, `Ambient`) are not connected yet (P7, P8).
-        if route(&cfg, me, m, rand::random_range(0..100)) != Route::Main {
-            continue;
-        }
-        last = Some(m);
-        let text = clean_text(m, me);
-        // A built-in command (`/compact`, slash.rs) runs on its own and is answered here; it is not a message.
-        if let Some((b, args)) = crate::slash::builtin(&text) {
-            commands.push((b, args.to_string(), m.channel_id));
-            continue;
-        }
-        if !text.is_empty() {
-            content.push(Content::Text { text });
-        }
-        for a in &m.attachments {
-            if !is_image(a) {
-                // Signed CDN links stay readable for about a day; the bot can fetch them.
-                content.push(Content::Text {
-                    text: format!("[attachment {} ({} bytes)] {}", a.filename, a.size, a.url),
-                });
-            } else if !images_ok {
-                skipped += 1;
-            } else {
-                match fetch_image(a).await {
-                    Some(img) => content.push(img),
-                    None => skipped += 1,
-                }
+                Err(e) => tracing::warn!("discord speaker {}: {e:#}", msg.author.id),
             }
         }
+        passed.push(msg);
     }
-    if handled > 0 {
-        // Handled messages are not taken again after a reconnect (`catch_up`), but they do not move the reply channel.
+    if newest.is_some() {
         edit_state(core, live.bot_id, |s| {
-            s.last_message_id = s.last_message_id.max(Some(handled));
+            s.last_message_id = s.last_message_id.max(newest);
         });
     }
-    let Some(last) = last else { return Ok(()) };
-    let channel = last.channel_id;
-    edit_state(core, live.bot_id, |s| {
-        s.channel_id = Some(channel.get());
-        s.last_message_id = s.last_message_id.max(Some(last.id.get()));
-    });
-    let lang = i18n::lang(core);
-    if skipped > 0 {
-        let notice = Msg::DiscordImagesSkipped {
-            n: skipped,
-            unsupported: !images_ok,
-        }
-        .text(lang);
-        if let Err(e) = send_text(live, channel, &notice, lang).await {
-            tracing::warn!("discord bot {} notice: {e:#}", live.bot_id);
-        }
-    }
-    for (b, args, channel) in commands {
-        let (core, live) = (core.clone(), live.clone());
-        // The owner's message to the default conversation (`Route::Main`): `/tool` goes to its thread.
-        let cx = crate::slash::CommandCx::owner_in(bot.thread_id);
-        tokio::spawn(async move {
-            let text = if b.app_only() {
-                Msg::SlashAppOnly { name: b.name() }.text(lang)
-            } else {
-                match crate::slash::run(&core, &cx, b, &args).await {
-                    Ok(done) => crate::slash::done_text(&done, lang),
-                    Err(e) => format!("/{}: {e:#}", b.name()),
-                }
-            };
-            if let Err(e) = send_text(&live, channel, &text, lang).await {
-                tracing::warn!("discord bot {} command answer: {e:#}", live.bot_id);
-            }
-        });
-    }
-    if content.is_empty() {
+    if passed.is_empty() {
         return Ok(());
     }
-    start_typing(core, live, channel);
-    if let Err(e) = bots::send_user_input(core, live.bot_id, content, "discord") {
-        stop_typing(live);
-        // A skill that is not there or switched off (`/skill:<name>`): say so where the user wrote.
-        if let Err(e) = send_text(live, channel, &format!("{e:#}"), lang).await {
-            tracing::warn!("discord bot {} notice: {e:#}", live.bot_id);
-        }
-        return Err(e);
-    }
-    Ok(())
+    platform::receive(core, live.bot_id, NAME, passed).await
 }
 
+// ---- the entrance -----------------------------------------------------------------------------------
+
+/// Discord's `Platform`: one per Core, the bot an argument.
+struct Discord {
+    core: Weak<Core>,
+}
+
+impl Platform for Discord {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn audience(&self, bot_id: i64) -> Audience {
+        match self.core.upgrade() {
+            Some(core) => config(&core, bot_id).audience(),
+            None => Audience::default(),
+        }
+    }
+
+    fn channel_tools(&self) -> &'static [&'static str] {
+        CHANNEL_DEFAULT
+    }
+
+    fn online(&self, bot_id: i64) -> bool {
+        self.core
+            .upgrade()
+            .is_some_and(|core| live(&core, bot_id).is_some())
+    }
+
+    fn send<'a>(
+        &'a self,
+        bot_id: i64,
+        to: &'a Address,
+        out: Outgoing,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let core = (self.core.upgrade()).ok_or_else(|| anyhow::anyhow!("the Core is gone"))?;
+            let live = live(&core, bot_id)
+                .ok_or_else(|| anyhow::anyhow!("bot {bot_id} is not connected to Discord"))?;
+            send_reply(&live, channel_of(to)?, out, i18n::lang(&core)).await
+        })
+    }
+
+    fn typing(&self, bot_id: i64, at: &Address, on: bool) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let Some(live) = live(&core, bot_id) else {
+            return;
+        };
+        match (on, channel_of(at)) {
+            (true, Ok(channel)) => start_typing(&core, &live, channel),
+            (true, Err(e)) => tracing::warn!("discord typing: {e:#}"),
+            (false, _) => stop_typing(&live),
+        }
+    }
+
+    fn bot_changed(&self, bot_id: i64) {
+        if let Some(core) = self.core.upgrade() {
+            bot_updated(&core, bot_id);
+        }
+    }
+
+    fn bot_removed(&self, bot_id: i64) {
+        if let Some(core) = self.core.upgrade() {
+            forget_bot(&core, bot_id);
+        }
+    }
+}
+
+/// Shows the typing indicator in `channel` until core stops it (`Platform::typing`), at most `TYPING_MAX`.
 fn start_typing(core: &Arc<Core>, live: &Arc<Live>, channel: Id<ChannelMarker>) {
     let token = CancellationToken::new();
     if let Some(old) = live.typing.lock().unwrap().replace(token.clone()) {
         old.cancel();
     }
-    let rt = core.clone();
-    let (core, live) = (Arc::downgrade(core), live.clone());
-    rt.spawn(async move {
+    let live = live.clone();
+    core.spawn(async move {
         let started = Instant::now();
         while started.elapsed() < TYPING_MAX && !token.is_cancelled() {
             let _ = live.http.create_typing_trigger(channel).await;
@@ -1055,17 +916,9 @@ fn start_typing(core: &Arc<Core>, live: &Arc<Live>, channel: Id<ChannelMarker>) 
                 _ = token.cancelled() => break,
                 _ = tokio::time::sleep(TYPING_EVERY) => {}
             }
-            // The turn ended without a reply here (stopped in the app, or it never started).
-            let Some(core) = core.upgrade() else { break };
-            let idle = bots::get(&core, live.bot_id)
-                .is_ok_and(|b| matches!(b.status.as_str(), "idle" | "blocked"));
-            if idle && started.elapsed() > Duration::from_secs(20) {
-                break;
-            }
         }
     });
 }
-
 fn stop_typing(live: &Live) {
     if let Some(t) = live.typing.lock().unwrap().take() {
         t.cancel();
@@ -1074,176 +927,6 @@ fn stop_typing(live: &Live) {
 
 // ---- out --------------------------------------------------------------------------------------------
 
-/// Where the conversation answers: the channel the user last wrote from, when the newest user input of
-/// the bot's thread came from Discord (a message typed in the app takes the conversation back).
-fn reply_channel(core: &Core, bot_id: i64) -> Option<Id<ChannelMarker>> {
-    let bot = bots::get(core, bot_id).ok()?;
-    let (origin, _) = crate::thread::last_user_input(core, bot.thread_id).ok()??;
-    if origin != "discord" {
-        return None;
-    }
-    state(core, bot_id).channel_id.and_then(Id::new_checked)
-}
-
-/// The conversation is in Discord now: the bot is connected and the user last wrote there.
-pub fn in_discord(core: &Core, bot_id: i64) -> bool {
-    live(core, bot_id).is_some() && reply_channel(core, bot_id).is_some()
-}
-
-/// A turn of the bot ended (`None`: it failed before running; `turn` = its messages, for the images
-/// `image_generate` saved). Sends its final text, with the images it shows, to Discord when the
-/// conversation is there; an aborted turn sends nothing (the next one answers).
-pub fn turn_ended(
-    core: &Arc<Core>,
-    bot_id: i64,
-    result: Option<(&str, StopReason)>,
-    turn: &[ioti_router::Message],
-) {
-    let Some(live) = live(core, bot_id) else {
-        return;
-    };
-    let lang = i18n::lang(core);
-    let failed = || Msg::DiscordTurnFailed.text(lang);
-    let text = match result {
-        Some((_, StopReason::Aborted)) => return,
-        Some((answer, StopReason::Error)) if !answer.trim().is_empty() => {
-            format!("{}\n\n{}", answer.trim(), failed())
-        }
-        Some((_, StopReason::Error)) | None => failed(),
-        Some((answer, _)) => answer.trim().to_string(),
-    };
-    stop_typing(&live);
-    let Ok(bot) = bots::get(core, bot_id) else {
-        return;
-    };
-    let roots = images::Roots {
-        cwd: core.data_dir.join("bots").join(bot_id.to_string()),
-        outputs: crate::agent::spill_dir(core, bot.thread_id),
-    };
-    let generated = images::generated(turn, &roots.outputs);
-    if text.is_empty() && generated.is_empty() {
-        return;
-    }
-    let core = core.clone();
-    core.clone().spawn(async move {
-        let Some(channel) = reply_channel(&core, bot_id) else {
-            return;
-        };
-        let reply =
-            tokio::task::spawn_blocking(move || images::prepare(&text, &generated, &roots, lang))
-                .await;
-        let reply = match reply {
-            Ok(r) => r,
-            Err(e) => return tracing::warn!("discord bot {bot_id} reply images: {e}"),
-        };
-        if let Err(e) = send_reply(&live, channel, &reply, lang).await {
-            tracing::warn!("discord bot {bot_id} reply: {e:#}");
-        }
-    });
-}
-
-/// Posts new report cards (explanation and form) and quick forms (`ask_user`) where the conversation is,
-/// once each.
-async fn watch(core: Weak<Core>, mut rx: crate::events::Receiver) {
-    let mut told = HashSet::new();
-    loop {
-        let event = match rx.recv().await {
-            Ok(e) => e,
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => break,
-        };
-        let Some(core) = core.upgrade() else { break };
-        let (bot_id, notice) = match event {
-            CoreEvent::ReportChanged {
-                report_id,
-                bot_id,
-                status,
-            } if status == "queued" && told.insert(report_id) => {
-                (bot_id, report_notice(&core, report_id))
-            }
-            CoreEvent::FormChanged {
-                form_id,
-                bot_id,
-                status,
-            } if status == "open" && told.insert(-form_id) => (bot_id, form_notice(&core, form_id)),
-            _ => continue,
-        };
-        let (Some(live), Some(notice)) = (live(&core, bot_id), notice) else {
-            continue;
-        };
-        let Some(channel) = reply_channel(&core, bot_id) else {
-            continue;
-        };
-        let lang = i18n::lang(&core);
-        tokio::spawn(async move {
-            if let Err(e) = send_text(&live, channel, &notice, lang).await {
-                tracing::warn!("discord bot {bot_id} notice: {e:#}");
-            }
-        });
-    }
-}
-
-/// The numbered questions with lettered options, then how to answer in words.
-fn form_questions(f: &forms::Form, lang: Lang) -> String {
-    let mut s = String::new();
-    for (i, q) in f.questions.iter().enumerate() {
-        s.push_str(&format!("\n\n**{}.** {}", i + 1, q.question.trim()));
-        if q.multi && !q.options.is_empty() {
-            s.push_str(&Msg::DiscordMulti.text(lang));
-        }
-        for (n, o) in q.options.iter().enumerate() {
-            s.push_str(&format!("\n  {}) {o}", forms::option_letter(n)));
-            if q.recommended.as_ref() == Some(o) {
-                s.push_str(&Msg::DiscordRecommended.text(lang));
-            }
-        }
-    }
-    s.push_str("\n\n");
-    s.push_str(&Msg::DiscordFormFooter.text(lang));
-    s
-}
-
-/// The report card as Discord shows it: where it comes from, the task's explanation, then its form's
-/// questions numbered and lettered (the same labels the bot reads in `forms::render_unanswered`, so "1はB"
-/// means the same to both), then how to answer in words.
-fn report_notice(core: &Core, report_id: i64) -> Option<String> {
-    let e = reports::get(core, report_id).ok()?;
-    let f = forms::get(core, e.form_id?).ok()?;
-    Some(render_card_notice(&e, &f, i18n::lang(core)))
-}
-
-/// A quick form as Discord shows it: its heading, then the questions as a report card shows them. None for a
-/// report's form (its card is posted instead).
-fn form_notice(core: &Core, form_id: i64) -> Option<String> {
-    let f = forms::get(core, form_id)
-        .ok()
-        .filter(|f| f.entry_id.is_none())?;
-    let lang = i18n::lang(core);
-    let mut s = Msg::DiscordFormWaiting {
-        id: f.id,
-        title: &f.title,
-    }
-    .text(lang);
-    s.push_str(&form_questions(&f, lang));
-    Some(s)
-}
-
-pub(crate) fn render_card_notice(e: &reports::Entry, f: &forms::Form, lang: Lang) -> String {
-    let task = e.task_id.map(|id| match &e.task_title {
-        Some(title) => format!("#{id} {title}"),
-        None => format!("#{id}"),
-    });
-    let mut s = Msg::DiscordReportWaiting {
-        id: e.id,
-        task: task.as_deref(),
-    }
-    .text(lang);
-    s.push_str("\n\n");
-    s.push_str(e.body.card_text().trim());
-    s.push_str(&form_questions(f, lang));
-    s
-}
-
 /// Sends `text` (no images) as one reply, see `send_reply`.
 async fn send_text(
     live: &Live,
@@ -1251,11 +934,11 @@ async fn send_text(
     text: &str,
     lang: Lang,
 ) -> anyhow::Result<()> {
-    let reply = images::Reply {
-        text: images::unmark(text),
-        images: Vec::new(),
+    let out = Outgoing {
+        text: reply::unmark(text),
+        files: Vec::new(),
     };
-    send_reply(live, channel, &reply, lang).await
+    send_reply(live, channel, out, lang).await
 }
 
 /// Sends a reply: parts of at most 2,000 characters, each with the images it shows, or one Markdown file
@@ -1264,23 +947,24 @@ async fn send_text(
 async fn send_reply(
     live: &Live,
     channel: Id<ChannelMarker>,
-    reply: &images::Reply,
+    out: Outgoing,
     lang: Lang,
 ) -> anyhow::Result<()> {
     let _g = live.send.lock().await;
-    let parts = images::parts(&reply.text, split::LIMIT);
-    let mut lost = 0;
+    let parts = images::parts(&out.text, split::LIMIT);
+    let files = images::fitted(out.files);
+    let mut lost = files.iter().filter(|f| f.is_none()).count();
     if parts.len() > MAX_PARTS {
         let caption = Msg::DiscordLongReply.text(lang);
         let file = vec![Upload::from_bytes(
             "reply.md".into(),
-            images::unmark(&reply.text).into_bytes(),
+            reply::unmark(&out.text).into_bytes(),
             1,
         )];
         match create(live, channel, &caption, file).await {
             Ok(()) => {
-                let all: Vec<usize> = (0..reply.images.len()).collect();
-                lost += send_part(live, channel, "", &all, &reply.images).await?;
+                let all: Vec<usize> = (0..files.len()).collect();
+                lost += send_part(live, channel, "", &all, &files).await?;
                 return images_lost(live, channel, lost, lang).await;
             }
             // No Attach Files permission in a server channel: fall back to messages.
@@ -1288,21 +972,25 @@ async fn send_reply(
         }
     }
     for p in &parts {
-        lost += send_part(live, channel, &p.content, &p.images, &reply.images).await?;
+        lost += send_part(live, channel, &p.content, &p.images, &files).await?;
     }
     images_lost(live, channel, lost, lang).await
 }
 
 /// One part of a reply: its text with the first batch of its images, further batches after it. A batch
-/// Discord refuses is dropped (the text is sent alone); returns how many images were dropped.
+/// Discord refuses is dropped (the text is sent alone); returns how many images were dropped. Images that
+/// could not be made to fit (None) are counted by the caller.
 async fn send_part(
     live: &Live,
     channel: Id<ChannelMarker>,
     content: &str,
     which: &[usize],
-    all: &[images::Image],
+    all: &[Option<platform::File>],
 ) -> anyhow::Result<usize> {
-    let sizes: Vec<usize> = which.iter().map(|&i| all[i].data.len()).collect();
+    let which: Vec<&platform::File> = (which.iter())
+        .filter_map(|&i| all.get(i).and_then(Option::as_ref))
+        .collect();
+    let sizes: Vec<usize> = which.iter().map(|f| f.data.len()).collect();
     let batches = images::batches(&sizes);
     if batches.is_empty() {
         if !content.is_empty() {
@@ -1315,8 +1003,8 @@ async fn send_part(
         let text = if n == 0 { content } else { "" };
         let files = (batch.iter().enumerate())
             .map(|(k, &b)| {
-                let img = &all[which[b]];
-                Upload::from_bytes(img.name.clone(), img.data.clone(), k as u64 + 1)
+                let f = which[b];
+                Upload::from_bytes(f.name.clone(), f.data.clone(), k as u64 + 1)
             })
             .collect();
         if let Err(e) = create(live, channel, text, files).await {

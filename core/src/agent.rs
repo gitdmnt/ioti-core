@@ -965,14 +965,31 @@ pub(crate) mod testutil {
         .collect()
     }
 
+    /// The tools a Discord channel starts with (ioti-discord's `CHANNEL_DEFAULT`), for core's tests.
+    pub const CHANNEL_TOOLS: &[&str] = &[
+        "memory_add",
+        "memory_get",
+        "memory_remove",
+        "memory_search",
+        "memory_update",
+        "skill",
+        "web_fetch",
+        "web_search",
+    ];
+
+    /// `CHANNEL_TOOLS` as `thread::ensure_channel` takes it.
+    pub fn channel_tools() -> Vec<String> {
+        CHANNEL_TOOLS.iter().map(|s| s.to_string()).collect()
+    }
+
     /// The bot's conversation in Discord channel `id` (`#general`, on the bot's connection) with the tools a
-    /// Discord channel starts with (`discord::CHANNEL_DEFAULT`).
+    /// Discord channel starts with (`CHANNEL_TOOLS`).
     pub fn channel(core: &Core, bot_id: i64, id: &str) -> crate::bots::Conversation {
         let t = crate::bots::ensure_channel(
             core,
             bot_id,
             &discord_channel(&format!("{bot_id}/{id}")),
-            &crate::discord::channel_default(),
+            &channel_tools(),
         )
         .unwrap();
         crate::bots::conversation(core, t).unwrap().unwrap()
@@ -989,12 +1006,7 @@ pub(crate) mod testutil {
 
     /// A conversation of a core-only test in Discord channel `address` with the tools a Discord channel starts with.
     pub fn channel_thread(core: &Core, address: &str) -> i64 {
-        crate::thread::ensure_channel(
-            core,
-            &discord_channel(address),
-            &crate::discord::channel_default(),
-        )
-        .unwrap()
+        crate::thread::ensure_channel(core, &discord_channel(address), &channel_tools()).unwrap()
     }
 
     /// `ScriptedLlm`, except that the first `hang` requests stream nothing until cancelled (not recorded in `seen`).

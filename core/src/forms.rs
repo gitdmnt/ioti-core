@@ -15,18 +15,20 @@
 //! An open form is just unanswered questions, not bound to where it was shown. Discord has no form: a report
 //! card or quick form posted there shows numbered questions and lettered options (`discord.rs`), and the user
 //! replies in words. When the conversation moves to Discord while forms are unanswered, a short note beside
-//! the message names them (`discord_hint`); the bot fetches them with `report` or `ask_user` list
+//! the message names them (`chat_hint`); the bot fetches them with `report` or `ask_user` list
 //! (`render_unanswered`), and records a reply that answers one with `report` answer (a report) or `ask_user`
-//! answer (a quick form) (`answer_from_discord`), which is the app's answer with `answered_via = discord`. The
+//! answer (a quick form) (`answer_from_chat`), which is the app's answer with `answered_via = discord`. The
 //! bot may do so only while the newest user message came from Discord after the form was shown; a partial
 //! answer records nothing (the bot asks about the rest), and the first answer wins as in the app.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Weak};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::i18n::{self, Msg};
+use crate::events::RecvError;
+use crate::i18n::{self, Lang, Msg};
 use crate::{Core, CoreEvent, bots, notify, now_ms, reports, thread};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -471,7 +473,7 @@ fn answer_via(
 /// `id` (a report's or a quick form). Allowed only while the newest user message of the bot's thread came from Discord and
 /// was written after the form was shown, so a bot cannot answer a form on its own. Otherwise the same as the
 /// app's answer.
-pub fn answer_from_discord(
+pub fn answer_from_chat(
     core: &Arc<Core>,
     bot_id: i64,
     id: i64,
@@ -484,8 +486,10 @@ pub fn answer_from_discord(
     }
     let thread_id = bots::get(core, bot_id)?.thread_id;
     match thread::last_user_input(core, thread_id)? {
-        Some((origin, at)) if origin == "discord" && at >= f.created_at => {}
-        Some((origin, _)) if origin == "discord" => anyhow::bail!(
+        Some((origin, at)) if origin != "human" && at >= f.created_at => {
+            answer_via(core, id, answers, Some(&origin))
+        }
+        Some((origin, _)) if origin != "human" => anyhow::bail!(
             "the user's last Discord message is older than form #{id}, so it cannot be its answer; \
              only record what the user wrote in Discord after the form was shown"
         ),
@@ -494,7 +498,6 @@ pub fn answer_from_discord(
              Discord, the user answers in the app themselves"
         ),
     }
-    answer_via(core, id, answers, Some("discord"))
 }
 
 /// The form's questions with their options lettered as the Discord notice shows them.
@@ -565,7 +568,7 @@ pub fn render_unanswered(open: &[Form]) -> String {
 /// The short note beside the user's Discord message when the conversation moves there (the user wrote in
 /// the app before, or never) while the bot has unanswered forms: which forms, and that `report` list
 /// shows them. `None` without unanswered forms.
-pub fn discord_hint(core: &Core, bot_id: i64) -> Option<String> {
+pub fn chat_hint(core: &Core, bot_id: i64) -> Option<String> {
     let open = list(core, Some(bot_id)).ok()?;
     if open.is_empty() {
         return None;
@@ -613,6 +616,112 @@ fn changed(core: &Core, form_id: i64, bot_id: i64, status: &str) {
     if let Err(e) = notify::refresh_badge(core) {
         tracing::warn!("badge refresh failed: {e:#}");
     }
+}
+
+// ---- in the chat -------------------------------------------------------------------------------------
+
+/// Posts new report cards (explanation and form) and quick forms (`ask_user`) where the bot's main conversation is
+/// while it is on an entrance (`platform::main_address`), once each. `app::register` starts it.
+pub(crate) fn post_in_chat(core: &Arc<Core>) {
+    let rx = core.events.subscribe();
+    core.spawn(post_loop(Arc::downgrade(core), rx));
+}
+
+async fn post_loop(core: Weak<Core>, mut rx: crate::events::Receiver) {
+    let mut told = HashSet::new();
+    loop {
+        let event = match rx.recv().await {
+            Ok(e) => e,
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => break,
+        };
+        let Some(core) = core.upgrade() else { break };
+        let (bot_id, notice) = match event {
+            CoreEvent::ReportChanged {
+                report_id,
+                bot_id,
+                status,
+            } if status == "queued" && told.insert(report_id) => {
+                (bot_id, report_notice(&core, report_id))
+            }
+            CoreEvent::FormChanged {
+                form_id,
+                bot_id,
+                status,
+            } if status == "open" && told.insert(-form_id) => (bot_id, form_notice(&core, form_id)),
+            _ => continue,
+        };
+        let (Some((platform, at)), Some(notice)) =
+            (crate::platform::main_address(&core, bot_id), notice)
+        else {
+            continue;
+        };
+        tokio::spawn(async move {
+            let sent = crate::platform::send_text(&core, bot_id, platform, &at, &notice).await;
+            if let Err(e) = sent {
+                tracing::warn!("{platform} bot {bot_id} notice: {e:#}");
+            }
+        });
+    }
+}
+
+/// The numbered questions with lettered options, then how to answer in words.
+fn form_questions(f: &Form, lang: Lang) -> String {
+    let mut s = String::new();
+    for (i, q) in f.questions.iter().enumerate() {
+        s.push_str(&format!("\n\n**{}.** {}", i + 1, q.question.trim()));
+        if q.multi && !q.options.is_empty() {
+            s.push_str(&Msg::DiscordMulti.text(lang));
+        }
+        for (n, o) in q.options.iter().enumerate() {
+            s.push_str(&format!("\n  {}) {o}", option_letter(n)));
+            if q.recommended.as_ref() == Some(o) {
+                s.push_str(&Msg::DiscordRecommended.text(lang));
+            }
+        }
+    }
+    s.push_str("\n\n");
+    s.push_str(&Msg::DiscordFormFooter.text(lang));
+    s
+}
+
+/// The report card as Discord shows it: where it comes from, the task's explanation, then its form's
+/// questions numbered and lettered (the same labels the bot reads in `forms::render_unanswered`, so "1はB"
+/// means the same to both), then how to answer in words.
+fn report_notice(core: &Core, report_id: i64) -> Option<String> {
+    let e = reports::get(core, report_id).ok()?;
+    let f = get(core, e.form_id?).ok()?;
+    Some(render_card_notice(&e, &f, i18n::lang(core)))
+}
+
+/// A quick form as Discord shows it: its heading, then the questions as a report card shows them. None for a
+/// report's form (its card is posted instead).
+fn form_notice(core: &Core, form_id: i64) -> Option<String> {
+    let f = get(core, form_id).ok().filter(|f| f.entry_id.is_none())?;
+    let lang = i18n::lang(core);
+    let mut s = Msg::DiscordFormWaiting {
+        id: f.id,
+        title: &f.title,
+    }
+    .text(lang);
+    s.push_str(&form_questions(&f, lang));
+    Some(s)
+}
+
+pub(crate) fn render_card_notice(e: &reports::Entry, f: &Form, lang: Lang) -> String {
+    let task = e.task_id.map(|id| match &e.task_title {
+        Some(title) => format!("#{id} {title}"),
+        None => format!("#{id}"),
+    });
+    let mut s = Msg::DiscordReportWaiting {
+        id: e.id,
+        task: task.as_deref(),
+    }
+    .text(lang);
+    s.push_str("\n\n");
+    s.push_str(e.body.card_text().trim());
+    s.push_str(&form_questions(f, lang));
+    s
 }
 
 #[cfg(test)]
@@ -793,7 +902,7 @@ mod tests {
             testutil::tools(&core, other.id),
         );
         assert!(
-            discord_hint(&core, bot.id).is_none(),
+            chat_hint(&core, bot.id).is_none(),
             "no open report, no note"
         );
         let say = |text: &str, origin: &str| {
@@ -856,8 +965,7 @@ mod tests {
             "{note}"
         );
         let e = reports::get(&core, 1).unwrap();
-        let notice =
-            crate::discord::render_card_notice(&e, &get(&core, 1).unwrap(), i18n::Lang::Ja);
+        let notice = render_card_notice(&e, &get(&core, 1).unwrap(), i18n::Lang::Ja);
         assert!(
             notice.starts_with("判断のお願いです (報告 #1)。\n\nPick\n\n**1.** x?\n  A) a\n  B) b (おすすめ)\n  C) c\n\n**2.** y? (複数選べます)\n")
                 && notice.contains("言葉で返事をすれば回答になります"),
@@ -920,7 +1028,7 @@ mod tests {
             err && out.contains("form #2 was already answered;"),
             "{out}"
         );
-        assert!(discord_hint(&core, bot.id).is_none());
+        assert!(chat_hint(&core, bot.id).is_none());
         let (out, _) = call(&main, "report", json!({"action": "list"})).await;
         assert_eq!(out, "No report or form is open.");
         let (out, err) = call(&main, "report", json!({"action": "answer"})).await;

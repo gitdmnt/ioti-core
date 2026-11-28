@@ -27,13 +27,12 @@ use crate::{
 
 pub(crate) use schema::SCHEMA;
 
-/// Registers the app's scope kinds (`bot`, `project`, and `speaker` until S7 moves it to ioti-discord), tools, turn
-/// setup, hooks and event handlers on a new Core.
+/// Registers the app's scope kinds (`bot`, `project`), tools, turn setup, hooks and event handlers on a new Core,
+/// and Discord's entrance until S7 moves it to ioti-discord.
 pub(crate) fn register(core: &Arc<Core>) {
     for kind in [
         Arc::new(bots::BotScope) as Arc<dyn crate::scopes::ScopeKind>,
         Arc::new(crate::projects::ProjectScope),
-        Arc::new(crate::discord::speakers::SpeakerScope),
     ] {
         core.scopes.register(kind).expect("a new Core");
     }
@@ -42,6 +41,8 @@ pub(crate) fn register(core: &Arc<Core>) {
     core.set_setup(app.clone()).expect("a new Core");
     core.set_hooks(app).expect("a new Core");
     handle_events(core);
+    forms::post_in_chat(core);
+    crate::discord::register(core);
 }
 
 struct App;
@@ -68,7 +69,7 @@ impl TurnHooks for App {
     /// Discord has no answer form: when the default conversation moves there (the user wrote in the app before, or
     /// never), the bot is told which forms are unanswered; it fetches them with `report` list when it needs them.
     fn before_turn(&self, core: &Arc<Core>, turn: &Turn<'_>, origins: &[&str]) -> Option<String> {
-        if !origins.contains(&"discord") {
+        if origins.iter().all(|o| *o == "human") {
             return None;
         }
         let bot_id = bots::of_thread(core, turn.thread_id)?;
@@ -76,10 +77,10 @@ impl TurnHooks for App {
             return None;
         }
         let before = thread::last_user_input(core, turn.thread_id).ok()?;
-        if before.is_some_and(|(o, _)| o == "discord") {
+        if before.is_some_and(|(o, _)| o != "human") {
             return None;
         }
-        forms::discord_hint(core, bot_id)
+        forms::chat_hint(core, bot_id)
     }
 
     /// The missed action check: only for a turn the user started without a channel (there it would push small talk
@@ -158,7 +159,7 @@ impl TurnHooks for App {
         if let Ok(Some(conv)) = bots::conversation(core, thread_id)
             && conv.default
         {
-            crate::discord::turn_ended(core, conv.bot_id, result, messages);
+            crate::platform::turn_ended(core, conv.bot_id, result, messages);
         }
     }
 
@@ -407,7 +408,7 @@ async fn reply_ended(core: Arc<Core>, thread_id: i64, answer: String, failed: bo
         return;
     };
     // A routine notifies with its own result; the user already has a reply sent to Discord.
-    let notify = !awaited && !crate::discord::in_discord(&core, bot.id);
+    let notify = !awaited && !crate::platform::away(&core, bot.id);
     unread::reply_ended(&core, &bot, &answer, failed, notify).await;
 }
 

@@ -266,7 +266,7 @@ pub fn to_avatar(data: &[u8]) -> anyhow::Result<String> {
 
 fn changed(core: &Arc<Core>, bot_id: i64) {
     core.emit(CoreEvent::BotChanged { bot_id });
-    crate::discord::bot_updated(core, bot_id);
+    crate::platform::bot_changed(core, bot_id);
 }
 
 #[cfg(test)]

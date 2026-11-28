@@ -14,7 +14,7 @@ use crate::scopes::ScopeRef;
 
 /// The scope kind of a speaker (design-crate-split 5.7): what is kept about one person, shared by every bot. To core
 /// a speaker is the number the entrance gives (`events.speaker_id`, the marks); the kind, which knows the names, is
-/// the speaker table's (`discord::speakers`).
+/// the speaker table's (ioti-discord's `speakers`).
 pub const SPEAKER: &str = "speaker";
 
 pub fn speaker_scope(speaker: i64) -> ScopeRef {
@@ -230,7 +230,7 @@ mod tests {
         let p = testutil::channel_thread(&core, "1/c1");
         assert_eq!(
             thread::tools(&core, p).unwrap().unwrap(),
-            crate::discord::channel_default()
+            testutil::channel_tools()
         );
         assert_ne!(p, main);
         let renamed = thread::ensure_channel(

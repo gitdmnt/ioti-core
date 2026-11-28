@@ -922,7 +922,7 @@ mod tests {
                 .prepare("SELECT scope_kind, scope_id, tools FROM tool_lists ORDER BY scope_id")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            let chat = serde_json::to_string(&crate::discord::channel_default()).unwrap();
+            let chat = serde_json::to_string(&crate::agent::testutil::channel_tools()).unwrap();
             assert_eq!(
                 lists,
                 [5, 7, 9].map(|t| ("thread".to_string(), t, chat.clone())),

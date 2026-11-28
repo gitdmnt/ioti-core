@@ -231,6 +231,18 @@ pub(crate) fn u1_set_aside(conn: &Connection) -> anyhow::Result<()> {
     Ok(renamed?)
 }
 
+/// The tool list of a `chat` place as U1 wrote it: the tools a Discord channel started with then.
+const U1_CHAT: &[&str] = &[
+    "memory_add",
+    "memory_get",
+    "memory_remove",
+    "memory_search",
+    "memory_update",
+    "skill",
+    "web_fetch",
+    "web_search",
+];
+
 /// Moves the rows of `threads_u1` (ids, epochs, owners kept) with their place into the new threads, writes the
 /// default conversations into `bots.thread_id`, empties skill review threads and drops forget threads (there is
 /// no row pointing at them before U1), then drops `places` and `threads_u1`. Runs after the added columns
@@ -245,7 +257,7 @@ fn u1_copy(conn: &Connection) -> anyhow::Result<()> {
                kind TEXT, channel_id TEXT, name TEXT, tier TEXT)",
         )?;
     }
-    let mut chat: Vec<&str> = crate::discord::CHANNEL_DEFAULT.to_vec();
+    let mut chat: Vec<&str> = U1_CHAT.to_vec();
     chat.sort_unstable();
     let chat = serde_json::to_string(&chat)?;
     conn.execute_batch(

@@ -129,7 +129,7 @@ pub enum CoreEvent {
         #[serde(default)]
         started: bool,
     },
-    /// A bot's Discord connection (`discord.rs`) changed state; read it with `discord::status`.
+    /// A bot's Discord connection (ioti-discord) changed state; read it with `ioti_discord::status`.
     DiscordChanged {
         bot_id: i64,
     },

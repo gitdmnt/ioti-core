@@ -125,14 +125,18 @@ impl Handle {
     /// Sets `status` when it differs from the current one and `when(current)` holds, and tells it
     /// (`CoreEvent::ThreadStatus`).
     fn set_status_if(&self, core: &Core, status: &str, when: impl FnOnce(&str) -> bool) {
-        let mut cur = self.status.lock().unwrap();
-        if *cur != status && when(&cur) {
+        {
+            let mut cur = self.status.lock().unwrap();
+            if *cur == status || !when(&cur) {
+                return;
+            }
             *cur = status.to_string();
             core.emit(CoreEvent::ThreadStatus {
                 thread_id: self.thread_id,
                 status: status.into(),
             });
         }
+        crate::platform::status_changed(core, self.thread_id, status);
     }
 
     fn set_status(&self, core: &Core, status: &str) {
@@ -349,7 +353,7 @@ pub fn send_channel_input(
     content: Vec<Content>,
     speaker: Option<i64>,
 ) -> anyhow::Result<Taken> {
-    channel_of(core, thread_id)?;
+    let origin = crate::scopes::intern(&channel_of(core, thread_id)?.platform);
     let h = handle(core, thread_id)?;
     match channel::over(core, thread_id, speaker, now_ms(), &channel::LIMITS)? {
         None => {}
@@ -363,7 +367,7 @@ pub fn send_channel_input(
     }
     h.send(Input::User {
         content,
-        origin: "discord",
+        origin,
         speaker,
     })?;
     Ok(Taken::Queued)

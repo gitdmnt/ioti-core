@@ -79,7 +79,7 @@ impl<'de> Deserialize<'de> for ScopeRef {
 /// the app is added once (a handful at most: rows only hold registered names).
 static NAMES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-fn intern(kind: &str) -> &'static str {
+pub(crate) fn intern(kind: &str) -> &'static str {
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(n) = names.iter().find(|n| **n == kind) {
         return n;

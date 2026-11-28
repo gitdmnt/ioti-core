@@ -88,3 +88,17 @@ pub(crate) fn speaker_name(core: &Core, speaker: i64) -> Option<String> {
         .ok()
         .flatten()
 }
+
+/// Adds the Discord user `external_id` to the speaker table, or refreshes the name they show and when they were
+/// last seen; returns their id (design-platform-abstraction 4.1).
+pub(crate) fn register(core: &Core, external_id: &str, name: &str) -> anyhow::Result<i64> {
+    core.db.with(|c| {
+        Ok(c.query_row(
+            "INSERT INTO speakers(platform, external_id, name, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(platform, external_id) DO UPDATE SET name = excluded.name, last_seen_at = excluded.last_seen_at
+             RETURNING id",
+            rusqlite::params![super::NAME, external_id, name, crate::now_ms()],
+            |r| r.get(0),
+        )?)
+    })
+}

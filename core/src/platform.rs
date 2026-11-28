@@ -1,0 +1,736 @@
+//! OWNER: Discord. The entrance layer (design-platform-abstraction 4): what an entrance (`Platform`) hands core
+//! (`Incoming`), the rules that sort it (`Audience`, `route`), the hook that sees it first (`InputHook`), and what
+//! core sends back (`Address`, `Outgoing`). Core knows no Discord type: Discord's entrance is ioti-discord, which
+//! registers itself here.
+//!
+//! In: `receive` drops the blocked, shows the hook each message, sorts the rest, runs the owner's built-in commands
+//! and passes the main conversation's messages, with their images, as one user input of the bot's thread (origin:
+//! the entrance's name). Channels (`Route::Channel`, `Route::Ambient`) are not connected yet (P7, P8).
+//! Out: the main conversation answers where the owner last wrote (`main_reply_to`) while the newest user input of
+//! its thread came from that entrance; the typing indicator shows from the input until the thread is idle again.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures::future::BoxFuture;
+use ioti_router::{Content, StopReason};
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::{self, Msg};
+use crate::{Core, reply, thread};
+
+/// The setting holding, per bot id, where its main conversation answers (`ReplyTo`).
+pub const MAIN_REPLY_KEY: &str = "main_reply_to";
+const MAX_IMAGE_BYTES: u64 = 20 << 20;
+/// Size budget of one image passed to the model (resized and re-encoded to fit).
+const IMAGE_BUDGET: usize = 750 * 1024;
+const DEFAULT_REPLY_RATE: u8 = 30;
+
+/// One message an entrance received.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Incoming {
+    /// The entrance's id of the message.
+    pub id: String,
+    pub at_ms: i64,
+    pub channel: ChannelRef,
+    pub author: Author,
+    /// The text, without the bot's own mention.
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    /// The message mentions the bot.
+    pub mentioned: bool,
+    /// The message replies to one of the bot's.
+    pub reply_to_bot: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelRef {
+    /// The server; None in a DM.
+    pub group: Option<String>,
+    /// The channel's id (a Discord thread's own): what `Audience::channels` is keyed by.
+    pub id: String,
+    /// What `threads.address` holds, made by the entrance to tell its connections apart; core never reads it.
+    pub address: String,
+    /// The parent channel of a Discord thread, whose rule applies when the thread has none.
+    pub parent: Option<String>,
+    /// `#name`, for the channel's prompt.
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Author {
+    /// The entrance's user id.
+    pub id: String,
+    /// The name shown: the server nickname, else the display name, else the user name.
+    pub name: String,
+    /// The speaker table's id (the entrance keeps the table); 0 when the entrance did not register them.
+    pub speaker: i64,
+    /// The ids of the roles they hold (Discord's `@everyone` included); empty in a DM.
+    pub roles: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attachment {
+    pub name: String,
+    pub mime: Option<String>,
+    pub size: u64,
+    /// Where core fetches it.
+    pub url: String,
+}
+
+/// What a public channel does with messages (design-multi-speaker 6.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Ignores everything.
+    Off,
+    /// Answers messages aimed at the bot.
+    #[default]
+    Mention,
+    /// Also reads the others, and answers some of them (`reply_rate`).
+    Listen,
+}
+
+/// Who the bot talks with on an entrance, and where (design-multi-speaker 6.1). The entrance keeps the settings
+/// and returns them for each message (`Platform::audience`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Audience {
+    pub owners: Vec<String>,
+    pub blocked: Vec<String>,
+    /// In a server that is not public, an owner's mention goes to the main conversation.
+    pub owner_mentions: bool,
+    /// The public servers.
+    pub public_groups: Vec<String>,
+    pub default_mode: Mode,
+    /// By channel id.
+    pub channels: HashMap<String, ChannelRule>,
+    pub call_names: Vec<String>,
+    /// Take DMs from people other than the owners.
+    pub member_dms: bool,
+}
+
+/// A public channel's own rule; what is missing falls back to the bot's defaults.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelRule {
+    pub mode: Option<Mode>,
+    /// Percent chance of answering a message not aimed at the bot, in `listen` (default 30).
+    pub reply_rate: Option<u8>,
+}
+
+/// Where core sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    /// The channel: `threads.address` for a channel's conversation, `main_reply_to` for the main one. Made by the
+    /// entrance; core never reads it.
+    pub channel: String,
+    /// Reply to this message of the entrance.
+    pub reply_to: Option<String>,
+}
+
+/// A reply to send: `text` marks where each file shows (`reply::mark`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outgoing {
+    pub text: String,
+    pub files: Vec<File>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+/// A channel entrance, one per kind (the bot is an argument). The host registers it with `register`.
+pub trait Platform: Send + Sync {
+    /// The value of `threads.platform` and `events.origin`.
+    fn name(&self) -> &'static str;
+    /// The bot's rules (read for each message, so edits apply at once).
+    fn audience(&self, bot_id: i64) -> Audience;
+    /// The tool list a channel's conversation starts with.
+    fn channel_tools(&self) -> &'static [&'static str];
+    /// The bot is connected (or connecting).
+    fn online(&self, bot_id: i64) -> bool;
+    /// Sends the text and files; the entrance splits and retries.
+    fn send<'a>(
+        &'a self,
+        bot_id: i64,
+        to: &'a Address,
+        out: Outgoing,
+    ) -> BoxFuture<'a, anyhow::Result<()>>;
+    /// Shows (`true`) or stops (`false`) the typing indicator; the entrance keeps it showing meanwhile.
+    fn typing(&self, bot_id: i64, at: &Address, on: bool);
+    /// The bot's name or avatar changed.
+    fn bot_changed(&self, _bot_id: i64) {}
+    /// The bot was deleted: its connection, token and settings go.
+    fn bot_removed(&self, _bot_id: i64) {}
+}
+
+/// Sees each message of a person before the channel's mode and the owner list are looked at (so it works in any
+/// channel, mentioned or not), after the entrance dropped bots' messages and the bot's own and core dropped the
+/// blocked. Set once with `set_hook`; runs while the messages are taken, so keep it short (a long job spawns and
+/// answers later with `send_text`).
+pub trait InputHook: Send + Sync {
+    /// `mode`: the channel's in a public server; None in a DM or another server.
+    fn on_input(
+        &self,
+        bot_id: i64,
+        platform: &str,
+        msg: &Incoming,
+        mode: Option<Mode>,
+    ) -> HookResult;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HookResult {
+    /// Goes on as usual.
+    Pass,
+    /// The hook dealt with it: the message reaches neither the thread nor any buffer. `Some` is sent to the same
+    /// channel through the normal send path.
+    Handled(Option<String>),
+}
+
+/// The Core's entrances, the hook, and the typing indicator each thread shows.
+#[derive(Default)]
+pub struct Platforms {
+    list: Mutex<HashMap<&'static str, Arc<dyn Platform>>>,
+    hook: OnceLock<Arc<dyn InputHook>>,
+    /// By thread: the bot, the entrance and where the indicator shows.
+    typing: Mutex<HashMap<i64, Typing>>,
+}
+
+type Typing = (i64, Arc<dyn Platform>, Address);
+
+/// Registers an entrance (one per name; a later one replaces it).
+pub fn register(core: &Core, platform: Arc<dyn Platform>) {
+    let name = platform.name();
+    core.platforms.list.lock().unwrap().insert(name, platform);
+}
+
+/// The registered entrance called `name`.
+pub fn get(core: &Core, name: &str) -> Option<Arc<dyn Platform>> {
+    core.platforms.list.lock().unwrap().get(name).cloned()
+}
+
+fn all(core: &Core) -> Vec<Arc<dyn Platform>> {
+    core.platforms
+        .list
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect()
+}
+
+/// Installs the hook (the first call wins). The ioti app installs none.
+pub fn set_hook(core: &Core, hook: Arc<dyn InputHook>) {
+    let _ = core.platforms.hook.set(hook);
+}
+
+/// The bot's name or avatar changed in the app.
+pub fn bot_changed(core: &Core, bot_id: i64) {
+    for p in all(core) {
+        p.bot_changed(bot_id);
+    }
+}
+
+/// The bot was deleted: the entrances drop what they keep, and its main reply channel goes.
+pub fn bot_removed(core: &Core, bot_id: i64) {
+    for p in all(core) {
+        p.bot_removed(bot_id);
+    }
+    set_main_reply_to(core, bot_id, None);
+}
+
+/// The main conversation's thread of the bot. ponytail: the bot's row until S8, when the host passes it.
+fn main_thread(core: &Core, bot_id: i64) -> anyhow::Result<i64> {
+    Ok(crate::bots::get(core, bot_id)?.thread_id)
+}
+
+// ---- the main conversation's reply channel ------------------------------------------------------------------
+
+/// Where a bot's main conversation answers: the entrance and the channel the owner last wrote from there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTo {
+    pub platform: String,
+    pub channel: String,
+}
+
+/// Serializes read-modify-write of `main_reply_to`.
+static REPLY_TO: Mutex<()> = Mutex::new(());
+
+fn reply_map(core: &Core) -> HashMap<String, ReplyTo> {
+    match core.db.setting::<HashMap<String, ReplyTo>>(MAIN_REPLY_KEY) {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("setting {MAIN_REPLY_KEY}: {e:#}");
+            HashMap::new()
+        }
+    }
+}
+
+/// The channel the bot's main conversation answers in, whatever wrote last.
+pub fn main_reply_to(core: &Core, bot_id: i64) -> Option<ReplyTo> {
+    reply_map(core).remove(&bot_id.to_string())
+}
+
+/// Sets (or with None drops) the channel the bot's main conversation answers in.
+pub fn set_main_reply_to(core: &Core, bot_id: i64, to: Option<ReplyTo>) {
+    let _g = REPLY_TO.lock().unwrap();
+    let mut m = reply_map(core);
+    let key = bot_id.to_string();
+    if m.get(&key) == to.as_ref() {
+        return;
+    }
+    match to {
+        Some(t) => m.insert(key, t),
+        None => m.remove(&key),
+    };
+    if let Err(e) = core.db.set_setting(MAIN_REPLY_KEY, &m) {
+        tracing::warn!("main reply channel of bot {bot_id}: {e:#}");
+    }
+}
+
+/// Where the main conversation answers: the channel the owner last wrote from, when the newest user input of the
+/// bot's thread came from that entrance (a message typed in the app takes the conversation back).
+fn reply_target(core: &Core, bot_id: i64) -> Option<(Arc<dyn Platform>, Address)> {
+    let thread_id = main_thread(core, bot_id).ok()?;
+    let (origin, _) = thread::last_user_input(core, thread_id).ok()??;
+    let to = main_reply_to(core, bot_id)?;
+    if origin != to.platform {
+        return None;
+    }
+    let p = get(core, &to.platform)?;
+    Some((
+        p,
+        Address {
+            channel: to.channel,
+            reply_to: None,
+        },
+    ))
+}
+
+/// The conversation is on an entrance now: the bot is connected there and the owner last wrote there.
+pub fn away(core: &Core, bot_id: i64) -> bool {
+    reply_target(core, bot_id).is_some_and(|(p, _)| p.online(bot_id))
+}
+
+/// Where the main conversation answers while it is away (`away`): the entrance's name and the address.
+pub fn main_address(core: &Core, bot_id: i64) -> Option<(&'static str, Address)> {
+    let (p, at) = reply_target(core, bot_id)?;
+    p.online(bot_id).then(|| (p.name(), at))
+}
+
+/// Sends `text` as the bot to `to`, like any reply (split, nobody pinged). For a hook's later answers.
+pub async fn send_text(
+    core: &Core,
+    bot_id: i64,
+    platform: &str,
+    to: &Address,
+    text: &str,
+) -> anyhow::Result<()> {
+    let p = get(core, platform).ok_or_else(|| anyhow::anyhow!("no entrance `{platform}`"))?;
+    send_plain(&p, bot_id, to, text).await
+}
+
+async fn send_plain(
+    p: &Arc<dyn Platform>,
+    bot_id: i64,
+    to: &Address,
+    text: &str,
+) -> anyhow::Result<()> {
+    let out = Outgoing {
+        text: reply::unmark(text),
+        files: Vec::new(),
+    };
+    p.send(bot_id, to, out).await
+}
+
+// ---- in ---------------------------------------------------------------------------------------------------
+
+/// A channel: a server channel, or the DM of a non-owner (design-multi-speaker 2.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelKey {
+    pub group: Option<String>,
+    pub id: String,
+}
+
+/// Where a message goes (design-multi-speaker 6.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Ignore,
+    /// The main conversation.
+    Main,
+    /// Starts a turn in the channel's conversation.
+    Channel {
+        channel: ChannelKey,
+        addressed: bool,
+    },
+    /// Only context of the channel.
+    Ambient(ChannelKey),
+}
+
+fn listed(list: &[String], id: &str) -> bool {
+    list.iter().any(|u| u.trim() == id)
+}
+
+/// The channel's own rule, else its parent's (a Discord thread).
+fn rule<'a>(aud: &'a Audience, ch: &ChannelRef) -> Option<&'a ChannelRule> {
+    (aud.channels.get(&ch.id)).or_else(|| ch.parent.as_ref().and_then(|p| aud.channels.get(p)))
+}
+
+/// The mode of a channel of a public server; None when the server is not public (or in a DM).
+fn channel_mode(aud: &Audience, ch: &ChannelRef) -> Option<Mode> {
+    let group = ch.group.as_deref()?;
+    if !aud.public_groups.iter().any(|g| g.trim() == group) {
+        return None;
+    }
+    Some(
+        rule(aud, ch)
+            .and_then(|c| c.mode)
+            .unwrap_or(aud.default_mode),
+    )
+}
+
+/// The bot's mention, a reply to the bot, or a message starting with one of its call names.
+fn addressed(aud: &Audience, m: &Incoming) -> bool {
+    m.mentioned
+        || m.reply_to_bot
+        || aud
+            .call_names
+            .iter()
+            .map(|n| n.trim())
+            .any(|n| !n.is_empty() && m.text.trim_start().starts_with(n))
+}
+
+/// `roll` is a number in 0..100 drawn for this message (`reply_rate` is compared with it).
+pub(crate) fn route(aud: &Audience, m: &Incoming, roll: u8) -> Route {
+    if listed(&aud.blocked, &m.author.id) {
+        return Route::Ignore;
+    }
+    let owner = listed(&aud.owners, &m.author.id);
+    let channel = ChannelKey {
+        group: m.channel.group.clone(),
+        id: m.channel.id.clone(),
+    };
+    if m.channel.group.is_none() {
+        return if owner {
+            Route::Main
+        } else if aud.member_dms {
+            Route::Channel {
+                channel,
+                addressed: true,
+            }
+        } else {
+            Route::Ignore
+        };
+    }
+    let Some(mode) = channel_mode(aud, &m.channel) else {
+        return if owner && aud.owner_mentions && m.mentioned {
+            Route::Main
+        } else {
+            Route::Ignore
+        };
+    };
+    let to_bot = addressed(aud, m);
+    match mode {
+        Mode::Off => Route::Ignore,
+        _ if to_bot => Route::Channel {
+            channel,
+            addressed: true,
+        },
+        Mode::Mention => Route::Ignore,
+        Mode::Listen => {
+            let rate = rule(aud, &m.channel)
+                .and_then(|c| c.reply_rate)
+                .unwrap_or(DEFAULT_REPLY_RATE);
+            if roll < rate {
+                Route::Channel {
+                    channel,
+                    addressed: false,
+                }
+            } else {
+                Route::Ambient(channel)
+            }
+        }
+    }
+}
+
+/// Some(reply) when the hook handled `m`.
+fn hooked(
+    core: &Core,
+    aud: &Audience,
+    bot_id: i64,
+    platform: &str,
+    m: &Incoming,
+) -> Option<Option<String>> {
+    let hook = core.platforms.hook.get()?;
+    match hook.on_input(bot_id, platform, m, channel_mode(aud, &m.channel)) {
+        HookResult::Pass => None,
+        HookResult::Handled(reply) => Some(reply),
+    }
+}
+
+fn is_image(a: &Attachment) -> bool {
+    match &a.mime {
+        Some(t) => t.starts_with("image/"),
+        None => {
+            let name = a.name.to_ascii_lowercase();
+            [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                .iter()
+                .any(|e| name.ends_with(e))
+        }
+    }
+}
+
+async fn fetch_image(a: &Attachment) -> Option<Content> {
+    if a.size > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(&a.url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let bytes = resp.bytes().await.ok()?;
+    let img = tokio::task::spawn_blocking(move || {
+        ioti_web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET)
+    })
+    .await
+    .ok()??;
+    Some(Content::Image {
+        mime_type: img.mime_type,
+        data: base64::engine::general_purpose::STANDARD.encode(img.buffer),
+    })
+}
+
+/// The channel `m` came from, to answer there.
+fn here(m: &Incoming) -> Address {
+    Address {
+        channel: m.channel.address.clone(),
+        reply_to: None,
+    }
+}
+
+/// Takes the messages the entrance `platform` received for the bot, in arrival order (one call for what a
+/// reconnect read again). The entrance already dropped bots' messages, the bot's own, other kinds than plain
+/// messages and replies, and what it passed before.
+pub async fn receive(
+    core: &Arc<Core>,
+    bot_id: i64,
+    platform: &str,
+    batch: Vec<Incoming>,
+) -> anyhow::Result<()> {
+    let p = get(core, platform).ok_or_else(|| anyhow::anyhow!("no entrance `{platform}`"))?;
+    let aud = p.audience(bot_id);
+    let thread_id = main_thread(core, bot_id)?;
+    let images_ok = core
+        .turn_setup(thread_id)
+        .ok()
+        .and_then(|s| core.catalog.get(&s.model))
+        .is_some_and(|m| m.input.iter().any(|i| i == "image"));
+    let lang = i18n::lang(core);
+    let mut content = Vec::new();
+    let mut commands = Vec::new();
+    let (mut skipped, mut last) = (0, None);
+    for m in &batch {
+        // The hook sees every message of a person, before the channel's mode and the owner list.
+        if listed(&aud.blocked, &m.author.id) {
+            continue;
+        }
+        if let Some(reply) = hooked(core, &aud, bot_id, platform, m) {
+            if let Some(text) = reply
+                && let Err(e) = send_plain(&p, bot_id, &here(m), &text).await
+            {
+                tracing::warn!("{platform} bot {bot_id} hook reply: {e:#}");
+            }
+            continue;
+        }
+        // Channels (`Channel`, `Ambient`) are not connected yet (P7, P8).
+        if route(&aud, m, rand::random_range(0..100)) != Route::Main {
+            continue;
+        }
+        last = Some(m);
+        // A built-in command (`/compact`, slash.rs) runs on its own and is answered here; it is not a message.
+        if let Some((b, args)) = crate::slash::builtin(&m.text) {
+            commands.push((b, args.to_string(), here(m)));
+            continue;
+        }
+        if !m.text.is_empty() {
+            content.push(Content::Text {
+                text: m.text.clone(),
+            });
+        }
+        for a in &m.attachments {
+            if !is_image(a) {
+                // Signed CDN links stay readable for about a day; the bot can fetch them.
+                content.push(Content::Text {
+                    text: format!("[attachment {} ({} bytes)] {}", a.name, a.size, a.url),
+                });
+            } else if !images_ok {
+                skipped += 1;
+            } else {
+                match fetch_image(a).await {
+                    Some(img) => content.push(img),
+                    None => skipped += 1,
+                }
+            }
+        }
+    }
+    let Some(last) = last else { return Ok(()) };
+    let at = here(last);
+    set_main_reply_to(
+        core,
+        bot_id,
+        Some(ReplyTo {
+            platform: p.name().into(),
+            channel: at.channel.clone(),
+        }),
+    );
+    if skipped > 0 {
+        let notice = Msg::DiscordImagesSkipped {
+            n: skipped,
+            unsupported: !images_ok,
+        }
+        .text(lang);
+        if let Err(e) = send_plain(&p, bot_id, &at, &notice).await {
+            tracing::warn!("{platform} bot {bot_id} notice: {e:#}");
+        }
+    }
+    for (b, args, to) in commands {
+        let (core, p) = (core.clone(), p.clone());
+        // The owner's message to the default conversation (`Route::Main`): `/tool` goes to its thread.
+        let cx = crate::slash::CommandCx::owner_in(thread_id);
+        tokio::spawn(async move {
+            let text = if b.app_only() {
+                Msg::SlashAppOnly { name: b.name() }.text(lang)
+            } else {
+                match crate::slash::run(&core, &cx, b, &args).await {
+                    Ok(done) => crate::slash::done_text(&done, lang),
+                    Err(e) => format!("/{}: {e:#}", b.name()),
+                }
+            };
+            if let Err(e) = send_plain(&p, bot_id, &to, &text).await {
+                tracing::warn!("{} bot {bot_id} command answer: {e:#}", p.name());
+            }
+        });
+    }
+    if content.is_empty() {
+        return Ok(());
+    }
+    typing_on(core, thread_id, bot_id, &p, &at);
+    if let Err(e) = crate::turns::send_user_input(core, thread_id, content, p.name()) {
+        typing_off(core, thread_id);
+        // A skill that is not there or switched off (`/skill:<name>`): say so where the user wrote.
+        if let Err(e) = send_plain(&p, bot_id, &at, &format!("{e:#}")).await {
+            tracing::warn!("{platform} bot {bot_id} notice: {e:#}");
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+// ---- typing -------------------------------------------------------------------------------------------------
+
+fn typing_on(core: &Core, thread_id: i64, bot_id: i64, p: &Arc<dyn Platform>, at: &Address) {
+    p.typing(bot_id, at, true);
+    let entry = (bot_id, p.clone(), at.clone());
+    core.platforms
+        .typing
+        .lock()
+        .unwrap()
+        .insert(thread_id, entry);
+}
+
+fn typing_off(core: &Core, thread_id: i64) {
+    let entry = core.platforms.typing.lock().unwrap().remove(&thread_id);
+    if let Some((bot_id, p, at)) = entry {
+        p.typing(bot_id, &at, false);
+    }
+}
+
+/// The thread's queue changed state (`turns::Handle::set_status`): an idle or blocked thread works no more, so its
+/// typing indicator stops (the turn ended without a reply there, was stopped in the app, or never started).
+pub(crate) fn status_changed(core: &Core, thread_id: i64, status: &str) {
+    if matches!(status, "idle" | "blocked") {
+        typing_off(core, thread_id);
+    }
+}
+
+// ---- out ------------------------------------------------------------------------------------------------------
+
+/// A turn of the bot's main conversation ended (`None`: it failed before running; `turn` = its messages, for the
+/// images `image_generate` saved). Sends its final text, with the images it shows, where the conversation is
+/// when it is on an entrance; an aborted turn sends nothing (the next one answers).
+pub(crate) fn turn_ended(
+    core: &Arc<Core>,
+    bot_id: i64,
+    result: Option<(&str, StopReason)>,
+    turn: &[ioti_router::Message],
+) {
+    if matches!(result, Some((_, StopReason::Aborted))) {
+        return;
+    }
+    let Ok(thread_id) = main_thread(core, bot_id) else {
+        return;
+    };
+    let lang = i18n::lang(core);
+    let failed = || Msg::DiscordTurnFailed.text(lang);
+    let text = match result {
+        Some((answer, StopReason::Error)) if !answer.trim().is_empty() => {
+            format!("{}\n\n{}", answer.trim(), failed())
+        }
+        Some((_, StopReason::Error)) | None => failed(),
+        Some((answer, _)) => answer.trim().to_string(),
+    };
+    typing_off(core, thread_id);
+    let Ok(setup) = core.turn_setup(thread_id) else {
+        return;
+    };
+    let roots = reply::Roots {
+        cwd: setup.cwd,
+        outputs: crate::agent::spill_dir(core, thread_id),
+    };
+    let generated = reply::generated(turn, &roots.outputs);
+    if text.is_empty() && generated.is_empty() {
+        return;
+    }
+    let core = core.clone();
+    core.clone().spawn(async move {
+        let Some((p, at)) = reply_target(&core, bot_id) else {
+            return;
+        };
+        if !p.online(bot_id) {
+            return;
+        }
+        let reply =
+            tokio::task::spawn_blocking(move || reply::prepare(&text, &generated, &roots, lang))
+                .await;
+        let reply = match reply {
+            Ok(r) => r,
+            Err(e) => return tracing::warn!("{} bot {bot_id} reply images: {e}", p.name()),
+        };
+        let out = Outgoing {
+            text: reply.text,
+            files: (reply.images.into_iter())
+                .map(|i| File {
+                    name: i.name,
+                    data: i.data,
+                })
+                .collect(),
+        };
+        if let Err(e) = p.send(bot_id, &at, out).await {
+            tracing::warn!("{} bot {bot_id} reply: {e:#}", p.name());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests;

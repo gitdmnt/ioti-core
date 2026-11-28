@@ -49,6 +49,8 @@ pub mod worktree;
 
 // Discord
 pub mod discord;
+pub mod platform;
+pub mod reply;
 
 // Forget
 pub mod forget;
@@ -99,8 +101,8 @@ pub struct Core {
     pub(crate) skill_review: Arc<tokio::sync::Semaphore>,
     /// The tokio runtime the background work runs on. Always present, handed in when the Core is built (see `Core::spawn`).
     rt: tokio::runtime::Handle,
-    /// Sees Discord messages before the conversation does (`discord::DiscordHook`). None in the app.
-    pub(crate) discord_hook: std::sync::OnceLock<Arc<dyn discord::DiscordHook>>,
+    /// The channel entrances, the hook that sees their messages first, and the typing indicators (`platform.rs`).
+    pub(crate) platforms: platform::Platforms,
     /// What a conversation's turn runs with (`hooks::Setup`), set once.
     setup: std::sync::OnceLock<Arc<dyn Setup>>,
     /// Around a conversation's turn (`hooks::TurnHooks`), set once.
@@ -213,7 +215,7 @@ impl Core {
             screen: Mutex::default(),
             skill_review: Arc::new(tokio::sync::Semaphore::new(1)),
             rt,
-            discord_hook: std::sync::OnceLock::new(),
+            platforms: platform::Platforms::default(),
             setup: std::sync::OnceLock::new(),
             hooks: std::sync::OnceLock::new(),
         })
