@@ -158,6 +158,31 @@ struct Row {
     model: Model,
     #[serde(default)]
     compat: Compat,
+    #[serde(default)]
+    long_context: Option<LongContext>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+struct LongContext {
+    above: u64,
+    cost: crate::ModelCost,
+}
+
+pub(crate) fn cost_for_prompt(model: &Model, prompt_tokens: u64) -> crate::ModelCost {
+    static TIERS: std::sync::LazyLock<HashMap<String, (Model, LongContext)>> =
+        std::sync::LazyLock::new(|| {
+            let rows: Vec<Row> = serde_json::from_str(BUNDLED).expect("valid bundled catalog");
+            rows.into_iter()
+                .filter_map(|row| {
+                    row.long_context
+                        .map(|tier| (model_ref(&row.model), (row.model, tier)))
+                })
+                .collect()
+        });
+    match TIERS.get(&model_ref(model)) {
+        Some((bundled, tier)) if model == bundled && prompt_tokens > tier.above => tier.cost,
+        _ => model.cost,
+    }
 }
 
 pub struct Catalog {
@@ -430,6 +455,101 @@ mod tests {
             all.iter()
                 .any(|m| catalog.compat(m).max_tokens_field.is_some())
         );
+    }
+
+    #[test]
+    fn long_prompt_rates_use_all_input_tokens_and_whole_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::load(&dir.path().join("custom.json")).unwrap();
+        for (id, high_input, high_output, high_cache) in [
+            ("google/gemini-2.5-pro", 2.5, 15.0, 0.25),
+            ("google/gemini-3.1-pro-preview", 4.0, 18.0, 0.4),
+            ("google-vertex/gemini-3.1-pro-preview", 4.0, 18.0, 0.4),
+            ("google/gemini-3.1-pro-preview-customtools", 4.0, 18.0, 0.4),
+            (
+                "cloudflare-ai-gateway/google/gemini-3.1-pro",
+                4.0,
+                18.0,
+                0.4,
+            ),
+            ("zenmux/google/gemini-3.1-pro-preview", 4.0, 18.0, 0.4),
+            ("vercel-ai-gateway/google/gemini-2.5-pro", 2.5, 15.0, 0.25),
+            (
+                "vercel-ai-gateway/google/gemini-2.5-pro-batch",
+                1.25,
+                7.5,
+                0.25,
+            ),
+            (
+                "vercel-ai-gateway/google/gemini-3.1-pro-preview",
+                4.0,
+                18.0,
+                0.4,
+            ),
+            (
+                "vercel-ai-gateway/google/gemini-3.1-pro-preview-batch",
+                2.0,
+                9.0,
+                0.4,
+            ),
+            ("openrouter/google/gemini-2.5-pro", 2.5, 15.0, 0.25),
+            ("openrouter/google/gemini-2.5-pro-preview", 2.5, 15.0, 0.25),
+            ("openrouter/google/gemini-3.1-pro-preview", 4.0, 18.0, 0.4),
+            (
+                "openrouter/google/gemini-3.1-pro-preview-customtools",
+                4.0,
+                18.0,
+                0.4,
+            ),
+            (
+                "openrouter/google/gemini-3.1-pro-preview:batch",
+                2.0,
+                9.0,
+                0.0,
+            ),
+            ("venice/gemini-3-1-pro-preview", 5.0, 22.5, 0.5),
+        ] {
+            let model = catalog.get(id).unwrap();
+            let mut usage = crate::Usage {
+                input: 100_000,
+                cache_read: 100_000,
+                output: 1_000_000,
+                ..Default::default()
+            };
+            let base = crate::wire::cost(&model, &usage, 0);
+            assert_eq!(base.output, model.cost.output, "{id}");
+            usage.cache_read += 1;
+            let high = crate::wire::cost(&model, &usage, 0);
+            assert!((high.input - high_input * 0.1).abs() < 1e-9, "{id}");
+            assert_eq!(high.output, high_output, "{id}");
+            assert!(
+                (high.cache_read - high_cache * 0.100001).abs() < 1e-9,
+                "{id}"
+            );
+            let mut custom = model.clone();
+            custom.cost.output = 123.0;
+            assert_eq!(crate::wire::cost(&custom, &usage, 0).output, 123.0);
+        }
+    }
+
+    #[test]
+    fn provider_gemini_rates_follow_their_own_price_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::load(&dir.path().join("custom.json")).unwrap();
+        for (id, input, output, cache_read) in [
+            ("aimlapi/gemini-2.5-flash", 0.3, 2.5, 0.0),
+            ("aimlapi/gemini-2.5-flash-lite", 0.075, 0.3, 0.0),
+            ("aimlapi/gemini-3-flash-preview", 0.5, 3.0, 0.0),
+            ("aimlapi/gemini-3.1-pro-preview", 2.0, 12.0, 0.0),
+            ("commandcode/google/gemini-4-neon", 3.0, 15.0, 0.15),
+        ] {
+            let cost = catalog.get(id).unwrap().cost;
+            assert_eq!(
+                (cost.input, cost.output, cost.cache_read),
+                (input, output, cache_read),
+                "{id}"
+            );
+        }
     }
 
     #[test]

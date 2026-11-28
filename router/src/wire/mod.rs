@@ -642,7 +642,11 @@ fn is_transient(status: u16) -> bool {
 
 /// USD cost from `Model::cost` (USD per million tokens). 1h cache writes bill at 2x input (Anthropic).
 pub fn cost(model: &Model, usage: &Usage, cache_write_1h: u64) -> Cost {
-    let rate = model.cost;
+    let prompt = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write);
+    let rate = crate::catalog::cost_for_prompt(model, prompt);
     let per = |r: f64, n: u64| r * n as f64 / 1_000_000.0;
     let write_1h = cache_write_1h.min(usage.cache_write);
     let mut c = Cost {
