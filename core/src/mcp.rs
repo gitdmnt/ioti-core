@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -40,9 +40,10 @@ pub struct Client {
     http: reqwest::Client,
     initialized: Mutex<bool>,
     transport: Mutex<Transport>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_id: AtomicU64,
     changes: Arc<AtomicU64>,
+    expired: AtomicBool,
 }
 
 #[derive(Default)]
@@ -84,9 +85,10 @@ impl Client {
                 .build()?,
             initialized: Mutex::new(false),
             transport: Mutex::new(Transport::default()),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             changes: Arc::new(AtomicU64::new(0)),
+            expired: AtomicBool::new(false),
         }))
     }
     pub fn changes(&self) -> u64 {
@@ -95,8 +97,19 @@ impl Client {
 
     async fn initialize(&self) -> anyhow::Result<()> {
         let mut initialized = self.initialized.lock().await;
-        if *initialized {
-            return Ok(());
+        {
+            let mut transport = self.transport.lock().await;
+            let dead = matches!(self.server, Server::Stdio { .. })
+                && transport
+                    .receiver
+                    .as_ref()
+                    .is_some_and(|task| task.is_finished());
+            if *initialized && !dead && !self.expired.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            *initialized = false;
+            self.expired.store(false, Ordering::Release);
+            *transport = Transport::default();
         }
         let result = self.request("initialize", json!({"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name":"ioti", "version":env!("CARGO_PKG_VERSION")}})).await?;
         let version = result
@@ -230,7 +243,14 @@ impl Client {
                 if let Some(version) = version {
                     request = request.header("mcp-protocol-version", version);
                 }
-                let response = request.send().await?.error_for_status()?;
+                let response = request.send().await?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND
+                    && self.transport.lock().await.session.is_some()
+                {
+                    self.expired.store(true, Ordering::Release);
+                    self.changes.fetch_add(1, Ordering::AcqRel);
+                }
+                let response = response.error_for_status()?;
                 if let Some(session) = response.headers().get("mcp-session-id") {
                     self.transport.lock().await.session = Some(session.to_str()?.to_owned());
                 }
@@ -297,9 +317,13 @@ impl Client {
                     }
                     t.process.as_ref().unwrap().input.clone()
                 };
+                let _guard = id.map(|id| PendingGuard {
+                    pending: self.pending.clone(),
+                    id,
+                });
                 let rx = if let Some(id) = id {
                     let (tx, rx) = oneshot::channel();
-                    self.pending.lock().await.insert(id, tx);
+                    self.pending.lock().unwrap().insert(id, tx);
                     Some(rx)
                 } else {
                     None
@@ -314,7 +338,7 @@ impl Client {
                 .await;
                 if let Err(e) = sent {
                     if let Some(id) = id {
-                        self.pending.lock().await.remove(&id);
+                        self.pending.lock().unwrap().remove(&id);
                     }
                     return Err(e.into());
                 }
@@ -327,6 +351,16 @@ impl Client {
     }
 }
 
+struct PendingGuard {
+    pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    id: u64,
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
 fn handle_notification(value: &Value, changes: &AtomicU64) {
     if value.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
         changes.fetch_add(1, Ordering::AcqRel);
@@ -335,7 +369,7 @@ fn handle_notification(value: &Value, changes: &AtomicU64) {
 async fn stdio_receiver(
     output: tokio::process::ChildStdout,
     input: Arc<Mutex<ChildStdin>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     changes: Arc<AtomicU64>,
 ) {
     let mut output = BufReader::new(output);
@@ -364,13 +398,13 @@ async fn stdio_receiver(
                 }
             }
         } else if let Some(id) = value.get("id").and_then(Value::as_u64) {
-            if let Some(tx) = pending.lock().await.remove(&id) {
+            if let Some(tx) = pending.lock().unwrap().remove(&id) {
                 let _ = tx.send(value);
             }
         }
     }
     changes.fetch_add(1, Ordering::AcqRel);
-    pending.lock().await.clear();
+    pending.lock().unwrap().clear();
 }
 fn event_value(event: &[u8]) -> anyhow::Result<Option<Value>> {
     let event = std::str::from_utf8(event)?;
@@ -456,35 +490,44 @@ pub async fn tools(
     let mut names = std::collections::HashSet::new();
     let mut tools: Vec<Arc<dyn crate::agent::Tool>> = Vec::new();
     for item in client.list_tools().await? {
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .context("MCP tool has no name")?;
-        ensure!(valid_name(name), "invalid MCP tool name");
-        let qualified = format!("{namespace}__{name}");
-        ensure!(
-            qualified.len() <= 64 && names.insert(qualified.clone()),
-            "duplicate or too long MCP tool name"
-        );
-        let parameters = item
-            .get("inputSchema")
-            .filter(|v| v.is_object())
-            .context("MCP tool has no input schema")?
-            .clone();
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        ensure!(description.len() <= 16384, "MCP tool description too long");
-        tools.push(Arc::new(RemoteTool {
-            client: client.clone(),
-            remote_name: name.to_owned(),
-            definition: ioti_router::ToolDef {
-                name: qualified,
-                description: description.to_owned(),
-                parameters,
-            },
-        }));
+        let validated = (|| -> anyhow::Result<(String, ioti_router::ToolDef)> {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .context("MCP tool has no name")?;
+            ensure!(valid_name(name), "invalid MCP tool name");
+            let qualified = format!("{namespace}__{name}");
+            ensure!(qualified.len() <= 64, "MCP tool name too long");
+            let parameters = item
+                .get("inputSchema")
+                .filter(|v| v.is_object())
+                .context("MCP tool has no input schema")?
+                .clone();
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            ensure!(description.len() <= 16384, "MCP tool description too long");
+            ensure!(names.insert(qualified.clone()), "duplicate MCP tool name");
+            Ok((
+                name.to_owned(),
+                ioti_router::ToolDef {
+                    name: qualified,
+                    description: description.to_owned(),
+                    parameters,
+                },
+            ))
+        })();
+        match validated {
+            Ok((remote_name, definition)) => tools.push(Arc::new(RemoteTool {
+                client: client.clone(),
+                remote_name,
+                definition,
+            })),
+            Err(e) => {
+                tracing::warn!(server = namespace, name = ?item.get("name"), "invalid_tool: {e:#}")
+            }
+        }
     }
     Ok(tools)
 }
@@ -566,6 +609,133 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn invalid_tool_does_not_hide_valid_tools() {
+        let script = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if m.get('method')=='initialize':
+  result={'protocolVersion':'2025-03-26'}
+ elif m.get('method')=='tools/list':
+  result={'tools':[{'name':'bad name','inputSchema':{}},{'name':'good','inputSchema':{'type':'object'}},{'name':'missing_schema'}]}
+ else: continue
+ print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
+"#;
+        let client = Client::new(Server::Stdio {
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        })
+        .unwrap();
+        let found = tools(client, "server").await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].def().name, "server__good");
+    }
+
+    #[tokio::test]
+    async fn http_notification_stream_reconnects_and_405_stops() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut data = [0; 4096];
+                let n = stream.read(&mut data).await.unwrap();
+                let request = String::from_utf8_lossy(&data[..n]).to_lowercase();
+                assert!(request.starts_with("get /mcp "));
+                assert!(request.contains("mcp-session-id: session"));
+                assert!(request.contains("authorization: bearer secret"));
+                let response = if i == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"
+                } else {
+                    "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let changes = Arc::new(AtomicU64::new(0));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            http_notifications(
+                reqwest::Client::new(),
+                format!("http://{address}/mcp"),
+                Some("secret".into()),
+                Some("session".into()),
+                VERSION.into(),
+                changes.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(changes.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn stdio_restarts_after_server_exit() {
+        let script = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if m.get('method')=='initialize':
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':'2025-03-26'}}),flush=True)
+ elif m.get('method')=='tools/call':
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{}}),flush=True)
+  break
+"#;
+        let client = Client::new(Server::Stdio {
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        })
+        .unwrap();
+        client.call_tool("first", json!({})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if client
+                    .transport
+                    .lock()
+                    .await
+                    .receiver
+                    .as_ref()
+                    .unwrap()
+                    .is_finished()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        client.call_tool("second", json!({})).await.unwrap();
+        assert!(client.changes() >= 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_is_removed_from_pending() {
+        let script = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if m.get('method')=='initialize':
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':'2025-03-26'}}),flush=True)
+"#;
+        let client = Client::new(Server::Stdio {
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        })
+        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                client.call_tool("wait", json!({}))
+            )
+            .await
+            .is_err()
+        );
+        assert!(client.pending.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn stdio_receives_notifications_and_out_of_order_responses() {

@@ -196,7 +196,66 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
             _ => {}
         }
     }
-    core.db.set_setting(KEY, &normalized)
+    core.db.set_setting(KEY, &normalized)?;
+    core.state::<Connections>().0.lock().unwrap().clear();
+    Ok(())
+}
+
+#[derive(Default)]
+struct Connections(std::sync::Mutex<std::collections::HashMap<String, Arc<SharedServer>>>);
+
+struct SharedServer {
+    fingerprint: [u8; 32],
+    state: tokio::sync::Mutex<SharedState>,
+}
+
+#[derive(Default)]
+struct SharedState {
+    client: Option<Arc<mcp::Client>>,
+    tools: Option<(std::time::Instant, u64, Vec<Arc<dyn Tool>>)>,
+}
+
+async fn shared_tools(core: &Core, server: &ServerConfig) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
+    use sha2::{Digest, Sha256};
+    let connection = resolved_connection(core, server).await?;
+    let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&connection)?).into();
+    let connections = core.state::<Connections>();
+    let shared = {
+        let mut map = connections.0.lock().unwrap();
+        let entry = map.entry(server.name.clone()).or_insert_with(|| {
+            Arc::new(SharedServer {
+                fingerprint,
+                state: tokio::sync::Mutex::new(SharedState::default()),
+            })
+        });
+        if entry.fingerprint != fingerprint {
+            *entry = Arc::new(SharedServer {
+                fingerprint,
+                state: tokio::sync::Mutex::new(SharedState::default()),
+            });
+        }
+        entry.clone()
+    };
+    let mut state = shared.state.lock().await;
+    let client = match &state.client {
+        Some(client) => client.clone(),
+        None => {
+            let client = connect(&connection).await?;
+            state.client = Some(client.clone());
+            client
+        }
+    };
+    if let Some((at, changes, tools)) = &state.tools {
+        if at.elapsed() < std::time::Duration::from_secs(60) && *changes == client.changes() {
+            return Ok(tools.clone());
+        }
+    }
+    let before = client.changes();
+    let tools = mcp::tools(client.clone(), &server.name).await?;
+    if client.changes() == before {
+        state.tools = Some((std::time::Instant::now(), before, tools.clone()));
+    }
+    Ok(tools)
 }
 
 pub async fn test_connection(core: &Core, server: &ServerConfig) -> anyhow::Result<Vec<String>> {
@@ -311,15 +370,14 @@ pub async fn configured(
             folder: link.folder.clone(),
         }));
     }
-    for server in &config.servers {
-        if !server.bot_ids.contains(&bot_id) && !link.is_some_and(|l| l.server == server.name) {
-            continue;
-        }
-        let result = async {
-            let connection = resolved_connection(core, server).await?;
-            mcp::tools(connect(&connection).await?, &server.name).await
-        }
-        .await;
+    let servers = config.servers.iter().filter(|server| {
+        server.bot_ids.contains(&bot_id) || link.is_some_and(|l| l.server == server.name)
+    });
+    let results = futures::future::join_all(
+        servers.map(|server| async move { (server, shared_tools(core, server).await) }),
+    )
+    .await;
+    for (server, result) in results {
         match result {
             Ok(found) => tools.extend(found),
             Err(e) => tracing::warn!("MCP server {} unavailable: {e:#}", server.name),
@@ -456,6 +514,50 @@ impl Tool for VaultRead {
 mod tests {
     use super::*;
     use ioti_router::ScriptedLlm;
+
+    #[tokio::test]
+    async fn shared_list_cache_is_cleared_by_set() {
+        let (core, _, dir) = crate::agent::testutil::core_only(vec![], 200_000);
+        let count = dir.path().join("count");
+        let script = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if m.get('method')=='initialize': result={'protocolVersion':'2025-03-26'}
+ elif m.get('method')=='tools/list':
+  with open(sys.argv[1],'a') as f: f.write('x')
+  result={'tools':[{'name':'good','inputSchema':{'type':'object'}}]}
+ else: continue
+ print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
+"#;
+        let server = ServerConfig {
+            name: "sample".into(),
+            bot_ids: vec![],
+            connection: Connection::Stdio {
+                command: "python3".into(),
+                args: vec![
+                    "-u".into(),
+                    "-c".into(),
+                    script.into(),
+                    count.to_string_lossy().into(),
+                ],
+                env: Default::default(),
+            },
+        };
+        let (a, b) = tokio::join!(shared_tools(&core, &server), shared_tools(&core, &server));
+        assert_eq!(a.unwrap().len(), 1);
+        assert_eq!(b.unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+        set(
+            &core,
+            &Config {
+                servers: vec![server.clone()],
+                projects: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(shared_tools(&core, &server).await.unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "xx");
+    }
 
     #[cfg(unix)]
     #[tokio::test]
