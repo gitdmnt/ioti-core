@@ -42,6 +42,13 @@ pub type Sourced = (Vec<Arc<dyn Tool>>, Option<String>);
 /// Tools whose names are known only when asked (MCP servers).
 pub trait ToolSource: Send + Sync {
     fn tools<'a>(&'a self, core: &'a Arc<Core>, turn: &'a Turn<'a>) -> BoxFuture<'a, Sourced>;
+    fn names<'a>(
+        &'a self,
+        _core: &'a Arc<Core>,
+        _turn: &'a Turn<'a>,
+    ) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 #[derive(Default)]
@@ -104,7 +111,10 @@ impl ToolRegistry {
         let (mut tools, mut texts) = (Vec::new(), Vec::new());
         for source in sources {
             let (found, text) = source.tools(core, turn).await;
-            tools.extend(found.into_iter().filter(|t| allowed.permits(&t.def().name)));
+            tools.extend(found.into_iter().filter_map(|t| {
+                t.restrict(allowed)
+                    .or_else(|| allowed.permits(&t.def().name).then_some(t))
+            }));
             texts.extend(text);
         }
         (tools, texts)
@@ -120,7 +130,16 @@ impl ToolRegistry {
             .map(|n| n.to_string())
             .collect();
         let (sourced, _) = self.from_sources(core, turn, &Allowed::default()).await;
-        names.extend(sourced.iter().map(|t| t.def().name));
+        names.extend(
+            sourced
+                .iter()
+                .map(|t| t.def().name)
+                .filter(|n| n != "mcp_list" && n != "mcp_call"),
+        );
+        let sources = self.sources.read().unwrap().clone();
+        for source in sources {
+            names.extend(source.names(core, turn).await);
+        }
         names.sort();
         names.dedup();
         names

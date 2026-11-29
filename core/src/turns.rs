@@ -1015,7 +1015,9 @@ pub async fn run_turn(
             },
         )?;
         for t in &mut tools {
-            if !runs.permits(&t.def().name) {
+            if let Some(narrowed) = t.restrict(&runs) {
+                *t = narrowed;
+            } else if !runs.permits(&t.def().name) {
                 *t = Arc::new(tools::Refused {
                     inner: t.clone(),
                     why: "This tool is not available to the people who wrote this turn's messages.",

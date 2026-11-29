@@ -96,6 +96,9 @@ impl Client {
     pub fn changes(&self) -> u64 {
         self.changes.load(Ordering::Acquire)
     }
+    pub(crate) fn invalidate_tools(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+    }
 
     pub fn notifications_reliable(&self) -> bool {
         self.notification_live.load(Ordering::Acquire)
@@ -586,6 +589,14 @@ pub async fn tools(
                 .filter(|v| v.is_object())
                 .context("MCP tool has no input schema")?
                 .clone();
+            ensure!(
+                parameters.get("type").and_then(Value::as_str) == Some("object"),
+                "MCP input schema must have object type"
+            );
+            ensure!(
+                item.get("description").is_none_or(Value::is_string),
+                "invalid MCP tool description"
+            );
             let description = item
                 .get("description")
                 .and_then(Value::as_str)

@@ -197,12 +197,19 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
         }
     }
     core.db.set_setting(KEY, &normalized)?;
-    core.state::<Connections>().0.lock().unwrap().clear();
+    let connections = core.state::<Connections>();
+    connections
+        .1
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    connections.0.lock().unwrap().clear();
     Ok(())
 }
 
 #[derive(Default)]
-struct Connections(std::sync::Mutex<std::collections::HashMap<String, Arc<SharedServer>>>);
+struct Connections(
+    std::sync::Mutex<std::collections::HashMap<String, Arc<SharedServer>>>,
+    std::sync::atomic::AtomicU64,
+);
 
 struct SharedServer {
     fingerprint: [u8; 32],
@@ -216,13 +223,20 @@ struct SharedState {
 }
 
 async fn shared_tools(core: &Core, server: &ServerConfig) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
-    use sha2::{Digest, Sha256};
     let connection = resolved_connection(core, server).await?;
+    cached_tools(&core.state::<Connections>(), &server.name, &connection).await
+}
+
+async fn cached_tools(
+    connections: &Connections,
+    name: &str,
+    connection: &Connection,
+) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
+    use sha2::{Digest, Sha256};
     let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&connection)?).into();
-    let connections = core.state::<Connections>();
     let shared = {
         let mut map = connections.0.lock().unwrap();
-        let entry = map.entry(server.name.clone()).or_insert_with(|| {
+        let entry = map.entry(name.to_owned()).or_insert_with(|| {
             Arc::new(SharedServer {
                 fingerprint,
                 state: tokio::sync::Mutex::new(SharedState::default()),
@@ -240,7 +254,7 @@ async fn shared_tools(core: &Core, server: &ServerConfig) -> anyhow::Result<Vec<
     let client = match &state.client {
         Some(client) => client.clone(),
         None => {
-            let client = connect(&connection).await?;
+            let client = connect(connection).await?;
             state.client = Some(client.clone());
             client
         }
@@ -256,10 +270,8 @@ async fn shared_tools(core: &Core, server: &ServerConfig) -> anyhow::Result<Vec<
         }
     }
     let before = client.changes();
-    let tools = mcp::tools(client.clone(), &server.name).await?;
-    if client.changes() == before {
-        state.tools = Some((std::time::Instant::now(), before, tools.clone()));
-    }
+    let tools = mcp::tools(client.clone(), name).await?;
+    state.tools = Some((std::time::Instant::now(), before, tools.clone()));
     Ok(tools)
 }
 
@@ -360,6 +372,8 @@ pub async fn configured(
     bot_id: i64,
     project_id: Option<i64>,
 ) -> (Vec<Arc<dyn Tool>>, Option<String>) {
+    let connections = core.state::<Connections>();
+    let generation = connections.1.load(std::sync::atomic::Ordering::Acquire);
     let config = match get(core) {
         Ok(c) => c,
         Err(e) => {
@@ -378,17 +392,170 @@ pub async fn configured(
     let servers = config.servers.iter().filter(|server| {
         server.bot_ids.contains(&bot_id) || link.is_some_and(|l| l.server == server.name)
     });
-    let results = futures::future::join_all(
-        servers.map(|server| async move { (server, shared_tools(core, server).await) }),
-    )
+    let results = futures::future::join_all(servers.map(|server| async move {
+        (server.name.clone(), resolved_connection(core, server).await)
+    }))
     .await;
-    for (server, result) in results {
-        match result {
-            Ok(found) => tools.extend(found),
-            Err(e) => tracing::warn!("MCP server {} unavailable: {e:#}", server.name),
-        }
+    let servers: Vec<_> = results
+        .into_iter()
+        .filter_map(|(name, result)| match result {
+            Ok(connection) => Some((name, connection)),
+            Err(e) => {
+                tracing::warn!("MCP server {name} unavailable: {e:#}");
+                None
+            }
+        })
+        .collect();
+    if !servers.is_empty() && connections.1.load(std::sync::atomic::Ordering::Acquire) == generation
+    {
+        let meta = Meta {
+            connections,
+            servers,
+            generation,
+            allowed: Default::default(),
+            list: true,
+        };
+        tools.push(Arc::new(meta.clone()));
+        tools.push(Arc::new(Meta {
+            list: false,
+            ..meta
+        }));
     }
     (tools, link.map(vault_prompt))
+}
+
+#[derive(Clone)]
+struct Meta {
+    connections: Arc<Connections>,
+    servers: Vec<(String, Connection)>,
+    generation: u64,
+    allowed: crate::tools::lists::Allowed,
+    list: bool,
+}
+
+impl Tool for Meta {
+    fn def(&self) -> ioti_router::ToolDef {
+        if self.list {
+            ioti_router::ToolDef {
+                name: "mcp_list".into(),
+                description:
+                    "List available MCP tools and their schemas. Call this before mcp_call.".into(),
+                parameters: json!({"type":"object","properties":{"server":{"type":"string"}}}),
+            }
+        } else {
+            ioti_router::ToolDef {
+                name: "mcp_call".into(),
+                description: "Call an MCP tool by its qualified name returned by mcp_list.".into(),
+                parameters: json!({"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name","arguments"]}),
+            }
+        }
+    }
+    fn restrict(&self, allowed: &crate::tools::lists::Allowed) -> Option<Arc<dyn Tool>> {
+        let mut meta = self.clone();
+        meta.allowed.0 = match (&self.allowed.0, &allowed.0) {
+            (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        Some(Arc::new(meta))
+    }
+    fn call<'a>(
+        &'a self,
+        args: Value,
+        cx: &'a ToolCx,
+    ) -> futures::future::BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            if self
+                .connections
+                .1
+                .load(std::sync::atomic::Ordering::Acquire)
+                != self.generation
+            {
+                return ToolOutput::error("MCP configuration changed; start a new turn.");
+            }
+            if self.list {
+                let selected = args.get("server").and_then(Value::as_str);
+                let results = futures::future::join_all(
+                    self.servers
+                        .iter()
+                        .filter(|(name, _)| selected.is_none_or(|s| s == name))
+                        .map(|(name, connection)| async move {
+                            (
+                                name,
+                                cached_tools(&self.connections, name, connection).await,
+                            )
+                        }),
+                )
+                .await;
+                let mut defs = Vec::new();
+                for (name, result) in results {
+                    match result {
+                        Ok(tools) => defs.extend(
+                            tools
+                                .into_iter()
+                                .map(|t| t.def())
+                                .filter(|d| self.allowed.permits(&d.name)),
+                        ),
+                        Err(e) => tracing::warn!("MCP server {name} unavailable: {e:#}"),
+                    }
+                }
+                return ToolOutput::text(serde_json::to_string(&defs).unwrap_or_default());
+            }
+            let Some(name) = args.get("name").and_then(Value::as_str) else {
+                return ToolOutput::error("name must be a string");
+            };
+            if !self.allowed.permits(name) {
+                return ToolOutput::error("MCP tool not permitted");
+            }
+            let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let entries: Vec<_> = {
+                let map = self.connections.0.lock().unwrap();
+                self.servers
+                    .iter()
+                    .filter_map(|(server, _)| map.get(server).cloned().map(|entry| (server, entry)))
+                    .collect()
+            };
+            let mut matched = None;
+            let mut candidates = Vec::new();
+            for (server, entry) in entries {
+                let tool = {
+                    let state = entry.state.lock().await;
+                    if name
+                        .strip_prefix(server.as_str())
+                        .is_some_and(|s| s.starts_with("__"))
+                    {
+                        if let Some(client) = &state.client {
+                            candidates.push(client.clone());
+                        }
+                    }
+                    state.tools.as_ref().and_then(|(_, _, tools)| {
+                        tools.iter().find(|t| t.def().name == name).cloned()
+                    })
+                };
+                if let Some(tool) = tool {
+                    if matched.replace(tool).is_some() {
+                        return ToolOutput::error("MCP tool name is ambiguous");
+                    }
+                }
+            }
+            if let Some(tool) = matched {
+                if self
+                    .connections
+                    .1
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != self.generation
+                {
+                    return ToolOutput::error("MCP configuration changed; start a new turn.");
+                }
+                return tool.call(arguments, cx).await;
+            }
+            for client in candidates {
+                client.invalidate_tools();
+            }
+            ToolOutput::error("MCP tool not found; call mcp_list first")
+        })
+    }
 }
 
 /// The tool source of the MCP servers assigned to the turn's bot (`configured` without a project), on the tool
@@ -396,6 +563,32 @@ pub async fn configured(
 pub struct Servers;
 
 impl crate::tools::ToolSource for Servers {
+    fn names<'a>(
+        &'a self,
+        core: &'a Arc<Core>,
+        turn: &'a crate::tools::Turn<'a>,
+    ) -> futures::future::BoxFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let bot = crate::scopes::turn_bot(core, turn).unwrap_or(0);
+            let Ok(config) = get(core) else {
+                return Vec::new();
+            };
+            let results = futures::future::join_all(
+                config
+                    .servers
+                    .iter()
+                    .filter(|s| s.bot_ids.contains(&bot))
+                    .map(|s| shared_tools(core, s)),
+            )
+            .await;
+            results
+                .into_iter()
+                .filter_map(Result::ok)
+                .flatten()
+                .map(|t| t.def().name)
+                .collect()
+        })
+    }
     fn tools<'a>(
         &'a self,
         core: &'a Arc<Core>,
@@ -519,6 +712,90 @@ impl Tool for VaultRead {
 mod tests {
     use super::*;
     use ioti_router::ScriptedLlm;
+
+    #[tokio::test]
+    async fn meta_tools_start_on_demand_and_enforce_inner_names() {
+        let (core, _, dir) = crate::agent::testutil::core_only(vec![], 200_000);
+        let started = dir.path().join("started");
+        let script = r#"import sys,json
+open(sys.argv[1],'w').write('started')
+for line in sys.stdin:
+ m=json.loads(line)
+ if m.get('method')=='initialize': result={'protocolVersion':'2025-03-26'}
+ elif m.get('method')=='tools/list':
+  with open(sys.argv[1],'a') as f: f.write('l')
+  result={'tools':[{'name':'read','inputSchema':{'type':'object'}},{'name':'write','inputSchema':{'type':'object'}}]}
+ elif m.get('method')=='tools/call': result={'content':[{'type':'text','text':m['params']['name']}]}
+ else: continue
+ print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
+"#;
+        let config = Config {
+            servers: vec![ServerConfig {
+                name: "server".into(),
+                bot_ids: vec![55],
+                connection: Connection::Stdio {
+                    command: "python3".into(),
+                    args: vec![
+                        "-u".into(),
+                        "-c".into(),
+                        script.into(),
+                        started.to_string_lossy().into(),
+                    ],
+                    env: Default::default(),
+                },
+            }],
+            projects: vec![],
+        };
+        core.db.set_setting(KEY, &config).unwrap();
+        let (tools, _) = configured(&core, 55, None).await;
+        assert_eq!(
+            tools.iter().map(|t| t.def().name).collect::<Vec<_>>(),
+            ["mcp_list", "mcp_call"]
+        );
+        assert!(!started.exists());
+        let allowed =
+            crate::tools::lists::Allowed(Some(["server__read".to_owned()].into_iter().collect()));
+        let list = tools[0].restrict(&allowed).unwrap();
+        let call = tools[1].restrict(&allowed).unwrap();
+        let cx = ToolCx {
+            thread_id: 1,
+            cwd: dir.path().to_owned(),
+            cancel: Default::default(),
+            spill_dir: None,
+            model: None,
+        };
+        let result = list.call(json!({}), &cx).await;
+        let text = format!("{:?}", result.content);
+        assert!(
+            started.exists() && text.contains("server__read") && !text.contains("server__write")
+        );
+        assert!(
+            call.call(json!({"name":"server__write","arguments":{}}), &cx)
+                .await
+                .is_error
+        );
+        assert!(
+            !call
+                .call(json!({"name":"server__read","arguments":{}}), &cx)
+                .await
+                .is_error
+        );
+        assert!(
+            tools[1]
+                .call(json!({"name":"server__missing","arguments":{}}), &cx)
+                .await
+                .is_error
+        );
+        assert_eq!(std::fs::read_to_string(&started).unwrap(), "startedl");
+        list.call(json!({}), &cx).await;
+        assert_eq!(std::fs::read_to_string(&started).unwrap(), "startedll");
+        set(&core, &Config::default()).unwrap();
+        assert!(
+            call.call(json!({"name":"server__read","arguments":{}}), &cx)
+                .await
+                .is_error
+        );
+    }
 
     #[tokio::test]
     async fn shared_list_cache_is_cleared_by_set() {
@@ -777,7 +1054,7 @@ for line in sys.stdin:
         let (tools, prompt) = configured(&core, 55, Some(1)).await;
         assert_eq!(
             tools.iter().map(|t| t.def().name).collect::<Vec<_>>(),
-            ["vault_read", "duralumined__read_note"]
+            ["vault_read", "mcp_list", "mcp_call"]
         );
         assert!(prompt.unwrap().contains("brief.md"));
         let cx = ToolCx {
@@ -803,7 +1080,7 @@ for line in sys.stdin:
         };
         set(&core, &config).unwrap();
         let (offline, _) = configured(&core, 55, Some(1)).await;
-        assert_eq!(offline.len(), 1);
+        assert_eq!(offline.len(), 3);
         assert_eq!(offline[0].def().name, "vault_read");
         config.projects[0].brief = vec!["../outside".into()];
         assert!(set(&core, &config).is_err());

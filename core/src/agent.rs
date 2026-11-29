@@ -70,6 +70,9 @@ impl ToolOutput {
 
 pub trait Tool: Send + Sync {
     fn def(&self) -> ToolDef;
+    fn restrict(&self, _allowed: &crate::tools::lists::Allowed) -> Option<Arc<dyn Tool>> {
+        None
+    }
     fn call<'a>(&'a self, args: Value, cx: &'a ToolCx) -> BoxFuture<'a, ToolOutput>;
 }
 
