@@ -127,10 +127,11 @@ mod tests {
     /// A bot working directory and thread outputs, with a few files.
     fn setup() -> (tempfile::TempDir, Roots) {
         let dir = tempfile::tempdir().unwrap();
-        let roots = Roots {
-            cwd: dir.path().join("bots/1"),
-            outputs: dir.path().join("tool-outputs/7"),
-        };
+        let roots = Roots::new(
+            dir.path().join("bots/1"),
+            dir.path().join("tool-outputs/7"),
+            vec![dir.path().join("bots"), dir.path().join("tool-outputs")],
+        );
         std::fs::create_dir_all(&roots.cwd).unwrap();
         std::fs::create_dir_all(&roots.outputs).unwrap();
         std::fs::write(roots.cwd.join("cat.png"), png(4, 4, 1)).unwrap();

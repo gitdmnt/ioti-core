@@ -60,6 +60,9 @@ pub struct Core {
     pub events: events::Bus,
     /// The database, bot workspaces, large tool outputs, etc. live under here.
     pub data_dir: PathBuf,
+    /// Directories whose images may be included in transcripts and private replies. Hosts can replace these
+    /// defaults or add their own through `set_image_roots` and `add_image_root`.
+    image_roots: Mutex<Vec<PathBuf>>,
     /// `~` in the external skill directories (`$HOME`). None in tests, so they never read the real home.
     pub home: Option<PathBuf>,
     /// The tools a turn may have (`tools::ToolRegistry`): the base and app tools from the start; a host adds its own.
@@ -163,6 +166,7 @@ impl Core {
         tools::register_base(&registry);
         let kinds = scopes::ScopeKinds::default();
         scopes::register_base(&kinds);
+        let image_roots = vec![data_dir.join("tool-outputs"), data_dir.join("bots")];
         Arc::new(Self {
             db,
             llm,
@@ -170,6 +174,7 @@ impl Core {
             auth,
             events: events::Bus::default(),
             data_dir,
+            image_roots: Mutex::new(image_roots),
             home,
             tools: registry,
             scopes: kinds,
@@ -179,6 +184,29 @@ impl Core {
             setup: std::sync::OnceLock::new(),
             hooks: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Replaces the directories whose image files may be read for a transcript or attached to a private reply.
+    /// The initial value permits `data_dir/tool-outputs` and `data_dir/bots`; hosts may use this to configure
+    /// their own storage layout.
+    pub fn set_image_roots(&self, roots: Vec<PathBuf>) {
+        *self.image_roots.lock().unwrap_or_else(|e| e.into_inner()) = roots;
+    }
+
+    /// Adds a directory whose image files may be read for a transcript or attached to a private reply.
+    pub fn add_image_root(&self, root: PathBuf) {
+        self.image_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(root);
+    }
+
+    /// The configured directories whose image files may be read for a transcript or private reply.
+    pub fn image_roots(&self) -> Vec<PathBuf> {
+        self.image_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Sets what the conversations' turns run with; an error when it is set already.

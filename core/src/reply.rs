@@ -5,11 +5,9 @@
 //!
 //! A reply shows an image when the final text has a Markdown image of a local file (`![alt](path)`, the
 //! path absolute, relative to the bot's working directory, or a `file://` URL), or when `image_generate`
-//! saved it during the turn (the images the app shows under that tool block). Only image files in the
-//! bot's working directory or its thread's tool outputs are sent, the same files its file tools can read.
-//!
-//! Files the reply embeds (`![[path]]`) are expanded first (`embeds`); a long one is attached like an
-//! image, with a mark where the embed stood.
+//! saved it during the turn (the images the app shows under that tool block). Only image files in directories
+//! the host configured for image attachments are sent. Files the reply embeds (`![[path]]`) are expanded first
+//! (`embeds`); a long one is attached like an image, with a mark where the embed stood.
 //!
 //! A reply in a channel (`prepare_public`, design-multi-speaker 5.3) sends neither: whoever talks there could
 //! ask the bot to embed `~/.ssh/id_ed25519` or show a file of its working directory. Its embeds and Markdown
@@ -54,15 +52,26 @@ pub struct Reply {
     pub images: Vec<Image>,
 }
 
-/// Where image files may come from: the bot's working directory and its thread's tool outputs.
+/// Where image files may come from. The host provides `allowed`; `cwd` and `outputs` locate relative and
+/// generated paths but do not themselves grant access.
 pub struct Roots {
     pub cwd: PathBuf,
     pub outputs: PathBuf,
+    pub allowed: Vec<PathBuf>,
 }
 
 impl Roots {
+    /// Creates roots with the supplied directories allowed for attachments.
+    pub fn new(cwd: PathBuf, outputs: PathBuf, allowed: Vec<PathBuf>) -> Self {
+        Self {
+            cwd,
+            outputs,
+            allowed,
+        }
+    }
+
     fn allows(&self, real: &Path) -> bool {
-        [&self.cwd, &self.outputs]
+        self.allowed
             .iter()
             .any(|r| r.canonicalize().is_ok_and(|r| real.starts_with(r)))
     }
@@ -111,8 +120,7 @@ fn is_mark(c: char) -> bool {
 pub fn unmark(text: &str) -> String {
     text.chars().filter(|&c| !is_mark(c)).collect()
 }
-
-/// Paths of the images `image_generate` saved during the turn (the tool-outputs copies, as the transcript
+/// Paths of the images `image_generate` saved during the turn (the tool-output copies, as the transcript
 /// shows them; copies in `dir` are not repeated).
 pub fn generated(turn: &[Message], outputs: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -381,10 +389,11 @@ mod tests {
     /// A bot working directory and thread outputs, with a few files.
     fn setup() -> (tempfile::TempDir, Roots) {
         let dir = tempfile::tempdir().unwrap();
-        let roots = Roots {
-            cwd: dir.path().join("bots/1"),
-            outputs: dir.path().join("tool-outputs/7"),
-        };
+        let roots = Roots::new(
+            dir.path().join("bots/1"),
+            dir.path().join("tool-outputs/7"),
+            vec![dir.path().join("bots"), dir.path().join("tool-outputs")],
+        );
         std::fs::create_dir_all(&roots.cwd).unwrap();
         std::fs::create_dir_all(&roots.outputs).unwrap();
         std::fs::write(roots.cwd.join("cat.png"), png(4, 4, 1)).unwrap();

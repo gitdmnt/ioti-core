@@ -1048,7 +1048,7 @@ fn claude_skills_in_home_are_a_skill_dir() {
 }
 
 #[tokio::test]
-async fn the_transcript_reads_images_of_tool_outputs_and_bot_folders_only() {
+async fn the_transcript_reads_images_of_configured_roots_only() {
     let dir = tempfile::tempdir().unwrap();
     let (core, _llm, _bot) = image_setup(dir.path(), None);
     let img = ioti_router::scripted::SCRIPTED_IMAGE;
@@ -1067,6 +1067,13 @@ async fn the_transcript_reads_images_of_tool_outputs_and_bot_folders_only() {
         img
     );
     assert!(image::read_output(&core, &at("elsewhere/a.png")).is_err());
-    assert!(image::read_output(&core, &at("bots/1/../../elsewhere/a.png")).is_err());
+    core.add_image_root(dir.path().join("elsewhere"));
+    assert_eq!(
+        image::read_output(&core, &at("elsewhere/a.png")).unwrap(),
+        img
+    );
+    core.set_image_roots(vec![dir.path().join("elsewhere")]);
+    assert!(image::read_output(&core, &at("tool-outputs/1/a.png")).is_err());
+    assert!(image::read_output(&core, &at("elsewhere/a.png")).is_ok());
     assert!(image::read_output(&core, &at("bots/1/a.txt")).is_err());
 }

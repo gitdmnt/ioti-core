@@ -1139,10 +1139,11 @@ pub(crate) fn channel_turn_ended(
     let Ok(setup) = core.turn_setup(thread_id) else {
         return;
     };
-    let roots = reply::Roots {
-        cwd: setup.cwd,
-        outputs: crate::agent::spill_dir(core, thread_id),
-    };
+    let roots = reply::Roots::new(
+        setup.cwd,
+        crate::agent::spill_dir(core, thread_id),
+        core.image_roots(),
+    );
     let generated = if matches!(result, None | Some((_, StopReason::Aborted))) {
         Vec::new()
     } else {
@@ -1248,10 +1249,11 @@ pub fn turn_ended(
     let Ok(setup) = core.turn_setup(thread_id) else {
         return;
     };
-    let roots = reply::Roots {
-        cwd: setup.cwd,
-        outputs: crate::agent::spill_dir(core, thread_id),
-    };
+    let roots = reply::Roots::new(
+        setup.cwd,
+        crate::agent::spill_dir(core, thread_id),
+        core.image_roots(),
+    );
     let generated = if aborted {
         Vec::new()
     } else {
