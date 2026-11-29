@@ -503,7 +503,7 @@ mod tests {
                 let result = match method {
                     "initialize" => {
                         assert_eq!(req["params"]["protocolVersion"], "2025-06-18");
-                        json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"duralumined","version":"test"}})
+                        json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"duralumined","version":"test"}})
                     }
                     "tools/list" => {
                         json!({"tools":[{"name":"read_note","inputSchema":{"type":"object"}}]})

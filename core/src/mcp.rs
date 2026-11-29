@@ -1,17 +1,19 @@
 //! OWNER: Core. The MCP client.
 
-use std::collections::BTreeMap;
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
-
 use anyhow::{Context, bail, ensure};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::process::Stdio;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, oneshot};
 
 const VERSION: &str = "2025-06-18";
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -34,23 +36,32 @@ pub enum Server {
 }
 
 pub struct Client {
-    state: Mutex<State>,
-}
-
-struct State {
     server: Server,
     http: reqwest::Client,
+    initialized: Mutex<bool>,
+    transport: Mutex<Transport>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    next_id: AtomicU64,
+    changes: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct Transport {
     process: Option<Process>,
     session: Option<String>,
     version: Option<String>,
-    next_id: u64,
-    dirty: bool,
+    receiver: Option<tokio::task::JoinHandle<()>>,
 }
-
 struct Process {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    _child: Child,
+    input: Arc<Mutex<ChildStdin>>,
+}
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if let Some(task) = self.receiver.take() {
+            task.abort();
+        }
+    }
 }
 
 impl Client {
@@ -66,44 +77,83 @@ impl Client {
                 "credentials are not allowed in MCP URLs"
             );
         }
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
         Ok(Arc::new(Self {
-            state: Mutex::new(State {
-                server,
-                http,
-                process: None,
-                session: None,
-                version: None,
-                next_id: 1,
-                dirty: false,
-            }),
+            server,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            initialized: Mutex::new(false),
+            transport: Mutex::new(Transport::default()),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            changes: Arc::new(AtomicU64::new(0)),
         }))
     }
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
 
-    pub async fn list_tools(&self) -> anyhow::Result<Vec<Value>> {
-        let mut state = self.state.lock().await;
-        if state.dirty {
-            state.reset();
+    async fn initialize(&self) -> anyhow::Result<()> {
+        let mut initialized = self.initialized.lock().await;
+        if *initialized {
+            return Ok(());
         }
-        state.dirty = true;
-        let result = tokio::time::timeout(TIMEOUT, async {
-            state.initialize().await?;
+        let result = self.request("initialize", json!({"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name":"ioti", "version":env!("CARGO_PKG_VERSION")}})).await?;
+        let version = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .context("MCP initialize missing protocolVersion")?;
+        ensure!(
+            matches!(version, "2025-06-18" | "2025-03-26" | "2024-11-05"),
+            "unsupported MCP protocol version {version}"
+        );
+        self.transport.lock().await.version = Some(version.to_owned());
+        self.send(
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+            None,
+        )
+        .await?;
+        if version != "2024-11-05" {
+            if let Server::Http { url, token } = &self.server {
+                let mut t = self.transport.lock().await;
+                let task = tokio::spawn(http_notifications(
+                    self.http.clone(),
+                    url.clone(),
+                    token.clone(),
+                    t.session.clone(),
+                    version.to_owned(),
+                    self.changes.clone(),
+                ));
+                t.receiver = Some(task);
+            }
+        }
+        *initialized = true;
+        Ok(())
+    }
+    pub async fn list_tools(&self) -> anyhow::Result<Vec<Value>> {
+        tokio::time::timeout(TIMEOUT, async {
+            self.initialize().await?;
             let mut all = Vec::new();
             let mut cursor: Option<String> = None;
             let mut cursors = std::collections::HashSet::new();
             loop {
-                let params = cursor
-                    .as_ref()
-                    .map(|c| json!({"cursor": c}))
-                    .unwrap_or_else(|| json!({}));
-                let result = state.request("tools/list", params).await?;
-                let tools = result
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .context("MCP tools/list missing tools")?;
-                all.extend(tools.iter().cloned());
+                let result = self
+                    .request(
+                        "tools/list",
+                        cursor
+                            .as_ref()
+                            .map(|c| json!({"cursor":c}))
+                            .unwrap_or_else(|| json!({})),
+                    )
+                    .await?;
+                all.extend(
+                    result
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .context("MCP tools/list missing tools")?
+                        .iter()
+                        .cloned(),
+                );
                 ensure!(all.len() <= 4096, "too many MCP tools");
                 let next = result
                     .get("nextCursor")
@@ -121,107 +171,28 @@ impl Client {
             }
             Ok(all)
         })
-        .await;
-        state.dirty = false;
-        match result {
-            Ok(Ok(tools)) => Ok(tools),
-            Ok(Err(e)) => {
-                state.reset();
-                Err(e)
-            }
-            Err(_) => {
-                state.reset();
-                bail!("MCP tools/list timed out")
-            }
-        }
+        .await
+        .context("MCP tools/list timed out")?
     }
-
     pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
-        let mut state = self.state.lock().await;
-        if state.dirty {
-            state.reset();
-        }
-        state.dirty = true;
-        let result = tokio::time::timeout(TIMEOUT, async {
-            state.initialize().await?;
-            state
-                .request("tools/call", json!({"name": name, "arguments": arguments}))
+        tokio::time::timeout(TIMEOUT, async {
+            self.initialize().await?;
+            self.request("tools/call", json!({"name":name, "arguments":arguments}))
                 .await
         })
-        .await;
-        state.dirty = false;
-        match result {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(e)) => {
-                state.reset();
-                Err(e)
-            }
-            Err(_) => {
-                state.reset();
-                bail!("MCP tools/call timed out; its outcome is unknown")
-            }
-        }
+        .await
+        .context("MCP tools/call timed out; its outcome is unknown")?
     }
-}
-
-impl State {
-    fn reset(&mut self) {
-        self.process = None;
-        self.session = None;
-        self.version = None;
-    }
-
-    async fn initialize(&mut self) -> anyhow::Result<()> {
-        if self.version.is_some() {
-            return Ok(());
-        }
-        let result = self
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "ioti", "version": env!("CARGO_PKG_VERSION")}
-                }),
-            )
-            .await?;
-        let version = result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .context("MCP initialize missing protocolVersion")?;
-        ensure!(
-            matches!(version, "2025-06-18" | "2025-03-26" | "2024-11-05"),
-            "unsupported MCP protocol version {version}"
-        );
-        self.version = Some(version.to_owned());
-        if let Err(e) = self
+    async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        ensure!(id != u64::MAX, "MCP request id exhausted");
+        let response = self
             .send(
-                json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
-                None,
+                json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}),
+                Some(id),
             )
-            .await
-        {
-            self.reset();
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    async fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
-        let id = self.next_id;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .context("MCP request id exhausted")?;
-        let message = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
-        let response = match self.send(message, Some(id)).await {
-            Ok(Some(v)) => v,
-            Ok(None) => bail!("MCP server returned no response"),
-            Err(e) => {
-                self.reset();
-                return Err(e);
-            }
-        };
+            .await?
+            .context("MCP server returned no response")?;
         ensure!(
             response.get("jsonrpc").and_then(Value::as_str) == Some("2.0"),
             "invalid MCP JSON-RPC version"
@@ -238,10 +209,13 @@ impl State {
             .cloned()
             .context("MCP response missing result")
     }
-
-    async fn send(&mut self, message: Value, id: Option<u64>) -> anyhow::Result<Option<Value>> {
+    async fn send(&self, message: Value, id: Option<u64>) -> anyhow::Result<Option<Value>> {
         match &self.server {
             Server::Http { url, token } => {
+                let (session, version) = {
+                    let t = self.transport.lock().await;
+                    (t.session.clone(), t.version.clone())
+                };
                 let mut request = self
                     .http
                     .post(url)
@@ -250,15 +224,15 @@ impl State {
                 if let Some(token) = token {
                     request = request.bearer_auth(token);
                 }
-                if let Some(session) = &self.session {
+                if let Some(session) = session {
                     request = request.header("mcp-session-id", session);
                 }
-                if let Some(version) = &self.version {
+                if let Some(version) = version {
                     request = request.header("mcp-protocol-version", version);
                 }
                 let response = request.send().await?.error_for_status()?;
                 if let Some(session) = response.headers().get("mcp-session-id") {
-                    self.session = Some(session.to_str()?.to_owned());
+                    self.transport.lock().await.session = Some(session.to_str()?.to_owned());
                 }
                 if id.is_none() {
                     return Ok(None);
@@ -279,18 +253,11 @@ impl State {
                     body.extend_from_slice(&chunk);
                     if sse {
                         while let Some((end, separator)) = event_end(&body) {
-                            let event = std::str::from_utf8(&body[..end])?;
-                            let data = event
-                                .lines()
-                                .filter_map(|l| l.strip_prefix("data:"))
-                                .map(|l| l.strip_prefix(' ').unwrap_or(l))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            if !data.is_empty() {
-                                let value: Value = serde_json::from_str(&data)?;
+                            if let Some(value) = event_value(&body[..end])? {
                                 if value.get("id").and_then(Value::as_u64) == id {
                                     return Ok(Some(value));
                                 }
+                                handle_notification(&value, &self.changes);
                             }
                             body.drain(..end + separator);
                         }
@@ -302,48 +269,171 @@ impl State {
                 Ok(Some(serde_json::from_slice(&body)?))
             }
             Server::Stdio { command, args, env } => {
-                if self.process.is_none() {
-                    let mut child = Command::new(command)
-                        .args(args)
-                        .envs(env)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .kill_on_drop(true)
-                        .spawn()
-                        .context("starting MCP server")?;
-                    let input = child.stdin.take().context("MCP stdin missing")?;
-                    let output = BufReader::new(child.stdout.take().context("MCP stdout missing")?);
-                    self.process = Some(Process {
-                        child,
-                        input,
-                        output,
-                    });
-                }
-                let process = self.process.as_mut().unwrap();
+                let input = {
+                    let mut t = self.transport.lock().await;
+                    if t.process.is_none() {
+                        let mut child = Command::new(command)
+                            .args(args)
+                            .envs(env)
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true)
+                            .spawn()
+                            .context("starting MCP server")?;
+                        let input =
+                            Arc::new(Mutex::new(child.stdin.take().context("MCP stdin missing")?));
+                        let output = child.stdout.take().context("MCP stdout missing")?;
+                        t.receiver = Some(tokio::spawn(stdio_receiver(
+                            output,
+                            input.clone(),
+                            self.pending.clone(),
+                            self.changes.clone(),
+                        )));
+                        t.process = Some(Process {
+                            _child: child,
+                            input,
+                        });
+                    }
+                    t.process.as_ref().unwrap().input.clone()
+                };
+                let rx = if let Some(id) = id {
+                    let (tx, rx) = oneshot::channel();
+                    self.pending.lock().await.insert(id, tx);
+                    Some(rx)
+                } else {
+                    None
+                };
                 let mut bytes = serde_json::to_vec(&message)?;
                 bytes.push(b'\n');
-                process.input.write_all(&bytes).await?;
-                process.input.flush().await?;
-                let Some(id) = id else {
-                    return Ok(None);
-                };
-                loop {
-                    let mut line = Vec::new();
-                    let n = (&mut process.output)
-                        .take((MAX_MESSAGE + 1) as u64)
-                        .read_until(b'\n', &mut line)
-                        .await?;
-                    ensure!(n > 0, "MCP server exited: {:?}", process.child.try_wait()?);
-                    ensure!(n <= MAX_MESSAGE, "MCP response too large");
-                    let response: Value = serde_json::from_slice(&line)?;
-                    if response.get("id").and_then(Value::as_u64) == Some(id) {
-                        return Ok(Some(response));
+                let sent = async {
+                    let mut input = input.lock().await;
+                    input.write_all(&bytes).await?;
+                    input.flush().await
+                }
+                .await;
+                if let Err(e) = sent {
+                    if let Some(id) = id {
+                        self.pending.lock().await.remove(&id);
                     }
-                    ensure!(response.get("id").is_none(), "unexpected MCP response id");
+                    return Err(e.into());
+                }
+                match rx {
+                    Some(rx) => Ok(Some(rx.await.context("MCP server exited")?)),
+                    None => Ok(None),
                 }
             }
         }
+    }
+}
+
+fn handle_notification(value: &Value, changes: &AtomicU64) {
+    if value.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+        changes.fetch_add(1, Ordering::AcqRel);
+    }
+}
+async fn stdio_receiver(
+    output: tokio::process::ChildStdout,
+    input: Arc<Mutex<ChildStdin>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    changes: Arc<AtomicU64>,
+) {
+    let mut output = BufReader::new(output);
+    loop {
+        let mut line = Vec::new();
+        let n = match (&mut output)
+            .take((MAX_MESSAGE + 1) as u64)
+            .read_until(b'\n', &mut line)
+            .await
+        {
+            Ok(n) if n > 0 && n <= MAX_MESSAGE => n,
+            _ => break,
+        };
+        let _ = n;
+        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+            break;
+        };
+        if value.get("method").is_some() {
+            handle_notification(&value, &changes);
+            if let Some(id) = value.get("id") {
+                let mut bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Method not found"}})).unwrap();
+                bytes.push(b'\n');
+                let mut input = input.lock().await;
+                if input.write_all(&bytes).await.is_err() || input.flush().await.is_err() {
+                    break;
+                }
+            }
+        } else if let Some(id) = value.get("id").and_then(Value::as_u64) {
+            if let Some(tx) = pending.lock().await.remove(&id) {
+                let _ = tx.send(value);
+            }
+        }
+    }
+    changes.fetch_add(1, Ordering::AcqRel);
+    pending.lock().await.clear();
+}
+fn event_value(event: &[u8]) -> anyhow::Result<Option<Value>> {
+    let event = std::str::from_utf8(event)?;
+    let data = event
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(|l| l.strip_prefix(' ').unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if data.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::from_str(&data)?))
+    }
+}
+async fn http_notifications(
+    http: reqwest::Client,
+    url: String,
+    token: Option<String>,
+    session: Option<String>,
+    version: String,
+    changes: Arc<AtomicU64>,
+) {
+    loop {
+        let mut request = http
+            .get(&url)
+            .header("accept", "text/event-stream")
+            .header("mcp-protocol-version", &version);
+        if let Some(token) = &token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(session) = &session {
+            request = request.header("mcp-session-id", session);
+        }
+        match request.send().await {
+            Ok(response) if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED => return,
+            Ok(response)
+                if response.status().is_success()
+                    && response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|h| h.to_str().ok())
+                        .is_some_and(|s| s.starts_with("text/event-stream")) =>
+            {
+                let mut stream = response.bytes_stream();
+                let mut body = Vec::new();
+                while let Some(Ok(chunk)) = stream.next().await {
+                    if body.len() + chunk.len() > MAX_MESSAGE {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                    while let Some((end, separator)) = event_end(&body) {
+                        if let Ok(Some(value)) = event_value(&body[..end]) {
+                            handle_notification(&value, &changes);
+                        }
+                        body.drain(..end + separator);
+                    }
+                }
+            }
+            _ => {}
+        }
+        changes.fetch_add(1, Ordering::AcqRel);
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -478,6 +568,41 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn stdio_receives_notifications_and_out_of_order_responses() {
+        let script = r#"import sys,json
+pending=[]
+for line in sys.stdin:
+ m=json.loads(line)
+ if m.get('method')=='initialize':
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':'2025-03-26'}}),flush=True)
+ elif m.get('method')=='notifications/initialized':
+  print(json.dumps({'jsonrpc':'2.0','method':'notifications/tools/list_changed'}),flush=True)
+ elif m.get('method')=='tools/call':
+  pending.append(m)
+  if len(pending)==2:
+   for req in reversed(pending):
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'value':req['params']['name']}}),flush=True)
+"#;
+        let client = Client::new(Server::Stdio {
+            command: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        })
+        .unwrap();
+        let (a, b) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                client.call_tool("a", json!({})),
+                client.call_tool("b", json!({}))
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.unwrap()["value"], "a");
+        assert_eq!(b.unwrap()["value"], "b");
+        assert_eq!(client.changes(), 1);
+    }
+
+    #[tokio::test]
     async fn stdio_initializes_lists_and_calls() {
         let script = r#"import sys,json
 for line in sys.stdin:
@@ -558,7 +683,7 @@ for line in sys.stdin:
                 let response = match i {
                     0 => format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: session\r\nConnection: close\r\n\r\n{}",
-                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":VERSION}})
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":"2024-11-05"}})
                     ),
                     1 => "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .into(),
