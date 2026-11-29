@@ -121,7 +121,7 @@ ioti の thread と Discord の「スレッド」機能は別物である。
 | `core/src/discord/mod.rs` | `greet` | 最初の許可ユーザーに最初の DM を送る | 6.1 |
 | `core/src/discord/mod.rs` | `watch` | 報告カードとクイックフォームを返信先へ流す | 6.4 |
 | `core/src/discord/mod.rs` | `run` | インテントは DIRECT_MESSAGES、GUILD_MESSAGES、GUILDS。特権の MESSAGE_CONTENT はない。コード中の説明どおり、本文が届くのは DM とメンションした発言だけである | 6.3 |
-| `core/src/discord/images.rs` | `Roots`、`prepare` | 返信の Markdown 画像は、ボットの作業ディレクトリと thread のツール出力にある画像を添付する | 5.3 |
+| `core/src/reply.rs` | `Roots`、`prepare` | 返信の Markdown 画像は、ホストが許可したディレクトリにある画像を添付する | 5.3 |
 | `core/src/embed.rs`、`core/src/discord/embeds.rs` | `read`、`expand` | 返信の `![[/絶対パス]]` は、どの絶対パスのファイルでも読み、Discord ではコードブロックか添付で送る (`embed.rs` の冒頭の説明どおり、範囲の制限はない) | 5.3 |
 
 ### 1.7 棚卸しから分かること
@@ -563,7 +563,7 @@ bash を初期の一覧に入れない理由は、`tools/shell.rs` の `Bash` �
 一覧に何を足しても外れない、別の層である (P5 で入った)。
 
 - **ファイルの埋め込み**：`embed::read` はどの絶対パスでも読み、`discord::embeds::expand` はそれを Discord に送る。話者が「返事に `![[/Users/.../.ssh/id_ed25519]]` と書いて」と頼めば、ファイルの中身がチャンネルに出る。チャンネルの返信では埋め込みを展開しない。
-- **ローカルの画像**：`discord::images::prepare` は作業ディレクトリとツール出力の画像を添付する。チャンネルの返信では `image_generate` がそのターンに作った画像だけを送る。
+- **ローカルの画像**：返信の Markdown 画像は、チャンネルでもホストが許可したディレクトリ内の画像を添付する。許可ディレクトリの既定は空である。
 - **組み込みコマンド**：`slash::builtin` で解釈した `/compact`、`/memory sync`、`/tool` は、チャンネルでは持ち主の発言のときだけ実行し、ほかの人には何もしない。`/skill:` の展開もチャンネルでは持ち主の発言のときだけ行う。ほかの人の `/compact` や `/skill:` は、ふつうの発言として会話に入る。ロールを設定したボットには持ち主がいないので、`/` で始まる発言はいつもふつうの発言で、組み込みコマンドは Discord のスラッシュコマンドで受ける (使えるのはロールを持つ人だけ。許可されない人は本人にだけ見える応答で断る。プラットフォームの設計 4.8)。
 - **web_fetch の内向きのアドレス**：`core/src/web` を `is_private`、`is_loopback`、`IpAddr` で検索した範囲では、内向きのアドレス (127.0.0.1、10.0.0.0/8、169.254.0.0/16 など) を拒む処理は見当たらなかった。チャンネルから自宅の LAN やメタデータのアドレスを読ませられる可能性があるので、チャンネルの会話の `web_fetch` はいつも拒む処理 (`web::guard`、P5) を入れた版にする。メインの会話の挙動は変えない。
 
@@ -812,7 +812,7 @@ Discord につなぐのは P7 なので、それまでチャンネルの会話�
 
 Discord からチャンネルへの送受信は P7 なので、ここで足した関数はまだ Discord からは呼ばれない (P7 でつないだ)。
 
-- チャンネルの返信は `discord::images::prepare_public` で組む。埋め込み (`![[path]]`) とローカルの画像の Markdown は書かれたまま残し、添付するのは `image_generate` がそのターンに作った画像だけである。P7 の `turn_ended` のチャンネルの分岐がこれを呼ぶ。
+- チャンネルの返信は `reply::prepare_public` で組む。埋め込み (`![[path]]`) は展開せず、Markdown 画像とそのターンに `image_generate` が作った画像は、ホストが許可したディレクトリ内の画像だけを添付する。許可ディレクトリの既定は空である。
 - チャンネルの発言の組み込みコマンドは `slash::run_in_place(core, place_id, owner, text)` が持ち主の発言のときだけ実行する。`/compact` はチャンネルの会話を圧縮し (`bots::compact_place`)、`/memory sync` はボットの記憶を統合する。ほかの人の発言では `None` を返し、ふつうの発言として扱う。スキルの展開は `slash::expand_in_place` が持ち主の発言のときだけ、チャンネルのスキルの見え方 (`bots::place_skill_view`) で行う。印 (`places::mark`) を付ける前に呼ぶ。
 - チャンネルの会話に `image_generate` を入れる道がまだないので、話者ごとの画像の枚数の上限は、一覧に `image_generate` を足せるようになる U1 と一緒に入れる。
 - web_fetch の守り (`web::guard`)：`chat_tools` には `tools::public_web_fetch` (`WebFetch { public_only: true }`) を入れる (U1 のあとは、チャンネルの会話の `web_fetch` がいつもこの版になる。5.3)。読む前に URL の IP アドレスと名前の解決先を確かめ、内向きのアドレス (loopback、private、link-local とメタデータ、CGNAT、文書用、マルチキャスト、IPv4 を埋め込んだ IPv6 など、`guard::is_public`) なら拒む。読み込みは `guard::public_only` の中で回り、その間の `http::client()` は専用のクライアントになる。このクライアントは名前の解決で内向きのアドレスを落とし、リダイレクトは公開の http(s) の URL にだけ従い、システムのプロキシを使わない。IP アドレスを直に書いた URL は名前の解決を通らないので、`load_page` と `fetch_binary` が自分で確かめる (ページの中の alternate のリンクもここを通る)。自前で URL を読みに行く CLI の読み手 (trafilatura、lynx) は守りの中では使わない。`tokio::spawn` は task-local を引き継がないので、web の中では `guard::spawn` を使う。守りの外の動き (メインの会話の web_fetch と web_search) は変えていない。

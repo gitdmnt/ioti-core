@@ -9,9 +9,8 @@
 //! the host configured for image attachments are sent. Files the reply embeds (`![[path]]`) are expanded first
 //! (`embeds`); a long one is attached like an image, with a mark where the embed stood.
 //!
-//! A reply in a channel (`prepare_public`, design-multi-speaker 5.3) sends neither: whoever talks there could
-//! ask the bot to embed `~/.ssh/id_ed25519` or show a file of its working directory. Its embeds and Markdown
-//! images stay as written, and only the images `image_generate` made in the turn are attached.
+//! A reply in a channel attaches Markdown images only from directories allowed by the host, and generated
+//! images under those same roots; embedded files are not expanded.
 //!
 //! The text keeps a mark (one private-use character) where each image goes: the Markdown image becomes
 //! its alt text, a bare path of an attached image becomes the file name, and a generated image the text
@@ -257,8 +256,7 @@ pub fn image_ext_of(mime: &str) -> &'static str {
     }
 }
 
-/// `prepare` for a reply in a channel: no embed is expanded and no local image attached, only the images
-/// `image_generate` saved during the turn (`generated`).
+/// Prepares a channel reply with allowed images and without expanding embeds.
 pub fn prepare_public(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang) -> Reply {
     build(text, generated, roots, lang, true)
 }
@@ -294,10 +292,6 @@ fn build(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang, public: b
             }
             (None, Some(o)) => {
                 fence = Some(o);
-                out.push_str(line);
-                continue;
-            }
-            (None, None) if public => {
                 out.push_str(line);
                 continue;
             }
@@ -430,6 +424,54 @@ mod tests {
         assert_eq!(marks(&r.text), [0, 1, 0]);
         assert!(!r.text.contains(&dir.path().display().to_string()));
         assert_eq!(r.images[0].data, png(4, 4, 1));
+    }
+    #[test]
+    fn public_attaches_allowed_markdown_images_and_generated_images_without_expanding_embeds() {
+        let (_dir, roots) = setup();
+        let generated = roots.outputs.join("generated.png");
+        std::fs::write(&generated, png(4, 4, 4)).unwrap();
+        let text = format!(
+            "![relative](cat.png) ![absolute]({}/dog.png) ![url](file://{}/cat.png) ![[{}]]",
+            roots.cwd.display(),
+            roots.cwd.display(),
+            roots.cwd.join("notes.txt").display()
+        );
+        let r = prepare_public(&text, &[generated], &roots, Lang::En);
+        assert_eq!(r.images.len(), 3);
+        assert_eq!(marks(&r.text), [0, 1, 0, 2]);
+        assert!(
+            unmark(&r.text).contains(&format!("![[{}]]", roots.cwd.join("notes.txt").display()))
+        );
+        assert_eq!(r.images[0].data, png(4, 4, 1));
+        assert_eq!(r.images[1].data, png(4, 4, 2));
+        assert_eq!(r.images[2].data, png(4, 4, 4));
+    }
+
+    #[test]
+    fn public_rejects_disallowed_nonimages_and_urls() {
+        let (dir, roots) = setup();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("secret.png"), roots.cwd.join("link.png"))
+            .unwrap();
+        let text = format!(
+            "![absolute]({}) ![parent](../../secret.png) ![link](link.png) ![text](notes.txt) ![url](https://example.com/cat.png)",
+            dir.path().join("secret.png").display()
+        );
+        let r = prepare_public(&text, &[], &roots, Lang::En);
+        assert!(r.images.is_empty());
+        assert_eq!(r.text, text);
+    }
+
+    #[test]
+    fn public_with_no_allowed_roots_attaches_nothing() {
+        let (_dir, mut roots) = setup();
+        roots.allowed.clear();
+        let generated = roots.outputs.join("generated.png");
+        std::fs::write(&generated, png(4, 4, 4)).unwrap();
+        let text = "![cat](cat.png) ![[notes.txt]]";
+        let r = prepare_public(text, &[generated], &roots, Lang::En);
+        assert!(r.images.is_empty());
+        assert_eq!(r.text, text);
     }
 
     #[test]
