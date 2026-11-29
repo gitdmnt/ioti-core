@@ -245,16 +245,17 @@ fn save(dir: &Path, out: &ImageResult, copy: Option<&Path>) -> anyhow::Result<Ve
     Ok(paths)
 }
 
-/// Bytes of a local image for the transcript: what this tool saved (`tool-outputs`) or a Markdown image in
-/// a bot's reply from its working directory (`bots`), the images a Discord reply attaches. Only image
-/// files there are served, so the UI cannot read arbitrary files through it.
+/// Bytes of a local image for the transcript. The host configures the directories that may be read with
+/// `Core::set_image_roots` or `Core::add_image_root`; only image files there are served, so the UI cannot
+/// read arbitrary files through it.
 pub fn read_output(core: &Core, path: &str) -> anyhow::Result<Vec<u8>> {
     let path = Path::new(path.strip_prefix("file://").unwrap_or(path)).canonicalize()?;
-    let inside = ["tool-outputs", "bots"]
+    let inside = core
+        .image_roots()
         .iter()
-        .filter_map(|d| core.data_dir.join(d).canonicalize().ok())
+        .filter_map(|root| root.canonicalize().ok())
         .any(|root| path.starts_with(root));
-    anyhow::ensure!(inside, "not a tool output: {}", path.display());
+    anyhow::ensure!(inside, "not in an allowed image root: {}", path.display());
     let data = std::fs::read(&path)?;
     anyhow::ensure!(
         ioti_router::sniff_image(&data).is_some(),
