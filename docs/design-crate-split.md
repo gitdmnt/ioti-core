@@ -680,7 +680,7 @@ core のテストは固定の設定を入れる。
 | ターンの実行 (`queue`、`run_turn`、`compact_between_turns`、`consolidate_between_turns`、`prewarm`、`cancel`、送信待ち) | core | `turns.rs`。鍵は thread_id |
 | `action_check` (やると言ってやらなかった判定) | app | 判定はタスクの道具の名前で決まるので、ターンの後のフック (5.8) |
 | 手紙 (`enqueue_letter`、`turn_chain`) | app | `bot_list`、`bot_message` とともに |
-| `PLACE_TURNS` (1ボットでチャンネルのターンを同時に2つ) と P5 の「ボットの1日の費用の上限」 | 決める | 5.6.4 |
+| `CHANNEL_TURNS` (チャンネルのターンの同時実行枠) | core | 5.6.4 |
 
 #### 5.6.3 統合
 
@@ -691,14 +691,9 @@ core のテストは固定の設定を入れる。
 統合を走らせる時期は、いまと同じくターンの合間と、しばらく動いていない時 (`queue_idle_consolidations`) で、対象はその thread で記憶に見える範囲である。
 同じ範囲を二つの thread が同時に統合しないよう、範囲ごとに鍵をかける。
 
-#### 5.6.4 ボットごとの上限
+#### 5.6.4 チャンネルのターンの同時実行枠
 
-ボットを外すと、「ボットごと」に数えていた上限が二つ残る。
-`PLACE_TURNS` (1ボットがチャンネルのターンを同時に2つまで) と、P5 の `bot_cost_per_day` (チャンネルのリクエストの1日の費用、`places::over` が `requests.bot_id` で数える、事実) である。
-どちらも Core 全体の上限にする (決定済み)。
-udamanami はボットが1つなので、Core 全体とボットごとは同じである。
-ioti app で複数のボットを Discord につないだときは、上限を全ボットで分け合うことになるが、ioti app のチャンネルは持ち主の私的な使い方で、上限が要るのは公開の udamanami である。
-ボットごとに数え直すには、core が thread のまとまり (ボット) を知る必要があり、この設計の原則に反する。
+チャンネルのターンの同時実行枠 (`CHANNEL_TURNS`) は Core 全体で数える。
 
 ### 5.7 話者
 
@@ -713,7 +708,6 @@ core の中で台帳を読む所は次のとおりである (事実)。
 | `places::mark` | `<msg from="名前" speaker="s3" ...>`。名前は入口が渡し、番号は `speakers.id` | 変わらない。ioti-discord が番号と名前を渡す |
 | `places::speakers_in`、`thread_speakers` | 印と `events.speaker_id` から番号を拾う | 変わらない (台帳を読まない) |
 | `places::speaker_name`、`memory::speaker_label` | 番号から名前 | `speaker` の種類の `visible` が返す `label` を使う |
-| `places::over` | チャンネルの1日の発言数と費用 | 変わらない |
 | `thread.rs` の発言の一覧 | `LEFT JOIN speakers` で名前をつけて画面に返す | 名前は ioti app の画面の側で ioti-discord に引く |
 | `recall.rs` の話者のカード | 番号から記憶を引く | 範囲 `("speaker", id)` で引く |
 | `memory::forget_speaker` | 話者の記憶とカードを消す | core の `forget("speaker", id)` になる |
@@ -1002,7 +996,7 @@ U1 を先に入れ、そのときに 5.4.8 のとおり `threads.tools` でな�
   - 自分の記憶 (`memory::own_scope`)：thread の記憶に見える範囲のうち前置きに出る最初のもの (ioti app ではボットの範囲、core だけでは `all`) を、その会話の自分の記憶とした。更新の手順 (`memory::update_pass_in`)、統合、見直し、USER.md の整理 (`persona::apply_user_ops`、`tidy_if_over`)、要求の帰属 (`Attribution::scope`) は、ボットの id でなくこの範囲を受ける。
   - 統合 (`consolidate::run(core, thread_id, setup)`) は、5.6.3 のとおり会話の記憶に見える範囲で行う。自分の記憶と、見える範囲から `all` (自分の記憶でないとき) と話者を除いたもの (ioti app ではボットと先導するプロジェクト) を一つの呼び出しで、話者の分を別の呼び出しで扱う。見出しは自分の記憶が種類の名前 (`Bot`)、ほかは種類と `label` (`Project ioti-core`、`Speaker s7 (arx)`) で、いままでの文と同じになる。モデルは `TurnSetup` の `smol` の役割から引く (`consolidate::model(core, setup)`)。`bots.memory_consolidate_pending` は書かず読まない (列は残す)。暇なときの統合が要るか (`consolidate::due`) は、5.6.3 のとおり固定表示の量が予算の 80% を超えているかをその都度見て、前回の後に動きがあったとき、または失敗した前回から1時間たったときに走らせる。
   - 記憶の条件の見直し (`invalidate::check(core, thread_id, ..)`) は統合と同じ範囲 (話者を除く) を相手にする。ioti app の「最近終わったタスク」は `TurnHooks::recent_events` で ioti app が渡し (`tasks::finished_since`)、プロンプトの文は変わらない。core だけではその節がない。
-  - ターンの実行は `turns.rs` (core) に移し、鍵を thread にした。`turns::send_user_input`、`send_channel_input`、`queue_user_message`、`queued`、`unqueue`、`enqueue`、`cancel`、`status`、`compact`、`consolidate`、`prewarm`、`tool_names`、`start` は thread を受ける。ioti app が使う `bots::send_user_message` などボットを受ける関数は、ボットの既定の会話の thread に渡す薄い包みとして名前と形を残した。記憶の仕事の鍵 (`Lane`) は自分の記憶の範囲ごとで、ioti app ではいままでどおりボットごとになる。チャンネルのターンの枠 (`CHANNEL_TURNS`) と、話者ごとと1日の費用の上限 (`channel::over`、`Limits::cost_per_day`) は、5.6.4 の決定のとおり Core 全体で数える (ioti app で複数のボットを Discord につないだときだけ挙動が変わる)。
+  - ターンの実行は `turns.rs` (core) に移し、鍵を thread にした。`turns::send_user_input`、`send_channel_input`、`queue_user_message`、`queued`、`unqueue`、`enqueue`、`cancel`、`status`、`compact`、`consolidate`、`prewarm`、`tool_names`、`start` は thread を受ける。ioti app が使う `bots::send_user_message` などボットを受ける関数は、ボットの既定の会話の thread に渡す薄い包みとして名前と形を残した。記憶の仕事の鍵 (`Lane`) は自分の記憶の範囲ごとで、ioti app ではいままでどおりボットごとになる。チャンネルのターンの枠 (`CHANNEL_TURNS`) は Core 全体で数える。
   - ホストに求める口を足した。`TurnSetup::without` (一覧の後にホストが外すツール。ioti app ではボットの設定 `bot_allows`)、`Setup::conversations` (ホストの会話の thread。起動のときに続きを走らせ、暇な会話を見回る対象。ioti app ではボットごとに既定の会話、続いてチャンネル)、`TurnHooks::turn_ended` (ターンの答えを外へ送る。ioti app では既定の会話の Discord への返事)、`TurnHooks::recent_events`、`CoreEvent::ThreadQueueChanged` (ioti app が既定の会話のものを `QueueChanged { bot_id }` にして画面に出す)。core のテストは `agent::testutil::core_only` が入れる固定の `Setup` (`testutil::turn_setup`、すべての thread が会話) で動く (5.6.1)。
   - ボットの会話 (`Conversation`、`conversation`、`conversations`、`all_conversations`) は `bots.rs` (ioti app) に移した。core の `thread.rs` は thread のチャンネルの列だけを読む (`thread::channel`、`find_channel`、ボットを持たない `ensure_channel`)。ボットのチャンネルの持ち主の確かめは `bots::ensure_channel` が行う。前置き (`prefix::for_thread`)、想起 (`recall::attach`、`find`)、`/memory sync` (その会話の統合)、チャンネルでのスキルの展開 (`slash::expand_in_channel`)、`/tool` の見せ方も thread で引く。発言の出どころを推す元 (`thread::source_of`) は、チャンネルならその場、なければ thread の最初の出どころのある発言のもの、なければ `system` とし、core は `tasks` と `bots` を読まない。出どころなしで残っていた行 (写しでは 266 行) は、ioti app の移行 (`s6_fill_origins`) がいままでの推し方で埋める。
   - ルーティンは thread を鍵にした (`routines::create_in`、`list_in`、`update_in`。`fire` は thread の列に入れる)。ルーティンのツールは呼ばれた会話のルーティンだけを扱う (チャンネルの既定の一覧にルーティンのツールはないので、ioti app ではボットの既定の会話のものになる)。ioti app の画面が使う `routines::create`、`list`、`update` は `RoutineInput::bot_id` の既定の会話に渡す包みとして残し、`Routine::bot_id` は `memory::own_bot` で埋める。
@@ -1145,7 +1139,7 @@ ioti app に移すモジュールが使う crate (`cron`、`chrono`、`similar`�
 
 ## 11. 決定事項
 
-- **D1 ボットを外したあとの上限**：決定済み。`PLACE_TURNS` と1日の費用の上限を Core 全体で数える (5.6.4)。
+- **D1 ボットを外したあとの上限**：チャンネルのターンの同時実行枠を Core 全体で数える (5.6.4)。
 - **D2 話者の台帳の持ち主**：決定済み。表ごと ioti-discord に移す (5.7.2)。
 - **D3 ロールでツールを与えるか**：決定済み。最初から、一人の話者が持つロールの中は和集合、種類の間と話者の間は積集合にする (5.4.1、5.4.2)。
 - **D4 ロールの種類名**：決定済み。`discord_role` (5.7.4)。

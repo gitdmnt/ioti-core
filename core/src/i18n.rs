@@ -115,8 +115,6 @@ pub enum Msg<'a> {
     },
     /// The turn failed; details stay in the app.
     DiscordTurnFailed,
-    /// A channel (or every channel) is past the day's limit (`channel::Over::Day`): said once there.
-    ChannelClosedToday,
     /// `n` images were not passed on: the model takes no images (`unsupported`) or they could not be read.
     DiscordImagesSkipped {
         n: usize,
@@ -228,10 +226,6 @@ impl Msg<'_> {
             DiscordTurnFailed => match lang {
                 Ja => "エラーで止まりました。くわしくはアプリで確認してください。".into(),
                 En => "Stopped on an error. See the app for details.".into(),
-            },
-            ChannelClosedToday => match lang {
-                Ja => "今日はもうここでは話せません。また明日話しましょう。".into(),
-                En => "I can't talk here any more today. Let's talk again tomorrow.".into(),
             },
             DiscordImagesSkipped { n, unsupported } => match (lang, unsupported) {
                 (Ja, true) => {
@@ -405,7 +399,6 @@ mod tests {
             RoutineStillRunning,
             DiscordHello { name: "Ann" },
             DiscordTurnFailed,
-            ChannelClosedToday,
             DiscordImagesSkipped {
                 n: 2,
                 unsupported: true,

@@ -712,43 +712,6 @@ async fn no_reply_sends_nothing() {
     assert!(fake.sent.lock().unwrap().is_empty(), "{:?}", replies(&fake));
 }
 
-/// Past the day's limit a channel starts no turn and says once that the bot cannot talk any more today.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_days_limit_is_told_once() {
-    let (core, bot, fake, llm, _dir) = public_setup(echo);
-    core.db
-        .with(|c| {
-            c.execute(
-                "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
-                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                   cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
-                 VALUES (?1, ?2, 'channel', 'bot', 1, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?3, 0, 0, 16)",
-                rusqlite::params![crate::now_ms(), bot.thread_id, channel::LIMITS.cost_per_day],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    for id in [10, 11] {
-        let m = in_channel(id, 7, "50", "hello?");
-        receive(&core, bot.id, "discord", vec![m]).await.unwrap();
-        // Each waits out on its own.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-    let closed = Msg::ChannelClosedToday.text(i18n::lang(&core));
-    assert_eq!(
-        replies(&fake),
-        [(
-            Address {
-                channel: "1/50".into(),
-                reply_to: None
-            },
-            closed
-        )]
-    );
-    assert!(llm.seen.lock().unwrap().is_empty(), "no turn");
-    assert_eq!(fake.typing.lock().unwrap().last(), Some(&false));
-}
-
 /// In a channel the owner's built-in command runs on the channel's conversation and is answered there; someone
 /// else's is a message like any other.
 #[tokio::test(flavor = "multi_thread")]

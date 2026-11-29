@@ -470,7 +470,7 @@ Discord のアプリのスラッシュコマンド (interaction) として `ioti
 - 返信の埋め込み (`![[パス]]`) を展開しない。添付するのはそのターンに `image_generate` が作った画像だけである。
 - 組み込みコマンドとスキルの展開は持ち主の発言のときだけ行う。
 - `web_fetch` は内向きのアドレスを拒む版になる。
-- 話者、チャンネル、ボットの量の上限 (話者の設計 5.4)。`image_generate` を一覧に足したときは、話者ごとの画像の枚数の上限も効く。ボットごとのターンの枠と1日の費用の上限は、crate 分割の設計の後は Core 全体で数える (同 5.6.4)。
+- チャンネルのターンの同時実行枠は Core 全体で数える (crate 分割の設計 5.6.4)。
 
 P5 で入った「スキルは自分のスキルだけを見る」(`skills::View::own_only`) は、守りの層から外し、U1 でやめる (crate 分割の設計の D6、5.3)。
 チャンネルを持つ会話でも、見える範囲のスキルをすべて出す。
@@ -493,7 +493,6 @@ U1 は `bots::place_skill_view` を書き換える (3.5) ので、そのとき�
 | `prefix::for_bot`、`prefix::for_place` | `prefix::for_thread` (2.5) |
 | `bots::compact_place(core, place_id, ..)` (P5) | `bots::compact_thread(core, thread_id, ..)` (既定の会話の `compact` と一つにする) |
 | `bots::place_skill_view(bot_id, &Place)` (P5) | なくし、既定の会話と同じ `bots::skill_view` を使う (`own_only` をやめる、3.4.6) |
-| `places::over(core, &Place, ..)` (P5) | `channel::over(core, &Conversation, ..)`。数え方は今もチャンネルの会話の thread_id で events と requests を数えているので変わらない |
 
 `places::mark`、`NO_REPLY`、`is_no_reply` は台帳ではなく話者の発言の整形なので、台帳の関数が `thread.rs` に移ったあとも残し、モジュールの名前を `channel.rs` にする (3.6)。
 
@@ -514,7 +513,7 @@ U1 の中で行い、別の段階にはしない。
 | `places::Place`、`NewPlace` | `thread::Channel { platform, address, label }` と、チャンネルを持つ `thread::Conversation` |
 | `places::Tier`、`places.tier` | なくす (`tool_lists` の thread の範囲の行、3.4.1) |
 | `places.bot_id` と `UNIQUE (bot_id, platform, channel_id)` | threads の部分一意索引 `(platform, address)`。bot_id はホストが足す列 `threads.bot_id` (3.3) |
-| `core/src/places.rs` (`mark`、`NO_REPLY`、`is_no_reply`、`LIMITS`、`over`) | `core/src/channel.rs` |
+| `core/src/places.rs` (`mark`、`NO_REPLY`、`is_no_reply`) | `core/src/channel.rs` |
 | `places::ensure` | `thread::ensure_channel` |
 | `places::set_tier` | `thread::set_tools` |
 | `bots::send_place_input(core, place_id, ..)` | `bots::send_channel_input(core, thread_id, ..)` (取り消さない) |

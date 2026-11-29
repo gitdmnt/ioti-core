@@ -764,7 +764,6 @@ P6c と P6d は crate 分割の設計の S7 として入った。
 ### 10.5 4.7 の書き直し
 
 - `thread::last_user_input` は `origin NOT IN ('bot', 'system', 'note')`、`turns::send_channel_input` の origin はチャンネルの `platform` (`scopes::intern` で `&'static str` にする)、`forms::discord_hint` と `answer_from_discord` は `chat_hint` と `answer_from_chat` (判定は `origin != "human"`、`answered_via` には最新の発言の origin を書く) にした。ツールの答えと前置きの文は1バイトも変えていない。
-- 表にない所で、チャンネルの量の上限 (`channel::over`) が発言を `origin = 'discord'` で数えていたのを、その thread の `platform` と同じ origin で数える形にした。いまの値では同じ数になる。
 
 ### 10.6 スキーマと起動
 

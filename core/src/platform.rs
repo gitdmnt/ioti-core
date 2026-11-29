@@ -1099,12 +1099,6 @@ async fn give(core: &Arc<Core>, thread_id: i64, w: Waiting) {
     }
     let name = w.platform.name();
     match taken {
-        Ok(Taken::Closed { tell: true }) => {
-            let text = Msg::ChannelClosedToday.text(i18n::lang(core));
-            if let Err(e) = say(core, &w.platform, w.bot_id, &w.at, &text).await {
-                tracing::warn!("{name} bot {} closed notice: {e:#}", w.bot_id);
-            }
-        }
         Ok(_) => {}
         Err(e) => tracing::warn!("{name} bot {} channel input: {e:#}", w.bot_id),
     }

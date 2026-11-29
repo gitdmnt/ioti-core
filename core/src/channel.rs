@@ -2,12 +2,9 @@
 //!
 //! A conversation with a channel (`thread::channel`: a server channel, a Discord thread in one, or a DM with someone
 //! other than the owner) runs on a queue of its own (`turns.rs`). Several people speak there: each message reaches
-//! the model in the mark of `mark` (3.2), and the bot answers `NO_REPLY` when it has nothing to say (3.5). How much
-//! the people there may make it talk is bounded per channel and over the Core (`LIMITS`, `over`, 5.4,
-//! design-crate-split 5.6.4).
+//! the model in the mark of `mark` (3.2), and the bot answers `NO_REPLY` when it has nothing to say (3.5).
 
 use chrono::{DateTime, FixedOffset};
-use rusqlite::params;
 
 use crate::Core;
 use crate::scopes::ScopeRef;
@@ -73,75 +70,6 @@ pub fn is_no_reply(answer: &str) -> bool {
     answer.trim() == NO_REPLY
 }
 
-/// How much people may make the bot talk in its channels (design-multi-speaker 5.4). A speaker gives quantity,
-/// never permission: the limits count messages and money, the tools stay the conversation's.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Limits {
-    /// Messages a channel may send in a day (Japan time); past it the channel is closed until tomorrow.
-    pub channel_per_day: u32,
-    /// Dollars the conversations with a channel may cost in a day (Japan time); past it every channel is closed.
-    pub cost_per_day: f64,
-}
-
-/// The limits until the Discord settings name their own (P6).
-pub const LIMITS: Limits = Limits {
-    channel_per_day: 200,
-    cost_per_day: 5.0,
-};
-
-/// A limit a new message in a channel is past (`over`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Over {
-    /// The channel's or the Core's for the day: the bot says once that it cannot talk any more today, then keeps
-    /// quiet in the channel until `until` (the next midnight in Japan, unix ms).
-    Day { until: i64 },
-}
-
-const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 24 * HOUR_MS;
-const JST_MS: i64 = 9 * HOUR_MS;
-
-/// The midnight in Japan that starts the day of `now` (unix ms).
-fn day_start(now: i64) -> i64 {
-    (now + JST_MS).div_euclid(DAY_MS) * DAY_MS - JST_MS
-}
-
-/// The limit a new message in the conversation on `thread_id` at `now` is past, if any: the messages
-/// already in the conversations with a channel (`events`, from the channel's entrance) and the cost of
-/// their requests (`requests` of kind `channel`), counted over the Core (design-crate-split 5.6.4). Messages still
-/// waiting for the turn are not counted yet.
-pub fn over(
-    core: &Core,
-    thread_id: i64,
-    now: i64,
-    limits: &Limits,
-) -> anyhow::Result<Option<Over>> {
-    let today = day_start(now);
-    let (by_channel, cost) = core.db.with(|c| {
-        let by_channel: u32 = c.query_row(
-            "SELECT COUNT(*) FROM events WHERE thread_id = ?1 AND created_at >= ?2
-               AND origin = (SELECT platform FROM threads WHERE id = ?1)",
-            params![thread_id, today],
-            |r| r.get(0),
-        )?;
-        let cost: f64 = c.query_row(
-            "SELECT COALESCE(SUM(CASE WHEN cost_known & 16 != 0 THEN cost_total ELSE 0 END), 0) FROM requests WHERE thread_kind = 'channel' AND ts >= ?1",
-            [today],
-            |r| r.get(0),
-        )?;
-        Ok((by_channel, cost))
-    })?;
-    Ok(
-        if by_channel >= limits.channel_per_day || cost >= limits.cost_per_day {
-            Some(Over::Day {
-                until: today + DAY_MS,
-            })
-        } else {
-            None
-        },
-    )
-}
-
 /// Tags only the harness writes. A speaker's text has their `<` turned full-width, so it cannot close its own
 /// mark and pass as another speaker or the harness (3.2).
 const RESERVED: [&str; 6] = [
@@ -203,7 +131,7 @@ fn attr(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::agent::testutil;
-    use crate::{now_ms, thread};
+    use crate::thread;
 
     /// A channel has one thread, made with the entrance's initial tool list and renamed in place; the default
     /// conversation has none; another connection's channel of the same id is another thread.
@@ -272,108 +200,6 @@ mod tests {
         // Other `<` stay as written.
         assert!(m.contains("a<b"));
         assert!(mark("n", 1, at, true, "yo").contains(r#"at="2026-05-02 21:03" to="you">"#));
-    }
-
-    #[test]
-    fn days_start_at_midnight_in_japan() {
-        // 2026-05-02 21:03 in Japan.
-        let at = 1_777_723_380_000;
-        let start = day_start(at);
-        assert_eq!(start, 1_777_647_600_000, "2026-05-02 00:00 in Japan");
-        assert_eq!(day_start(start), start);
-        assert_eq!(day_start(start - 1), start - DAY_MS);
-    }
-
-    /// A channel past the day's messages, or the
-    /// conversations with a channel past the day's cost, closes the channel for the day (counted over the Core,
-    /// design-crate-split 5.6.4). The default conversation counts for none.
-    #[test]
-    fn limits_count_channels_and_cost() {
-        let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
-        let main = testutil::conversation(&core);
-        let (a, b) = (
-            testutil::channel_thread(&core, "1/c1"),
-            testutil::channel_thread(&core, "1/c2"),
-        );
-        let limits = Limits {
-            channel_per_day: 5,
-            cost_per_day: 1.0,
-        };
-        let say = |p: &i64, s: Option<i64>| {
-            let m = ioti_router::Message::User {
-                content: vec![ioti_router::Content::Text { text: "hi".into() }],
-                timestamp: 0,
-            };
-            thread::append_input_as(&core, *p, &m, "discord", s).unwrap();
-        };
-        let now = now_ms();
-        let over = |p: &i64| over(&core, *p, now_ms(), &limits).unwrap();
-        say(&a, Some(7));
-        say(&b, Some(7));
-        // The owner's app messages in the main conversation are no channel's.
-        for _ in 0..5 {
-            thread::append_input(
-                &core,
-                main,
-                &ioti_router::Message::User {
-                    content: vec![ioti_router::Content::Text { text: "hi".into() }],
-                    timestamp: 0,
-                },
-                "human",
-            )
-            .unwrap();
-        }
-        assert_eq!(over(&a), None);
-        say(&a, Some(7));
-        say(&a, Some(8));
-        say(&a, Some(9));
-        assert_eq!(over(&a), None);
-        say(&a, None);
-        let until = day_start(now) + DAY_MS;
-        assert_eq!(over(&a), Some(Over::Day { until }), "5 in c1 today");
-        assert_eq!(over(&b), None);
-
-        core.db
-            .with(|c| {
-                c.execute(
-                    "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
-                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window)
-                     VALUES (?1, ?2, ?3, 'bot', ?4, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0)",
-                    params![now, main, "bot", 1],
-                )?;
-                c.execute(
-                    "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
-                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
-                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.6, 0, 0, 16)",
-                    params![now, b, 1],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            over(&b),
-            None,
-            "the main conversation's cost is not counted"
-        );
-        core.db
-            .with(|c| {
-                c.execute(
-                    "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
-                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
-                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 16)",
-                    params![now, a, 1],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            over(&b),
-            Some(Over::Day { until }),
-            "$1.1 of channels today"
-        );
     }
 
     #[test]

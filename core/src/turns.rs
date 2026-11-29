@@ -96,9 +96,6 @@ pub struct Handle {
     status: Mutex<String>,
     /// `chain` of the inputs that started the current (or last) turn; 0 when a user message or none did.
     chain: AtomicU32,
-    /// A channel's: the end of the day it was told it is closed for (`Taken::Closed`), so it is told once. Kept in
-    /// memory only: after a restart the channel is told once more.
-    told_closed: Mutex<i64>,
 }
 
 /// What the conversations with the same own memory share: their memory work writes it.
@@ -216,7 +213,6 @@ pub fn handle(core: &Arc<Core>, thread_id: i64) -> anyhow::Result<Arc<Handle>> {
         last_request: Mutex::new(None),
         status: Mutex::new("idle".into()),
         chain: AtomicU32::new(0),
-        told_closed: Mutex::new(0),
     });
     rt.threads.insert(thread_id, h.clone());
     core.spawn(queue(Arc::downgrade(core), h.clone(), rx));
@@ -335,16 +331,9 @@ fn channel_of(core: &Core, thread_id: i64) -> anyhow::Result<Channel> {
 pub enum Taken {
     /// It waits for the conversation's next turn.
     Queued,
-    /// The channel or the Core is past the day's limit (`channel::Over::Day`): no turn. `tell` is set the first
-    /// time of the day, when the platform says once that the bot cannot talk any more today.
-    Closed { tell: bool },
 }
 
-/// A message in a channel (design-multi-speaker 3.4) to the conversation on `thread_id`: `content` as the model
-/// reads it (each message in its `channel::mark`), `speaker` who wrote it. Unlike `send_user_input` it never
-/// cancels the running turn: the message waits, and the messages that came meanwhile go into the next turn
-/// together. No skill is expanded (the owner's are, before: `slash::expand_in_channel`). A message past a limit
-/// starts nothing (`channel::over`, 5.4).
+/// A message in a channel to the conversation on `thread_id`.
 pub fn send_channel_input(
     core: &Arc<Core>,
     thread_id: i64,
@@ -353,15 +342,6 @@ pub fn send_channel_input(
 ) -> anyhow::Result<Taken> {
     let origin = crate::scopes::intern(&channel_of(core, thread_id)?.platform);
     let h = handle(core, thread_id)?;
-    match channel::over(core, thread_id, now_ms(), &channel::LIMITS)? {
-        None => {}
-        Some(channel::Over::Day { until }) => {
-            let mut told = h.told_closed.lock().unwrap();
-            let tell = *told != until;
-            *told = until;
-            return Ok(Taken::Closed { tell });
-        }
-    }
     h.send(Input::User {
         content,
         origin,
@@ -2308,52 +2288,36 @@ mod tests {
         assert!(!format!("{:?}", out.content).contains("refused"));
     }
 
-    /// A bot past the day's cost of its channels closes them, saying so once (design-multi-speaker 5.4).
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_bot_past_the_day_cost_starts_no_turn() {
+    async fn channel_input_is_accepted_after_former_daily_limits() {
         let (core, llm, _dir) = testutil::core_only(
-            vec![ScriptedLlm::text("hi arx"), ScriptedLlm::text(NOOP)],
+            vec![ScriptedLlm::text("hello"), ScriptedLlm::text(NOOP)],
             200_000,
         );
         let bot = new_bot(&core);
         let p = channel_conv(&core, &bot, "c1", false);
-        let other = channel_conv(&core, &bot, "c2", false);
-        let someone = vec![Content::Text {
-            text: channel::mark("mei", 8, crate::now_ms(), true, "hello"),
-        }];
+        let message = ioti_router::Message::User {
+            content: said("earlier"),
+            timestamp: 0,
+        };
+        for _ in 0..200 {
+            thread::append_input_as(&core, p.thread_id, &message, "discord", Some(7)).unwrap();
+        }
+        core.db.with(|c| {
+            c.execute(
+                "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
+                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
+                   cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
+                 VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, 5.0, 0, 0, 16)",
+                params![crate::now_ms(), p.thread_id, bot.id],
+            )?;
+            Ok(())
+        }).unwrap();
         assert_eq!(
-            send_channel_input(&core, p.thread_id, someone, Some(8)).unwrap(),
+            send_channel_input(&core, p.thread_id, said("hello"), Some(7)).unwrap(),
             Taken::Queued
         );
-        // The turn and its update pass.
-        eventually(|| llm.seen.lock().unwrap().len() == 2).await;
-        eventually(|| channel_status(&core, p.thread_id).unwrap() == "idle").await;
-        assert_eq!(texts(&core, p.thread_id).len(), 2);
-
-        core.db
-            .with(|c| {
-                c.execute(
-                    "INSERT INTO requests(ts, thread_id, thread_kind, scope_kind, scope_id, provider, model, api, stop_reason, duration_ms,
-                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output,
-                       cost_cache_read, cost_cache_write, cost_total, cost_no_cache, context_window, cost_known)
-                     VALUES (?1, ?2, 'channel', 'bot', ?3, 'p', 'm', 'x', 'stop', 1, 0, 0, 0, 0, 0, 0, 0, 0, ?4, 0, 0, 16)",
-                    params![crate::now_ms(), other.thread_id, bot.id, channel::LIMITS.cost_per_day],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            send_channel_input(&core, p.thread_id, said("hey"), Some(9)).unwrap(),
-            Taken::Closed { tell: true }
-        );
-        assert_eq!(
-            send_channel_input(&core, p.thread_id, said("hey?"), Some(9)).unwrap(),
-            Taken::Closed { tell: false },
-            "told once"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(llm.seen.lock().unwrap().len(), 2);
-        assert_eq!(texts(&core, p.thread_id).len(), 2);
+        eventually(|| !llm.seen.lock().unwrap().is_empty()).await;
     }
 
     /// The speakers 7 and 9 (`testutil::speakers`, without names).
