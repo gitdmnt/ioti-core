@@ -246,7 +246,12 @@ async fn shared_tools(core: &Core, server: &ServerConfig) -> anyhow::Result<Vec<
         }
     };
     if let Some((at, changes, tools)) = &state.tools {
-        if at.elapsed() < std::time::Duration::from_secs(60) && *changes == client.changes() {
+        let ttl = if client.notifications_reliable() {
+            3600
+        } else {
+            60
+        };
+        if at.elapsed() < std::time::Duration::from_secs(ttl) && *changes == client.changes() {
             return Ok(tools.clone());
         }
     }

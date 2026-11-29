@@ -44,6 +44,7 @@ pub struct Client {
     next_id: AtomicU64,
     changes: Arc<AtomicU64>,
     expired: AtomicBool,
+    notification_live: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -89,10 +90,15 @@ impl Client {
             next_id: AtomicU64::new(1),
             changes: Arc::new(AtomicU64::new(0)),
             expired: AtomicBool::new(false),
+            notification_live: Arc::new(AtomicBool::new(false)),
         }))
     }
     pub fn changes(&self) -> u64 {
         self.changes.load(Ordering::Acquire)
+    }
+
+    pub fn notifications_reliable(&self) -> bool {
+        self.notification_live.load(Ordering::Acquire)
     }
 
     async fn initialize(&self) -> anyhow::Result<()> {
@@ -109,6 +115,7 @@ impl Client {
             }
             *initialized = false;
             self.expired.store(false, Ordering::Release);
+            self.notification_live.store(false, Ordering::Release);
             *transport = Transport::default();
         }
         let result = self.request("initialize", json!({"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name":"ioti", "version":env!("CARGO_PKG_VERSION")}})).await?;
@@ -126,6 +133,13 @@ impl Client {
             None,
         )
         .await?;
+        let list_changed = result
+            .pointer("/capabilities/tools/listChanged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if matches!(self.server, Server::Stdio { .. }) && list_changed {
+            self.notification_live.store(true, Ordering::Release);
+        }
         if version != "2024-11-05" {
             if let Server::Http { url, token } = &self.server {
                 let mut t = self.transport.lock().await;
@@ -136,6 +150,8 @@ impl Client {
                     t.session.clone(),
                     version.to_owned(),
                     self.changes.clone(),
+                    self.notification_live.clone(),
+                    list_changed,
                 ));
                 t.receiver = Some(task);
             }
@@ -188,13 +204,24 @@ impl Client {
         .context("MCP tools/list timed out")?
     }
     pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
-        tokio::time::timeout(TIMEOUT, async {
+        let result = tokio::time::timeout(TIMEOUT, async {
             self.initialize().await?;
             self.request("tools/call", json!({"name":name, "arguments":arguments}))
                 .await
         })
         .await
-        .context("MCP tools/call timed out; its outcome is unknown")?
+        .context("MCP tools/call timed out; its outcome is unknown")?;
+        if result.is_err()
+            || result
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("isError"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            self.changes.fetch_add(1, Ordering::AcqRel);
+        }
+        result
     }
     async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -237,10 +264,10 @@ impl Client {
                 if let Some(token) = token {
                     request = request.bearer_auth(token);
                 }
-                if let Some(session) = session {
+                if let Some(session) = &session {
                     request = request.header("mcp-session-id", session);
                 }
-                if let Some(version) = version {
+                if let Some(version) = &version {
                     request = request.header("mcp-protocol-version", version);
                 }
                 let response = request.send().await?;
@@ -274,10 +301,20 @@ impl Client {
                     if sse {
                         while let Some((end, separator)) = event_end(&body) {
                             if let Some(value) = event_value(&body[..end])? {
-                                if value.get("id").and_then(Value::as_u64) == id {
+                                if value.get("method").is_none()
+                                    && value.get("id").and_then(Value::as_u64) == id
+                                {
                                     return Ok(Some(value));
                                 }
                                 handle_notification(&value, &self.changes);
+                                reply_to_http_request(
+                                    &self.http,
+                                    url,
+                                    token.as_deref(),
+                                    session.as_deref(),
+                                    version.as_deref(),
+                                    &value,
+                                );
                             }
                             body.drain(..end + separator);
                         }
@@ -309,6 +346,7 @@ impl Client {
                             input.clone(),
                             self.pending.clone(),
                             self.changes.clone(),
+                            self.notification_live.clone(),
                         )));
                         t.process = Some(Process {
                             _child: child,
@@ -371,6 +409,7 @@ async fn stdio_receiver(
     input: Arc<Mutex<ChildStdin>>,
     pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     changes: Arc<AtomicU64>,
+    notification_live: Arc<AtomicBool>,
 ) {
     let mut output = BufReader::new(output);
     loop {
@@ -403,6 +442,7 @@ async fn stdio_receiver(
             }
         }
     }
+    notification_live.store(false, Ordering::Release);
     changes.fetch_add(1, Ordering::AcqRel);
     pending.lock().unwrap().clear();
 }
@@ -420,6 +460,37 @@ fn event_value(event: &[u8]) -> anyhow::Result<Option<Value>> {
         Ok(Some(serde_json::from_str(&data)?))
     }
 }
+fn reply_to_http_request(
+    http: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    session: Option<&str>,
+    version: Option<&str>,
+    value: &Value,
+) {
+    if value.get("method").is_none() {
+        return;
+    }
+    let Some(id) = value.get("id") else {
+        return;
+    };
+    let mut reply = http.post(url).json(
+        &json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Method not found"}}),
+    );
+    if let Some(version) = version {
+        reply = reply.header("mcp-protocol-version", version);
+    }
+    if let Some(token) = token {
+        reply = reply.bearer_auth(token);
+    }
+    if let Some(session) = session {
+        reply = reply.header("mcp-session-id", session);
+    }
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(TIMEOUT, reply.send()).await;
+    });
+}
+
 async fn http_notifications(
     http: reqwest::Client,
     url: String,
@@ -427,6 +498,8 @@ async fn http_notifications(
     session: Option<String>,
     version: String,
     changes: Arc<AtomicU64>,
+    notification_live: Arc<AtomicBool>,
+    list_changed: bool,
 ) {
     loop {
         let mut request = http
@@ -449,6 +522,7 @@ async fn http_notifications(
                         .and_then(|h| h.to_str().ok())
                         .is_some_and(|s| s.starts_with("text/event-stream")) =>
             {
+                notification_live.store(list_changed, Ordering::Release);
                 let mut stream = response.bytes_stream();
                 let mut body = Vec::new();
                 while let Some(Ok(chunk)) = stream.next().await {
@@ -459,6 +533,14 @@ async fn http_notifications(
                     while let Some((end, separator)) = event_end(&body) {
                         if let Ok(Some(value)) = event_value(&body[..end]) {
                             handle_notification(&value, &changes);
+                            reply_to_http_request(
+                                &http,
+                                &url,
+                                token.as_deref(),
+                                session.as_deref(),
+                                Some(&version),
+                                &value,
+                            );
                         }
                         body.drain(..end + separator);
                     }
@@ -466,6 +548,7 @@ async fn http_notifications(
             }
             _ => {}
         }
+        notification_live.store(false, Ordering::Release);
         changes.fetch_add(1, Ordering::AcqRel);
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -634,6 +717,61 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn http_notification_server_request_gets_error_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut get, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            get.read(&mut bytes).await.unwrap();
+            get.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"sampling/createMessage\"}\n\n").await.unwrap();
+            let (mut post, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            loop {
+                let n = post.read(&mut bytes).await.unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&bytes[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&data[..pos]).to_lowercase();
+                    let len: usize = headers
+                        .lines()
+                        .find_map(|s| s.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if data.len() >= pos + 4 + len {
+                        assert!(headers.starts_with("post /mcp "));
+                        assert!(headers.contains("mcp-session-id: session"));
+                        let reply: Value =
+                            serde_json::from_slice(&data[pos + 4..pos + 4 + len]).unwrap();
+                        assert_eq!(reply["id"], "x");
+                        assert_eq!(reply["error"]["code"], -32601);
+                        break;
+                    }
+                }
+            }
+            post.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let task = tokio::spawn(http_notifications(
+            reqwest::Client::new(),
+            format!("http://{address}/mcp"),
+            None,
+            Some("session".into()),
+            VERSION.into(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            true,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn http_notification_stream_reconnects_and_405_stops() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -664,6 +802,8 @@ for line in sys.stdin:
                 Some("session".into()),
                 VERSION.into(),
                 changes.clone(),
+                Arc::new(AtomicBool::new(false)),
+                true,
             ),
         )
         .await
