@@ -53,7 +53,7 @@ pub struct Reply {
 }
 
 /// Where image files may come from. The host provides `allowed`; `cwd` and `outputs` locate relative and
-/// generated paths but do not themselves grant access.
+/// generated paths but do not themselves grant access. With no `allowed` directory no image is readable.
 pub struct Roots {
     pub cwd: PathBuf,
     pub outputs: PathBuf,

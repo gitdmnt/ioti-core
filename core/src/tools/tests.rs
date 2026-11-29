@@ -910,6 +910,8 @@ fn image_setup(
         ])),
     )
     .unwrap();
+    core.add_image_root(dir.join("tool-outputs"));
+    core.add_image_root(dir.join("bots"));
     let mut roles = crate::roles::Roles::new();
     if let Some(m) = image_role {
         roles.insert(

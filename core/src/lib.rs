@@ -60,8 +60,8 @@ pub struct Core {
     pub events: events::Bus,
     /// The database, bot workspaces, large tool outputs, etc. live under here.
     pub data_dir: PathBuf,
-    /// Directories whose images may be included in transcripts and private replies. Hosts can replace these
-    /// defaults or add their own through `set_image_roots` and `add_image_root`.
+    /// Directories whose images may be included in transcripts and private replies. Empty at first, so no image
+    /// can be read until the host adds directories through `set_image_roots` or `add_image_root`.
     image_roots: Mutex<Vec<PathBuf>>,
     /// `~` in the external skill directories (`$HOME`). None in tests, so they never read the real home.
     pub home: Option<PathBuf>,
@@ -166,7 +166,6 @@ impl Core {
         tools::register_base(&registry);
         let kinds = scopes::ScopeKinds::default();
         scopes::register_base(&kinds);
-        let image_roots = vec![data_dir.join("tool-outputs"), data_dir.join("bots")];
         Arc::new(Self {
             db,
             llm,
@@ -174,7 +173,7 @@ impl Core {
             auth,
             events: events::Bus::default(),
             data_dir,
-            image_roots: Mutex::new(image_roots),
+            image_roots: Mutex::default(),
             home,
             tools: registry,
             scopes: kinds,
@@ -187,8 +186,7 @@ impl Core {
     }
 
     /// Replaces the directories whose image files may be read for a transcript or attached to a private reply.
-    /// The initial value permits `data_dir/tool-outputs` and `data_dir/bots`; hosts may use this to configure
-    /// their own storage layout.
+    /// The initial value is empty, and while it is empty no image can be read.
     pub fn set_image_roots(&self, roots: Vec<PathBuf>) {
         *self.image_roots.lock().unwrap_or_else(|e| e.into_inner()) = roots;
     }
@@ -325,6 +323,11 @@ mod spawn_tests {
             Arc::new(ioti_router::Catalog::from_models(vec![])),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn image_roots_start_empty() {
+        assert!(core().image_roots().is_empty());
     }
 
     /// A Core built and used with no tokio runtime anywhere (a plain test, the main thread of the app) still runs
