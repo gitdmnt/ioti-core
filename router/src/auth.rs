@@ -9,6 +9,7 @@ mod env;
 mod google;
 pub(crate) mod oauth;
 pub(crate) mod secrets;
+mod signin;
 mod xai;
 
 use std::collections::{BTreeMap, HashMap};
@@ -27,6 +28,7 @@ pub(crate) use codex::{account_id as codex_account_id, user_agent as codex_user_
 pub(crate) use copilot::cli_user_agent as copilot_user_agent;
 pub(crate) use google::antigravity_headers;
 pub(crate) use oauth::Net;
+pub use signin::{SignInRequest, SignInStatus};
 
 /// Refresh OAuth access tokens expiring within this window.
 const REFRESH_SKEW_MS: i64 = 60_000;
@@ -299,6 +301,10 @@ pub struct AuthStore {
     secrets: Option<Arc<dyn Secrets>>,
     stored: Mutex<Stored>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Where `sign_in` keeps its tokens: the Keychain in every build (`secrets::keychain`).
+    signins: Option<Arc<dyn Secrets>>,
+    /// `signins` items read so far, by account (`None` = signed out).
+    signed: Mutex<HashMap<String, Option<signin::SignedIn>>>,
     pub(crate) agy: Arc<crate::antigravity_cli::Sessions>,
     pub(crate) net: Net,
     env: EnvFn,
@@ -307,8 +313,11 @@ pub struct AuthStore {
 impl AuthStore {
     /// Credentials file inside the app data dir (0600); secrets go to the macOS Keychain in
     /// release builds (see `secrets::system`), under the service name `keychain_service`.
+    /// Sign-ins (`sign_in`) go to the Keychain in every build.
     pub fn open(path: &Path, keychain_service: &str) -> Result<Self> {
-        Self::open_with(path, secrets::system(keychain_service))
+        let mut store = Self::open_with(path, secrets::system(keychain_service))?;
+        store.signins = secrets::keychain(keychain_service);
+        Ok(store)
     }
 
     /// Copies this app's Keychain items from service `from` to service `to` (an identifier change);
@@ -362,9 +371,11 @@ impl AuthStore {
         Ok(Self::new(Some(path.to_path_buf()), secrets, stored))
     }
 
-    /// Unpersisted store for tests; reads the process environment like `open`.
+    /// Unpersisted store for tests; reads the process environment like `open`. Sign-ins stay in memory.
     pub fn in_memory() -> Self {
-        Self::new(None, None, Stored::default())
+        let mut store = Self::new(None, None, Stored::default());
+        store.signins = Some(Arc::new(secrets::MemSecrets::default()));
+        store
     }
 
     fn new(path: Option<PathBuf>, secrets: Option<Arc<dyn Secrets>>, stored: Stored) -> Self {
@@ -373,6 +384,8 @@ impl AuthStore {
             secrets,
             stored: Mutex::new(stored),
             refresh_locks: Mutex::default(),
+            signins: None,
+            signed: Mutex::default(),
             agy: Arc::default(),
             net: Net::new(),
             env: Arc::new(|k| std::env::var(k).ok()),

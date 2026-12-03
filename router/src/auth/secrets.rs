@@ -25,6 +25,18 @@ pub(crate) fn system(service: &str) -> Option<std::sync::Arc<dyn Secrets>> {
     None
 }
 
+/// The macOS Keychain in every build, for the sign-ins of `AuthStore::sign_in`: their tokens reach external
+/// accounts (mail, calendars), and the 0600 credentials file is readable by the bots' shell. `None` elsewhere.
+pub(crate) fn keychain(service: &str) -> Option<std::sync::Arc<dyn Secrets>> {
+    #[cfg(target_os = "macos")]
+    return Some(std::sync::Arc::new(Keychain(service.to_string())));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = service;
+        None
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn use_keychain(env: Option<&str>, debug: bool) -> bool {
     match env {
@@ -87,12 +99,10 @@ pub(crate) fn copy(
     Ok(copied)
 }
 
-/// In-process store for tests.
-#[cfg(test)]
+/// In-process store for tests and `AuthStore::in_memory`.
 #[derive(Default)]
 pub(crate) struct MemSecrets(pub std::sync::Mutex<std::collections::BTreeMap<String, String>>);
 
-#[cfg(test)]
 impl Secrets for MemSecrets {
     fn get(&self, account: &str) -> Result<Option<String>> {
         Ok(self.0.lock().unwrap().get(account).cloned())

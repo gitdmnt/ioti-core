@@ -35,6 +35,9 @@ pub enum Connection {
     Http {
         url: String,
         token: Option<String>,
+        /// Sign-in instead of `token`: the bearer token comes from `sign_in`'s tokens at each request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth: Option<OAuth>,
     },
     Discovery {
         path: PathBuf,
@@ -46,6 +49,18 @@ pub enum Connection {
         #[serde(default)]
         env: std::collections::BTreeMap<String, String>,
     },
+}
+
+/// The OAuth client an HTTP server is signed in with. The authorization server comes from the server's
+/// protected-resource metadata (RFC 9728).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OAuth {
+    pub client_id: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Write-only: `set` moves it to the Keychain as `mcp:<name>:client_secret` (empty deletes it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -110,11 +125,17 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
             crate::scopes::check(core, crate::scopes::ScopeRef::new(crate::scopes::BOT, *id))?;
         }
         match &server.connection {
-            Connection::Http { url, token } => {
+            Connection::Http { url, token, oauth } => {
                 mcp::Client::new(mcp::Server::Http {
                     url: url.clone(),
                     token: token.clone(),
                 })?;
+                if let Some(oauth) = oauth {
+                    ensure!(
+                        !oauth.client_id.trim().is_empty(),
+                        "OAuth client ID is empty"
+                    );
+                }
             }
             Connection::Discovery { path } => {
                 ensure!(path.is_absolute(), "discovery path must be absolute")
@@ -176,7 +197,7 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
     }
     for server in &mut normalized.servers {
         match &mut server.connection {
-            Connection::Http { token, .. } => {
+            Connection::Http { token, oauth, .. } => {
                 if let Some(value) = token.take() {
                     let key = format!("mcp:{}:token", server.name);
                     if value.is_empty() {
@@ -184,6 +205,10 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
                     } else {
                         core.auth.set_api_key(&key, &value)?;
                     }
+                }
+                if let Some(secret) = oauth.as_mut().and_then(|o| o.client_secret.take()) {
+                    core.auth
+                        .set_client_secret(&account(&server.name), Some(&secret))?;
                 }
             }
             Connection::Stdio { env, .. } if !env.is_empty() => {
@@ -222,13 +247,87 @@ struct SharedState {
     tools: Option<(std::time::Instant, u64, Vec<Arc<dyn Tool>>)>,
 }
 
+/// The credential-store account of server `name`'s sign-in (`AuthStore::sign_in`).
+fn account(name: &str) -> String {
+    format!("mcp:{name}")
+}
+
+/// The saved HTTP server `name` and its OAuth client.
+fn oauth_server(core: &Core, name: &str) -> anyhow::Result<(String, OAuth)> {
+    let config = get(core)?;
+    let server = config
+        .servers
+        .into_iter()
+        .find(|s| s.name == name)
+        .with_context(|| format!("MCP server `{name}` is not saved"))?;
+    match server.connection {
+        Connection::Http {
+            url,
+            oauth: Some(oauth),
+            ..
+        } => Ok((url, oauth)),
+        _ => anyhow::bail!("MCP server `{name}` has no OAuth client set"),
+    }
+}
+
+/// Signs in to the saved HTTP server `name` with its OAuth client in the browser (through `ui`), replacing any
+/// earlier sign-in. The tokens go to the Keychain; each request then takes a fresh access token from there.
+pub async fn sign_in(
+    core: &Core,
+    name: &str,
+    ui: &dyn ioti_router::auth::LoginUi,
+) -> anyhow::Result<ioti_router::auth::SignInStatus> {
+    let (url, oauth) = oauth_server(core, name)?;
+    let status = core
+        .auth
+        .sign_in(
+            &account(name),
+            &ioti_router::auth::SignInRequest {
+                resource: &url,
+                client_id: &oauth.client_id,
+                scopes: &oauth.scopes,
+            },
+            ui,
+        )
+        .await?;
+    forget_connection(core, name);
+    Ok(status)
+}
+
+/// The sign-in of server `name` (account email, token expiry), or `None` when it is not signed in.
+pub fn sign_in_status(
+    core: &Core,
+    name: &str,
+) -> anyhow::Result<Option<ioti_router::auth::SignInStatus>> {
+    core.auth.sign_in_status(&account(name))
+}
+
+/// Forgets the sign-in of server `name`; its OAuth client and secret stay.
+pub fn sign_out(core: &Core, name: &str) -> anyhow::Result<()> {
+    core.auth.sign_out(&account(name))?;
+    forget_connection(core, name);
+    Ok(())
+}
+
+/// Drops the shared connection of `name`, so the next use starts a session under the new sign-in.
+fn forget_connection(core: &Core, name: &str) {
+    core.state::<Connections>().0.lock().unwrap().remove(name);
+}
+
 async fn shared_tools(core: &Core, server: &ServerConfig) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
     let connection = resolved_connection(core, server).await?;
-    cached_tools(&core.state::<Connections>(), &server.name, &connection).await
+    cached_tools(
+        &core.state::<Connections>(),
+        &core.auth,
+        &server.name,
+        &connection,
+    )
+    .await
 }
 
 async fn cached_tools(
     connections: &Connections,
+    auth: &Arc<ioti_router::AuthStore>,
     name: &str,
     connection: &Connection,
 ) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
@@ -254,7 +353,7 @@ async fn cached_tools(
     let client = match &state.client {
         Some(client) => client.clone(),
         None => {
-            let client = connect(connection).await?;
+            let client = connect(auth, name, connection).await?;
             state.client = Some(client.clone());
             client
         }
@@ -277,14 +376,20 @@ async fn cached_tools(
 
 pub async fn test_connection(core: &Core, server: &ServerConfig) -> anyhow::Result<Vec<String>> {
     let connection = resolved_connection(core, server).await?;
-    let tools = mcp::tools(connect(&connection).await?, &server.name).await?;
+    let tools = mcp::tools(
+        connect(&core.auth, &server.name, &connection).await?,
+        &server.name,
+    )
+    .await?;
     Ok(tools.iter().map(|tool| tool.def().name).collect())
 }
 
 async fn resolved_connection(core: &Core, server: &ServerConfig) -> anyhow::Result<Connection> {
     let mut connection = server.connection.clone();
     match &mut connection {
-        Connection::Http { token, .. } if token.is_none() => {
+        Connection::Http {
+            token, oauth: None, ..
+        } if token.is_none() => {
             *token = core
                 .auth
                 .credential(&format!("mcp:{}:token", server.name))
@@ -304,9 +409,31 @@ async fn resolved_connection(core: &Core, server: &ServerConfig) -> anyhow::Resu
     Ok(connection)
 }
 
-async fn connect(connection: &Connection) -> anyhow::Result<Arc<mcp::Client>> {
+/// A client for `connection` of server `name`; a signed-in HTTP server takes its token from `auth` at each request.
+async fn connect(
+    auth: &Arc<ioti_router::AuthStore>,
+    name: &str,
+    connection: &Connection,
+) -> anyhow::Result<Arc<mcp::Client>> {
     let server = match connection {
-        Connection::Http { url, token } => mcp::Server::Http {
+        Connection::Http {
+            url,
+            oauth: Some(_),
+            ..
+        } => {
+            let (auth, account) = (auth.clone(), account(name));
+            return mcp::Client::signed_in(
+                mcp::Server::Http {
+                    url: url.clone(),
+                    token: None,
+                },
+                Arc::new(move || {
+                    let (auth, account) = (auth.clone(), account.clone());
+                    Box::pin(async move { auth.signed_in_token(&account).await })
+                }),
+            );
+        }
+        Connection::Http { url, token, .. } => mcp::Server::Http {
             url: url.clone(),
             token: token.clone(),
         },
@@ -410,6 +537,7 @@ pub async fn configured(
     {
         let meta = Meta {
             connections,
+            auth: core.auth.clone(),
             servers,
             generation,
             allowed: Default::default(),
@@ -427,6 +555,7 @@ pub async fn configured(
 #[derive(Clone)]
 struct Meta {
     connections: Arc<Connections>,
+    auth: Arc<ioti_router::AuthStore>,
     servers: Vec<(String, Connection)>,
     generation: u64,
     allowed: crate::tools::lists::Allowed,
@@ -483,7 +612,7 @@ impl Tool for Meta {
                         .map(|(name, connection)| async move {
                             (
                                 name,
-                                cached_tools(&self.connections, name, connection).await,
+                                cached_tools(&self.connections, &self.auth, name, connection).await,
                             )
                         }),
                 )
@@ -917,7 +1046,13 @@ for line in sys.stdin:
         std::fs::write(&path, json!({"url":format!("http://{address}/mcp"),"token":"a".repeat(64),"pid":std::process::id(),"version":"test"}).to_string()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let tools = mcp::tools(
-            connect(&Connection::Discovery { path }).await.unwrap(),
+            connect(
+                &Arc::new(ioti_router::AuthStore::in_memory()),
+                "duralumined",
+                &Connection::Discovery { path },
+            )
+            .await
+            .unwrap(),
             "duralumined",
         )
         .await
@@ -954,6 +1089,7 @@ for line in sys.stdin:
                 connection: Connection::Http {
                     url: "http://127.0.0.1:1234/mcp".into(),
                     token: Some("secret-value".into()),
+                    oauth: None,
                 },
             }],
             projects: vec![],
@@ -992,6 +1128,8 @@ for line in sys.stdin:
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("endpoint.json");
         let connection = Connection::Discovery { path: path.clone() };
+        let auth = Arc::new(ioti_router::AuthStore::in_memory());
+        let connect = |c| connect(&auth, "test", c);
         let mut endpoint = json!({"url":"http://127.0.0.1:1234/mcp", "token":"a".repeat(64), "pid":std::process::id(), "version":"test"});
         std::fs::write(&path, endpoint.to_string()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1084,5 +1222,234 @@ for line in sys.stdin:
         assert_eq!(offline[0].def().name, "vault_read");
         config.projects[0].brief = vec!["../outside".into()];
         assert!(set(&core, &config).is_err());
+    }
+
+    /// A request the mock below received.
+    struct Request {
+        method: String,
+        path: String,
+        authorization: Option<String>,
+        body: String,
+    }
+
+    type Handler = Arc<dyn Fn(&Request) -> (u16, String) + Send + Sync>;
+
+    /// Serves `handler(request) -> (status, JSON body)` on 127.0.0.1 and returns the base URL.
+    async fn serve(handler: Handler) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    let header = |name: &str| {
+                        head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                        })
+                    };
+                    let len: usize = header("content-length").map_or(0, |v| v.parse().unwrap());
+                    while buf.len() < end + len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let mut first = head.split_whitespace();
+                    let request = Request {
+                        method: first.next().unwrap_or("").to_string(),
+                        path: first.next().unwrap_or("").to_string(),
+                        authorization: header("authorization"),
+                        body: String::from_utf8_lossy(&buf[end..]).to_string(),
+                    };
+                    let (status, body) = handler(&request);
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// Plays the browser: follows the authorization redirect back with a code.
+    struct Browser;
+
+    impl ioti_router::auth::LoginUi for Browser {
+        fn open_url(&self, url: &str) {
+            let u = url::Url::parse(url).unwrap();
+            let q: std::collections::HashMap<String, String> =
+                u.query_pairs().into_owned().collect();
+            let target = format!("{}?code=code-1&state={}", q["redirect_uri"], q["state"]);
+            tokio::spawn(async move { reqwest::get(target).await.unwrap() });
+        }
+        fn show_device_code(&self, _: &str, _: &str) {}
+        fn prompt<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<String>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_in_http_server_takes_a_fresh_token_for_each_call() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let base: Arc<std::sync::OnceLock<String>> = Arc::default();
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let revoked = Arc::new(AtomicBool::new(false));
+        let calls: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
+        let handler: Handler = {
+            let (base, refreshes, revoked, calls) = (
+                base.clone(),
+                refreshes.clone(),
+                revoked.clone(),
+                calls.clone(),
+            );
+            Arc::new(move |r: &Request| {
+                let base = base.get().unwrap();
+                let form: std::collections::HashMap<String, String> =
+                    url::form_urlencoded::parse(r.body.as_bytes())
+                        .into_owned()
+                        .collect();
+                match (r.method.as_str(), r.path.as_str()) {
+                    ("GET", "/.well-known/oauth-protected-resource/mcp") => (
+                        200,
+                        json!({"authorization_servers": [base]}).to_string(),
+                    ),
+                    ("GET", "/.well-known/oauth-authorization-server") => (
+                        200,
+                        json!({"authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token")}).to_string(),
+                    ),
+                    ("POST", "/token") if form["grant_type"] == "authorization_code" => {
+                        assert_eq!(form["client_secret"], "client-secret");
+                        // Expired at once, so the first call refreshes.
+                        (200, json!({"access_token": "token-1", "refresh_token": "refresh-1", "expires_in": 0}).to_string())
+                    }
+                    ("POST", "/token") => {
+                        assert_eq!(form["refresh_token"], "refresh-1");
+                        let n = refreshes.fetch_add(1, Ordering::SeqCst) + 2;
+                        (200, json!({"access_token": format!("token-{n}"), "expires_in": 3600}).to_string())
+                    }
+                    ("POST", "/mcp") => {
+                        let req: Value = serde_json::from_str(&r.body).unwrap();
+                        let result = match req["method"].as_str().unwrap() {
+                            "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}),
+                            "tools/list" => json!({"tools": [{"name": "read", "inputSchema": {"type": "object"}}]}),
+                            "tools/call" => {
+                                calls.lock().unwrap().push(r.authorization.clone());
+                                if r.authorization.as_deref() != Some("Bearer token-2")
+                                    || revoked.load(Ordering::SeqCst)
+                                {
+                                    return (401, json!({"jsonrpc": "2.0", "id": req["id"], "result": {"isError": true, "content": []}}).to_string());
+                                }
+                                json!({"content": [{"type": "text", "text": "done"}]})
+                            }
+                            _ => return (202, String::new()),
+                        };
+                        (200, json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string())
+                    }
+                    _ => (405, String::new()),
+                }
+            })
+        };
+        let url = serve(handler).await;
+        base.set(url.clone()).unwrap();
+
+        let (core, _, dir) = crate::agent::testutil::core_only(vec![], 200_000);
+        let bot = crate::agent::testutil::app(&core).bot(&core).id;
+        set(
+            &core,
+            &Config {
+                servers: vec![ServerConfig {
+                    name: "mail".into(),
+                    bot_ids: vec![bot],
+                    connection: Connection::Http {
+                        url: format!("{url}/mcp"),
+                        token: None,
+                        oauth: Some(OAuth {
+                            client_id: "client-1".into(),
+                            scopes: vec!["mail.read".into()],
+                            client_secret: Some("client-secret".into()),
+                        }),
+                    },
+                }],
+                projects: vec![],
+            },
+        )
+        .unwrap();
+        let raw: Value = core.db.setting(KEY).unwrap().unwrap();
+        assert!(!raw.to_string().contains("client-secret"));
+        assert!(raw.to_string().contains("client-1"));
+        assert!(sign_in_status(&core, "mail").unwrap().is_none());
+
+        let cx = ToolCx {
+            thread_id: 1,
+            cwd: dir.path().to_owned(),
+            cancel: Default::default(),
+            spill_dir: None,
+            model: None,
+        };
+        let (tools, _) = configured(&core, bot, None).await;
+        let call = |tools: &[Arc<dyn Tool>]| {
+            let tool = tools[1].clone();
+            let cx = &cx;
+            async move {
+                let out = tool
+                    .call(json!({"name": "mail__read", "arguments": {}}), cx)
+                    .await;
+                (out.is_error, format!("{:?}", out.content))
+            }
+        };
+        // Not signed in yet: the server lists its tools, but a call is refused as needing sign-in.
+        tools[0].call(json!({}), &cx).await;
+        let (is_error, text) = call(&tools).await;
+        assert!(
+            is_error && text.contains("was not run") && text.contains("sign in"),
+            "{text}"
+        );
+
+        sign_in(&core, "mail", &Browser).await.unwrap();
+        assert!(sign_in_status(&core, "mail").unwrap().is_some());
+        // Same turn: the token is fetched (and refreshed) at each call, not when the turn started.
+        tools[0].call(json!({}), &cx).await;
+        for _ in 0..3 {
+            let (is_error, text) = call(&tools).await;
+            assert!(!is_error && text.contains("done"), "{text}");
+        }
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            calls.lock().unwrap()[1..],
+            [
+                Some("Bearer token-2".to_string()),
+                Some("Bearer token-2".to_string()),
+                Some("Bearer token-2".to_string())
+            ]
+        );
+
+        // A rejected token is a sign-in error, not an unknown outcome.
+        revoked.store(true, Ordering::SeqCst);
+        let (is_error, text) = call(&tools).await;
+        assert!(is_error && text.contains("sign in to it again"), "{text}");
+
+        sign_out(&core, "mail").unwrap();
+        assert!(sign_in_status(&core, "mail").unwrap().is_none());
     }
 }

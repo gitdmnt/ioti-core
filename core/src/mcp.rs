@@ -35,8 +35,36 @@ pub enum Server {
     },
 }
 
+/// The access token of a signed-in HTTP server, fetched for each request (`None` = not signed in).
+pub type TokenSource = Arc<
+    dyn Fn() -> futures::future::BoxFuture<'static, anyhow::Result<Option<String>>> + Send + Sync,
+>;
+
+/// An HTTP server answered 401: its token was rejected or it needs a sign-in. Nothing was run.
+#[derive(Debug)]
+pub struct SignInRequired {
+    /// The server is set up for sign-in (`Client::signed_in`), so signing in again fixes it.
+    pub sign_in: bool,
+}
+
+impl std::fmt::Display for SignInRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.sign_in {
+            f.write_str(
+                "the MCP server needs a sign-in (HTTP 401): sign in to it again in Settings",
+            )
+        } else {
+            f.write_str("the MCP server rejected the request as unauthorized (HTTP 401): check its token in Settings")
+        }
+    }
+}
+
+impl std::error::Error for SignInRequired {}
+
 pub struct Client {
     server: Server,
+    /// Replaces the static token of `Server::Http`.
+    signin: Option<TokenSource>,
     http: reqwest::Client,
     initialized: Mutex<bool>,
     transport: Mutex<Transport>,
@@ -68,6 +96,15 @@ impl Drop for Transport {
 
 impl Client {
     pub fn new(server: Server) -> anyhow::Result<Arc<Self>> {
+        Self::build(server, None)
+    }
+
+    /// An HTTP client whose bearer token comes from `source` at each request.
+    pub fn signed_in(server: Server, source: TokenSource) -> anyhow::Result<Arc<Self>> {
+        Self::build(server, Some(source))
+    }
+
+    fn build(server: Server, signin: Option<TokenSource>) -> anyhow::Result<Arc<Self>> {
         if let Server::Http { url, .. } = &server {
             let parsed = url::Url::parse(url)?;
             ensure!(
@@ -81,6 +118,7 @@ impl Client {
         }
         Ok(Arc::new(Self {
             server,
+            signin,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
@@ -150,6 +188,7 @@ impl Client {
                     self.http.clone(),
                     url.clone(),
                     token.clone(),
+                    self.signin.clone(),
                     t.session.clone(),
                     version.to_owned(),
                     self.changes.clone(),
@@ -255,6 +294,7 @@ impl Client {
     async fn send(&self, message: Value, id: Option<u64>) -> anyhow::Result<Option<Value>> {
         match &self.server {
             Server::Http { url, token } => {
+                let token = bearer(token, &self.signin).await?;
                 let (session, version) = {
                     let t = self.transport.lock().await;
                     (t.session.clone(), t.version.clone())
@@ -264,7 +304,7 @@ impl Client {
                     .post(url)
                     .header("accept", "application/json, text/event-stream")
                     .json(&message);
-                if let Some(token) = token {
+                if let Some(token) = &token {
                     request = request.bearer_auth(token);
                 }
                 if let Some(session) = &session {
@@ -274,6 +314,12 @@ impl Client {
                     request = request.header("mcp-protocol-version", version);
                 }
                 let response = request.send().await?;
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(SignInRequired {
+                        sign_in: self.signin.is_some(),
+                    }
+                    .into());
+                }
                 if response.status() == reqwest::StatusCode::NOT_FOUND
                     && self.transport.lock().await.session.is_some()
                 {
@@ -402,6 +448,17 @@ impl Drop for PendingGuard {
     }
 }
 
+/// The bearer token of a request: from the sign-in when there is one, else the static token.
+async fn bearer(
+    token: &Option<String>,
+    signin: &Option<TokenSource>,
+) -> anyhow::Result<Option<String>> {
+    match signin {
+        Some(source) => source().await,
+        None => Ok(token.clone()),
+    }
+}
+
 fn handle_notification(value: &Value, changes: &AtomicU64) {
     if value.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
         changes.fetch_add(1, Ordering::AcqRel);
@@ -497,7 +554,8 @@ fn reply_to_http_request(
 async fn http_notifications(
     http: reqwest::Client,
     url: String,
-    token: Option<String>,
+    static_token: Option<String>,
+    signin: Option<TokenSource>,
     session: Option<String>,
     version: String,
     changes: Arc<AtomicU64>,
@@ -505,6 +563,7 @@ async fn http_notifications(
     list_changed: bool,
 ) {
     loop {
+        let token = bearer(&static_token, &signin).await.ok().flatten();
         let mut request = http
             .get(&url)
             .header("accept", "text/event-stream")
@@ -678,6 +737,9 @@ impl crate::agent::Tool for RemoteTool {
                         .collect();
                     crate::agent::ToolOutput { content, is_error }
                 }
+                Err(e) if e.is::<SignInRequired>() => {
+                    crate::agent::ToolOutput::error(format!("MCP call was not run: {e}"))
+                }
                 Err(e) => crate::agent::ToolOutput::error(format!(
                     "MCP call failed; its outcome may be unknown: {e:#}"
                 )),
@@ -769,6 +831,7 @@ for line in sys.stdin:
             reqwest::Client::new(),
             format!("http://{address}/mcp"),
             None,
+            None,
             Some("session".into()),
             VERSION.into(),
             Arc::new(AtomicU64::new(0)),
@@ -810,6 +873,7 @@ for line in sys.stdin:
                 reqwest::Client::new(),
                 format!("http://{address}/mcp"),
                 Some("secret".into()),
+                None,
                 Some("session".into()),
                 VERSION.into(),
                 changes.clone(),
