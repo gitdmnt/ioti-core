@@ -289,6 +289,15 @@ mod tests {
     }
 
     #[test]
+    fn html_files_pass_fitting_unchanged() {
+        let html = File {
+            name: "report.html".into(),
+            data: b"<p>r</p>".to_vec(),
+        };
+        assert_eq!(fitted(vec![html.clone()]), [Some(html)]);
+    }
+
+    #[test]
     fn embedded_files_arrive_as_code_blocks_or_attachments() {
         let (dir, roots) = setup();
         let short = dir.path().join("short.py");
@@ -313,8 +322,7 @@ mod tests {
         assert_eq!(parts[0].images, [0, 1]);
     }
 
-    /// A reply in a channel shows no file: `![[/etc/hosts]]` stays as written, a local image is not attached, and
-    /// only the image `image_generate` made goes out (design-multi-speaker 5.3).
+    /// A channel reply outside the bot's directory leaves embeds as written and attaches only the generated image.
     #[test]
     fn a_public_reply_expands_no_embed_and_attaches_no_local_image() {
         let (_dir, roots) = setup();
@@ -332,7 +340,12 @@ mod tests {
             "これです\n![[/etc/hosts]]\n![[{notes}]]\n猫 ![白い猫](cat.png) と ![犬]({})",
             roots.cwd.join("dog.png").display()
         );
-        let r = prepare_public(&text, std::slice::from_ref(&made), &roots, Lang::Ja);
+        let channel = Roots::new(
+            roots.cwd.clone(),
+            roots.outputs.clone(),
+            vec![roots.outputs.clone()],
+        );
+        let r = prepare_public(&text, std::slice::from_ref(&made), &channel, Lang::Ja);
         assert_eq!(r.images.len(), 1, "only the generated image");
         assert_eq!(r.images[0].data, png(4, 4, 9));
         let shown = unmark(&r.text);

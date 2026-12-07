@@ -242,6 +242,7 @@ struct SharedServer {
 }
 
 #[derive(Default)]
+#[allow(clippy::type_complexity)]
 struct SharedState {
     client: Option<Arc<mcp::Client>>,
     tools: Option<(std::time::Instant, u64, Vec<Arc<dyn Tool>>)>,
@@ -653,19 +654,18 @@ impl Tool for Meta {
                     if name
                         .strip_prefix(server.as_str())
                         .is_some_and(|s| s.starts_with("__"))
+                        && let Some(client) = &state.client
                     {
-                        if let Some(client) = &state.client {
-                            candidates.push(client.clone());
-                        }
+                        candidates.push(client.clone());
                     }
                     state.tools.as_ref().and_then(|(_, _, tools)| {
                         tools.iter().find(|t| t.def().name == name).cloned()
                     })
                 };
-                if let Some(tool) = tool {
-                    if matched.replace(tool).is_some() {
-                        return ToolOutput::error("MCP tool name is ambiguous");
-                    }
+                if let Some(tool) = tool
+                    && matched.replace(tool).is_some()
+                {
+                    return ToolOutput::error("MCP tool name is ambiguous");
                 }
             }
             if let Some(tool) = matched {

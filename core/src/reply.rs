@@ -7,10 +7,11 @@
 //! path absolute, relative to the bot's working directory, or a `file://` URL), or when `image_generate`
 //! saved it during the turn (the images the app shows under that tool block). Only image files in directories
 //! the host configured for image attachments are sent. Files the reply embeds (`![[path]]`) are expanded first
-//! (`embeds`); a long one is attached like an image, with a mark where the embed stood.
+//! (`embeds`); a long one is attached like an image, with a mark where the embed stood. A Markdown link to a
+//! local `.html` file (`[label](path)`) in those directories is attached the same way, the link becoming its label.
 //!
 //! A reply in a channel attaches Markdown images only from directories allowed by the host, and generated
-//! images under those same roots; embedded files are not expanded.
+//! images under those same roots; embedded files are not expanded and `.html` links are not attached.
 //!
 //! The text keeps a mark (one private-use character) where each image goes: the Markdown image becomes
 //! its alt text, a bare path of an attached image becomes the file name, and a generated image the text
@@ -162,6 +163,17 @@ static MD_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"!\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+"[^"\n]*")?\s*\)"#).unwrap()
 });
 
+/// `[label](path)`, `[label](<path with spaces>)`, with an optional title.
+static MD_LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\[([^\[\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+"[^"\n]*")?\s*\)"#).unwrap()
+});
+
+fn html_ext(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+}
+
 struct Collect<'a> {
     roots: &'a Roots,
     images: Vec<Image>,
@@ -194,6 +206,15 @@ impl Collect<'_> {
         self.keys.push((real.to_path_buf(), hash));
         self.images.push(Image { name, data });
         Some(self.images.len() - 1)
+    }
+
+    /// The index of the HTML file at `real`, the same text attached once.
+    fn add_html(&mut self, real: &Path) -> Option<usize> {
+        if std::fs::metadata(real).ok()?.len() > MAX_SOURCE {
+            return None;
+        }
+        let name = real.file_name()?.to_string_lossy().into_owned();
+        self.add_file(&name, std::fs::read(real).ok()?)
     }
 
     /// The index of a file an embed attaches (`name`: its file name), the same text attached once.
@@ -297,11 +318,22 @@ fn build(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang, public: b
             }
             (None, None) => {}
         }
+        let mut found: Vec<(bool, regex::Captures)> =
+            MD_IMAGE.captures_iter(line).map(|m| (true, m)).collect();
+        if !public {
+            let links = MD_LINK.captures_iter(line);
+            found.extend(
+                links
+                    .filter(|m| !line[..m.get(0).unwrap().start()].ends_with('!'))
+                    .map(|m| (false, m)),
+            );
+            found.sort_by_key(|(_, m)| m.get(0).unwrap().start());
+        }
         let mut last = 0;
-        for m in MD_IMAGE.captures_iter(line) {
+        for (image, m) in found {
             let whole = m.get(0).unwrap();
-            // Inside an inline code span: shown as code, not as an image.
-            if line[..whole.start()].matches('`').count() % 2 == 1 {
+            // Inside an inline code span: shown as code, not attached.
+            if whole.start() < last || line[..whole.start()].matches('`').count() % 2 == 1 {
                 continue;
             }
             let path = m.get(2).or(m.get(3)).unwrap().as_str();
@@ -313,13 +345,21 @@ fn build(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang, public: b
                     .and_then(|p| c.roots.resolve(&p))
                     .or_else(|| c.roots.resolve(path))
             };
-            let Some(i) = real.and_then(|real| c.add(&real)) else {
+            let i = match (image, real) {
+                (true, Some(real)) => c.add(&real),
+                (false, Some(real)) if html_ext(&real) => c.add_html(&real),
+                _ => None,
+            };
+            let Some(i) = i else {
                 continue;
             };
             written.push((path.to_string(), i));
             out.push_str(&line[last..whole.start()]);
             out.push(mark(i));
-            out.push_str(m[1].trim());
+            match m[1].trim() {
+                "" if !image => out.push_str(&c.images[i].name),
+                label => out.push_str(label),
+            }
             last = whole.end();
         }
         out.push_str(&line[last..]);
@@ -542,5 +582,47 @@ mod tests {
         );
         let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["image.png", "cat.png", "cat-2.png"]);
+    }
+
+    #[test]
+    fn local_html_links_become_attachments_beside_images() {
+        let (dir, roots) = setup();
+        let page = "<html><body>report</body></html>";
+        std::fs::write(roots.outputs.join("report 1.HTML"), page).unwrap();
+        std::fs::write(roots.cwd.join("same.html"), page).unwrap();
+        std::fs::write(roots.cwd.join("b.html"), "<p>b</p>").unwrap();
+        std::fs::write(roots.cwd.join("a.md"), "# a").unwrap();
+        std::fs::write(dir.path().join("secret.html"), "<p>s</p>").unwrap();
+        let report = roots.outputs.join("report 1.HTML").display().to_string();
+        let url = format!(
+            "file://{}",
+            urlencoding::encode(&report).replace("%2F", "/")
+        );
+        let rest = format!(
+            "`[c](b.html)` [w](https://example.com/a.html) [m](a.md) [s]({}) ![](b.html)",
+            dir.path().join("secret.html").display()
+        );
+        let text = format!(
+            "![猫](cat.png) と [報告](<{report}>) と [](b.html)\n[再掲]({url}) [同じ](same.html) {report}\n{rest}"
+        );
+        let r = prepare(&text, &[], &roots, Lang::En);
+        let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["cat.png", "report_1.HTML", "b.html"]);
+        assert_eq!(r.images[1].data, page.as_bytes());
+        assert_eq!(marks(&r.text), [0, 1, 2, 1, 1]);
+        assert_eq!(
+            unmark(&r.text),
+            format!("猫 と 報告 と b.html\n再掲 同じ report 1.HTML\n{rest}")
+        );
+    }
+
+    #[test]
+    fn public_keeps_local_html_links_as_text() {
+        let (_dir, roots) = setup();
+        std::fs::write(roots.cwd.join("b.html"), "<p>b</p>").unwrap();
+        let text = format!("[b](b.html) [abs]({}/b.html)", roots.cwd.display());
+        let r = prepare_public(&text, &[], &roots, Lang::En);
+        assert!(r.images.is_empty());
+        assert_eq!(r.text, text);
     }
 }

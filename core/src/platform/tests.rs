@@ -326,6 +326,38 @@ fn replies_go_to_discord_while_the_user_last_wrote_there() {
 }
 
 #[tokio::test]
+async fn send_text_attaches_local_images_and_html_from_allowed_roots() {
+    let (core, bot, fake, dir) = setup(vec![]);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(work.join("cat.png"), &png).unwrap();
+    std::fs::write(work.join("r.html"), "<p>r</p>").unwrap();
+    let at = Address {
+        channel: "1/50".into(),
+        reply_to: None,
+    };
+    let text = "![猫](cat.png) [報告](r.html)";
+    send_text(&core, bot.id, "discord", &at, text)
+        .await
+        .unwrap();
+    core.set_image_roots(vec![dir.path().to_path_buf()]);
+    send_text(&core, bot.id, "discord", &at, text)
+        .await
+        .unwrap();
+    let sent = fake.sent.lock().unwrap();
+    assert!(sent[0].1.files.is_empty());
+    assert_eq!(sent[0].1.text, text);
+    let names: Vec<&str> = sent[1].1.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["cat.png", "r.html"]);
+    assert_eq!(sent[1].1.files[1].data, b"<p>r</p>");
+    assert_eq!(reply::unmark(&sent[1].1.text), "猫 報告");
+}
+
+#[tokio::test]
 async fn turn_keeps_its_destination_and_only_collects_started_tools() {
     let (core, bot, fake, _dir) = setup(vec![]);
     set_main_reply_to(

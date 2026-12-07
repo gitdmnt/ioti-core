@@ -841,6 +841,7 @@ async fn without_a_role_only_the_owner_runs_a_command() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::type_complexity)]
 async fn a_host_command_is_registered_with_the_builtins_and_checked_like_them() {
     let (core, _dir) = core();
     let seen: Arc<Mutex<Vec<(i64, String, HashMap<String, String>)>>> = Arc::default();
@@ -1238,6 +1239,7 @@ fn press_json(user: u64, roles: &[u64], custom_id: &str) -> Interaction {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::type_complexity)]
 async fn a_button_press_reaches_its_handler_and_the_reply_rewrites_the_message() {
     let (core, _dir) = core();
     let (l, log) = with_api(&core).await;

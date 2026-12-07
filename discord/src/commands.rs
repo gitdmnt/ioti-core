@@ -292,6 +292,7 @@ pub(crate) struct Run {
     pub(crate) main: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Plan {
     /// Not for this person: answered to them alone.
     Refuse,

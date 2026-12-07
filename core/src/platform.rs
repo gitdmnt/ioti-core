@@ -289,6 +289,7 @@ pub(crate) fn discard_delivery(core: &Core, thread_id: i64) {
     core.platforms.deliveries.lock().unwrap().remove(&thread_id);
 }
 
+#[allow(clippy::type_complexity)]
 fn take_delivery(
     core: &Core,
     thread_id: i64,
@@ -432,7 +433,8 @@ pub fn main_address(core: &Core, bot_id: i64) -> Option<(&'static str, Address)>
     p.online(bot_id).then(|| (p.name(), at))
 }
 
-/// Sends `text` as the bot to `to`, like any reply (split, nobody pinged). For a hook's later answers.
+/// Sends `text` as the bot to `to`, like a reply of its main conversation (split, nobody pinged, local images and
+/// `.html` links attached). For a hook's later answers.
 pub async fn send_text(
     core: &Core,
     bot_id: i64,
@@ -441,7 +443,29 @@ pub async fn send_text(
     text: &str,
 ) -> anyhow::Result<()> {
     let p = get(core, platform).ok_or_else(|| anyhow::anyhow!("no entrance `{platform}`"))?;
-    send_plain(&p, bot_id, to, text).await
+    let thread_id = main_thread(core, bot_id).ok();
+    let cwd = thread_id
+        .and_then(|t| core.turn_setup(t).ok())
+        .map_or_else(|| core.data_dir.clone(), |s| s.cwd);
+    let outputs = thread_id.map_or_else(
+        || core.data_dir.clone(),
+        |t| crate::agent::spill_dir(core, t),
+    );
+    let roots = reply::Roots::new(cwd, outputs, core.image_roots());
+    let (text, lang) = (text.to_string(), i18n::lang(core));
+    let reply =
+        tokio::task::spawn_blocking(move || reply::prepare(&text, &[], &roots, lang)).await?;
+    let out = Outgoing {
+        text: reply.text,
+        files: (reply.images.into_iter())
+            .map(|i| File {
+                name: i.name,
+                data: i.data,
+            })
+            .collect(),
+        tool_calls: Vec::new(),
+    };
+    p.send(bot_id, to, out).await
 }
 
 async fn send_plain(

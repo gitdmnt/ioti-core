@@ -181,22 +181,22 @@ impl Client {
         if matches!(self.server, Server::Stdio { .. }) && list_changed {
             self.notification_live.store(true, Ordering::Release);
         }
-        if version != "2024-11-05" {
-            if let Server::Http { url, token } = &self.server {
-                let mut t = self.transport.lock().await;
-                let task = tokio::spawn(http_notifications(
-                    self.http.clone(),
-                    url.clone(),
-                    token.clone(),
-                    self.signin.clone(),
-                    t.session.clone(),
-                    version.to_owned(),
-                    self.changes.clone(),
-                    self.notification_live.clone(),
-                    list_changed,
-                ));
-                t.receiver = Some(task);
-            }
+        if version != "2024-11-05"
+            && let Server::Http { url, token } = &self.server
+        {
+            let mut t = self.transport.lock().await;
+            let task = tokio::spawn(http_notifications(
+                self.http.clone(),
+                url.clone(),
+                token.clone(),
+                self.signin.clone(),
+                t.session.clone(),
+                version.to_owned(),
+                self.changes.clone(),
+                self.notification_live.clone(),
+                list_changed,
+            ));
+            t.receiver = Some(task);
         }
         *initialized = true;
         Ok(())
@@ -496,10 +496,10 @@ async fn stdio_receiver(
                     break;
                 }
             }
-        } else if let Some(id) = value.get("id").and_then(Value::as_u64) {
-            if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                let _ = tx.send(value);
-            }
+        } else if let Some(id) = value.get("id").and_then(Value::as_u64)
+            && let Some(tx) = pending.lock().unwrap().remove(&id)
+        {
+            let _ = tx.send(value);
         }
     }
     notification_live.store(false, Ordering::Release);
@@ -551,6 +551,7 @@ fn reply_to_http_request(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http_notifications(
     http: reqwest::Client,
     url: String,
@@ -796,7 +797,7 @@ for line in sys.stdin:
         let server = tokio::spawn(async move {
             let (mut get, _) = listener.accept().await.unwrap();
             let mut bytes = [0; 4096];
-            get.read(&mut bytes).await.unwrap();
+            let _ = get.read(&mut bytes).await.unwrap();
             get.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"sampling/createMessage\"}\n\n").await.unwrap();
             let (mut post, _) = listener.accept().await.unwrap();
             let mut data = Vec::new();
