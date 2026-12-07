@@ -25,10 +25,10 @@ pub fn lang(core: &Core) -> Lang {
 }
 
 /// The first preferred language of the OS, as the webview's `navigator.languages[0]` sees it.
-/// Read on every call (notifications are rare and `defaults` takes a few ms), so an OS change applies too.
+/// Read on every call (notifications are rare and the read is cheap), so an OS change applies too.
 #[cfg(not(any(test, feature = "testutil")))]
 pub fn system_lang() -> Lang {
-    from_tag(&os_language().unwrap_or_default())
+    from_tag(&ioti_platform::locale::language().unwrap_or_default())
 }
 
 /// Tests (core's, and a host's with the `testutil` feature) do not depend on the machine's language.
@@ -44,35 +44,6 @@ fn from_tag(tag: &str) -> Lang {
     } else {
         Lang::En
     }
-}
-
-/// macOS: the first entry of `AppleLanguages` (a GUI app gets no `LANG`). Elsewhere: `LC_ALL`, `LC_MESSAGES`, `LANG`.
-#[cfg(not(any(test, feature = "testutil")))]
-fn os_language() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("/usr/bin/defaults")
-            .args(["read", "-g", "AppleLanguages"])
-            .output()
-            .ok()?;
-        first_apple_language(&String::from_utf8_lossy(&out.stdout))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-    }
-}
-
-/// `(\n    "ja-JP",\n    "en-JP"\n)` -> `ja-JP`.
-#[cfg_attr(any(not(target_os = "macos"), feature = "testutil"), allow(dead_code))]
-fn first_apple_language(plist: &str) -> Option<String> {
-    plist
-        .lines()
-        .map(|l| l.trim().trim_end_matches(',').trim_matches('"').trim())
-        .find(|l| !l.is_empty() && *l != "(" && *l != ")")
-        .map(str::to_owned)
 }
 
 /// The separator of a metadata row (`t.common.sep` in the UI).
@@ -492,14 +463,8 @@ mod tests {
         assert_eq!(from_tag("ja-JP"), Lang::Ja);
         assert_eq!(from_tag("en-JP"), Lang::En);
         assert_eq!(from_tag(""), Lang::En);
-        assert_eq!(
-            first_apple_language("(\n    \"ja-JP\",\n    \"en-JP\"\n)\n").as_deref(),
-            Some("ja-JP")
-        );
-        assert_eq!(
-            first_apple_language("(\n    en,\n    ja\n)\n").as_deref(),
-            Some("en")
-        );
+        assert_eq!(from_tag("ja"), Lang::Ja);
+        assert_eq!(from_tag("en"), Lang::En);
     }
 
     #[test]

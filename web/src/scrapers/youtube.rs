@@ -112,13 +112,6 @@ fn clean_vtt_to_text(vtt: &str) -> String {
     WS.replace_all(&out.join(" "), " ").trim().to_string()
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-}
-
 /// Files in `base`'s directory whose names start with `base`'s file name (and end with `suffix`).
 fn matching_files(base: &Path, suffix: &str) -> Vec<PathBuf> {
     let (Some(dir), Some(prefix)) = (base.parent(), base.file_name().and_then(|n| n.to_str()))
@@ -151,7 +144,7 @@ async fn exec(
     deadline: Instant,
     cx: &WebCx,
 ) -> Result<Option<ExecOut>, Aborted> {
-    let child = tokio::process::Command::new(program)
+    let child = ioti_platform::process::async_command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -239,7 +232,7 @@ pub fn handle<'a>(
             }
         }
 
-        let Some(ytdlp) = find_on_path("yt-dlp") else {
+        let Some(ytdlp) = ioti_platform::process::find("yt-dlp") else {
             return Ok(Some(RenderResult {
                 url: url.into(),
                 final_url: url.into(),

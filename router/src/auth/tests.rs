@@ -321,8 +321,8 @@ async fn claude_refresh_is_single_flight_and_persisted() {
         )
     }))
     .await;
-    let dir = std::env::temp_dir().join(format!("harness-auth-{}", oauth::random_state()));
-    let path = dir.join("credentials.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials.json");
     let secrets = Arc::new(secrets::MemSecrets::default());
     let mut store = AuthStore::open_with(&path, Some(secrets.clone()))
         .unwrap()
@@ -357,15 +357,10 @@ async fn claude_refresh_is_single_flight_and_persisted() {
     assert!(!file.contains("\"new\"") && !file.contains("r2"), "{file}");
     // expires_in minus the 5 min skew
     assert!((cred.expires - (now_ms() + 28_800_000 - 300_000)).abs() < 5_000);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    std::fs::remove_dir_all(dir).unwrap();
+    assert!(matches!(
+        ioti_platform::fs::mode(&std::fs::metadata(&path).unwrap()),
+        None | Some(0o600)
+    ));
 }
 
 #[tokio::test]

@@ -167,10 +167,8 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
             relative(&link.folder),
             "vault folder must be relative and cannot contain .."
         );
-        let root = link.vault_root.canonicalize()?;
-        let folder = root
-            .join(&link.folder)
-            .canonicalize()
+        let root = ioti_platform::fs::canonicalize(&link.vault_root)?;
+        let folder = ioti_platform::fs::canonicalize(root.join(&link.folder))
             .context("vault folder does not exist")?;
         ensure!(
             folder.starts_with(&root) && folder.is_dir(),
@@ -181,9 +179,7 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
                 relative(brief) && !brief.as_os_str().is_empty(),
                 "brief paths must be relative"
             );
-            let file = folder
-                .join(brief)
-                .canonicalize()
+            let file = ioti_platform::fs::canonicalize(folder.join(brief))
                 .context("brief note does not exist")?;
             ensure!(
                 file.starts_with(&folder) && file.is_file(),
@@ -193,7 +189,7 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
     }
     let mut normalized = config.clone();
     for link in &mut normalized.projects {
-        link.vault_root = link.vault_root.canonicalize()?;
+        link.vault_root = ioti_platform::fs::canonicalize(&link.vault_root)?;
     }
     for server in &mut normalized.servers {
         match &mut server.connection {
@@ -241,11 +237,14 @@ struct SharedServer {
     state: tokio::sync::Mutex<SharedState>,
 }
 
+/// A server's tool list as last asked for: when, the client's change count then, and the tools.
+type ListedTools = (std::time::Instant, u64, Vec<Arc<dyn Tool>>);
+
 #[derive(Default)]
 #[allow(clippy::type_complexity)]
 struct SharedState {
     client: Option<Arc<mcp::Client>>,
-    tools: Option<(std::time::Instant, u64, Vec<Arc<dyn Tool>>)>,
+    tools: Option<ListedTools>,
 }
 
 /// The credential-store account of server `name`'s sign-in (`AuthStore::sign_in`).
@@ -444,34 +443,29 @@ async fn connect(
             env: env.clone(),
         },
         Connection::Discovery { path } => {
-            let file = tokio::fs::File::open(path).await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let metadata = file.metadata().await?;
-                ensure!(
-                    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
-                    "MCP discovery file must be private and owned by the current user"
-                );
-            }
+            let file = tokio::fs::File::open(path).await?.into_std().await;
+            ensure!(
+                ioti_platform::fs::private_to_user(&file)?,
+                "MCP discovery file must be private and owned by the current user"
+            );
             use tokio::io::AsyncReadExt;
             let mut bytes = Vec::new();
-            file.take(16385).read_to_end(&mut bytes).await?;
+            tokio::fs::File::from_std(file)
+                .take(16385)
+                .read_to_end(&mut bytes)
+                .await?;
             ensure!(bytes.len() <= 16384, "MCP discovery file too large");
             let value: Value = serde_json::from_slice(&bytes)?;
-            #[cfg(unix)]
-            {
-                let pid = value
-                    .get("pid")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| i32::try_from(p).ok())
-                    .filter(|p| *p > 0)
-                    .context("invalid MCP discovery pid")?;
-                ensure!(
-                    unsafe { libc::kill(pid, 0) } == 0,
-                    "MCP discovery process is not running"
-                );
-            }
+            let pid = value
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|p| i32::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .context("invalid MCP discovery pid")?;
+            ensure!(
+                ioti_platform::process::alive(pid.unsigned_abs()),
+                "MCP discovery process is not running"
+            );
             let url = value
                 .get("url")
                 .and_then(Value::as_str)
@@ -749,55 +743,26 @@ struct VaultRead {
     folder: PathBuf,
 }
 
-#[cfg(unix)]
+/// Reads the note `path` of the linked `folder` in the vault `root`, following no symbolic link below the root:
+/// a link planted in the vault cannot lead the read out of it.
 fn read_vault(root: &Path, folder: &Path, path: &Path) -> anyhow::Result<String> {
-    use std::ffi::CString;
     use std::io::Read;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
     ensure!(
         root.is_absolute() && relative(folder) && relative(path),
         "invalid vault path"
     );
-    let full = root.join(folder).join(path);
-    let parts: Vec<_> = full
+    // `relative` lets `.` through, which names nothing.
+    let note: PathBuf = folder
+        .join(path)
         .components()
-        .filter_map(|c| match c {
-            Component::Normal(p) => Some(p),
-            _ => None,
-        })
+        .filter(|c| matches!(c, Component::Normal(_)))
         .collect();
-    let mut current = std::fs::File::open("/")?;
-    for (i, part) in parts.iter().enumerate() {
-        let name = CString::new(part.as_bytes())?;
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | if i + 1 == parts.len() {
-                0
-            } else {
-                libc::O_DIRECTORY
-            };
-        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        current = unsafe { std::fs::File::from_raw_fd(fd) };
-    }
-    ensure!(
-        current.metadata()?.is_file(),
-        "vault note is not a regular file"
-    );
+    let file =
+        ioti_platform::fs::open_beneath(root, &note).context("cannot open the vault note")?;
     let mut bytes = Vec::new();
-    current.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024 * 1024, "vault note is too large");
     Ok(String::from_utf8(bytes)?)
-}
-
-#[cfg(not(unix))]
-fn read_vault(_: &Path, _: &Path, _: &Path) -> anyhow::Result<String> {
-    anyhow::bail!("offline vault reading is unavailable on this platform")
 }
 
 impl Tool for VaultRead {
@@ -863,7 +828,7 @@ for line in sys.stdin:
                 name: "server".into(),
                 bot_ids: vec![55],
                 connection: Connection::Stdio {
-                    command: "python3".into(),
+                    command: mcp::tests::server_command(),
                     args: vec![
                         "-u".into(),
                         "-c".into(),
@@ -944,7 +909,7 @@ for line in sys.stdin:
             name: "sample".into(),
             bot_ids: vec![],
             connection: Connection::Stdio {
-                command: "python3".into(),
+                command: mcp::tests::server_command(),
                 args: vec![
                     "-u".into(),
                     "-c".into(),
@@ -970,10 +935,8 @@ for line in sys.stdin:
         assert_eq!(std::fs::read_to_string(&count).unwrap(), "xx");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn discovery_authenticates_lists_and_calls() {
-        use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1044,7 +1007,7 @@ for line in sys.stdin:
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("endpoint.json");
         std::fs::write(&path, json!({"url":format!("http://{address}/mcp"),"token":"a".repeat(64),"pid":std::process::id(),"version":"test"}).to_string()).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        ioti_platform::fs::set_private(&path).unwrap();
         let tools = mcp::tools(
             connect(
                 &Arc::new(ioti_router::AuthStore::in_memory()),
@@ -1107,24 +1070,29 @@ for line in sys.stdin:
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn vault_read_refuses_symlinks() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = ioti_platform::fs::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("note"), "secret").unwrap();
-        std::os::unix::fs::symlink(root.join("note"), root.join("link")).unwrap();
-        assert!(read_vault(&root, Path::new(""), Path::new("link")).is_err());
         assert_eq!(
             read_vault(&root, Path::new(""), Path::new("note")).unwrap(),
             "secret"
         );
+        std::fs::create_dir(root.join("sub")).unwrap();
+        assert!(read_vault(&root, Path::new(""), Path::new("sub")).is_err());
+        assert!(read_vault(&root, Path::new(".."), Path::new("note")).is_err());
+        if !ioti_platform::fs::symlinks_allowed(&root) {
+            return;
+        }
+        ioti_platform::fs::symlink(root.join("note"), root.join("link")).unwrap();
+        ioti_platform::fs::symlink(&root, root.join("sub").join("up")).unwrap();
+        assert!(read_vault(&root, Path::new(""), Path::new("link")).is_err());
+        assert!(read_vault(&root, Path::new("sub/up"), Path::new("note")).is_err());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn discovery_rejects_stale_or_untrusted_files() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("endpoint.json");
         let connection = Connection::Discovery { path: path.clone() };
@@ -1132,11 +1100,13 @@ for line in sys.stdin:
         let connect = |c| connect(&auth, "test", c);
         let mut endpoint = json!({"url":"http://127.0.0.1:1234/mcp", "token":"a".repeat(64), "pid":std::process::id(), "version":"test"});
         std::fs::write(&path, endpoint.to_string()).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        ioti_platform::fs::set_private(&path).unwrap();
         assert!(connect(&connection).await.is_ok());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(connect(&connection).await.is_err());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Readable by everyone, where files have such permissions: no longer private.
+        ioti_platform::fs::set_executable(&path).unwrap();
+        let has_modes = ioti_platform::fs::mode(&path.metadata().unwrap()).is_some();
+        assert_eq!(connect(&connection).await.is_err(), has_modes);
+        ioti_platform::fs::set_private(&path).unwrap();
         endpoint["pid"] = json!(0);
         std::fs::write(&path, endpoint.to_string()).unwrap();
         assert!(connect(&connection).await.is_err());
@@ -1174,7 +1144,7 @@ for line in sys.stdin:
                 name: "duralumined".into(),
                 bot_ids: vec![],
                 connection: Connection::Stdio {
-                    command: "python3".into(),
+                    command: mcp::tests::server_command(),
                     args: vec!["-u".into(), "-c".into(), script.into()],
                     env: Default::default(),
                 },

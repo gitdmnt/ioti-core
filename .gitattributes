@@ -1,0 +1,2 @@
+# The same bytes on every system: texts built into the binary (include_str!) and bash scripts must keep LF.
+* text=auto eol=lf

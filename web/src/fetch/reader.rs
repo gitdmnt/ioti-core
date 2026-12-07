@@ -663,26 +663,6 @@ async fn run_jina(url: &str, budget: Duration, cx: &WebCx) -> Result<Option<Stri
     cancellable(&cx.cancel, work).await
 }
 
-/// Whether `cmd` is an executable on `PATH`.
-fn has_command(cmd: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path)
-        .any(|dir| std::fs::metadata(dir.join(cmd)).is_ok_and(|m| m.is_file() && is_executable(&m)))
-}
-
-#[cfg(unix)]
-fn is_executable(m: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    m.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(not(unix))]
-fn is_executable(_: &std::fs::Metadata) -> bool {
-    true
-}
-
 /// Run a reader CLI until `deadline`; its stdout on exit status 0. None inside `guard::public_only`: the
 /// CLI fetches the URL itself, past the guard.
 async fn run_command(
@@ -690,10 +670,14 @@ async fn run_command(
     deadline: tokio::time::Instant,
     cx: &WebCx,
 ) -> Result<Option<String>, Aborted> {
-    if crate::guard::active() || !has_command(args[0]) || tokio::time::Instant::now() >= deadline {
+    if crate::guard::active() || tokio::time::Instant::now() >= deadline {
         return Ok(None);
     }
-    let mut cmd = tokio::process::Command::new(args[0]);
+    // The path found is what starts: on Windows the name alone would miss a `.cmd` launcher.
+    let Some(program) = ioti_platform::process::find(args[0]) else {
+        return Ok(None);
+    };
+    let mut cmd = ioti_platform::process::async_command(program);
     cmd.args(&args[1..])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);

@@ -185,7 +185,7 @@ pub fn files_of(dir: &Path) -> Vec<String> {
                 && !(depth == 0 && name == SKILL_FILE)
                 && let Ok(rel) = path.strip_prefix(base)
             {
-                out.push(rel.to_string_lossy().into_owned());
+                out.push(crate::tools::slashed(rel));
             }
         }
     }
@@ -206,9 +206,9 @@ pub fn inside(dir: &Path, rel: &str) -> Result<PathBuf, String> {
             "`{rel}` must be a path relative to the skill directory, without `..`."
         ));
     }
-    let root =
-        std::fs::canonicalize(dir).map_err(|e| format!("cannot open the skill directory: {e}"))?;
-    let full = std::fs::canonicalize(root.join(p))
+    let root = ioti_platform::fs::canonicalize(dir)
+        .map_err(|e| format!("cannot open the skill directory: {e}"))?;
+    let full = ioti_platform::fs::canonicalize(root.join(p))
         .map_err(|_| format!("`{rel}` does not exist in the skill directory."))?;
     if !full.starts_with(&root) {
         return Err(format!("`{rel}` leads outside the skill directory."));

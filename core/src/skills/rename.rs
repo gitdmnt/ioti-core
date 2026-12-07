@@ -117,8 +117,8 @@ fn is_link(path: &Path) -> bool {
 /// A symbolic link, or a file with another name elsewhere: writing it would change that other place too (4.3
 /// rule 3).
 fn is_any_link(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    is_link(path) || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+    is_link(path)
+        || (path.is_file() && ioti_platform::fs::hard_links(path).is_ok_and(|links| links > 1))
 }
 
 /// Writes through a temporary file in the same directory, named with a leading dot so no scan reads it, and a

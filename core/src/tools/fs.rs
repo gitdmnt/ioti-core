@@ -729,7 +729,7 @@ impl Tool for Edit {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let root = cx.cwd.canonicalize().unwrap_or_else(|_| cx.cwd.clone());
+            let root = ioti_platform::fs::canonicalize(&cx.cwd).unwrap_or_else(|_| cx.cwd.clone());
             let fs = hashline::Fs {
                 cwd: &root,
                 resolve: &|path| resolve(cx, path).map_err(error_text),

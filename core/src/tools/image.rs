@@ -249,11 +249,11 @@ fn save(dir: &Path, out: &ImageResult, copy: Option<&Path>) -> anyhow::Result<Ve
 /// `Core::set_image_roots` or `Core::add_image_root`; only image files there are served, so the UI cannot
 /// read arbitrary files through it. With no root configured (the default) no image is readable.
 pub fn read_output(core: &Core, path: &str) -> anyhow::Result<Vec<u8>> {
-    let path = Path::new(path.strip_prefix("file://").unwrap_or(path)).canonicalize()?;
+    let path = ioti_platform::fs::canonicalize(crate::reply::file_url_path(path).unwrap_or(path))?;
     let inside = core
         .image_roots()
         .iter()
-        .filter_map(|root| root.canonicalize().ok())
+        .filter_map(|root| ioti_platform::fs::canonicalize(root).ok())
         .any(|root| path.starts_with(root));
     anyhow::ensure!(inside, "not in an allowed image root: {}", path.display());
     let data = std::fs::read(&path)?;

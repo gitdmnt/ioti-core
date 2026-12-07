@@ -169,7 +169,9 @@ fn scans_every_location_and_skips_what_is_not_a_skill() {
     );
     std::fs::create_dir_all(&agents).unwrap();
     // A symlink to a skill another root already has counts once, for the stronger root.
-    std::os::unix::fs::symlink(claude.join("good"), agents.join("good")).unwrap();
+    if ioti_platform::fs::symlinks_allowed(&e.home) {
+        ioti_platform::fs::symlink(claude.join("good"), agents.join("good")).unwrap();
+    }
     write_skill(
         &agents,
         "agent-only",
@@ -232,7 +234,7 @@ fn scans_every_location_and_skips_what_is_not_a_skill() {
         .iter()
         .map(|f| {
             let rel = f.dir.strip_prefix(e.data.parent().unwrap()).unwrap();
-            (rel.to_string_lossy().into_owned(), f)
+            (crate::tools::slashed(rel), f)
         })
         .collect();
     assert_eq!(
@@ -474,7 +476,7 @@ fn lock_follows_a_moved_skill_and_comes_back() {
     let moved = e.row("keep", Kind::External);
     assert_eq!(moved.id, row.id);
     assert!(moved.locked);
-    assert_eq!(moved.dir, agents.join("keep").to_string_lossy());
+    assert_eq!(Path::new(&moved.dir), agents.join("keep"));
 
     // Moved into the shared directory: the kind changes, the lock stays.
     std::fs::create_dir_all(shared_dir(&e.data)).unwrap();
@@ -560,15 +562,14 @@ fn new_external_skills_can_start_locked() {
 }
 
 /// Every path under `root` with its size, mtime and permissions (symlinks not followed).
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime, u32)> {
-    use std::os::unix::fs::PermissionsExt;
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime, Option<u32>)> {
     let mut out = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(p) = stack.pop() {
         let m = std::fs::symlink_metadata(&p).unwrap();
         out.insert(
             p.clone(),
-            (m.len(), m.modified().unwrap(), m.permissions().mode()),
+            (m.len(), m.modified().unwrap(), ioti_platform::fs::mode(&m)),
         );
         if m.is_dir() {
             for e in std::fs::read_dir(&p).unwrap() {
@@ -765,7 +766,10 @@ fn a_link_out_of_the_skill_directory_is_not_followed() {
     let dir = write_skill(&shared_dir(&e.data), "doc", &skill_text("doc", "Docs"));
     let secret = e.home.join("secret.txt");
     std::fs::write(&secret, "secret").unwrap();
-    std::os::unix::fs::symlink(&secret, dir.join("leak.md")).unwrap();
+    if !ioti_platform::fs::symlinks_allowed(&e.home) {
+        return;
+    }
+    ioti_platform::fs::symlink(&secret, dir.join("leak.md")).unwrap();
     let err = read(&e.core, view(a.id), None, "doc", Some("leak.md")).unwrap_err();
     assert!(err.contains("outside"), "{err}");
 }
@@ -1054,7 +1058,9 @@ fn the_bundled_skill_is_written_and_listed() {
         .join("ioti-skill-writing")
         .join(SKILL_FILE);
     let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains(&format!("{}/skills/<name>/", e.data.display())));
+    // The data directory is written with `/` on Windows too: the skill puts it into a bash command.
+    let data = e.data.to_string_lossy().replace('\\', "/");
+    assert!(text.contains(&format!("{data}/skills/<name>/")), "{text}");
     assert!(!text.contains("{{DATA_DIR}}"));
     std::fs::create_dir_all(bundled_dir(&e.data).join("old-bundle")).unwrap();
     std::fs::write(&file, "changed").unwrap();
@@ -1067,11 +1073,12 @@ fn the_bundled_skill_is_written_and_listed() {
     assert!(section(&e, a.id).contains("- ioti-skill-writing: How to create"));
     // The script that applies the same rules says ok for it.
     let check = bundled_dir(&e.data).join("ioti-skill-writing/scripts/check.py");
-    if let Ok(out) = std::process::Command::new("python3")
-        .arg(&check)
-        .arg(file.parent().unwrap())
-        .output()
-    {
+    if let Some(python) = crate::mcp::tests::python() {
+        let out = ioti_platform::process::command(python)
+            .arg(&check)
+            .arg(file.parent().unwrap())
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -1124,6 +1131,26 @@ fn external_directories_are_turned_on_and_off_and_rows_keep_their_lock() {
         ["~/.claude/skills", "~/.agents/skills"]
     );
     assert!(set_external_dir(&core, "relative/dir", true).is_err());
+}
+
+/// The directories made from `~/...` and from a repository are stored and shown: they are written the way the
+/// system writes paths, with none of the `/` of the constants left on Windows.
+#[test]
+fn skill_directories_are_in_the_systems_separators() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let want = dir_str(&home.join(".claude").join("skills"));
+    let expanded = |path: &str| expand(path, Some(home)).map(|p| dir_str(&p));
+    assert_eq!(expanded("~/.claude/skills"), Some(want.clone()));
+    assert_eq!(
+        expanded(&format!("~{}.claude/skills", std::path::MAIN_SEPARATOR)),
+        Some(want.clone())
+    );
+    assert_eq!(expanded("~"), Some(dir_str(home)));
+    assert_eq!(expanded(&want), Some(want.clone()));
+    assert_eq!(expanded("~other/skills"), None);
+    assert_eq!(expand("~/.claude/skills", None), None);
+    assert_eq!(dir_str(&repo_roots(1, home)[1].dir), want);
 }
 
 #[test]

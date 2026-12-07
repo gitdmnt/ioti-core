@@ -46,7 +46,7 @@ Exact commands, paths and their order are what make a skill worth reading; leave
 ## Checking it
 
 - A skill the app reads (yours, every bot's, the user's other tools'): read it with `skill` after each change. It loads when you get its text back; otherwise the answer says why (`does not load: ...`). Fix it and read it again.
-- A skill in a task's worktree is read by the app only after the merge. Check it with the script, which applies the same rules: `python3 {{DATA_DIR}}/skills-bundled/ioti-skill-writing/scripts/check.py <skill directory>...`. It prints `ok` or the reason for each directory and exits with 1 when one fails.
+- A skill in a task's worktree is read by the app only after the merge. Check it with the script, which applies the same rules: `python3 {{DATA_DIR}}/skills-bundled/ioti-skill-writing/scripts/check.py <skill directory>...` (on Windows, where `python3` may be missing, `py -3` in its place). It prints `ok` or the reason for each directory and exits with 1 when one fails.
 - A new skill can be read with `skill` at once. The Skills list of a running conversation takes it in later, and the conversation is told.
 
 ## Renaming

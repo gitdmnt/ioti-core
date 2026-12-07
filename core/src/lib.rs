@@ -63,7 +63,7 @@ pub struct Core {
     /// Directories whose images may be included in transcripts and private replies. Empty at first, so no image
     /// can be read until the host adds directories through `set_image_roots` or `add_image_root`.
     image_roots: Mutex<Vec<PathBuf>>,
-    /// `~` in the external skill directories (`$HOME`). None in tests, so they never read the real home.
+    /// `~` in the external skill directories (the user's home). None in tests, so they never read the real home.
     pub home: Option<PathBuf>,
     /// The tools a turn may have (`tools::ToolRegistry`): the base and app tools from the start; a host adds its own.
     pub tools: tools::ToolRegistry,
@@ -99,9 +99,7 @@ impl Core {
         // Worktrees of the removed issue workers (M3). Task worktrees live under `worktree_root`.
         let _ = std::fs::remove_dir_all(data_dir.join("worktrees"));
         let db = Db::open_with(&data_dir.join("harness.db"), hosts)?;
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from);
+        let home = ioti_platform::dirs::home();
         let core = Self::with_db(db, data_dir, home, llm, catalog, auth, rt);
         register(&core);
         // The global skills directory exists from the start (the user drops skills there), and the table is
@@ -139,7 +137,7 @@ impl Core {
         ))
     }
 
-    /// `open_in_memory` with `home` as `$HOME` (tests of the external skill directories).
+    /// `open_in_memory` with `home` as the user's home (tests of the external skill directories).
     #[cfg(test)]
     pub(crate) fn open_in_memory_at_home(data_dir: PathBuf, home: PathBuf) -> Arc<Self> {
         Self::with_db(

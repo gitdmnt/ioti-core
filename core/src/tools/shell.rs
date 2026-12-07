@@ -96,7 +96,7 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
     };
     let mut guard = None;
     let mut cmd = if sb.backend == crate::sandbox::Backend::Podman {
-        let cwd = match std::fs::canonicalize(&cx.cwd) {
+        let cwd = match ioti_platform::fs::canonicalize(&cx.cwd) {
             Ok(p) => p,
             Err(e) => {
                 return ToolOutput::error(format!(
@@ -106,7 +106,7 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
             }
         };
         let name = crate::sandbox::new_name();
-        let mut c = tokio::process::Command::new(&sb.podman);
+        let mut c = ioti_platform::process::async_command(&sb.podman);
         c.args(crate::sandbox::run_args(&sb, &cwd, &name, &a.command));
         guard = Some(crate::sandbox::Guard {
             podman: sb.podman.clone(),
@@ -114,7 +114,7 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         });
         c
     } else {
-        let mut c = tokio::process::Command::new("bash");
+        let mut c = ioti_platform::process::async_command(ioti_platform::process::bash());
         c.envs(vars.iter().map(|(k, v)| (k, v)))
             .arg("-c")
             .arg(&a.command)
@@ -123,12 +123,10 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
     };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+        .stderr(Stdio::piped());
     let _guard = guard;
-    let child = match cmd.spawn() {
+    // A tree of its own, so a timeout or a cancel ends everything the command started; dropping it kills the command.
+    let tree = match ioti_platform::process::AsyncTree::spawn(cmd) {
         Ok(c) => c,
         Err(e) => {
             return ToolOutput::error(format!(
@@ -141,18 +139,18 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
             ));
         }
     };
-    let pid = child.id();
+    let handle = tree.handle();
     let out = tokio::select! {
-        out = child.wait_with_output() => out,
+        out = tree.output() => out,
         _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
-            kill_group(pid);
+            handle.kill();
             return ToolOutput::error(format!(
                 "Command timed out after {timeout}s and was killed. Pass a larger `timeout` (max {MAX_TIMEOUT_S}) \
                  or split the work into shorter commands."
             ));
         }
         _ = cx.cancel.cancelled() => {
-            kill_group(pid);
+            handle.kill();
             return ToolOutput::error("Command killed: the turn was cancelled.");
         }
     };
@@ -198,14 +196,37 @@ pub struct WorktreeBash {
     pub core: std::sync::Arc<crate::Core>,
 }
 
-/// `command` contains `path` as a whole path (not as the start of a longer name).
+/// `command` contains `path` as a whole path (not as the start of a longer name). A Windows path (`C:\a\b`) is
+/// also found the other ways a bash command writes it (`C:/a/b`, `C:\\a\\b`, `/c/a/b`), in any letter case.
 fn names_path(command: &str, path: &str) -> bool {
+    let whole = |text: &str, path: &str| {
+        !path.is_empty()
+            && text.match_indices(path).any(|(i, _)| {
+                let next = text[i + path.len()..].chars().next();
+                !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            })
+    };
+    let drive = match path.as_bytes() {
+        [letter, b':'] | [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic() => {
+            letter.to_ascii_lowercase() as char
+        }
+        _ => return whole(command, path.trim_end_matches('/')),
+    };
+    // Lower case, and one `/` for every run of separators.
+    let fold = |text: &str| {
+        let mut folded = String::with_capacity(text.len());
+        for c in text.chars() {
+            if !matches!(c, '/' | '\\') {
+                folded.extend(c.to_lowercase());
+            } else if !folded.ends_with('/') {
+                folded.push('/');
+            }
+        }
+        folded
+    };
+    let (command, path) = (fold(command), fold(path));
     let path = path.trim_end_matches('/');
-    !path.is_empty()
-        && command.match_indices(path).any(|(i, _)| {
-            let next = command[i + path.len()..].chars().next();
-            !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        })
+    whole(&command, path) || whole(&command, &format!("/{drive}{}", &path[2..]))
 }
 
 impl Tool for WorktreeBash {
@@ -226,20 +247,6 @@ impl Tool for WorktreeBash {
         }
         Box::pin(run(Some(&self.core), args, cx))
     }
-}
-
-/// Kills the command's process group (bash and everything it spawned).
-fn kill_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        // EPERM/ESRCH just means the group is already gone.
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 #[cfg(test)]
@@ -264,6 +271,35 @@ mod tests {
             "ls /Users/u/programs/repo2/src",
             "cat /Users/u/programs/repo.bak",
             "cd /Users/u/Library/Caches/app/wt/1/2",
+        ] {
+            assert!(!names_path(miss, main), "{miss}");
+        }
+    }
+
+    #[test]
+    fn names_path_matches_every_form_of_a_windows_path() {
+        let main = r"C:\Users\u\programs\repo";
+        for hit in [
+            r"cd C:\Users\u\programs\repo && cargo test",
+            r#"cd "C:\Users\u\programs\repo""#,
+            r"cat C:\\Users\\u\\programs\\repo\\src\\lib.rs",
+            "cat C:/Users/u/programs/repo/src/lib.rs",
+            "git -C c:/users/u/programs/repo status",
+            "ls /c/Users/u/programs/repo",
+            "ls /mnt/c/Users/u/programs/repo/src",
+        ] {
+            assert!(names_path(hit, main), "{hit}");
+            assert!(names_path(hit, r"C:\Users\u\programs\repo\"), "{hit}");
+            assert!(names_path(hit, "c:/Users/u/programs/repo"), "{hit}");
+        }
+        for miss in [
+            "cargo test",
+            r"ls C:\Users\u\programs\repo-other",
+            "ls C:/Users/u/programs/repo2/src",
+            "cat /c/Users/u/programs/repo.bak",
+            r"cd D:\Users\u\programs\repo",
+            "cd /d/Users/u/programs/repo",
+            r"cd C:\Users\u\AppData\Local\app\wt\1\2",
         ] {
             assert!(!names_path(miss, main), "{miss}");
         }

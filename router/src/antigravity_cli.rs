@@ -190,10 +190,7 @@ enum Incoming {
 
 impl Host {
     async fn start(cred: &OAuthCred, ctx: &Context) -> Result<Self> {
-        let nc = if cfg!(windows) { "nc.exe" } else { "nc" };
-        if !std::env::var_os("PATH")
-            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(nc).is_file()))
-        {
+        if ioti_platform::process::find("nc").is_none() {
             bail!("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
         }
         let binary = crate::antigravity_cli_binary::resolve().await?;
@@ -445,12 +442,9 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)?.write_all(data)?;
+    ioti_platform::fs::private(&mut options)
+        .open(path)?
+        .write_all(data)?;
     Ok(())
 }
 

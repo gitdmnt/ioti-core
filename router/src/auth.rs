@@ -311,9 +311,9 @@ pub struct AuthStore {
 }
 
 impl AuthStore {
-    /// Credentials file inside the app data dir (0600); secrets go to the macOS Keychain in
-    /// release builds (see `secrets::system`), under the service name `keychain_service`.
-    /// Sign-ins (`sign_in`) go to the Keychain in every build.
+    /// Credentials file inside the app data dir (private to the user); secrets go to the credential store of
+    /// the system (the Keychain on macOS) in release builds (see `secrets::system`), under the service name
+    /// `keychain_service`. Sign-ins (`sign_in`) go to that store in every build.
     pub fn open(path: &Path, keychain_service: &str) -> Result<Self> {
         let mut store = Self::open_with(path, secrets::system(keychain_service))?;
         store.signins = secrets::keychain(keychain_service);
@@ -623,7 +623,7 @@ fn expiring(c: &OAuthCred) -> bool {
     c.expires <= oauth::now_ms() + REFRESH_SKEW_MS
 }
 
-/// Atomic replace with mode 0600.
+/// Atomic replace, private to the user (mode 0600).
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
@@ -632,19 +632,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp)?;
+    let mut f = ioti_platform::fs::private(&mut opts).open(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // A file left by an earlier, failed save keeps the mode it had.
+    ioti_platform::fs::set_private(&tmp)?;
     std::fs::rename(&tmp, path)
 }
 

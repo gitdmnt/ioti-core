@@ -146,7 +146,7 @@ impl AuthStore {
     fn signin_store(&self) -> Result<&dyn super::Secrets> {
         self.signins
             .as_deref()
-            .ok_or_else(|| anyhow!("signing in to a server needs the macOS Keychain"))
+            .ok_or_else(|| anyhow!("signing in to a server needs the credential store of the system (Keychain, Credential Manager, Secret Service)"))
     }
 
     /// Saves (`Some`, non-empty) or deletes the client secret `sign_in` and the refresh send for `account`.

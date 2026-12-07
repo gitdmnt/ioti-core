@@ -10,34 +10,28 @@ pub(crate) trait Secrets: Send + Sync {
     fn delete(&self, account: &str) -> Result<()>;
 }
 
-/// The macOS Keychain, or `None` to keep secrets in the 0600 credentials file. Debug builds skip
-/// the Keychain (each rebuild changes the code signature, so access prompts never stick);
-/// `HARNESS_KEYCHAIN=1`/`0` forces it on/off. `service` is the Keychain service name (the app identifier).
+/// The credential store of the system (the Keychain on macOS, the Credential Manager on Windows, a Secret
+/// Service elsewhere), or `None` to keep secrets in the private credentials file. Debug builds skip the store
+/// (on macOS each rebuild changes the code signature, so access prompts never stick); `HARNESS_KEYCHAIN=1`/`0`
+/// forces it on/off. `service` is the service name of the items (the app identifier).
 pub(crate) fn system(service: &str) -> Option<std::sync::Arc<dyn Secrets>> {
-    #[cfg(target_os = "macos")]
     if use_keychain(
         crate::env_var("HARNESS_KEYCHAIN").as_deref(),
         cfg!(debug_assertions),
     ) {
-        return Some(std::sync::Arc::new(Keychain(service.to_string())));
+        return keychain(service);
     }
-    let _ = service;
     None
 }
 
-/// The macOS Keychain in every build, for the sign-ins of `AuthStore::sign_in`: their tokens reach external
-/// accounts (mail, calendars), and the 0600 credentials file is readable by the bots' shell. `None` elsewhere.
+/// The credential store in every build, for the sign-ins of `AuthStore::sign_in`: their tokens reach external
+/// accounts (mail, calendars), and the private credentials file is readable by the bots' shell. `None` where
+/// the system has no store (`ioti_platform::secrets::available`).
 pub(crate) fn keychain(service: &str) -> Option<std::sync::Arc<dyn Secrets>> {
-    #[cfg(target_os = "macos")]
-    return Some(std::sync::Arc::new(Keychain(service.to_string())));
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = service;
-        None
-    }
+    ioti_platform::secrets::available()
+        .then(|| std::sync::Arc::new(Keychain(service.to_string())) as std::sync::Arc<dyn Secrets>)
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn use_keychain(env: Option<&str>, debug: bool) -> bool {
     match env {
         Some("1") => true,
@@ -46,37 +40,23 @@ pub(crate) fn use_keychain(env: Option<&str>, debug: bool) -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
+/// The items of one service in the credential store of the system.
 struct Keychain(String);
 
-#[cfg(target_os = "macos")]
-impl Keychain {
-    fn entry(&self, account: &str) -> Result<keyring::Entry> {
-        Ok(keyring::Entry::new(&self.0, account)?)
-    }
-}
-
-#[cfg(target_os = "macos")]
 impl Secrets for Keychain {
     fn get(&self, account: &str) -> Result<Option<String>> {
-        match self.entry(account)?.get_password() {
-            Ok(s) => Ok(Some(s)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(anyhow::anyhow!("reading {account} from the Keychain: {e}")),
-        }
+        ioti_platform::secrets::get(&self.0, account)
+            .map_err(|e| anyhow::anyhow!("reading {account} from the Keychain: {e}"))
     }
 
     fn set(&self, account: &str, secret: &str) -> Result<()> {
-        self.entry(account)?
-            .set_password(secret)
+        ioti_platform::secrets::set(&self.0, account, secret)
             .map_err(|e| anyhow::anyhow!("saving {account} to the Keychain: {e}"))
     }
 
     fn delete(&self, account: &str) -> Result<()> {
-        match self.entry(account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(anyhow::anyhow!("deleting {account} from the Keychain: {e}")),
-        }
+        ioti_platform::secrets::delete(&self.0, account)
+            .map_err(|e| anyhow::anyhow!("deleting {account} from the Keychain: {e}"))
     }
 }
 

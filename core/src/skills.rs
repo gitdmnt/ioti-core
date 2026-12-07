@@ -128,7 +128,9 @@ pub fn bundled_dir(data_dir: &Path) -> PathBuf {
 }
 
 /// The skills that come with the app: name, then each file (relative path, text). `{{DATA_DIR}}` in a text is the
-/// data directory. The text is kept in `core/skills/` so it changes with the code it describes.
+/// data directory, written with `/` on every system: the texts put it into bash commands, where a `\` of a Windows
+/// path would be an escape, and Windows takes `/` too. The text is kept in `core/skills/` so it changes with the
+/// code it describes.
 pub const BUNDLED: &[(&str, &[(&str, &str)])] = &[(
     "ioti-skill-writing",
     &[
@@ -147,7 +149,9 @@ pub const BUNDLED: &[(&str, &[(&str, &str)])] = &[(
 /// any more goes.
 pub fn write_bundled(data_dir: &Path) -> anyhow::Result<()> {
     let root = bundled_dir(data_dir);
-    let data = data_dir.to_string_lossy();
+    let data = data_dir
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
     for (name, files) in BUNDLED {
         for (rel, text) in *files {
             let path = root.join(name).join(rel);
@@ -158,8 +162,7 @@ pub fn write_bundled(data_dir: &Path) -> anyhow::Result<()> {
             std::fs::create_dir_all(path.parent().expect("a file has a parent"))?;
             std::fs::write(&path, &text)?;
             if rel.starts_with("scripts/") {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+                ioti_platform::fs::set_executable(&path)?;
             }
         }
     }
@@ -426,17 +429,25 @@ pub fn repo_roots(project_id: i64, repo: &Path) -> Vec<Root> {
         .map(|(i, d)| Root {
             kind: Kind::Repo,
             scope: Scope::Project(project_id),
-            dir: repo.join(d),
+            dir: under(repo, d),
             priority: priority(Kind::Repo, i as i64),
         })
         .collect()
 }
 
-/// `~` and `~/x` against `home`; None for a path that stays relative.
+/// `dir` with the names of `rel` (written with `/`) under it, in the separators of this system: these paths are
+/// stored and shown, and on Windows `dir.join(rel)` would mix `\` and `/` in them.
+fn under(dir: &Path, rel: &str) -> PathBuf {
+    let mut path = dir.to_path_buf();
+    path.extend(rel.split('/').filter(|name| !name.is_empty()));
+    path
+}
+
+/// `~` and `~/x` against `home` (`~\x` too where `\` separates names); None for a path that stays relative.
 fn expand(path: &str, home: Option<&Path>) -> Option<PathBuf> {
     let p = match path.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            home?.join(rest.trim_start_matches('/'))
+        Some(rest) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
+            under(home?, rest.trim_start_matches(std::path::is_separator))
         }
         _ => PathBuf::from(path),
     };
@@ -554,7 +565,8 @@ pub fn scan(roots: &[Root]) -> Vec<Found> {
             if !meta.is_file() {
                 continue;
             }
-            if !seen.insert(std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone())) {
+            if !seen.insert(ioti_platform::fs::canonicalize(&file).unwrap_or_else(|_| file.clone()))
+            {
                 continue;
             }
             out.push(load(root, dir, &entry_name, meta.len()));

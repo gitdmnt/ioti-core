@@ -30,16 +30,18 @@ fn context() -> Context {
     }
 }
 
-#[cfg(unix)]
-fn mock(dir: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join("agy");
-    std::fs::write(&path, include_bytes!("antigravity_cli_mock.py")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    path
+/// The stand-in for agy (`antigravity_cli_mock.sh`) as a program in `dir`, with each `(from, to)` of `changes`
+/// replaced in its source.
+fn mock(dir: &Path, changes: &[(&str, &str)]) -> std::path::PathBuf {
+    // A checkout may have given the file CRLF line ends, which bash does not take.
+    let mut source = include_str!("antigravity_cli_mock.sh").replace('\r', "");
+    for (from, to) in changes {
+        assert!(source.contains(from), "the mock has no {from}");
+        source = source.replace(from, to);
+    }
+    ioti_platform::process::script(&dir.join("agy"), &source).unwrap()
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn acp_tool_continuation_and_user_turn() {
     let dir = tempfile::tempdir().unwrap();
@@ -49,7 +51,7 @@ async fn acp_tool_continuation_and_user_turn() {
     let opts = StreamOptions::default();
     let host = tokio::time::timeout(
         Duration::from_secs(5),
-        Host::start_with(&mock(dir.path()), &cred, &ctx),
+        Host::start_with(&mock(dir.path(), &[]), &cred, &ctx),
     )
     .await
     .unwrap()
@@ -151,20 +153,16 @@ async fn absent_cli_is_reported_without_credentials() {
     assert!(!err.contains("fake-access"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn invalid_tool_arguments_never_reach_host() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agy");
-    let source = include_str!("antigravity_cli_mock.py")
-        .replace("'query': 'abc'", "'query': 123")
-        .replace(
-            "assert result['id'] == 3 and result['result']['content'][0]['text'] == 'tool answer'",
-            "assert result['id'] == 3 and result['result']['isError'] is True",
-        );
-    std::fs::write(&path, source).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = mock(
+        dir.path(),
+        &[
+            (r#""query":"abc""#, r#""query":123"#),
+            (r#"*'"text":"tool answer"'*"#, r#"*'"isError":true'*"#),
+        ],
+    );
     let cred = credential();
     let ctx = context();
     let host = tokio::time::timeout(Duration::from_secs(5), Host::start_with(&path, &cred, &ctx))
@@ -198,14 +196,15 @@ async fn invalid_tool_arguments_never_reach_host() {
     )));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn cli_errors_do_not_expose_output() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agy");
-    std::fs::write(&path, "#!/bin/sh\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"fake-secret\"}}'\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = ioti_platform::process::script(
+        &dir.path().join("agy"),
+        r#"read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"message":"fake-secret"}}'"#,
+    )
+    .unwrap();
     let err = Host::start_with(&path, &credential(), &context())
         .await
         .err()
@@ -215,20 +214,29 @@ async fn cli_errors_do_not_expose_output() {
     assert!(!err.contains("fake-secret"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn router_stream_uses_the_same_cli_for_tool_continuation() {
     use crate::Llm;
     use futures::StreamExt;
     if std::env::var_os("IOTI_AGY_MOCK_CHILD").is_none() {
         let dir = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        // The host wants `nc` on PATH before it starts agy. The mock uses none: a stand-in in front of PATH
+        // lets the test run where none is installed.
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        ioti_platform::process::script(&tools.join("nc"), "exit 0").unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let status = ioti_platform::process::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "antigravity_cli::tests::router_stream_uses_the_same_cli_for_tool_continuation",
             ])
             .env("IOTI_AGY_MOCK_CHILD", "1")
-            .env("PI_AGY_PATH", mock(dir.path()))
+            .env("PATH", path)
+            .env("PI_AGY_PATH", mock(dir.path(), &[]))
             .status()
             .unwrap();
         assert!(status.success());
@@ -308,18 +316,24 @@ async fn router_stream_uses_the_same_cli_for_tool_continuation() {
     )));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn tool_result_images_are_steered_before_the_mcp_result() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agy");
-    let source = include_str!("antigravity_cli_mock.py").replace(
-        "            result = json.loads(mcp.readline())",
-        "            steer = json.loads(sys.stdin.readline())\n            assert any(p.get('type') == 'image' and p.get('data') == 'aW1hZ2U=' for p in steer['params']['prompt'])\n            rpc(id, {'stopReason': 'cancelled'})\n            id = steer['id']\n            result = json.loads(mcp.readline())\n            assert result['result']['content'][1]['type'] == 'text'",
+    // Before the tool result the host steers with the images; the steering prompt takes over the turn.
+    let path = mock(
+        dir.path(),
+        &[(
+            "        IFS= read -r result <&3\n",
+            r#"        IFS= read -r steer
+        [[ $steer == *'"type":"image"'* && $steer == *'"data":"aW1hZ2U="'* ]]
+        rpc "$id" '{"stopReason":"cancelled"}'
+        [[ $steer =~ $id_re ]]
+        id=${BASH_REMATCH[1]}
+        IFS= read -r result <&3
+        [[ $result == *'[Images delivered in the matching tool_result prompt block for '* ]]
+"#,
+        )],
     );
-    std::fs::write(&path, source).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let cred = credential();
     let mut ctx = context();
     let host = Host::start_with(&path, &cred, &ctx).await.unwrap();
@@ -379,17 +393,16 @@ async fn tool_result_images_are_steered_before_the_mcp_result() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn unannounced_tool_call_is_rejected() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agy");
-    let source = include_str!("antigravity_cli_mock.py").replace(
-        "            update({'sessionUpdate': 'tool_call', 'title': 'mcp_ide-tools_lookup', 'toolCallId': 'native-id', 'status': 'pending', 'kind': 'other'})\n", ""
+    let path = mock(
+        dir.path(),
+        &[(
+            r#"update '{"sessionUpdate":"tool_call","title":"mcp_ide-tools_lookup","toolCallId":"native-id","status":"pending","kind":"other"}'"#,
+            "",
+        )],
     );
-    std::fs::write(&path, source).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let cred = credential();
     let ctx = context();
     let host = Host::start_with(&path, &cred, &ctx).await.unwrap();
@@ -410,18 +423,16 @@ async fn unannounced_tool_call_is_rejected() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn completed_builtin_tool_stops_the_turn() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("agy");
-    let source = include_str!("antigravity_cli_mock.py").replace(
-        "'toolCallId': 'builtin-id', 'status': 'failed'",
-        "'toolCallId': 'builtin-id', 'status': 'completed'",
+    let path = mock(
+        dir.path(),
+        &[(
+            r#""toolCallId":"builtin-id","status":"failed""#,
+            r#""toolCallId":"builtin-id","status":"completed""#,
+        )],
     );
-    std::fs::write(&path, source).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let cred = credential();
     let ctx = context();
     let host = Host::start_with(&path, &cred, &ctx).await.unwrap();

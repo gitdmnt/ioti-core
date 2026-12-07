@@ -73,13 +73,13 @@ impl Roots {
     fn allows(&self, real: &Path) -> bool {
         self.allowed
             .iter()
-            .any(|r| r.canonicalize().is_ok_and(|r| real.starts_with(r)))
+            .any(|r| ioti_platform::fs::canonicalize(r).is_ok_and(|r| real.starts_with(r)))
     }
 
     /// The real path of `path` (absolute, `file://`, or relative to the working directory).
     fn resolve(&self, path: &str) -> Option<PathBuf> {
         let path = path.trim();
-        let p = if let Some(rest) = path.strip_prefix("file://") {
+        let p = if let Some(rest) = file_url_path(path) {
             PathBuf::from(urlencoding::decode(rest).ok()?.into_owned())
         } else if has_scheme(path) {
             return None;
@@ -88,12 +88,22 @@ impl Roots {
         } else {
             self.cwd.join(path)
         };
-        let real = p.canonicalize().ok()?;
+        let real = ioti_platform::fs::canonicalize(p).ok()?;
         (real.is_file() && self.allows(&real)).then_some(real)
     }
 }
 
-/// `https:`, `data:`, ... (a Windows drive letter would be one letter; not a concern on the Mac).
+/// The path of a `file://` URL, not decoded: `/a/b` of `file:///a/b`, and `C:/a/b` of `file:///C:/a/b` (how a URL
+/// writes a Windows path, which has no leading `/`). None for anything else.
+pub(crate) fn file_url_path(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("file://")?;
+    Some(match rest.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &rest[1..],
+        _ => rest,
+    })
+}
+
+/// `https:`, `data:`, ... A Windows drive letter is one letter, so `C:\a` is not one.
 fn has_scheme(s: &str) -> bool {
     static RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]+:").unwrap());
@@ -385,7 +395,7 @@ fn build(text: &str, generated: &[PathBuf], roots: &Roots, lang: Lang, public: b
     }
     // Longest first, so a path is not cut by a shorter one it starts with. Relative paths are left alone
     // (short ones would match ordinary words).
-    written.retain(|(p, _)| p.starts_with('/') || p.starts_with("file://"));
+    written.retain(|(p, _)| Path::new(p).is_absolute() || p.starts_with("file://"));
     written.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
     for (p, i) in &written {
         let shown = Path::new(p)
@@ -490,9 +500,10 @@ mod tests {
     #[test]
     fn public_rejects_disallowed_nonimages_and_urls() {
         let (dir, roots) = setup();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.path().join("secret.png"), roots.cwd.join("link.png"))
-            .unwrap();
+        if ioti_platform::fs::symlinks_allowed(dir.path()) {
+            ioti_platform::fs::symlink(dir.path().join("secret.png"), roots.cwd.join("link.png"))
+                .unwrap();
+        }
         let text = format!(
             "![absolute]({}) ![parent](../../secret.png) ![link](link.png) ![text](notes.txt) ![url](https://example.com/cat.png)",
             dir.path().join("secret.png").display()
@@ -527,15 +538,16 @@ mod tests {
         assert_eq!(r.text, text);
     }
 
-    fn generate_result(paths: &[&Path], is_error: bool) -> Message {
+    fn generate_result(paths: &[&Path], copy: &Path, is_error: bool) -> Message {
         let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         Message::ToolResult {
             tool_call_id: "c".into(),
             tool_name: crate::tools::image::NAME.into(),
             content: vec![Content::Text {
                 text: format!(
-                    "Generated 2 images with test/img:\n{}\nCopies:\n/work/out/image-1.png",
-                    list.join("\n")
+                    "Generated 2 images with test/img:\n{}\nCopies:\n{}",
+                    list.join("\n"),
+                    copy.display()
                 ),
             }],
             is_error,
@@ -545,7 +557,10 @@ mod tests {
 
     #[test]
     fn images_generated_in_the_turn_are_found_in_the_tool_results() {
-        let out = Path::new("/data/tool-outputs/7");
+        // Absolute on every system (`/data/...` is not on Windows).
+        let dir = tempfile::tempdir().unwrap();
+        let out = &dir.path().join("tool-outputs").join("7");
+        let copy = &dir.path().join("work").join("image-1.png");
         let (a, b) = (out.join("image-1-1.png"), out.join("image-1-2.webp"));
         let other = Message::ToolResult {
             tool_call_id: "d".into(),
@@ -557,8 +572,8 @@ mod tests {
             timestamp: 0,
         };
         let turn = [
-            generate_result(&[&a, &b], false),
-            generate_result(&[&out.join("failed.png")], true),
+            generate_result(&[&a, &b], copy, false),
+            generate_result(&[&out.join("failed.png")], copy, true),
             other,
         ];
         assert_eq!(
