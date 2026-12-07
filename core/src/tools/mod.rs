@@ -253,7 +253,7 @@ fn resolve_readable(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
 }
 
 fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, ToolOutput> {
-    let root = cx.cwd.canonicalize().unwrap_or_else(|_| cx.cwd.clone());
+    let root = ioti_platform::fs::canonicalize(&cx.cwd).unwrap_or_else(|_| cx.cwd.clone());
     let p = Path::new(path);
     let joined = if p.is_absolute() {
         p.to_path_buf()
@@ -280,7 +280,7 @@ fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, Too
         }
         existing.pop();
     }
-    let mut real = existing.canonicalize().unwrap_or(existing);
+    let mut real = ioti_platform::fs::canonicalize(&existing).unwrap_or(existing);
     for name in rest.into_iter().rev() {
         real.push(name);
     }
@@ -288,7 +288,7 @@ fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, Too
         return Ok(real);
     }
     if allow_spill && let Some(dir) = &cx.spill_dir {
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        let dir = ioti_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
         if real.starts_with(&dir) {
             return Ok(real);
         }
@@ -297,16 +297,16 @@ fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, Too
     // derived from the spill dir (`data_dir/tool-outputs/<thread>`, always set by `agent::run`) instead of a
     // new ToolCx field.
     if let Some(data_dir) = cx.spill_dir.as_deref().and_then(|d| d.parent()?.parent()) {
-        let data_dir = data_dir
-            .canonicalize()
-            .unwrap_or_else(|_| data_dir.to_path_buf());
+        let data_dir =
+            ioti_platform::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         if real == crate::persona::user_path(&data_dir) {
             return Ok(real);
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        if skill_dirs(&data_dir, home.as_deref())
+        if skill_dirs(&data_dir, ioti_platform::dirs::home().as_deref())
             .iter()
-            .any(|d| real.starts_with(d.canonicalize().unwrap_or_else(|_| d.clone())))
+            .any(|d| {
+                real.starts_with(ioti_platform::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+            })
         {
             return Ok(real);
         }
@@ -325,13 +325,23 @@ fn skill_dirs(data_dir: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// `path` relative to `cx.cwd` for display.
+/// `path` relative to `cx.cwd` for display, with `/` between its names on every system: what models write, and
+/// what the tools take back.
 fn display(cx: &ToolCx, path: &Path) -> String {
-    let root = cx.cwd.canonicalize().unwrap_or_else(|_| cx.cwd.clone());
-    path.strip_prefix(&root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
+    let root = ioti_platform::fs::canonicalize(&cx.cwd).unwrap_or_else(|_| cx.cwd.clone());
+    match path.strip_prefix(&root) {
+        Ok(rel) => slashed(rel),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// The relative path `rel` with `/` between its names.
+pub(crate) fn slashed(rel: &Path) -> String {
+    let names: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    names.join("/")
 }
 
 #[cfg(test)]

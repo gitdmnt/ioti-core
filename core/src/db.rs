@@ -883,10 +883,10 @@ mod tests {
     }
 
     /// Opens a copy of a real database with core's schema only, as a host with other schemas would, but without
-    /// them: `HARNESS_DB_COPY=/tmp/copy.db cargo test -p ioti-core -- --ignored real_copy`. A copy of the current
+    /// them: `HARNESS_DB_COPY=<copy.db> cargo test -p ioti-core -- --ignored real_copy`. A copy of the current
     /// shape keeps every table, index, trigger and row (the migrations of the whole database, the host's tables
     /// included, are the ioti app's test). Make the copy with
-    /// `sqlite3 'file:<data dir>/harness.db?mode=ro' "VACUUM INTO '/tmp/copy.db'"`.
+    /// `sqlite3 'file:<data dir>/harness.db?mode=ro' "VACUUM INTO '<copy.db>'"`.
     #[test]
     #[ignore]
     fn opens_a_real_copy_with_cores_schema_only() {

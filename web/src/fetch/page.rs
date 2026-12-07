@@ -320,9 +320,9 @@ mod tests {
 
     #[test]
     fn pages_at_300_lines() {
-        let out = page_url_output(&body(500), 300, || Some("/tmp/a.txt".into()));
+        let out = page_url_output(&body(500), 300, || Some("a.txt".into()));
         assert!(out.ends_with(
-            "l300\n\n[Showing lines 1-300 of 500. Use :301 to continue. Read /tmp/a.txt for full output]"
+            "l300\n\n[Showing lines 1-300 of 500. Use :301 to continue. Read a.txt for full output]"
         ));
         assert_eq!(page_url_output("short", 300, || unreachable!()), "short");
     }

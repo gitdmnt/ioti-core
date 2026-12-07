@@ -1566,7 +1566,7 @@ mod tests {
         let lines: Vec<String> = (1..=3000).map(|i| format!("line {i}")).collect();
         std::fs::write(work.join("big.txt"), lines.join("\n")).unwrap();
         // Fresh DB: the thread is #1.
-        let spilled = dir.path().join("tool-outputs/1/c1.txt");
+        let spilled = dir.path().join("tool-outputs").join("1").join("c1.txt");
         let path = spilled.display().to_string();
         let llm = Arc::new(ScriptedLlm::new([
             ScriptedLlm::tool_call("c1", "bash", json!({"command": "cat big.txt"})),
@@ -1587,8 +1587,7 @@ mod tests {
 
         let text = thread::visible_text(&ctx.messages[2]);
         assert!(
-            text.contains("[Output truncated")
-                && text.contains(&format!("tool-outputs/{thread_id}/c1.txt")),
+            text.contains("[Output truncated") && text.contains(&path),
             "{text}"
         );
         assert!(text.len() < 5 * 1024);

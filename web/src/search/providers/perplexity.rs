@@ -593,19 +593,7 @@ fn oauth_source_key(url: &str) -> String {
 
 /// IANA zone of this machine (omp `Intl.DateTimeFormat().resolvedOptions().timeZone`).
 fn local_timezone() -> String {
-    if let Ok(tz) = std::env::var("TZ") {
-        let tz = tz.trim_start_matches(':');
-        if tz.contains('/') || tz == "UTC" {
-            return tz.to_string();
-        }
-    }
-    std::fs::read_link("/etc/localtime")
-        .ok()
-        .and_then(|p| {
-            let s = p.to_string_lossy().into_owned();
-            s.split_once("zoneinfo/").map(|(_, z)| z.to_string())
-        })
-        .unwrap_or_else(|| "UTC".into())
+    ioti_platform::locale::timezone().unwrap_or_else(|| "UTC".into())
 }
 
 enum AskAuth<'a> {

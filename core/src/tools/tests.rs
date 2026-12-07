@@ -259,16 +259,18 @@ async fn paths_are_confined_to_cwd() {
         .call(json!({"path": "sub/ok.txt", "content": "hi"}), &cx)
         .await;
     assert!(!out.is_error, "{}", text(&out));
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("/etc", dir.path().join("link")).unwrap();
-        let out = tool("read").call(json!({"path": "link/hosts"}), &cx).await;
-        assert!(
-            out.is_error && text(&out).contains("outside"),
-            "{}",
-            text(&out)
-        );
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("hosts"), "x").unwrap();
+    if !ioti_platform::fs::symlinks_allowed(dir.path()) {
+        return;
     }
+    ioti_platform::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+    let out = tool("read").call(json!({"path": "link/hosts"}), &cx).await;
+    assert!(
+        out.is_error && text(&out).contains("outside"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[tokio::test]
@@ -279,7 +281,6 @@ async fn read_selectors() {
         "one\ntwo\nthree\nfour\nfive\nsix\n",
     )
     .unwrap();
-    std::fs::write(dir.path().join("a:1.txt"), "colon\n").unwrap();
     let cx = cx(dir.path());
     let rows = |out: &ToolOutput| {
         let text = text(out);
@@ -317,9 +318,11 @@ async fn read_selectors() {
         "{}",
         text(&out)
     );
-    // A file name with a colon is read as written.
-    let out = call("read", json!({"path": "a:1.txt"}), &cx).await;
-    assert_eq!(rows(&out), "1:colon");
+    // A file name with a colon is read as written (where a name may have one: Windows refuses it).
+    if std::fs::write(dir.path().join("a:1.txt"), "colon\n").is_ok() {
+        let out = call("read", json!({"path": "a:1.txt"}), &cx).await;
+        assert_eq!(rows(&out), "1:colon");
+    }
 
     let out = call("read", json!({"path": "f.txt:9"}), &cx).await;
     assert!(out.is_error);
@@ -771,12 +774,15 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
     let out = tool("grep")
         .call(json!({"pattern": "alp", "path": mine_file}), &cx)
         .await;
-    // `edit` cannot touch the spilled output, so grep shows it without a tag.
+    // `edit` cannot touch the spilled output, so grep shows it without a tag (and, outside the working
+    // directory, by its whole path as the system writes it).
+    let shown = Path::new("spill").join("1").join("c1.txt");
     assert!(
-        text(&out).ends_with(
-            "/spill/1/c1.txt]\n*1|alpha\n\n\
-             [Sections headed `[PATH]` without a tag (`LINE|TEXT` rows) cannot be edited with `edit`.]"
-        ),
+        text(&out).ends_with(&format!(
+            "{}]\n*1|alpha\n\n\
+             [Sections headed `[PATH]` without a tag (`LINE|TEXT` rows) cannot be edited with `edit`.]",
+            shown.display()
+        )),
         "{}",
         text(&out)
     );
@@ -955,8 +961,8 @@ async fn image_generate_saves_files_and_records_stats() {
             ioti_router::scripted::SCRIPTED_IMAGE
         );
     }
-    assert!(paths[0].contains("tool-outputs/1/image-"));
-    assert!(paths[2].contains("/work/art/image-"));
+    assert_eq!(Path::new(paths[0]).parent(), c.spill_dir.as_deref());
+    assert!(Path::new(paths[2]).parent().unwrap().ends_with("work/art"));
     assert_eq!(*llm.image_prompts.lock().unwrap(), ["a red fox"]);
     let kind: String = core
         .db

@@ -122,11 +122,13 @@ pub struct Fs<'a> {
 }
 
 impl Fs<'_> {
+    /// `path` as the replies name it: relative to the working directory with `/` between its names (as `read`
+    /// shows it), or whole when it is outside.
     fn display(&self, path: &Path) -> String {
-        path.strip_prefix(self.cwd)
-            .unwrap_or(path)
-            .display()
-            .to_string()
+        match path.strip_prefix(self.cwd) {
+            Ok(rel) => crate::tools::slashed(rel),
+            Err(_) => path.display().to_string(),
+        }
     }
 
     fn resolve(&self, path: &str) -> Result<PathBuf, EditError> {

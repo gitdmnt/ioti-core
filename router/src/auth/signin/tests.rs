@@ -234,11 +234,11 @@ async fn refresh_failure_says_to_sign_in_again() {
 fn sign_ins_use_the_keychain_in_every_build_and_llm_credentials_do_not_move() {
     let dir = tempfile::tempdir().unwrap();
     let store = AuthStore::open(&dir.path().join("auth.json"), "test.service").unwrap();
-    assert_eq!(store.signins.is_some(), cfg!(target_os = "macos"));
+    let available = ioti_platform::secrets::available();
+    assert_eq!(store.signins.is_some(), available);
     let env = crate::env_var("HARNESS_KEYCHAIN");
     assert_eq!(
         store.secrets.is_some(),
-        cfg!(target_os = "macos")
-            && super::super::secrets::use_keychain(env.as_deref(), cfg!(debug_assertions))
+        available && super::super::secrets::use_keychain(env.as_deref(), cfg!(debug_assertions))
     );
 }

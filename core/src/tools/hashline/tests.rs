@@ -14,7 +14,7 @@ struct Ctx {
 impl Ctx {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = ioti_platform::fs::canonicalize(dir.path()).unwrap();
         Self {
             _dir: dir,
             root,

@@ -325,19 +325,15 @@ mod tests {
     /// A channel reply outside the bot's directory leaves embeds as written and attaches only the generated image.
     #[test]
     fn a_public_reply_expands_no_embed_and_attaches_no_local_image() {
-        let (_dir, roots) = setup();
-        let hosts = std::fs::read_to_string("/etc/hosts").unwrap();
-        let line = hosts
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap()
-            .to_string();
+        let (dir, roots) = setup();
+        let hosts = dir.path().join("hosts").display().to_string();
+        let line = "127.0.0.1 localhost";
+        std::fs::write(&hosts, format!("{line}\n")).unwrap();
         let made = roots.outputs.join("gen.png");
         std::fs::write(&made, png(4, 4, 9)).unwrap();
         let notes = roots.cwd.join("notes.txt").display().to_string();
         let text = format!(
-            "これです\n![[/etc/hosts]]\n![[{notes}]]\n猫 ![白い猫](cat.png) と ![犬]({})",
+            "これです\n![[{hosts}]]\n![[{notes}]]\n猫 ![白い猫](cat.png) と ![犬]({})",
             roots.cwd.join("dog.png").display()
         );
         let channel = Roots::new(
@@ -349,14 +345,14 @@ mod tests {
         assert_eq!(r.images.len(), 1, "only the generated image");
         assert_eq!(r.images[0].data, png(4, 4, 9));
         let shown = unmark(&r.text);
-        assert!(!shown.contains(&line), "{shown}");
+        assert!(!shown.contains(line), "{shown}");
         assert!(!shown.contains("not an image"));
         assert!(shown.starts_with(&text), "{shown}");
         assert_eq!(parts(&r.text, split::LIMIT).last().unwrap().images, [0]);
 
         // The same text in the main conversation shows the files.
         let main = prepare(&text, &[], &roots, Lang::Ja);
-        assert!(unmark(&main.text).contains(&line));
+        assert!(unmark(&main.text).contains(line));
         assert_eq!(main.images.len(), 2);
     }
 }

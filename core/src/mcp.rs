@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, oneshot};
 
 const VERSION: &str = "2025-06-18";
@@ -378,15 +378,29 @@ impl Client {
                 let input = {
                     let mut t = self.transport.lock().await;
                     if t.process.is_none() {
-                        let mut child = Command::new(command)
-                            .args(args)
-                            .envs(env)
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
-                            .kill_on_drop(true)
-                            .spawn()
-                            .context("starting MCP server")?;
+                        let start = |program: &std::ffi::OsStr| {
+                            ioti_platform::process::async_command(program)
+                                .args(args)
+                                .envs(env)
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::null())
+                                .kill_on_drop(true)
+                                .spawn()
+                        };
+                        // Windows starts only an `.exe` by its bare name, and many servers are scripts there
+                        // (`npx` is `npx.cmd`): a command the system does not find is looked up once more, with
+                        // the extensions it can run.
+                        let mut child = match start(command.as_ref()) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                match ioti_platform::process::find(command) {
+                                    Some(path) => start(path.as_os_str()),
+                                    None => Err(e),
+                                }
+                            }
+                            started => started,
+                        }
+                        .context("starting MCP server")?;
                         let input =
                             Arc::new(Mutex::new(child.stdin.take().context("MCP stdin missing")?));
                         let output = child.stdout.take().context("MCP stdout missing")?;
@@ -762,10 +776,35 @@ fn event_end(body: &[u8]) -> Option<(usize, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// The Python 3 of this machine: the interpreter the first of its usual names starts. On Windows `python3`
+    /// may be a stub that only points at the store, and the launcher `py` follows the `#!` line of a script back
+    /// to that stub; the interpreter itself does neither.
+    pub(crate) fn python() -> Option<&'static str> {
+        static PYTHON: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+            let tell = "import sys; sys.version_info >= (3,) and sys.stdout.buffer.write(sys.executable.encode())";
+            ["python3", "python", "py"].into_iter().find_map(|name| {
+                let out = ioti_platform::process::command(name)
+                    .args(["-c", tell])
+                    .output()
+                    .ok()?;
+                let path = String::from_utf8(out.stdout).ok()?;
+                (out.status.success() && !path.is_empty()).then_some(path)
+            })
+        });
+        PYTHON.as_deref()
+    }
+
+    /// The command of the tests' stdio servers, which are Python scripts.
+    pub(crate) fn server_command() -> String {
+        python()
+            .expect("the tests of stdio servers need Python 3")
+            .into()
+    }
 
     #[tokio::test]
     async fn invalid_tool_does_not_hide_valid_tools() {
@@ -780,7 +819,7 @@ for line in sys.stdin:
  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
 "#;
         let client = Client::new(Server::Stdio {
-            command: "python3".into(),
+            command: server_command(),
             args: vec!["-u".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
         })
@@ -900,7 +939,7 @@ for line in sys.stdin:
   break
 "#;
         let client = Client::new(Server::Stdio {
-            command: "python3".into(),
+            command: server_command(),
             args: vec!["-u".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
         })
@@ -937,7 +976,7 @@ for line in sys.stdin:
   print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':'2025-03-26'}}),flush=True)
 "#;
         let client = Client::new(Server::Stdio {
-            command: "python3".into(),
+            command: server_command(),
             args: vec!["-u".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
         })
@@ -970,7 +1009,7 @@ for line in sys.stdin:
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'value':req['params']['name']}}),flush=True)
 "#;
         let client = Client::new(Server::Stdio {
-            command: "python3".into(),
+            command: server_command(),
             args: vec!["-u".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
         })
@@ -1001,7 +1040,7 @@ for line in sys.stdin:
  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
 "#;
         let client = Client::new(Server::Stdio {
-            command: "python3".into(),
+            command: server_command(),
             args: vec!["-u".into(), "-c".into(), script.into()],
             env: BTreeMap::new(),
         })

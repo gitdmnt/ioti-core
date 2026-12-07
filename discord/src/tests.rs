@@ -844,7 +844,9 @@ async fn without_a_role_only_the_owner_runs_a_command() {
 #[allow(clippy::type_complexity)]
 async fn a_host_command_is_registered_with_the_builtins_and_checked_like_them() {
     let (core, _dir) = core();
-    let seen: Arc<Mutex<Vec<(i64, String, HashMap<String, String>)>>> = Arc::default();
+    // The calls the host's command got: thread, user, options.
+    type Calls = Vec<(i64, String, HashMap<String, String>)>;
+    let seen: Arc<Mutex<Calls>> = Arc::default();
     let log = seen.clone();
     let model = HostCommand {
         name: "model".into(),
@@ -1244,7 +1246,9 @@ async fn a_button_press_reaches_its_handler_and_the_reply_rewrites_the_message()
     let (core, _dir) = core();
     let (l, log) = with_api(&core).await;
     edit(&core, CONFIG_KEY, 1, |c| *c = Some(role_cfg())).unwrap();
-    let seen: Arc<Mutex<Vec<(String, String, String, String)>>> = Arc::default();
+    // The presses the handler got: user, channel, message, button.
+    type Presses = Vec<(String, String, String, String)>;
+    let seen: Arc<Mutex<Presses>> = Arc::default();
     let s = seen.clone();
     add_button_handler(
         &core,

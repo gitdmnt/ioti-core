@@ -53,16 +53,10 @@ fn refresh_rejects_bad_responses_and_identity_changes() {
     );
 }
 
-#[cfg(unix)]
 fn script(dir: &Path, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join("agy");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    path
+    ioti_platform::process::script(&dir.join("agy"), body).unwrap()
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn mock_cli_login_and_failures() {
     let dir = tempfile::tempdir().unwrap();

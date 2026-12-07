@@ -64,7 +64,7 @@ def is_link(path):
 
 
 def problem(directory):
-    directory = directory.rstrip("/")
+    directory = directory.rstrip(os.sep + (os.altsep or ""))
     dir_name = os.path.basename(directory)
     path = os.path.join(directory, SKILL_FILE)
     if not os.path.isfile(path):

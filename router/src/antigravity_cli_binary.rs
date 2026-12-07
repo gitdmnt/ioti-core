@@ -32,10 +32,11 @@ pub(crate) async fn resolve() -> Result<PathBuf> {
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
         .await;
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .ok_or_else(|| anyhow!("Cannot locate the Antigravity CLI cache"))?;
-    let root = PathBuf::from(home).join(".ioti/antigravity-cli/bin");
+    let root = ioti_platform::dirs::home()
+        .ok_or_else(|| anyhow!("Cannot locate the Antigravity CLI cache"))?
+        .join(".ioti")
+        .join("antigravity-cli")
+        .join("bin");
     tokio::fs::create_dir_all(&root).await?;
     let record = root.join("install.json");
     let previous: Option<Manifest> = tokio::fs::read(&record)
@@ -70,7 +71,7 @@ pub(crate) async fn resolve() -> Result<PathBuf> {
 /// login keychain is unlocked and honor only `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`;
 /// older releases take `SSH_TTY` as the headless marker.
 pub(crate) fn command(binary: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(binary);
+    let mut command = ioti_platform::process::async_command(binary);
     command
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
         .env("SSH_TTY", "ioti-agy-file-auth")
@@ -119,7 +120,7 @@ async fn install(root: &Path) -> Result<PathBuf> {
 
 fn binary_path(root: &Path, version: &str) -> PathBuf {
     root.join(version)
-        .join(if cfg!(windows) { "agy.exe" } else { "agy" })
+        .join(format!("agy{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn platform_key() -> Result<String> {
@@ -238,11 +239,7 @@ async fn download(client: &reqwest::Client, manifest: &Manifest, target: &Path) 
     } else {
         std::fs::copy(temp.path(), staged.path())?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o755))?;
-    }
+    ioti_platform::fs::set_executable(staged.path())?;
     staged
         .persist(target)
         .map_err(|_| anyhow!("Cannot install Antigravity CLI"))?;

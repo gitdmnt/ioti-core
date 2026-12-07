@@ -1,0 +1,7 @@
+# What differs between operating systems lives in ioti-platform (platform/src/lib.rs).
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use ioti_platform::process::command: it opens no console window on Windows" },
+    { path = "tokio::process::Command::new", reason = "use ioti_platform::process::async_command: it opens no console window on Windows" },
+    { path = "std::fs::canonicalize", reason = "use ioti_platform::fs::canonicalize: no \\\\?\\ prefix on Windows" },
+    { path = "std::path::Path::canonicalize", reason = "use ioti_platform::fs::canonicalize: no \\\\?\\ prefix on Windows" },
+]

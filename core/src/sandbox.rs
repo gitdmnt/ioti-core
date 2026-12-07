@@ -124,7 +124,7 @@ pub struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let _ = std::process::Command::new(&self.podman)
+        let _ = ioti_platform::process::command(&self.podman)
             .args(["rm", "-f", "-t", "0", "--ignore", &self.name])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
