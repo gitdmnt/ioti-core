@@ -46,6 +46,7 @@ HARNESS_DB_COPY=/tmp/accept_copy.db cargo test -p ioti-core --lib -- --ignored r
 - 利用者の DB は手元のスキーマより古い版のことがある (表がない、列がない)。移行はない表を空で作ってから写すようにし、real_copy のテストに前後の数の照合を足す。
 - 逆に、インストール済みのアプリが main の core で動いているので、実 DB がすでに最新の形に移行済みのこともある (例: S4 の後は `memories.bot_id` がない)。「移行の前の形」を読む確かめは、その形のときだけ走らせる (列の有無で分ける)。最新の形の写しには、開く前後で `sqlite_master` の (type, name, sql) と全表の行数が変わらないことを確かめる (`migrates_a_real_copy` の `schema_sql` と `table_counts`)。スキーマの分割や移行の並べ替えのように「何も変えないはず」の変更は、これがいちばん強い確かめになる。
 - 列を足す移行を書いたら、`migrates_a_real_copy` の「最新の形」の条件 (`current`) に `has_column(&c, "<表>", "<新しい列>")` を足す。足さないと、まだ列のない実 DB の写しで `schema_sql` の比較が落ちる。あわせて、移行の前に古い所から読んだ値と、移行の後に新しい列から読んだ値が同じことの照合を足す (SQL の `json_extract` で古い JSON から読める)。
+- core 側の `db.rs` の `opens_a_real_copy_with_cores_schema_only` (real_copy) も、写しの形と開いた後の `schema_sql` を比べるので、列や表を足すと落ちる。こちらは `current` で止めず (止めると今の実 DB で走らない)、写しに新しい列がないときだけ、開いた後の `schema_sql` と `table_counts` から新しい表と索引を除き、足した表の `sql` から `ALTER` が末尾に付けた `, <列> <型>)` を `)` に戻してから比べる (#770 の `had_peak` の形)。
 - 一度だけ走らせたいデータ移行は、`ADDED_COLUMNS` を使わず、`migrate` の中で `if !has_column(...)` を見てから列を足し、値を写す。`ADDED_COLUMNS` は `migrate` より先に列を足すので、`migrate` の中からはその列が足されたばかりかどうか分からない。新しい DB は `CREATE` に列を書いておけば、移行は何もしない。列を消した DB を `Db::open` で開き直すテストで確かめられる (`ALTER TABLE ... DROP COLUMN`)。
 - スキーマは `db::CORE` と `app::SCHEMA` (`core/src/app/schema.rs`) に分かれている (S6)。表や移行を足すときは持ち主の側に置き、`db.rs` の `core_schema_stands_alone` (core のスキーマだけの DB で外部キーが core の表しか指さない) を通す。core のテストは `agent::testutil::core_only` / `Core::open_core_only` で開ける。
 
