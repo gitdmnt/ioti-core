@@ -3,10 +3,10 @@ use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use process_wrap::std::JobObjectHandle;
-use tokio::io::{AsyncRead, AsyncReadExt};
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -78,6 +78,11 @@ pub fn alive(pid: u32) -> bool {
 }
 
 pub fn exit_signal(_status: &ExitStatus) -> Option<i32> {
+    None
+}
+
+/// Not read on Windows.
+pub fn resident(_pid: u32) -> Option<u64> {
     None
 }
 
@@ -162,14 +167,6 @@ pub struct AsyncTree {
     handle: Handle,
 }
 
-async fn drain(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
-    let mut all = Vec::new();
-    if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut all).await?;
-    }
-    Ok(all)
-}
-
 impl AsyncTree {
     pub fn spawn(command: tokio::process::Command) -> io::Result<Self> {
         use process_wrap::tokio::{
@@ -195,11 +192,15 @@ impl AsyncTree {
         self.handle.clone()
     }
 
-    pub async fn output(mut self) -> io::Result<Output> {
+    /// The memory is not measured here: `peak` stays as it is.
+    pub async fn output(mut self, _peak: Option<&AtomicU64>) -> io::Result<Output> {
         let (stdout, stderr) = (self.child.stdout().take(), self.child.stderr().take());
         // The wrapper's own `wait` goes on until the job is empty; the one inside waits for the command.
-        let (status, stdout, stderr) =
-            tokio::join!(self.child.inner_mut().wait(), drain(stdout), drain(stderr));
+        let (status, stdout, stderr) = tokio::join!(
+            self.child.inner_mut().wait(),
+            crate::process::drain(stdout),
+            crate::process::drain(stderr)
+        );
         self.handle.kill();
         Ok(Output {
             status: status?,

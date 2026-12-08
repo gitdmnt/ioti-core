@@ -225,13 +225,16 @@ pub struct ToolRecord<'a> {
     pub args_chars: usize,
     pub result_chars: usize,
     pub truncated: bool,
+    /// Peak resident memory in bytes of the processes the call started (`agent::record_peak_rss`); None: none.
+    pub peak_rss_bytes: Option<u64>,
 }
 
 pub fn record_tool(core: &Core, r: &ToolRecord) -> anyhow::Result<()> {
     core.db.with(|c| {
         c.execute(
-            "INSERT INTO tool_calls (ts, request_id, thread_id, tool, duration_ms, is_error, args_chars, result_chars, truncated)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO tool_calls (ts, request_id, thread_id, tool, duration_ms, is_error, args_chars, result_chars,
+                truncated, peak_rss_bytes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             rusqlite::params![
                 now_ms(),
                 r.request_id,
@@ -241,11 +244,258 @@ pub fn record_tool(core: &Core, r: &ToolRecord) -> anyhow::Result<()> {
                 r.is_error,
                 r.args_chars as i64,
                 r.result_chars as i64,
-                r.truncated
+                r.truncated,
+                r.peak_rss_bytes.map(|b| b as i64)
             ],
         )?;
         Ok(())
     })
+}
+
+/// How often `Core::open` records the app's resident memory and the agent loops running (`record_process_sample`).
+pub const SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The agent loops running now (`agent::run`), with the size of their message history: what a process sample
+/// records. One per Core (`Core::state`).
+#[derive(Default)]
+pub struct RunningAgents(std::sync::Mutex<BTreeMap<i64, u64>>);
+
+impl RunningAgents {
+    /// Adds the loop of `thread_id` until the guard is dropped.
+    pub(crate) fn enter(self: &std::sync::Arc<Self>, thread_id: i64) -> RunningGuard {
+        self.lock().insert(thread_id, 0);
+        RunningGuard(self.clone(), thread_id)
+    }
+
+    /// The history of the loop of `thread_id` is now `bytes` long.
+    pub(crate) fn set_history(&self, thread_id: i64, bytes: u64) {
+        if let Some(b) = self.lock().get_mut(&thread_id) {
+            *b = bytes;
+        }
+    }
+
+    /// (thread, history bytes) of each loop running.
+    pub fn snapshot(&self) -> Vec<(i64, u64)> {
+        self.lock().iter().map(|(t, b)| (*t, *b)).collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<i64, u64>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Removes its loop from `RunningAgents` when dropped (the loop ended, failed or was dropped).
+pub(crate) struct RunningGuard(std::sync::Arc<RunningAgents>, i64);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
+}
+
+/// Bytes of the text, images (base64), thinking and tool arguments a message history holds: a cheap stand-in for
+/// the memory an agent loop keeps for its conversation.
+pub fn history_bytes(messages: &[Message]) -> u64 {
+    use ioti_router::Content;
+    let content_bytes = |c: &Content| match c {
+        Content::Text { text } => text.len(),
+        Content::Thinking {
+            thinking,
+            signature,
+            ..
+        } => thinking.len() + signature.as_ref().map_or(0, String::len),
+        Content::Image { data, .. } => data.len(),
+        Content::ToolCall {
+            id,
+            name,
+            arguments,
+        } => id.len() + name.len() + arguments.to_string().len(),
+    };
+    messages
+        .iter()
+        .flat_map(|m| match m {
+            Message::User { content, .. }
+            | Message::Assistant { content, .. }
+            | Message::ToolResult { content, .. } => content.iter(),
+        })
+        .map(|c| content_bytes(c) as u64)
+        .sum()
+}
+
+/// Records the app process's resident memory and the agent loops running, with their history sizes. Nothing
+/// where the resident memory cannot be read.
+pub fn record_process_sample(core: &Core) -> anyhow::Result<()> {
+    let Some(rss) = ioti_platform::process::resident_memory() else {
+        return Ok(());
+    };
+    let agents = core.state::<RunningAgents>().snapshot();
+    core.db.with(|c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO process_samples (ts, rss_bytes) VALUES (?1, ?2)",
+            rusqlite::params![now_ms(), rss as i64],
+        )?;
+        let id = tx.last_insert_rowid();
+        for (thread_id, bytes) in agents {
+            tx.execute(
+                "INSERT INTO agent_samples (sample_id, thread_id, history_bytes) VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, thread_id, bytes as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Records a process sample now and every `SAMPLE_INTERVAL` while the Core lives.
+pub(crate) fn start_sampling(core: &std::sync::Arc<Core>) {
+    let weak = std::sync::Arc::downgrade(core);
+    core.spawn(async move {
+        let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(core) = weak.upgrade() else { break };
+            if let Err(e) = record_process_sample(&core) {
+                tracing::warn!("process sample: {e:#}");
+            }
+        }
+    });
+}
+
+/// One process sample (`process_samples`) with the agent loops running at it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProcessSample {
+    pub ts: i64,
+    /// The app process's resident memory in bytes.
+    pub rss_bytes: i64,
+    pub agents: Vec<AgentSample>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AgentSample {
+    pub thread_id: i64,
+    /// `requests.thread_kind` of the thread's latest request (bot|channel|task|...); None before its first.
+    pub thread_kind: Option<String>,
+    /// Bytes of the loop's message history (`history_bytes`).
+    pub history_bytes: i64,
+}
+
+/// The process samples taken at or after `since` (unix ms), oldest first.
+pub fn process_samples(core: &Core, since: i64) -> anyhow::Result<Vec<ProcessSample>> {
+    let samples: Vec<(i64, ProcessSample)> = query(
+        core,
+        "SELECT id, ts, rss_bytes FROM process_samples WHERE ts >= ?1 ORDER BY ts, id",
+        vec![Value::Integer(since)],
+        |r| {
+            Ok((
+                r.get(0)?,
+                ProcessSample {
+                    ts: r.get(1)?,
+                    rss_bytes: r.get(2)?,
+                    agents: Vec::new(),
+                },
+            ))
+        },
+    )?;
+    let agents: Vec<(i64, AgentSample)> = query(
+        core,
+        "SELECT a.sample_id, a.thread_id, a.history_bytes,
+                (SELECT q.thread_kind FROM requests q WHERE q.thread_id = a.thread_id ORDER BY q.id DESC LIMIT 1)
+         FROM agent_samples a JOIN process_samples p ON p.id = a.sample_id
+         WHERE p.ts >= ?1 ORDER BY a.sample_id, a.thread_id",
+        vec![Value::Integer(since)],
+        |r| {
+            Ok((
+                r.get(0)?,
+                AgentSample {
+                    thread_id: r.get(1)?,
+                    history_bytes: r.get(2)?,
+                    thread_kind: r.get(3)?,
+                },
+            ))
+        },
+    )?;
+    let mut by_id: BTreeMap<i64, Vec<AgentSample>> = BTreeMap::new();
+    for (id, a) in agents {
+        by_id.entry(id).or_default().push(a);
+    }
+    Ok(samples
+        .into_iter()
+        .map(|(id, mut s)| {
+            s.agents = by_id.remove(&id).unwrap_or_default();
+            s
+        })
+        .collect())
+}
+
+/// One tool call's time and memory (`tool_calls`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ToolRun {
+    /// When the call ended (unix ms); it started `duration_ms` earlier.
+    pub ts: i64,
+    pub thread_id: Option<i64>,
+    pub tool: String,
+    pub duration_ms: i64,
+    pub is_error: bool,
+    /// Peak resident memory of the processes it started; None: none measured.
+    pub peak_rss_bytes: Option<i64>,
+}
+
+/// The tool calls that ended at or after `since` (unix ms), oldest first.
+pub fn tool_runs(core: &Core, since: i64) -> anyhow::Result<Vec<ToolRun>> {
+    query(
+        core,
+        "SELECT ts, thread_id, tool, duration_ms, is_error, peak_rss_bytes FROM tool_calls
+         WHERE ts >= ?1 ORDER BY ts, id",
+        vec![Value::Integer(since)],
+        |r| {
+            Ok(ToolRun {
+                ts: r.get(0)?,
+                thread_id: r.get(1)?,
+                tool: r.get(2)?,
+                duration_ms: r.get(3)?,
+                is_error: r.get(4)?,
+                peak_rss_bytes: r.get(5)?,
+            })
+        },
+    )
+}
+
+/// Time and memory of one tool's calls, summed over a period (`tool_summary`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ToolSummary {
+    pub tool: String,
+    pub calls: i64,
+    pub total_ms: i64,
+    pub max_ms: i64,
+    /// Calls with a peak resident memory measured.
+    pub measured: i64,
+    /// Largest and mean peak resident memory of the measured calls; None when none was.
+    pub max_peak_rss_bytes: Option<i64>,
+    pub avg_peak_rss_bytes: Option<i64>,
+}
+
+/// Per tool, the calls that ended at or after `since` (unix ms), longest total time first.
+pub fn tool_summary(core: &Core, since: i64) -> anyhow::Result<Vec<ToolSummary>> {
+    query(
+        core,
+        "SELECT tool, COUNT(*), SUM(duration_ms), MAX(duration_ms), COUNT(peak_rss_bytes),
+                MAX(peak_rss_bytes), CAST(AVG(peak_rss_bytes) AS INTEGER)
+         FROM tool_calls WHERE ts >= ?1 GROUP BY tool ORDER BY SUM(duration_ms) DESC, tool",
+        vec![Value::Integer(since)],
+        |r| {
+            Ok(ToolSummary {
+                tool: r.get(0)?,
+                calls: r.get(1)?,
+                total_ms: r.get(2)?,
+                max_ms: r.get(3)?,
+                measured: r.get(4)?,
+                max_peak_rss_bytes: r.get(5)?,
+                avg_peak_rss_bytes: r.get(6)?,
+            })
+        },
+    )
 }
 
 /// The bot of `scope` when it is a bot's, for `record_memory_op` (`memory_ops.bot_id` predates the scopes).

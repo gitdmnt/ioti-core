@@ -1,11 +1,12 @@
 //! Starting other programs: commands that open no console window, `bash`, and process trees that end together
-//! (a process group on Unix; a job object on Windows, through the `process-wrap` crate).
+//! (a process group on Unix; a job object on Windows, through the `process-wrap` crate), and their resident memory.
 
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -130,8 +131,32 @@ impl AsyncTree {
 
     /// Waits for the command to end and collects what it wrote to the stdout and stderr that were piped.
     pub async fn output(self) -> io::Result<Output> {
-        self.0.output().await
+        self.0.output(None).await
     }
+
+    /// [`output`](Self::output), keeping in `peak` the largest resident memory (RSS) in bytes the tree was seen
+    /// with: the sum over its processes, looked at every 200 ms (macOS only), or the peak `wait4` gives for the
+    /// command and the descendants it waited for, as the largest of them (Unix). It is kept as it goes, so it
+    /// holds what was seen also when this future is dropped (a timeout, a cancel). Left as it is on Windows.
+    pub async fn output_measured(self, peak: &AtomicU64) -> io::Result<Output> {
+        self.0.output(Some(peak)).await
+    }
+}
+
+/// This process's resident memory (RSS) in bytes; None where it is not read (Windows, and Unix but macOS and
+/// Linux).
+pub fn resident_memory() -> Option<u64> {
+    imp::resident(std::process::id())
+}
+
+/// Reads a pipe to its end; nothing when there is no pipe.
+async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut all = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut all).await?;
+    }
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -228,6 +253,87 @@ mod tests {
             start.elapsed() < Duration::from_secs(10),
             "the tree lived on"
         );
+    }
+
+    /// Runs `script` with bash in a measured tree and returns its peak in MiB.
+    #[cfg(unix)]
+    async fn peak_mb(script: &str) -> u64 {
+        let mut c = async_command(bash());
+        c.args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let peak = AtomicU64::new(0);
+        let out = AsyncTree::spawn(c)
+            .unwrap()
+            .output_measured(&peak)
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        peak.load(std::sync::atomic::Ordering::Relaxed) >> 20
+    }
+
+    /// Holds `mb` MiB for `secs` seconds: a string grown once to that length, zero-filled (a string of one repeated
+    /// letter is copied and then compressed by macOS, which moves its peak).
+    #[cfg(unix)]
+    fn hold(mb: u64, secs: f64) -> String {
+        format!(
+            "perl -e 'my $x; vec($x, {mb} * 1048576 - 1, 8) = 1; select(undef, undef, undef, {secs})'"
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_measured_tree_keeps_its_peak_memory() {
+        assert!(peak_mb("true").await < 50);
+        // A descendant bash waits for, gone before the group is first looked at: `wait4`'s peak.
+        let mb = peak_mb(&format!("{}; true", hold(100, 0.0))).await;
+        assert!((100..150).contains(&mb), "{mb}");
+        // A command that holds its memory a while.
+        let mb = peak_mb(&hold(100, 1.0)).await;
+        assert!((100..150).contains(&mb), "{mb}");
+        assert!(resident_memory().is_some_and(|b| b > 1 << 20));
+    }
+
+    /// Two processes side by side count together (the group's sum); `wait4` alone would see one of them. Under
+    /// memory pressure macOS compresses the idle pages between two looks, so the sum is only above one of them.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_measured_tree_sums_the_processes_running_side_by_side() {
+        let h = hold(100, 1.0);
+        let mb = peak_mb(&format!("{h} & {h} & wait")).await;
+        assert!((130..300).contains(&mb), "{mb}");
+    }
+
+    /// An async tree dropped before the command ends kills the command and reaps it (no zombie is left).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_async_tree_kills_and_reaps_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pid");
+        let mut c = async_command(bash());
+        c.args(["-c", "echo $$ > pid; exec sleep 30"])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let tree = AsyncTree::spawn(c).unwrap();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        drop(tree);
+        let start = Instant::now();
+        // `alive` still sees a zombie: gone means reaped too.
+        while alive(pid) {
+            assert!(start.elapsed() < Duration::from_secs(10), "not reaped");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]

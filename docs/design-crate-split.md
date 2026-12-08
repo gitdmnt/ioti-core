@@ -813,7 +813,10 @@ core は数えない。
 
 記録は core に残す。
 エージェントのループが記録し (`agent.rs` が `stats::record_request` と `record_tool` を呼ぶ、事実)、利用上限の待ち (`limits.rs`) と振り返りの費用の関門が残量 (`stats::quota`) を読むからである。
-`requests`、`tool_calls`、`quota_snapshots`、`rate_limit_snapshots`、`memory_ops` の表は core のスキーマに置く。
+`requests`、`tool_calls`、`quota_snapshots`、`rate_limit_snapshots`、`memory_ops`、`process_samples`、`agent_samples` の表は core のスキーマに置く。
+メモリの記録 (タスク #770) も core にある。
+bash はホストで動かしたコマンドのピーク RSS を `tool_calls.peak_rss_bytes` に残し (測るのは ioti-platform の `process::AsyncTree::output_measured`、アプリ自身の RSS は `process::resident_memory`)、`Core::open` が 30 秒ごとにアプリのプロセスの RSS と動いているエージェントのループの会話の大きさを `process_samples` と `agent_samples` に残す。
+読み出しは `stats::process_samples`、`tool_runs`、`tool_summary` である。
 画面の問い合わせ (`overview`、`time_series`、`breakdown`、`project_compare`、`leaderboard`、`cache_diagnostics`、`provider_health`、`memory` など)、予算 (`budgets`)、CSV と OTLP の送り出しは ioti app に移す。
 
 `requests.bot_id` と `requests.project_id` は、`requests.scope_kind` と `requests.scope_id` にする。
@@ -833,7 +836,7 @@ DB は一つのファイル (`harness.db`) を、core と ホストのスキー�
 
 | 持ち主 | 表 |
 |---|---|
-| core | `settings`、`threads` (U1 の形)、`events`、`events_fts`、`prefix_snapshots`、`memories`、`memories_fts`、`memory_triggers`、`journal`、`limit_waits`、`routines`、`queued_inputs`、`tool_lists`、`skills`、`skill_reads`、`skill_events`、`skill_versions`、`skill_aliases`、`requests`、`tool_calls`、`quota_snapshots`、`rate_limit_snapshots`、`memory_ops` |
+| core | `settings`、`threads` (U1 の形)、`events`、`events_fts`、`prefix_snapshots`、`memories`、`memories_fts`、`memory_triggers`、`journal`、`limit_waits`、`routines`、`queued_inputs`、`tool_lists`、`skills`、`skill_reads`、`skill_events`、`skill_versions`、`skill_aliases`、`requests`、`tool_calls`、`quota_snapshots`、`rate_limit_snapshots`、`memory_ops`、`process_samples`、`agent_samples` |
 | ioti-discord | `speakers`、`discord_state` (入口の設計の、渡した発言の印) |
 | ioti app | `bots`、`tasks`、`task_deps`、`task_reports`、`user_forms`、`projects`、`project_hooks`、`task_turns`、`skill_reviews`、`skill_feedback`、`notification_log`、`forget_jobs`、`forget_audit` |
 

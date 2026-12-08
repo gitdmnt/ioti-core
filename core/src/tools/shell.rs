@@ -1,6 +1,7 @@
 //! bash.
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -140,10 +141,27 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         }
     };
     let handle = tree.handle();
+    // Memory is measured on the host only: in the sandbox the command runs in podman's machine, not here.
+    let measure = _guard.is_none();
+    let peak = AtomicU64::new(0);
+    let report = |peak: &AtomicU64| {
+        let bytes = peak.load(Ordering::Relaxed);
+        if measure && bytes > 0 {
+            crate::agent::record_peak_rss(bytes);
+        }
+    };
+    let output = async {
+        if measure {
+            tree.output_measured(&peak).await
+        } else {
+            tree.output().await
+        }
+    };
     let out = tokio::select! {
-        out = tree.output() => out,
+        out = output => out,
         _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
             handle.kill();
+            report(&peak);
             return ToolOutput::error(format!(
                 "Command timed out after {timeout}s and was killed. Pass a larger `timeout` (max {MAX_TIMEOUT_S}) \
                  or split the work into shorter commands."
@@ -151,9 +169,11 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         }
         _ = cx.cancel.cancelled() => {
             handle.kill();
+            report(&peak);
             return ToolOutput::error("Command killed: the turn was cancelled.");
         }
     };
+    report(&peak);
     let out = match out {
         Ok(o) => o,
         Err(e) => {

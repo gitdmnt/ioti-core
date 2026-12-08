@@ -105,6 +105,7 @@ impl Core {
         // The global skills directory exists from the start (the user drops skills there), and the table is
         // brought in line with whatever is on disk.
         skills::init(&core);
+        stats::start_sampling(&core);
         Ok(core)
     }
 

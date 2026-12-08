@@ -47,10 +47,27 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   error_kind TEXT,
   args_chars INTEGER NOT NULL,
   result_chars INTEGER NOT NULL,
-  truncated INTEGER NOT NULL DEFAULT 0
+  truncated INTEGER NOT NULL DEFAULT 0,
+  peak_rss_bytes INTEGER              -- processes the call started (bash on the host, descendants included); NULL = none measured
 );
 CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_thread ON tool_calls(thread_id);
+
+-- The app process's resident memory, taken every `stats::SAMPLE_INTERVAL` (`stats::record_process_sample`).
+CREATE TABLE IF NOT EXISTS process_samples (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  rss_bytes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_process_samples_ts ON process_samples(ts);
+
+-- The agent loops (`agent::run`) running at a process sample, one row each.
+CREATE TABLE IF NOT EXISTS agent_samples (
+  sample_id INTEGER NOT NULL REFERENCES process_samples(id) ON DELETE CASCADE,
+  thread_id INTEGER NOT NULL,
+  history_bytes INTEGER NOT NULL,     -- the loop's message history in memory (`stats::history_bytes`)
+  PRIMARY KEY (sample_id, thread_id)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS quota_snapshots (
   ts INTEGER NOT NULL,

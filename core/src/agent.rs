@@ -25,6 +25,17 @@ const SPILL_HEAD: usize = 4 * 1024;
 /// (one event per SSE chunk overflowed the core event channel with several bots streaming).
 const DELTA_BATCH: Duration = Duration::from_millis(50);
 
+tokio::task_local! {
+    /// The peak resident memory reported for the tool call running (`record_peak_rss`).
+    static PEAK_RSS: std::cell::Cell<Option<u64>>;
+}
+
+/// Reports `bytes` as the peak resident memory of the processes the tool call running started (the largest
+/// report wins); the loop keeps it in `tool_calls.peak_rss_bytes`. Outside a call of the loop it does nothing.
+pub fn record_peak_rss(bytes: u64) {
+    let _ = PEAK_RSS.try_with(|p| p.set(Some(p.get().map_or(bytes, |b| b.max(bytes)))));
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolCx {
     pub thread_id: i64,
@@ -120,6 +131,7 @@ pub async fn run(
     ctx: &mut Context,
     p: &LoopParams,
 ) -> anyhow::Result<StopReason> {
+    let _running = core.state::<stats::RunningAgents>().enter(thread_id);
     let result = run_steps(core, thread_id, ctx, p).await;
     core.db.with(|c| {
         c.execute("DELETE FROM journal WHERE thread_id = ?1", [thread_id])?;
@@ -170,18 +182,22 @@ async fn run_steps(
         ctx.messages.push(msg);
     }
 
+    // The history's size, for the process samples: before each request and once its answer is in.
+    let running = core.state::<stats::RunningAgents>();
     let mut last = StopReason::Stop;
     for step in 0..p.max_steps {
         if cancel.is_cancelled() {
             return Ok(StopReason::Aborted);
         }
         write_journal(core, thread_id, step, p)?;
+        running.set_history(thread_id, stats::history_bytes(&ctx.messages));
         let Some((msg, metrics)) = limited_step(core, thread_id, ctx, p, &opts, cancel).await?
         else {
             return Ok(StopReason::Aborted);
         };
         thread::append_message(core, thread_id, &msg)?;
         ctx.messages.push(msg.clone());
+        running.set_history(thread_id, stats::history_bytes(&ctx.messages));
         let request_id = record_request(core, thread_id, ctx, p, &msg, &metrics);
 
         let Message::Assistant {
@@ -462,25 +478,33 @@ async fn execute_calls(
     for (id, name, args) in calls {
         let started = Instant::now();
         let tool = p.tools.iter().find(|t| t.def().name == name);
-        let out = if cancel.is_cancelled() {
-            ToolOutput::error("Cancelled before this tool ran. Wait for the next instruction.")
+        let (out, peak_rss_bytes) = if cancel.is_cancelled() {
+            let out =
+                ToolOutput::error("Cancelled before this tool ran. Wait for the next instruction.");
+            (out, None)
         } else if let Some(tool) = tool {
             core.emit(CoreEvent::ToolStarted {
                 thread_id,
                 name: name.clone(),
                 arguments: args.clone(),
             });
-            tokio::select! {
-                biased;
-                out = tool.call(args.clone(), &tool_cx) => out,
-                _ = cancel.cancelled() => ToolOutput::error("Cancelled while running. Wait for the next instruction."),
-            }
+            PEAK_RSS
+                .scope(std::cell::Cell::new(None), async {
+                    let out = tokio::select! {
+                        biased;
+                        out = tool.call(args.clone(), &tool_cx) => out,
+                        _ = cancel.cancelled() => ToolOutput::error("Cancelled while running. Wait for the next instruction."),
+                    };
+                    (out, PEAK_RSS.with(std::cell::Cell::get))
+                })
+                .await
         } else {
             let names: Vec<String> = tool_defs(&p.tools).into_iter().map(|d| d.name).collect();
-            ToolOutput::error(format!(
+            let out = ToolOutput::error(format!(
                 "Unknown tool `{name}`. Valid tools: {}. Call one of these instead.",
                 names.join(", ")
-            ))
+            ));
+            (out, None)
         };
         let duration_ms = started.elapsed().as_millis() as u64;
         let (content, result_chars, truncated) = spill(core, thread_id, &id, out.content)?;
@@ -493,6 +517,7 @@ async fn execute_calls(
             args_chars: args.to_string().len(),
             result_chars,
             truncated,
+            peak_rss_bytes,
         };
         if let Err(e) = stats::record_tool(core, &rec) {
             tracing::warn!("record_tool failed: {e:#}");
@@ -1954,5 +1979,134 @@ mod tests {
         cancel.cancel();
         step.await.unwrap();
         assert_eq!(streamed(&mut rx), ["start", "text 0 c", "error"]);
+    }
+
+    /// `tool_calls.peak_rss_bytes` of the calls of a loop that runs `commands` with bash, in order.
+    async fn bash_peaks(commands: &[&str]) -> Vec<Option<i64>> {
+        let mut turns: Vec<Vec<Content>> = commands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| ScriptedLlm::tool_call(&format!("c{i}"), "bash", json!({"command": c})))
+            .collect();
+        turns.push(ScriptedLlm::text("done"));
+        let (core, _, dir) = testutil::core_only(turns, 200_000);
+        let (_, stop, _) = run_one(&core, dir.path().to_path_buf(), "run").await;
+        assert_eq!(stop, StopReason::Stop);
+        stats::tool_runs(&core, 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.peak_rss_bytes)
+            .collect()
+    }
+
+    /// Holds `mb` MiB for `secs` seconds: a string grown once to that length, zero-filled (a string of one repeated
+    /// letter is copied and then compressed by macOS, which moves its peak).
+    fn hold(mb: u64, secs: f64) -> String {
+        format!(
+            "perl -e 'my $x; vec($x, {mb} * 1048576 - 1, 8) = 1; select(undef, undef, undef, {secs})'"
+        )
+    }
+
+    const MB: i64 = 1 << 20;
+
+    #[tokio::test]
+    async fn bash_records_the_peak_memory_of_its_processes() {
+        // Where the system's memory is not read (Windows), nothing is measured.
+        if ioti_platform::process::resident_memory().is_none() {
+            return;
+        }
+        let peaks = bash_peaks(&[
+            "true",
+            // A descendant bash waits for, gone before the group is first looked at: `wait4`'s peak.
+            &format!("{}; true", hold(100, 0.0)),
+            // A command that holds its memory a while.
+            &hold(100, 1.0),
+        ])
+        .await;
+        let mb: Vec<i64> = peaks.iter().map(|p| p.unwrap() / MB).collect();
+        assert!(mb[0] < 50, "{mb:?}");
+        assert!((100..150).contains(&mb[1]), "{mb:?}");
+        assert!((100..150).contains(&mb[2]), "{mb:?}");
+    }
+
+    #[tokio::test]
+    async fn tools_without_processes_record_no_peak() {
+        let (core, _, dir) = testutil::core_only(
+            vec![
+                ScriptedLlm::tool_call("c1", "glob", json!({"pattern": "*"})),
+                ScriptedLlm::text("done"),
+            ],
+            200_000,
+        );
+        run_one(&core, dir.path().to_path_buf(), "list").await;
+        let runs = stats::tool_runs(&core, 0).unwrap();
+        assert_eq!(
+            (runs[0].tool.as_str(), runs[0].peak_rss_bytes),
+            ("glob", None)
+        );
+        let summary = stats::tool_summary(&core, 0).unwrap();
+        assert_eq!((summary[0].calls, summary[0].measured), (1, 0));
+        assert_eq!(summary[0].max_peak_rss_bytes, None);
+    }
+
+    /// Takes a process sample while it runs.
+    struct Sample(Arc<Core>);
+
+    impl Tool for Sample {
+        fn def(&self) -> ToolDef {
+            ToolDef {
+                name: "sample".into(),
+                description: String::new(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+
+        fn call<'a>(&'a self, _: Value, _: &'a ToolCx) -> BoxFuture<'a, ToolOutput> {
+            Box::pin(async move {
+                stats::record_process_sample(&self.0).unwrap();
+                ToolOutput::text("ok")
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_sample_has_the_loops_running_and_their_history() {
+        // Where the app's memory is not read (Windows), no sample is taken.
+        if ioti_platform::process::resident_memory().is_none() {
+            return;
+        }
+        let (core, _, dir) = testutil::core_only(
+            vec![
+                ScriptedLlm::tool_call("c1", "sample", json!({})),
+                ScriptedLlm::text("done"),
+            ],
+            200_000,
+        );
+        let thread_id = thread::create(&core, None).unwrap();
+        let msg = user("take a sample");
+        thread::append_message(&core, thread_id, &msg).unwrap();
+        let mut p = params(&core, thread_id, dir.path().to_path_buf());
+        p.tools = vec![Arc::new(Sample(core.clone()))];
+        let mut ctx = Context {
+            system: vec![],
+            messages: vec![msg],
+            tools: tool_defs(&p.tools),
+        };
+        run(&core, thread_id, &mut ctx, &p).await.unwrap();
+        // After the loop, a sample has no agent.
+        stats::record_process_sample(&core).unwrap();
+        let samples = stats::process_samples(&core, 0).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|s| s.rss_bytes > 10 * MB));
+        let agents = &samples[0].agents;
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].thread_id, thread_id);
+        assert_eq!(agents[0].thread_kind.as_deref(), Some("task"));
+        // Sampled during the call: the history then was the prompt and the call.
+        assert_eq!(
+            agents[0].history_bytes as u64,
+            stats::history_bytes(&ctx.messages[..2])
+        );
+        assert!(samples[1].agents.is_empty());
     }
 }

@@ -140,6 +140,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skills", "stash_dir", "TEXT"),
     ("prefix_snapshots", "skills", "TEXT"),
     ("requests", "cost_known", "INTEGER NOT NULL DEFAULT 0"),
+    ("tool_calls", "peak_rss_bytes", "INTEGER"),
 ];
 
 /// Core's tables set aside before the transaction: the S4 shapes, then the `skills` of before skills were plain
@@ -894,7 +895,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("harness.db");
         std::fs::copy(&path, &copy).unwrap();
-        let (current, had_known, shape, tables, amounts, merged) = {
+        let (current, had_known, had_peak, shape, tables, amounts, merged) = {
             let c = Connection::open(&copy).unwrap();
             // Managed skills already moved next to a row of their own: their rows go (`skills_plain_copy`).
             let merged: i64 = if super::has_column(&c, "skills", "repo_hash").unwrap() {
@@ -913,6 +914,7 @@ mod tests {
             let current = !super::has_column(&c, "memories", "bot_id").unwrap()
                 && !super::has_column(&c, "threads", "kind").unwrap();
             let had_known = super::has_column(&c, "requests", "cost_known").unwrap();
+            let had_peak = super::has_column(&c, "tool_calls", "peak_rss_bytes").unwrap();
             let amounts: (i64, f64, f64) = c.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(cost_total), 0), COALESCE(SUM(cost_no_cache), 0) FROM requests", [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -920,6 +922,7 @@ mod tests {
             (
                 current,
                 had_known,
+                had_peak,
                 schema_sql(&c),
                 table_counts(&c),
                 amounts,
@@ -932,6 +935,27 @@ mod tests {
         );
         super::Db::open(&copy).unwrap();
         let c = Connection::open(&copy).unwrap();
+        // Before task #770 the stats had no memory: `tool_calls.peak_rss_bytes` and the sample tables are new.
+        let samples = ["process_samples", "agent_samples", "idx_process_samples_ts"];
+        let schema_sql = |c: &Connection| {
+            let mut v = schema_sql(c);
+            if !had_peak {
+                v.retain(|(_, n, _)| !samples.contains(&n.as_str()));
+                for (_, n, sql) in &mut v {
+                    if n == "tool_calls" {
+                        let s = sql.as_mut().unwrap();
+                        assert!(s.ends_with(", peak_rss_bytes INTEGER)"), "{s}");
+                        *s = s.replace(", peak_rss_bytes INTEGER)", ")");
+                    }
+                }
+            }
+            v
+        };
+        let table_counts = |c: &Connection| {
+            let mut v = table_counts(c);
+            v.retain(|(t, _)| had_peak || !samples.contains(&t.as_str()));
+            v
+        };
         // Before task #444 the skills had a history; it goes, and `skills` is made again with its rows.
         let skill_table = |name: &str| name.starts_with("skill");
         let plain = !tables.iter().any(|(t, _)| t == "skill_events");

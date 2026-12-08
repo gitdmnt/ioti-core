@@ -6,7 +6,8 @@
 //!
 //! - [`dirs`]: the home, data and cache directories.
 //! - [`fs`]: symbolic links, permissions, owners, hard links, copy-on-write copies, paths without `\\?\`.
-//! - [`process`]: commands without a console window, `bash`, programs on `PATH`, process trees that end together.
+//! - [`process`]: commands without a console window, `bash`, programs on `PATH`, process trees that end together,
+//!   resident memory.
 //! - [`jobserver`]: the make jobserver all builds share.
 //! - [`sccache`]: the name of an sccache server of one's own.
 //! - [`signal`]: the requests to quit a system sends.
