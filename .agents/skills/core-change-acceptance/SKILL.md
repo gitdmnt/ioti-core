@@ -65,6 +65,7 @@ HARNESS_DB_COPY=/tmp/accept_copy.db cargo test -p ioti-core --lib -- --ignored r
 - 手順1の前に `git log --oneline main..` と `git log --oneline HEAD..main` を見る。作業中に main が進み、my-harness の main がそれを前提にしている (新しい列や項目) と、app のテストは core の変更と関係なく落ちる。自分で `git rebase main` して衝突を直し (動かしたコードへの main の変更は移した先に手で写す)、そのあと `git rebase -x "cargo test -p ioti-core --lib --no-run -q" main` で全コミットが単独で通ることを確かめる。
 - テストを core のスキーマだけ (`core_only`) に移す作業では、`agent::testutil::core` の中身を一時的に `Core::open_core_only` と固定の `Setup` に差し替えて全件を流すと、まだ app の表に頼るテストがモジュールごとに一覧できる。確かめたら元に戻す。
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets`、`cargo fmt --check`。
+- Windows でも通す方針 (7b9688f 以降): OS ごとの処理と libc は ioti-platform だけに置き、core などのテストでも cfg と libc を使わない (プロセスの確かめは platform の tests に置く)。Mac から確かめられるのは `cargo clippy -p ioti-platform --all-targets --target x86_64-pc-windows-msvc -- -D warnings` (と `x86_64-unknown-linux-gnu`) まで。ワークスペース全体は aws-lc-sys や rusqlite の bundled が windows.h を求めて落ちるので、報告にそう書く。
 - `ScriptedLlm` と multi_thread の tokio を使うテスト (`consolidate_now_rerenders_the_prefix`、`reply_off_screen_is_unread_and_notified` など) は、全件を並べて走らせると時々落ちる。単独で走らせて通るなら、変更の前のコミットの worktree (`CARGO_TARGET_DIR=<worktree>/target/base` で依存を使い回す) で数回走らせ、前から不安定かどうかを確かめて報告のリスクに書く。終わったら `target/base` も消す。
 - app と画面を並行タスクが直しているときは、`~/programs/my-harness` の main の `git log` を見る。相手がもう合わせて入れていれば、手順1の check はその main で走らせ、決定事項には出さない。
 - `git worktree remove --force $R/mh && git worktree prune` (my-harness 側で) と `rm -rf $R /tmp/accept_copy.db /tmp/base`。
