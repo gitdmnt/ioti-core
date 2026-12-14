@@ -4,7 +4,11 @@ FROM docker.io/library/debian:13-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash coreutils git python3 curl ca-certificates ripgrep findutils grep sed gawk diffutils less \
+      iptables util-linux \
  && rm -rf /var/lib/apt/lists/*
 # The user is the host user (--userns=keep-id); git must accept the bind-mounted directory.
 RUN git config --system --add safe.directory '*'
 WORKDIR /work
+# `network: public` entry: installs OUTPUT rules, then drops privileges (core/src/sandbox.rs).
+COPY entrypoint.sh /usr/local/bin/ioti-sandbox-entry
+RUN chmod 0755 /usr/local/bin/ioti-sandbox-entry
