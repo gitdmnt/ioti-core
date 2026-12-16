@@ -1263,10 +1263,13 @@ pub fn turn_ended(
     let failed = || Msg::DiscordTurnFailed.text(lang);
     let text = match result {
         Some((_, StopReason::Aborted)) => String::new(),
-        Some((answer, StopReason::Error)) if !answer.trim().is_empty() => {
+        Some((answer, StopReason::Error))
+            if !answer.trim().is_empty() && !channel::is_no_reply(answer.trim()) =>
+        {
             format!("{}\n\n{}", answer.trim(), failed())
         }
         Some((_, StopReason::Error)) | None => failed(),
+        Some((answer, _)) if channel::is_no_reply(answer.trim()) => String::new(),
         Some((answer, _)) => answer.trim().to_string(),
     };
     typing_off(core, thread_id);

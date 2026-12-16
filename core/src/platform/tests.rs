@@ -420,6 +420,31 @@ async fn turn_keeps_its_destination_and_only_collects_started_tools() {
     );
 }
 
+/// A main conversation's turn that answers `<no-reply/>` sends nothing; a failed one still sends the failure notice
+/// alone.
+#[tokio::test]
+async fn main_no_reply_sends_nothing() {
+    let (core, bot, fake, _dir) = setup(vec![]);
+    set_main_reply_to(
+        &core,
+        bot.id,
+        Some(ReplyTo {
+            platform: "discord".into(),
+            channel: "1/50".into(),
+        }),
+    );
+    input(&core, &bot, "discord");
+    let end = |reason| {
+        capture_turn(&core, bot.thread_id, None);
+        turn_ended(&core, bot.id, Some((channel::NO_REPLY, reason)), &[]);
+    };
+    end(ioti_router::StopReason::Stop);
+    end(ioti_router::StopReason::Error);
+    eventually(|| !fake.sent.lock().unwrap().is_empty()).await;
+    let lang = i18n::lang(&core);
+    assert_eq!(fake.texts(), [Msg::DiscordTurnFailed.text(lang)]);
+}
+
 /// The owner's message runs in the bot's thread with the entrance's origin, the indicator shows meanwhile, and
 /// the answer goes back to where they wrote.
 #[tokio::test]
