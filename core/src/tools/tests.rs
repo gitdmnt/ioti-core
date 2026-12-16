@@ -265,11 +265,102 @@ async fn paths_are_confined_to_cwd() {
         return;
     }
     ioti_platform::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-    let out = tool("read").call(json!({"path": "link/hosts"}), &cx).await;
+    let out = tool("write")
+        .call(json!({"path": "link/hosts", "content": "y"}), &cx)
+        .await;
     assert!(
         out.is_error && text(&out).contains("outside"),
         "{}",
         text(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("hosts")).unwrap(),
+        "x"
+    );
+}
+
+/// `read`, `grep` and `glob` read outside the working directory (as `bash` can), showing those files without a
+/// tag; `write` and `edit` still refuse them.
+#[tokio::test]
+async fn read_tools_reach_outside_cwd_and_writes_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, repo) = (dir.path().join("work"), dir.path().join("repo"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "fn needle() {}\nfn other() {}\n").unwrap();
+    let cx = cx(&work);
+    let real = ioti_platform::fs::canonicalize(&repo).unwrap();
+    let lib = real.join("src").join("lib.rs");
+    let shown = lib.display().to_string();
+
+    for path in [
+        repo.join("src/lib.rs").display().to_string(),
+        "../repo/src/lib.rs".into(),
+    ] {
+        let out = tool("read").call(json!({"path": path}), &cx).await;
+        assert_eq!(
+            text(&out),
+            format!("[{shown}]\n1|fn needle() {{}}\n2|fn other() {{}}"),
+            "{path}"
+        );
+    }
+    let out = tool("read")
+        .call(
+            json!({"path": format!("{}:2:raw", repo.join("src/lib.rs").display())}),
+            &cx,
+        )
+        .await;
+    assert_eq!(text(&out), "fn other() {}");
+    let out = tool("read")
+        .call(json!({"path": repo.display().to_string()}), &cx)
+        .await;
+    assert!(
+        !out.is_error && text(&out).contains("src/"),
+        "{}",
+        text(&out)
+    );
+
+    let out = tool("grep")
+        .call(
+            json!({"pattern": "needle", "path": repo.display().to_string(), "glob": "src/*.rs"}),
+            &cx,
+        )
+        .await;
+    assert!(
+        text(&out).starts_with(&format!("[{shown}]\n*1|fn needle() {{}}")),
+        "{}",
+        text(&out)
+    );
+    let out = tool("glob")
+        .call(
+            json!({"pattern": "src/*.rs", "path": repo.display().to_string()}),
+            &cx,
+        )
+        .await;
+    assert_eq!(text(&out), shown);
+
+    let out = tool("write")
+        .call(json!({"path": shown, "content": "x"}), &cx)
+        .await;
+    assert!(
+        out.is_error && text(&out).contains("outside the working directory"),
+        "{}",
+        text(&out)
+    );
+    let out = tool("edit")
+        .call(
+            json!({"input": format!("[{shown}#1A2B]\nPUT 1.=1:\n+x\n")}),
+            &cx,
+        )
+        .await;
+    assert!(
+        out.is_error && text(&out).contains("outside the working directory"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lib).unwrap(),
+        "fn needle() {}\nfn other() {}\n"
     );
 }
 
@@ -455,7 +546,7 @@ async fn read_shows_crlf_bom_and_non_utf8_files() {
     assert!(
         !out.is_error
             && shown.starts_with(
-                "1:\u{fffd}\u{fffd}\n2:a\n\n[Not valid UTF-8 (first invalid byte at 0)"
+                "[sjis.txt]\n1|\u{fffd}\u{fffd}\n2|a\n\n[Not valid UTF-8 (first invalid byte at 0)"
             ),
         "{shown}"
     );
@@ -748,19 +839,32 @@ fn descriptions_are_short() {
     assert_eq!(names().len(), 9);
 }
 
-#[tokio::test]
-async fn read_and_grep_reach_only_this_threads_spill_dir() {
+/// The read tools take `~/` for the home directory.
+#[test]
+fn read_paths_expand_the_home_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let (work, mine, other) = (
-        dir.path().join("work"),
-        dir.path().join("spill/1"),
-        dir.path().join("spill/2"),
+    let Some(home) = ioti_platform::dirs::home() else {
+        return;
+    };
+    let home = ioti_platform::fs::canonicalize(&home).unwrap();
+    let cx = cx(dir.path());
+    assert_eq!(super::resolve_readable(&cx, "~"), home);
+    assert_eq!(
+        super::resolve_readable(&cx, "~/no-such-file"),
+        home.join("no-such-file")
     );
-    for d in [&work, &mine, &other] {
+}
+
+/// The spilled outputs are read like any file outside the working directory: without a tag, and `write` and
+/// `edit` refuse them.
+#[tokio::test]
+async fn spilled_outputs_are_read_without_a_tag_and_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (work, mine) = (dir.path().join("work"), dir.path().join("spill/1"));
+    for d in [&work, &mine] {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(mine.join("c1.txt"), "alpha\nbeta\n").unwrap();
-    std::fs::write(other.join("c1.txt"), "secret\n").unwrap();
     let cx = ToolCx {
         spill_dir: Some(mine.clone()),
         ..cx(&work)
@@ -771,11 +875,16 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
         .call(json!({"path": format!("{mine_file}:2:raw")}), &cx)
         .await;
     assert_eq!(text(&out), "beta");
+    let out = tool("read").call(json!({"path": mine_file}), &cx).await;
+    assert!(
+        text(&out).ends_with("c1.txt]\n1|alpha\n2|beta"),
+        "{}",
+        text(&out)
+    );
     let out = tool("grep")
         .call(json!({"pattern": "alp", "path": mine_file}), &cx)
         .await;
-    // `edit` cannot touch the spilled output, so grep shows it without a tag (and, outside the working
-    // directory, by its whole path as the system writes it).
+    // Outside the working directory, by its whole path as the system writes it.
     let shown = Path::new("spill").join("1").join("c1.txt");
     assert!(
         text(&out).ends_with(&format!(
@@ -786,21 +895,11 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
         "{}",
         text(&out)
     );
-
-    let other_file = other.join("c1.txt").display().to_string();
-    let escape = format!("{}/../2/c1.txt", mine.display());
     for (name, args) in [
-        ("read", json!({"path": other_file})),
-        ("read", json!({"path": escape})),
-        ("grep", json!({"pattern": "secret", "path": other_file})),
         ("write", json!({"path": mine_file, "content": "x"})),
         (
             "edit",
             json!({"input": format!("[{mine_file}#1A2B]\nPUT 1.=1:\n+x\n")}),
-        ),
-        (
-            "glob",
-            json!({"pattern": "*", "path": mine.display().to_string()}),
         ),
     ] {
         let out = tool(name).call(args, &cx).await;
@@ -810,18 +909,10 @@ async fn read_and_grep_reach_only_this_threads_spill_dir() {
             text(&out)
         );
     }
-    // Without a spill dir nothing outside cwd is readable.
-    let out = tool("read")
-        .call(
-            json!({"path": mine_file}),
-            &super::super::agent::ToolCx {
-                spill_dir: None,
-                model: None,
-                ..cx.clone()
-            },
-        )
-        .await;
-    assert!(out.is_error);
+    assert_eq!(
+        std::fs::read_to_string(mine.join("c1.txt")).unwrap(),
+        "alpha\nbeta\n"
+    );
 }
 
 /// The selectable names are registered, and every registered tool is named as it is registered, in a channel and

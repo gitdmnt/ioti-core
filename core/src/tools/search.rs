@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::hashline::{self, FileText};
-use super::{display, parse, resolve, resolve_readable};
+use super::{display, parse, resolve, resolve_readable, slashed};
 use crate::agent::{Tool, ToolCx, ToolOutput};
 
 const MAX_MATCHES: usize = 200;
@@ -30,6 +30,21 @@ fn walk(root: &Path) -> impl Iterator<Item = PathBuf> {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(|e| e.into_path())
+}
+
+/// The path a `glob` pattern is matched against: `path` relative to the working directory, or, when the search
+/// root is outside it, relative to that root (its directory when it is a file).
+fn pattern_path(cx: &ToolCx, root: &Path, path: &Path) -> String {
+    let shown = display(cx, path);
+    if !Path::new(&shown).is_absolute() {
+        return shown;
+    }
+    let base = if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    path.strip_prefix(base).map(slashed).unwrap_or(shown)
 }
 
 fn matcher(pattern: &str) -> Result<GlobMatcher, ToolOutput> {
@@ -67,8 +82,8 @@ fn grep_schema() -> Value {
         "type": "object",
         "properties": {
             "pattern": { "type": "string", "description": "Regular expression (Rust regex syntax), matched per line." },
-            "path": { "type": "string", "description": "File or directory to search. Default: the working directory." },
-            "glob": { "type": "string", "description": "Only search files whose relative path matches, e.g. `**/*.rs`." },
+            "path": { "type": "string", "description": "File or directory to search: relative to the working directory, `~/`, or absolute. Default: the working directory." },
+            "glob": { "type": "string", "description": "Only search files whose relative path matches (relative to `path` when it is outside the working directory), e.g. `**/*.rs`." },
             "ignore_case": { "type": "boolean", "description": "Case-insensitive match. Default false." }
         },
         "required": ["pattern"]
@@ -205,7 +220,7 @@ impl Tool for Grep {
             description: format!(
                 "Search file contents with a regex (Rust syntax), matched per line. Respects .gitignore and skips hidden and binary files.
 
-Output: one section per file, `[PATH#TAG]` then `*LINE:TEXT` per matching line (` LINE:TEXT` for context, `...` between separated rows). The tag is the file's `read` snapshot tag: `edit` can patch the shown lines directly under that `[PATH#TAG]`, no `read` needed first. Lines not shown (behind `...` or outside the section) and rows cut with `…` are unseen: `read` them before editing. A file shown as `[PATH]` with `LINE|TEXT` rows (not UTF-8, over 64 MiB, or outside the working directory) cannot be edited.
+Output: one section per file, `[PATH#TAG]` then `*LINE:TEXT` per matching line (` LINE:TEXT` for context, `...` between separated rows). The tag is the file's `read` snapshot tag: `edit` can patch the shown lines directly under that `[PATH#TAG]`, no `read` needed first. Lines not shown (behind `...` or outside the section) and rows cut with `…` are unseen: `read` them before editing. A file shown as `[PATH]` with `LINE|TEXT` rows (not UTF-8, over 64 MiB, or where `edit` cannot write, such as outside the working directory) cannot be edited.
 At most {MULTI_FILE_PER_FILE_MATCHES} matches per file when searching a directory ({SINGLE_FILE_MATCHES} when `path` is one file), {MAX_MATCHES} in total and about {} KB of rows per call.",
                 MAX_BYTES / 1024
             ),
@@ -219,10 +234,7 @@ At most {MULTI_FILE_PER_FILE_MATCHES} matches per file when searching a director
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let root = match resolve_readable(cx, a.path.as_deref().unwrap_or(".")) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
+            let root = resolve_readable(cx, a.path.as_deref().unwrap_or("."));
             let re = match RegexBuilder::new(&a.pattern)
                 .case_insensitive(a.ignore_case)
                 .build()
@@ -250,10 +262,13 @@ At most {MULTI_FILE_PER_FILE_MATCHES} matches per file when searching a director
                 let store = hashline::for_thread(cx2.thread_id);
                 let mut out = GrepOutput::default();
                 for path in walk(&root) {
-                    let rel = display(&cx2, &path);
-                    if filter.as_ref().is_some_and(|f| !f.is_match(&rel)) {
+                    if filter
+                        .as_ref()
+                        .is_some_and(|f| !f.is_match(pattern_path(&cx2, &root, &path)))
+                    {
                         continue;
                     }
+                    let rel = display(&cx2, &path);
                     let Ok(bytes) = std::fs::read(&path) else {
                         continue;
                     };
@@ -294,8 +309,8 @@ At most {MULTI_FILE_PER_FILE_MATCHES} matches per file when searching a director
                     out.matches += hits.len();
                     // omp tags a file when it is UTF-8 and at most 64 MiB; untagged files
                     // show `LINE|TEXT` rows that `edit` cannot use. Files `edit` may not touch
-                    // (this thread's spilled outputs) get no tag either, like omp's
-                    // immutable sources.
+                    // (outside the working directory, spilled outputs included) get no tag either,
+                    // like omp's immutable sources.
                     let tag = (utf8
                         && bytes.len() <= hashline::MAX_TAGGED_FILE_BYTES
                         && resolve(&cx2, &path.display().to_string()).is_ok())
@@ -401,8 +416,8 @@ fn glob_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "pattern": { "type": "string", "description": "Glob matched against paths relative to the working directory, e.g. `**/*.rs`, `src/**/test_*.py`." },
-            "path": { "type": "string", "description": "Directory to search. Default: the working directory." }
+            "pattern": { "type": "string", "description": "Glob matched against paths relative to the working directory (relative to `path` when it is outside it), e.g. `**/*.rs`, `src/**/test_*.py`." },
+            "path": { "type": "string", "description": "Directory to search: relative to the working directory, `~/`, or absolute. Default: the working directory." }
         },
         "required": ["pattern"]
     })
@@ -413,7 +428,7 @@ impl Tool for Glob {
         ToolDef {
             name: "glob".into(),
             description: format!(
-                "Find files by path pattern. Returns matching paths relative to the working directory, sorted (at most {MAX_FILES}). \
+                "Find files by path pattern. Returns matching paths relative to the working directory (whole paths outside it), sorted (at most {MAX_FILES}). \
                  Respects .gitignore and skips hidden files."
             ),
             parameters: glob_schema(),
@@ -426,10 +441,7 @@ impl Tool for Glob {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let root = match resolve(cx, a.path.as_deref().unwrap_or(".")) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
+            let root = resolve_readable(cx, a.path.as_deref().unwrap_or("."));
             let m = match matcher(&a.pattern) {
                 Ok(m) => m,
                 Err(e) => return e,
@@ -437,8 +449,8 @@ impl Tool for Glob {
             let cx2 = cx.clone();
             let job = tokio::task::spawn_blocking(move || {
                 let mut out: Vec<String> = walk(&root)
+                    .filter(|p| m.is_match(pattern_path(&cx2, &root, p)))
                     .map(|p| display(&cx2, &p))
-                    .filter(|rel| m.is_match(rel))
                     .collect();
                 out.sort();
                 out

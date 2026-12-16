@@ -241,57 +241,12 @@ pub fn parse<T: DeserializeOwned>(
     })
 }
 
-/// Resolves `path` (relative to `cx.cwd`, or absolute) and rejects anything outside `cx.cwd` (except the
-/// shared USER.md and the skill directories of `skill_dirs`), symlinks included.
+/// Resolves `path` (relative to `cx.cwd`, or absolute) for `write` and `edit` and rejects anything outside
+/// `cx.cwd` (except the shared USER.md and the skill directories of `skill_dirs`), symlinks included.
 fn resolve(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
-    resolve_in(cx, path, false)
-}
-
-/// Like `resolve`, but also accepts this thread's spilled tool outputs (`cx.spill_dir`).
-fn resolve_readable(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
-    resolve_in(cx, path, true)
-}
-
-fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, ToolOutput> {
-    let root = ioti_platform::fs::canonicalize(&cx.cwd).unwrap_or_else(|_| cx.cwd.clone());
-    let p = Path::new(path);
-    let joined = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        root.join(p)
-    };
-    let mut lexical = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::ParentDir => {
-                lexical.pop();
-            }
-            Component::CurDir => {}
-            c => lexical.push(c),
-        }
-    }
-    // Canonicalize the longest existing ancestor so symlinks cannot escape the root.
-    let mut existing = lexical.clone();
-    let mut rest = Vec::new();
-    while !existing.exists() {
-        match existing.file_name() {
-            Some(name) => rest.push(name.to_os_string()),
-            None => break,
-        }
-        existing.pop();
-    }
-    let mut real = ioti_platform::fs::canonicalize(&existing).unwrap_or(existing);
-    for name in rest.into_iter().rev() {
-        real.push(name);
-    }
+    let (root, real) = absolute(cx, path, false);
     if real.starts_with(&root) {
         return Ok(real);
-    }
-    if allow_spill && let Some(dir) = &cx.spill_dir {
-        let dir = ioti_platform::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        if real.starts_with(&dir) {
-            return Ok(real);
-        }
     }
     // The shared USER.md and the skill directories (data dir) are editable too. ponytail: the data dir is
     // derived from the spill dir (`data_dir/tool-outputs/<thread>`, always set by `agent::run`) instead of a
@@ -312,12 +267,56 @@ fn resolve_in(cx: &ToolCx, path: &str, allow_spill: bool) -> Result<PathBuf, Too
         }
     }
     Err(ToolOutput::error(format!(
-        "`{path}` is outside the working directory {}. Use a path inside it (relative paths resolve against it).",
+        "`{path}` is outside the working directory {}, where `write` and `edit` cannot write. Use a path inside it (relative paths resolve against it).",
         root.display()
     )))
 }
 
-/// Skill directories outside the working directory that the file tools may read and write: the skills
+/// Resolves `path` (relative to `cx.cwd`, `~/` for the home directory, or absolute) for the tools that only
+/// read (`read`, `grep`, `glob`): anywhere, since `bash` reads the same files without limit. Whether `edit`
+/// may write the file is `resolve`'s answer.
+fn resolve_readable(cx: &ToolCx, path: &str) -> PathBuf {
+    absolute(cx, path, true).1
+}
+
+/// The canonical `cx.cwd` and `path` made absolute against it (`~/` against the home directory when
+/// `tilde`), `..` removed and the longest existing ancestor canonicalized so symlinks cannot escape the root.
+fn absolute(cx: &ToolCx, path: &str, tilde: bool) -> (PathBuf, PathBuf) {
+    let root = ioti_platform::fs::canonicalize(&cx.cwd).unwrap_or_else(|_| cx.cwd.clone());
+    let home = ioti_platform::dirs::home().filter(|_| tilde);
+    let joined = match (path.strip_prefix('~'), &home) {
+        (Some(""), Some(h)) => h.clone(),
+        (Some(rest), Some(h)) if rest.starts_with(['/', '\\']) => h.join(&rest[1..]),
+        _ if Path::new(path).is_absolute() => PathBuf::from(path),
+        _ => root.join(path),
+    };
+    let mut lexical = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            Component::CurDir => {}
+            c => lexical.push(c),
+        }
+    }
+    let mut existing = lexical.clone();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => rest.push(name.to_os_string()),
+            None => break,
+        }
+        existing.pop();
+    }
+    let mut real = ioti_platform::fs::canonicalize(&existing).unwrap_or(existing);
+    for name in rest.into_iter().rev() {
+        real.push(name);
+    }
+    (root, real)
+}
+
+/// Skill directories outside the working directory that `write` and `edit` may write: the skills
 /// shared by every bot and `~/.claude/skills`.
 fn skill_dirs(data_dir: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = vec![crate::skills::shared_dir(data_dir)];

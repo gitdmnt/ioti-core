@@ -47,7 +47,7 @@ fn read_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": { "type": "string", "description": "File or directory path, relative to the working directory, optionally followed by a line selector: `:50`, `:50-200`, `:50+150`, `:-60`, `:5-16,960-973`, `:raw`, `:raw:2-4`." }
+            "path": { "type": "string", "description": "File or directory path: relative to the working directory, `~/`, or absolute; optionally followed by a line selector: `:50`, `:50-200`, `:50+150`, `:-60`, `:5-16,960-973`, `:raw`, `:raw:2-4`." }
         },
         "required": ["path"]
     })
@@ -68,6 +68,7 @@ Path suffixes:
 
 Output:
 - Selected file: `[foo.ts#1A2B]` snapshot+lines. Copy `[FILENAME#TAG]` for anchored edits; NEVER invent tag.
+- A file `edit` cannot change (not UTF-8, or where it cannot write, such as outside the working directory) shows as `[PATH]` with `LINE|TEXT` rows, without a tag.
 - A page holds about 10 KB; its closing notice names the selector that continues. Lines over 512 chars are cut with `…`; read them with :raw before editing them.
 - Markdown read bare that exceeds a page: the text before the first heading, then a heading outline (`## Title :325-557 12.3KB`; not file lines, not edit anchors). Read a section by its range; :1- or :raw for the whole file.
 - Directory: one entry per line, `/` marks a subdirectory.";
@@ -83,7 +84,7 @@ enum Selection {
 /// Split `raw` into the path and its trailing selector. A path that exists as written wins,
 /// so file names containing `:` stay readable.
 fn split_selector(cx: &ToolCx, raw: &str) -> Result<(String, Selection, bool), String> {
-    if resolve_readable(cx, raw).is_ok_and(|p| p.exists()) {
+    if resolve_readable(cx, raw).exists() {
         return Ok((raw.to_owned(), Selection::All, false));
     }
     let selector_shaped = |token: &str| {
@@ -539,10 +540,7 @@ impl Tool for Read {
                     end_line: a.limit.map(|l| start.saturating_add(l.max(1) - 1)),
                 }]);
             }
-            let path = match resolve_readable(cx, &shown) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
+            let path = resolve_readable(cx, &shown);
             if path.is_dir() {
                 return list_directory(&path, &shown);
             }
@@ -595,7 +593,9 @@ impl Tool for Read {
                 ));
             }
             let mut out = String::new();
-            if invalid_at.is_none() {
+            // A file `edit` refuses (not UTF-8, or where it cannot write) gets no tag: `[PATH]` and
+            // `LINE|TEXT` rows, as `grep` shows it.
+            if invalid_at.is_none() && resolve(cx, &path.display().to_string()).is_ok() {
                 // An empty set would mean "unrestricted": 0 marks "restricted, nothing shown".
                 let seen = if page.seen.is_empty() && !lines.is_empty() {
                     vec![0]
@@ -606,6 +606,14 @@ impl Tool for Read {
                 if !raw {
                     out.push_str(&hashline::format_header(&shown_path, &tag));
                     out.push('\n');
+                }
+            } else if !raw {
+                out.push_str(&format!("[{shown_path}]\n"));
+                for row in &mut page.rows {
+                    let digits = row.bytes().take_while(u8::is_ascii_digit).count();
+                    if digits > 0 && row.as_bytes().get(digits) == Some(&b':') {
+                        row.replace_range(digits..=digits, "|");
+                    }
                 }
             }
             if lines.is_empty() && page.notices.is_empty() {
