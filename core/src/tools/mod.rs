@@ -242,23 +242,26 @@ pub fn parse<T: DeserializeOwned>(
 }
 
 /// Resolves `path` (relative to `cx.cwd`, or absolute) for `write` and `edit` and rejects anything outside
-/// `cx.cwd` (except the shared USER.md and the skill directories of `skill_dirs`), symlinks included.
+/// `cx.cwd` (except the shared USER.md, the skill directories of `skill_dirs` and `data_dir/mcp`), symlinks
+/// included.
 fn resolve(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
     let (root, real) = absolute(cx, path, false);
     if real.starts_with(&root) {
         return Ok(real);
     }
-    // The shared USER.md and the skill directories (data dir) are editable too. ponytail: the data dir is
-    // derived from the spill dir (`data_dir/tool-outputs/<thread>`, always set by `agent::run`) instead of a
-    // new ToolCx field.
+    // The shared USER.md, the skill directories and the MCP scripts (data dir) are editable too. ponytail:
+    // the data dir is derived from the spill dir (`data_dir/tool-outputs/<thread>`, always set by
+    // `agent::run`) instead of a new ToolCx field.
     if let Some(data_dir) = cx.spill_dir.as_deref().and_then(|d| d.parent()?.parent()) {
         let data_dir =
             ioti_platform::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         if real == crate::persona::user_path(&data_dir) {
             return Ok(real);
         }
+        let mcp = data_dir.join("mcp");
         if skill_dirs(&data_dir, ioti_platform::dirs::home().as_deref())
             .iter()
+            .chain([&mcp])
             .any(|d| {
                 real.starts_with(ioti_platform::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
             })

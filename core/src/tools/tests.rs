@@ -1134,6 +1134,60 @@ async fn the_shared_skills_are_writable_and_editable_from_a_bot_workspace() {
     assert!(out.is_error, "{}", text(&out));
 }
 
+#[tokio::test]
+async fn the_mcp_scripts_are_writable_and_editable_from_a_bot_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("bots/1");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut c = cx(&work);
+    c.spill_dir = Some(dir.path().join("tool-outputs/1"));
+    let out = tool("write")
+        .call(json!({"path": "../../mcp/srv.py", "content": "a\nb\n"}), &c)
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    let file = dir.path().join("mcp/srv.py");
+    let tag = crate::tools::hashline::file_hash(&std::fs::read_to_string(&file).unwrap());
+    let out = tool("edit")
+        .call(
+            json!({"input": format!("[{}#{tag}]\nPUT 2.=2:\n+c\n", file.display())}),
+            &c,
+        )
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nc\n");
+    // The rest of the data dir stays outside.
+    let out = tool("write")
+        .call(json!({"path": "../../config.json", "content": "x"}), &c)
+        .await;
+    assert!(out.is_error, "{}", text(&out));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_in_the_mcp_dir_cannot_escape_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("bots/1");
+    let mcp = dir.path().join("mcp");
+    for d in [&work, &mcp] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("config.json"), mcp.join("link.json")).unwrap();
+    std::os::unix::fs::symlink(dir.path(), mcp.join("up")).unwrap();
+    let mut c = cx(&work);
+    c.spill_dir = Some(dir.path().join("tool-outputs/1"));
+    for path in ["../../mcp/link.json", "../../mcp/up/config.json"] {
+        let out = tool("write")
+            .call(json!({"path": path, "content": "x"}), &c)
+            .await;
+        assert!(out.is_error, "{path}: {}", text(&out));
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
+        "{}"
+    );
+}
+
 #[test]
 fn claude_skills_in_home_are_a_skill_dir() {
     let dirs = super::skill_dirs(Path::new("/d"), Some(Path::new("/h")));
