@@ -89,6 +89,31 @@ pub struct HostCall {
 }
 
 impl HostCall {
+    /// A call from its fields, with no rows set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        core: Arc<Core>,
+        bot_id: i64,
+        thread_id: i64,
+        user_id: String,
+        channel_id: String,
+        guild_id: Option<String>,
+        options: HashMap<String, String>,
+        rest: Rest,
+    ) -> Self {
+        HostCall {
+            core,
+            bot_id,
+            thread_id,
+            user_id,
+            channel_id,
+            guild_id,
+            options,
+            rest,
+            reply_rows: Arc::default(),
+        }
+    }
+
     /// An `Integer` option the person gave.
     pub fn integer(&self, name: &str) -> Option<i64> {
         self.options.get(name)?.parse().ok()
@@ -391,18 +416,17 @@ pub(crate) async fn execute(core: &Arc<Core>, bot_id: i64, run: Run) -> (String,
     match run.what {
         What::Builtin(b, args) => (run_command(core, &cx, b, &args).await, Vec::new()),
         What::Host(c, options) => {
-            let rows: Arc<Mutex<Vec<Component>>> = Arc::default();
-            let call = HostCall {
-                core: core.clone(),
+            let call = HostCall::new(
+                core.clone(),
                 bot_id,
-                thread_id: cx.thread_id,
-                user_id: run.user_id,
-                channel_id: run.channel.id,
-                guild_id: run.channel.group,
+                cx.thread_id,
+                run.user_id,
+                run.channel.id,
+                run.channel.group,
                 options,
-                rest: rest(core, bot_id),
-                reply_rows: rows.clone(),
-            };
+                rest(core, bot_id),
+            );
+            let rows = call.reply_rows.clone();
             match (c.run)(call).await {
                 Ok(text) => (text, std::mem::take(&mut rows.lock().unwrap())),
                 Err(e) => (format!("/{}: {e:#}", c.name), Vec::new()),
