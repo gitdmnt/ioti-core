@@ -1,13 +1,16 @@
 //! OWNER: Discord. What a host command (`HostCall::rest`) does in Discord besides answering its interaction: roles
-//! of members, the members of a guild, a channel's past messages, messages to any channel, and messages with buttons. The presses come back
+//! of members, the members of a guild, the bot's guilds and their channels, a channel's past messages, messages to
+//! any channel, and messages with buttons and select menus. The presses come back
 //! through `add_button_handler` (`commands::press`). `Rest` is cheap to clone and lives on after the command
 //! answered (a timeout that edits the buttons away, a sentence that ends later); `rest` finds it again by bot id.
 
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
+use twilight_model::channel::ChannelType;
 use twilight_model::channel::message::component::{
-    ActionRow, Button as DButton, ButtonStyle as DStyle, Component,
+    ActionRow, Button as DButton, ButtonStyle as DStyle, Component, SelectMenu as DSelect,
+    SelectMenuOption, SelectMenuType,
 };
 use twilight_model::id::marker::{
     ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker,
@@ -49,6 +52,47 @@ pub struct Button {
     pub label: String,
     pub style: ButtonStyle,
     pub disabled: bool,
+}
+
+/// A select menu of text options. `custom_id` is routed as a button's; the chosen values come in `ButtonPress::values`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectMenu {
+    pub custom_id: String,
+    pub placeholder: String,
+    pub options: Vec<SelectOption>,
+    pub disabled: bool,
+}
+
+/// An option of a select menu.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectOption {
+    pub label: String,
+    pub value: String,
+    pub default: bool,
+}
+
+/// One action row of a message: up to five buttons, or one select menu (at most 25 options).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentRow {
+    Buttons(Vec<Button>),
+    Select(SelectMenu),
+}
+
+/// A guild the bot is in, as `Rest::guilds` returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostGuild {
+    pub id: String,
+    pub name: String,
+}
+
+/// A channel of a guild, as `Rest::channels` returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostChannel {
+    pub id: String,
+    pub name: String,
+    pub text: bool,
+    pub position: i32,
+    pub parent_id: Option<String>,
 }
 
 /// A message of a channel, as `Rest::messages` returns it.
@@ -95,13 +139,18 @@ fn snowflake<M>(s: &str) -> anyhow::Result<Id<M>> {
         .ok_or_else(|| anyhow::anyhow!("`{s}` is not a Discord id"))
 }
 
-/// One action row of at most five buttons.
-pub(crate) fn components(buttons: &[Button]) -> anyhow::Result<Vec<Component>> {
-    anyhow::ensure!(buttons.len() <= 5, "a row holds at most 5 buttons");
-    if buttons.is_empty() {
-        return Ok(Vec::new());
-    }
-    let row = buttons.iter().map(|b| {
+/// One action row of the buttons, or none for no button.
+pub(crate) fn buttons_row(buttons: &[Button]) -> Vec<ComponentRow> {
+    (!buttons.is_empty())
+        .then(|| ComponentRow::Buttons(buttons.to_vec()))
+        .into_iter()
+        .collect()
+}
+
+/// Discord's action rows of the rows (at most five).
+pub(crate) fn rows(rows: &[ComponentRow]) -> anyhow::Result<Vec<Component>> {
+    anyhow::ensure!(rows.len() <= 5, "a message holds at most 5 rows");
+    let button = |b: &Button| {
         Component::Button(DButton {
             custom_id: Some(b.custom_id.clone()),
             disabled: b.disabled,
@@ -117,11 +166,49 @@ pub(crate) fn components(buttons: &[Button]) -> anyhow::Result<Vec<Component>> {
             },
             url: None,
         })
-    });
-    Ok(vec![Component::ActionRow(ActionRow {
-        components: row.collect(),
-        id: None,
-    })])
+    };
+    let row = |r: &ComponentRow| {
+        let components = match r {
+            ComponentRow::Buttons(b) => {
+                anyhow::ensure!((1..=5).contains(&b.len()), "a row holds 1 to 5 buttons");
+                b.iter().map(button).collect()
+            }
+            ComponentRow::Select(s) => {
+                anyhow::ensure!(
+                    (1..=25).contains(&s.options.len()),
+                    "a select menu holds 1 to 25 options"
+                );
+                vec![Component::SelectMenu(DSelect {
+                    channel_types: None,
+                    custom_id: s.custom_id.clone(),
+                    default_values: None,
+                    disabled: s.disabled,
+                    id: None,
+                    kind: SelectMenuType::Text,
+                    max_values: None,
+                    min_values: None,
+                    options: Some(
+                        (s.options.iter())
+                            .map(|o| SelectMenuOption {
+                                default: o.default,
+                                description: None,
+                                emoji: None,
+                                label: o.label.clone(),
+                                value: o.value.clone(),
+                            })
+                            .collect(),
+                    ),
+                    placeholder: (!s.placeholder.is_empty()).then(|| s.placeholder.clone()),
+                    required: None,
+                })]
+            }
+        };
+        Ok(Component::ActionRow(ActionRow {
+            components,
+            id: None,
+        }))
+    };
+    rows.iter().map(row).collect()
 }
 
 impl Rest {
@@ -246,6 +333,60 @@ impl Rest {
         last.ok_or_else(|| anyhow::anyhow!("nothing to send"))
     }
 
+    /// All the guilds the bot is in.
+    pub async fn guilds(&self) -> anyhow::Result<Vec<HostGuild>> {
+        let live = self.live()?;
+        let http = &live.http;
+        let mut all = Vec::new();
+        loop {
+            let after = all
+                .last()
+                .map(|g: &HostGuild| snowflake(&g.id))
+                .transpose()?;
+            let page = retry(|| {
+                let req = http.current_user_guilds().limit(200);
+                match after {
+                    Some(a) => req.after(a),
+                    None => req,
+                }
+            })
+            .await?
+            .models()
+            .await?;
+            let full = page.len() == 200;
+            all.extend(page.into_iter().map(|g| HostGuild {
+                id: g.id.to_string(),
+                name: g.name,
+            }));
+            if !full {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// The channels of the guild, categories and voice channels included.
+    pub async fn channels(&self, guild: &str) -> anyhow::Result<Vec<HostChannel>> {
+        let live = self.live()?;
+        let g: Id<GuildMarker> = snowflake(guild)?;
+        let list = retry(|| live.http.guild_channels(g))
+            .await?
+            .models()
+            .await?;
+        Ok(list
+            .into_iter()
+            .map(|c| HostChannel {
+                id: c.id.to_string(),
+                name: c.name.unwrap_or_default(),
+                text: matches!(
+                    c.kind,
+                    ChannelType::GuildText | ChannelType::GuildAnnouncement
+                ),
+                position: c.position.unwrap_or_default(),
+                parent_id: c.parent_id.map(|p| p.to_string()),
+            })
+            .collect())
+    }
+
     /// Sends one message with a row of buttons (`text` at most 2,000 characters). Returns its id.
     pub async fn send_buttons(
         &self,
@@ -253,15 +394,26 @@ impl Rest {
         text: &str,
         buttons: &[Button],
     ) -> anyhow::Result<String> {
+        self.send_components(channel, text, &buttons_row(buttons))
+            .await
+    }
+
+    /// Sends one message with rows of buttons and select menus (`text` at most 2,000 characters). Returns its id.
+    pub async fn send_components(
+        &self,
+        channel: &str,
+        text: &str,
+        rows: &[ComponentRow],
+    ) -> anyhow::Result<String> {
         let live = self.live()?;
         let ch: Id<ChannelMarker> = snowflake(channel)?;
-        let row = components(buttons)?;
+        let rows = self::rows(rows)?;
         let none = AllowedMentions::default();
         let m = retry(|| {
             (live.http.create_message(ch))
                 .allowed_mentions(Some(&none))
                 .content(text)
-                .components(&row)
+                .components(&rows)
         })
         .await?
         .model()
@@ -278,17 +430,30 @@ impl Rest {
         text: Option<&str>,
         buttons: Option<&[Button]>,
     ) -> anyhow::Result<()> {
+        let rows = buttons.map(buttons_row);
+        self.edit_components(channel, message, text, rows.as_deref())
+            .await
+    }
+
+    /// Edits a message of the bot as `edit` does, with rows of buttons and select menus.
+    pub async fn edit_components(
+        &self,
+        channel: &str,
+        message: &str,
+        text: Option<&str>,
+        rows: Option<&[ComponentRow]>,
+    ) -> anyhow::Result<()> {
         let live = self.live()?;
         let (ch, msg): (Id<ChannelMarker>, Id<MessageMarker>) =
             (snowflake(channel)?, snowflake(message)?);
-        let row = buttons.map(components).transpose()?;
+        let rows = rows.map(self::rows).transpose()?;
         let none = AllowedMentions::default();
         retry(|| {
             let mut req = (live.http.update_message(ch, msg)).allowed_mentions(Some(&none));
             if let Some(t) = text {
                 req = req.content(Some(t));
             }
-            if let Some(r) = &row {
+            if let Some(r) = &rows {
                 req = req.components(Some(r));
             }
             req
@@ -298,7 +463,7 @@ impl Rest {
     }
 }
 
-/// A press of a button the host sent, after the same check as a command's (`allowed`).
+/// A press of a button or a choice in a select menu the host sent, after the same check as a command's (`allowed`).
 pub struct ButtonPress {
     pub core: Arc<Core>,
     pub bot_id: i64,
@@ -310,6 +475,7 @@ pub struct ButtonPress {
     pub message_id: String,
     pub message_text: String,
     pub custom_id: String,
+    pub values: Vec<String>,
 }
 
 /// What a press answers (Discord waits three seconds for it: do slow work after `Ignore`, through `rest`).
@@ -322,6 +488,11 @@ pub enum ButtonReply {
     Update {
         text: Option<String>,
         buttons: Option<Vec<Button>>,
+    },
+    /// `Update` with rows of buttons and select menus.
+    UpdateRows {
+        text: Option<String>,
+        rows: Option<Vec<ComponentRow>>,
     },
     /// A note only the presser sees.
     Private(String),

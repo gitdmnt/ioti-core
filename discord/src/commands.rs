@@ -21,6 +21,7 @@ use twilight_model::application::interaction::application_command::{
 };
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::channel::message::MessageFlags;
+use twilight_model::channel::message::component::Component;
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
@@ -84,12 +85,19 @@ pub struct HostCall {
     pub options: HashMap<String, String>,
     /// Discord, for what the command does besides answering (roles, past messages, other channels, buttons).
     pub rest: Rest,
+    reply_rows: Arc<Mutex<Vec<Component>>>,
 }
 
 impl HostCall {
     /// An `Integer` option the person gave.
     pub fn integer(&self, name: &str) -> Option<i64> {
         self.options.get(name)?.parse().ok()
+    }
+
+    /// Puts rows of buttons and select menus under the command's answer.
+    pub fn set_components(&self, rows: &[ComponentRow]) -> anyhow::Result<()> {
+        *self.reply_rows.lock().unwrap() = rest::rows(rows)?;
+        Ok(())
     }
 }
 
@@ -373,16 +381,17 @@ pub(crate) fn plan(
     })
 }
 
-/// Runs it and returns the answer text.
-pub(crate) async fn execute(core: &Arc<Core>, bot_id: i64, run: Run) -> String {
+/// Runs it and returns the answer text with the rows to put under it.
+pub(crate) async fn execute(core: &Arc<Core>, bot_id: i64, run: Run) -> (String, Vec<Component>) {
     let cx = command_cx(core, bot_id, NAME, (!run.main).then_some(&run.channel));
     let cx: CommandCx = match cx {
         Ok(cx) => cx,
-        Err(e) => return format!("{e:#}"),
+        Err(e) => return (format!("{e:#}"), Vec::new()),
     };
     match run.what {
-        What::Builtin(b, args) => run_command(core, &cx, b, &args).await,
+        What::Builtin(b, args) => (run_command(core, &cx, b, &args).await, Vec::new()),
         What::Host(c, options) => {
+            let rows: Arc<Mutex<Vec<Component>>> = Arc::default();
             let call = HostCall {
                 core: core.clone(),
                 bot_id,
@@ -392,10 +401,11 @@ pub(crate) async fn execute(core: &Arc<Core>, bot_id: i64, run: Run) -> String {
                 guild_id: run.channel.group,
                 options,
                 rest: rest(core, bot_id),
+                reply_rows: rows.clone(),
             };
             match (c.run)(call).await {
-                Ok(text) => text,
-                Err(e) => format!("/{}: {e:#}", c.name),
+                Ok(text) => (text, std::mem::take(&mut rows.lock().unwrap())),
+                Err(e) => (format!("/{}: {e:#}", c.name), Vec::new()),
             }
         }
     }
@@ -471,6 +481,25 @@ async fn press(core: Arc<Core>, live: Arc<Live>, i: Interaction) {
                 message_id: (i.message.as_ref()).map_or_else(String::new, |m| m.id.to_string()),
                 message_text: (i.message.as_ref()).map_or_else(String::new, |m| m.content.clone()),
                 custom_id: data.custom_id.clone(),
+                values: data.values.clone(),
+            };
+            let update = |text, rows: Option<Vec<ComponentRow>>| {
+                let components = match rows.as_deref().map(rest::rows).transpose() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!("discord bot {} components: {e:#}", live.bot_id);
+                        None
+                    }
+                };
+                InteractionResponse {
+                    kind: InteractionResponseType::UpdateMessage,
+                    data: Some(InteractionResponseData {
+                        allowed_mentions: Some(AllowedMentions::default()),
+                        content: text,
+                        components,
+                        ..Default::default()
+                    }),
+                }
             };
             match handler(press).await {
                 Ok(ButtonReply::Ignore) => InteractionResponse {
@@ -479,23 +508,9 @@ async fn press(core: Arc<Core>, live: Arc<Live>, i: Interaction) {
                 },
                 Ok(ButtonReply::Private(text)) => private(text),
                 Ok(ButtonReply::Update { text, buttons }) => {
-                    let components = match buttons.as_deref().map(rest::components).transpose() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::warn!("discord bot {} buttons: {e:#}", live.bot_id);
-                            None
-                        }
-                    };
-                    InteractionResponse {
-                        kind: InteractionResponseType::UpdateMessage,
-                        data: Some(InteractionResponseData {
-                            allowed_mentions: Some(AllowedMentions::default()),
-                            content: text,
-                            components,
-                            ..Default::default()
-                        }),
-                    }
+                    update(text, buttons.as_deref().map(rest::buttons_row))
                 }
+                Ok(ButtonReply::UpdateRows { text, rows }) => update(text, rows),
                 Err(e) => private(format!("{e:#}")),
             }
         }
@@ -541,22 +556,26 @@ pub(crate) async fn interaction(core: Arc<Core>, live: Arc<Live>, i: Interaction
         tracing::warn!("discord bot {} interaction: {e:#}", live.bot_id);
         return;
     }
-    let text = execute(&core, live.bot_id, run).await;
+    let (text, rows) = execute(&core, live.bot_id, run).await;
     let parts = match split::split(&text, split::LIMIT) {
         p if p.is_empty() => vec!["-".to_string()],
         p => p,
     };
     let none = AllowedMentions::default();
+    let last = parts.len() - 1;
     for (n, part) in parts.iter().enumerate() {
+        let rows: &[Component] = if n == last { &rows } else { &[] };
         let sent = if n == 0 {
             (api.update_response(&i.token))
                 .content(Some(part))
+                .components(Some(rows))
                 .allowed_mentions(Some(&none))
                 .await
                 .map(drop)
         } else {
             (api.create_followup(&i.token))
                 .content(part)
+                .components(rows)
                 .allowed_mentions(Some(&none))
                 .await
                 .map(drop)

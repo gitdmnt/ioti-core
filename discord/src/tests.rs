@@ -693,7 +693,7 @@ async fn answer(
     roles: &[i64],
 ) -> Option<String> {
     match commands::plan(core, cfg, 1, i, roles) {
-        commands::Plan::Run(run) => Some(commands::execute(core, 1, run).await),
+        commands::Plan::Run(run) => Some(commands::execute(core, 1, run).await.0),
         _ => None,
     }
 }
@@ -774,7 +774,7 @@ async fn a_command_runs_in_the_conversation_of_its_channel() {
     assert_eq!(run.channel.group.as_deref(), Some("3"));
     assert_eq!(run.channel.name, "#general");
     assert!(!run.main);
-    let text = commands::execute(&core, 1, run).await;
+    let (text, _) = commands::execute(&core, 1, run).await;
     assert!(!text.starts_with("/tool:"), "{text}");
     let dm = interaction_json(7, None, "tool", serde_json::json!([]));
     let commands::Plan::Run(run) = commands::plan(&core, &cfg, 1, &dm, &[ROLE as i64]) else {
@@ -991,7 +991,22 @@ fn api_reply(path: &str) -> String {
             id == 8
         )
     };
-    if path.contains("/roles/") {
+    let guild = |id: u64| {
+        format!(
+            r#"{{"id":"{id}","name":"g{id}","icon":null,"owner":false,"permissions":"0","features":[]}}"#
+        )
+    };
+    if path.contains("/guilds?") {
+        let ids: Vec<u64> = if path.contains("after=") {
+            vec![1000]
+        } else {
+            (1..=200).collect()
+        };
+        let all: Vec<String> = ids.into_iter().map(guild).collect();
+        format!("[{}]", all.join(","))
+    } else if path.ends_with("/guilds/3/channels") {
+        r#"[{"id":"40","type":4,"name":"cat","position":0},{"id":"50","type":0,"name":"general","position":1,"parent_id":"40"},{"id":"60","type":2,"name":"voice","position":2}]"#.into()
+    } else if path.contains("/roles/") {
         String::new()
     } else if path.contains("/members?") {
         format!("[{},{}]", member(7, r#""11","12""#), member(8, ""))
@@ -1307,6 +1322,182 @@ async fn a_button_press_reaches_its_handler_and_the_reply_rewrites_the_message()
     assert!(log[2].contains(r#""type":6"#), "{}", log[2]);
     assert!(log[3].contains(r#""type":4"#) && log[3].contains(r#""flags":64"#));
     assert!(log[4].contains(r#""flags":64"#));
+}
+
+/// The bot's guilds past one page of 200 and a guild's channels.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_lists_the_guilds_and_a_guilds_channels() {
+    let (core, _dir) = core();
+    let (_l, log) = with_api(&core).await;
+    let r = rest(&core, 1);
+    let guilds = r.guilds().await.unwrap();
+    assert_eq!(guilds.len(), 201);
+    assert_eq!(
+        guilds[0],
+        HostGuild {
+            id: "1".into(),
+            name: "g1".into()
+        }
+    );
+    assert_eq!(guilds[200].id, "1000");
+    let channels = r.channels("3").await.unwrap();
+    assert_eq!(
+        channels[1],
+        HostChannel {
+            id: "50".into(),
+            name: "general".into(),
+            text: true,
+            position: 1,
+            parent_id: Some("40".into()),
+        }
+    );
+    assert!(!channels[0].text && !channels[2].text);
+    assert!(r.channels("x").await.is_err(), "not an id");
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.len(), 3);
+    assert!(
+        log[0].contains("/guilds?") && log[0].contains("limit=200") && !log[0].contains("after="),
+        "{}",
+        log[0]
+    );
+    assert!(log[1].contains("after=200"), "{}", log[1]);
+    assert!(
+        log[2].starts_with("GET /api/v10/guilds/3/channels"),
+        "{}",
+        log[2]
+    );
+}
+
+fn picker() -> Vec<ComponentRow> {
+    vec![
+        ComponentRow::Select(SelectMenu {
+            custom_id: "ch:pick".into(),
+            placeholder: "Pick".into(),
+            options: vec![SelectOption {
+                label: "#general".into(),
+                value: "50".into(),
+                default: true,
+            }],
+            ..Default::default()
+        }),
+        ComponentRow::Buttons(vec![Button {
+            custom_id: "ch:page:2".into(),
+            label: "Next".into(),
+            ..Default::default()
+        }]),
+    ]
+}
+
+/// A select menu row and a button row go out together, and rows Discord refuses never leave.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_sends_and_edits_a_select_menu_beside_a_button_row() {
+    let (core, _dir) = core();
+    let (_l, log) = with_api(&core).await;
+    let r = rest(&core, 1);
+    let id = r.send_components("60", "pick", &picker()).await.unwrap();
+    r.edit_components("60", &id, Some("page 2"), Some(&picker()))
+        .await
+        .unwrap();
+    let six = vec![picker()[1].clone(); 6];
+    assert!(r.send_components("60", "x", &six).await.is_err());
+    let mut many = picker();
+    let ComponentRow::Select(s) = &mut many[0] else {
+        unreachable!()
+    };
+    s.options = vec![s.options[0].clone(); 26];
+    assert!(r.send_components("60", "x", &many).await.is_err());
+    let empty = [ComponentRow::Buttons(vec![])];
+    assert!(r.send_components("60", "x", &empty).await.is_err());
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.len(), 2);
+    let body = |l: &str| -> serde_json::Value {
+        serde_json::from_str(l.splitn(3, ' ').nth(2).unwrap()).unwrap()
+    };
+    assert!(log[0].starts_with("POST /api/v10/channels/60/messages"));
+    assert!(log[1].starts_with("PATCH /api/v10/channels/60/messages/31"));
+    for l in &log {
+        let rows = &body(l)["components"];
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{l}");
+        let select = &rows[0]["components"][0];
+        assert_eq!(select["type"], 3);
+        assert_eq!(select["custom_id"], "ch:pick");
+        assert_eq!(select["placeholder"], "Pick");
+        assert_eq!(select["options"][0]["value"], "50");
+        assert_eq!(select["options"][0]["default"], true);
+        assert_eq!(rows[1]["components"][0]["custom_id"], "ch:page:2");
+    }
+}
+
+/// A choice in a select menu reaches the button handler with its values, and its reply rewrites the rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_select_menu_choice_reaches_its_handler_with_the_values() {
+    let (core, _dir) = core();
+    let (l, log) = with_api(&core).await;
+    edit(&core, CONFIG_KEY, 1, |c| *c = Some(role_cfg())).unwrap();
+    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let s = seen.clone();
+    add_button_handler(
+        &core,
+        "ch",
+        Arc::new(move |p: ButtonPress| {
+            s.lock().unwrap().push(p.values.clone());
+            Box::pin(async move {
+                Ok(ButtonReply::UpdateRows {
+                    text: Some("chosen".into()),
+                    rows: Some(picker()),
+                })
+            })
+        }),
+    );
+    let mut i = serde_json::to_value(press_json(7, &[ROLE], "ch:pick")).unwrap();
+    i["data"] = serde_json::json!({"custom_id": "ch:pick", "component_type": 3, "values": ["50"]});
+    commands::interaction(core.clone(), l.clone(), serde_json::from_value(i).unwrap()).await;
+    commands::interaction(core.clone(), l.clone(), press_json(7, &[ROLE], "ch:page:2")).await;
+    assert_eq!(*seen.lock().unwrap(), [vec!["50".to_string()], vec![]]);
+    let log = log.lock().unwrap().clone();
+    assert!(
+        log[0].contains(r#""type":7"#)
+            && log[0].contains("chosen")
+            && log[0].contains(r#""custom_id":"ch:pick""#)
+            && log[0].contains(r#""custom_id":"ch:page:2""#),
+        "{}",
+        log[0]
+    );
+}
+
+/// Rows a host command sets come under its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_commands_answer_carries_the_rows_it_set() {
+    let (core, _dir) = core();
+    let (l, log) = with_api(&core).await;
+    edit(&core, CONFIG_KEY, 1, |c| *c = Some(role_cfg())).unwrap();
+    add_command(
+        &core,
+        HostCommand {
+            name: "channel".into(),
+            description: "d".into(),
+            options: Vec::new(),
+            run: Arc::new(|call: HostCall| {
+                Box::pin(async move {
+                    call.set_components(&picker())?;
+                    Ok("pick a channel".into())
+                })
+            }),
+        },
+    )
+    .unwrap();
+    let i = interaction_json(7, Some((3, &[ROLE])), "channel", serde_json::json!([]));
+    commands::interaction(core.clone(), l.clone(), i).await;
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.len(), 2);
+    assert!(log[0].contains(r#""type":5"#), "{}", log[0]);
+    assert!(
+        log[1].starts_with("PATCH /api/v10/webhooks/900/tok/messages/@original")
+            && log[1].contains("pick a channel")
+            && log[1].contains(r#""custom_id":"ch:pick""#),
+        "{}",
+        log[1]
+    );
 }
 
 #[test]
