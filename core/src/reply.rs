@@ -193,7 +193,7 @@ struct Collect<'a> {
 }
 
 impl Collect<'_> {
-    /// The index of the image at `real`, reading it the first time.
+    /// The index of the image or WAV audio at `real`, reading it the first time.
     fn add(&mut self, real: &Path) -> Option<usize> {
         if let Some(i) = self.keys.iter().position(|(p, _)| p == real) {
             return Some(i);
@@ -205,14 +205,20 @@ impl Collect<'_> {
             return None;
         }
         let data = std::fs::read(real).ok()?;
-        let mime = ioti_router::sniff_image(&data)?;
+        let (ext, fallback) = match ioti_router::sniff_image(&data) {
+            Some(mime) => (image_ext_of(mime), "image"),
+            None if is_wav(&data) => ("wav", "audio"),
+            None => return None,
+        };
         let hash: [u8; 32] = sha2::Sha256::digest(&data).into();
         if let Some(i) = self.keys.iter().position(|(_, h)| *h == hash) {
             return Some(i);
         }
-        let ext = image_ext_of(mime);
-        let stem = real.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-        let name = self.unique_name(stem, ext, "image");
+        let stem = real
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fallback);
+        let name = self.unique_name(stem, ext, fallback);
         self.keys.push((real.to_path_buf(), hash));
         self.images.push(Image { name, data });
         Some(self.images.len() - 1)
@@ -285,6 +291,11 @@ pub fn image_ext_of(mime: &str) -> &'static str {
         "image/webp" => "webp",
         _ => "png",
     }
+}
+
+/// Whether `data` starts with a RIFF WAVE header.
+fn is_wav(data: &[u8]) -> bool {
+    data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE"
 }
 
 /// Prepares a channel reply with allowed images and without expanding embeds.
@@ -536,6 +547,35 @@ mod tests {
         let r = prepare(&text, &[], &roots, Lang::En);
         assert!(r.images.is_empty(), "{:?}", r.images.len());
         assert_eq!(r.text, text);
+    }
+
+    /// A minimal RIFF WAVE header with `seed` as its only data byte.
+    fn wav(seed: u8) -> Vec<u8> {
+        let mut out = b"RIFF\x05\0\0\0WAVE".to_vec();
+        out.push(seed);
+        out
+    }
+
+    #[test]
+    fn allowed_wav_files_become_attachments_in_both_replies() {
+        let (dir, roots) = setup();
+        std::fs::write(roots.cwd.join("voice.wav"), wav(1)).unwrap();
+        std::fs::write(roots.cwd.join("fake.wav"), "not audio").unwrap();
+        std::fs::write(dir.path().join("secret.wav"), wav(2)).unwrap();
+        let text = format!(
+            "![声](voice.wav) ![偽](fake.wav) ![秘密]({}) ![親](../../secret.wav)",
+            dir.path().join("secret.wav").display()
+        );
+        for r in [
+            prepare(&text, &[], &roots, Lang::En),
+            prepare_public(&text, &[], &roots, Lang::En),
+        ] {
+            let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(names, ["voice.wav"]);
+            assert_eq!(r.images[0].data, wav(1));
+            assert_eq!(marks(&r.text), [0]);
+            assert!(unmark(&r.text).contains("![偽](fake.wav)"));
+        }
     }
 
     fn generate_result(paths: &[&Path], copy: &Path, is_error: bool) -> Message {

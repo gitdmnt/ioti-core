@@ -289,12 +289,17 @@ mod tests {
     }
 
     #[test]
-    fn html_files_pass_fitting_unchanged() {
+    fn html_and_wav_files_pass_fitting_unchanged() {
         let html = File {
             name: "report.html".into(),
             data: b"<p>r</p>".to_vec(),
         };
         assert_eq!(fitted(vec![html.clone()]), [Some(html)]);
+        let wav = File {
+            name: "voice.wav".into(),
+            data: b"RIFF\x04\0\0\0WAVE".to_vec(),
+        };
+        assert_eq!(fitted(vec![wav.clone()]), [Some(wav)]);
     }
 
     #[test]
