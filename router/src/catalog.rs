@@ -199,7 +199,8 @@ pub const QUOTA_PROVIDER: &str = "antigravity-cli";
 ///
 /// When providers price the id differently, the `google` row wins (the model's maker, so the list price
 /// the others resell); otherwise the cheapest by input then output rate, then provider name, so the
-/// choice is fixed. Rows priced 0 for both input and output are free tiers, not prices, and are skipped.
+/// choice is fixed. Rows priced 0 for both input and output are free tiers, not prices, and are skipped,
+/// and so are the `QUOTA_PROVIDER`'s own rows.
 pub fn equivalent_cost(provider: &str, id: &str, prompt_tokens: u64) -> Option<crate::ModelCost> {
     static BY_ID: std::sync::LazyLock<HashMap<String, (crate::ModelCost, Option<LongContext>)>> =
         std::sync::LazyLock::new(|| {
@@ -214,7 +215,9 @@ pub fn equivalent_cost(provider: &str, id: &str, prompt_tokens: u64) -> Option<c
                 )
             };
             for row in rows {
-                if row.model.cost.input <= 0.0 && row.model.cost.output <= 0.0 {
+                if row.model.provider == QUOTA_PROVIDER
+                    || row.model.cost.input <= 0.0 && row.model.cost.output <= 0.0
+                {
                     continue;
                 }
                 let bare = row
@@ -298,7 +301,6 @@ impl Catalog {
             bundled.push(row.model);
         }
         bundled.extend(crate::wire::systemone::models());
-        bundled.extend(crate::antigravity_cli::models());
         let custom = match std::fs::read(custom_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse custom models {}", custom_path.display()))?,
@@ -610,7 +612,6 @@ mod tests {
                 9.0,
                 0.4,
             ),
-            ("openrouter/google/gemini-2.5-pro", 2.5, 15.0, 0.25),
             ("openrouter/google/gemini-2.5-pro-preview", 2.5, 15.0, 0.25),
             ("openrouter/google/gemini-3.1-pro-preview", 4.0, 18.0, 0.4),
             (

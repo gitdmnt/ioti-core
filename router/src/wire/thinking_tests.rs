@@ -51,7 +51,6 @@ fn body(c: &Catalog, r: &str, effort: Option<Effort>) -> Value {
         }
         "google-generative-ai" | "google-vertex" => google::body(&m, &compat, &ctx(), &o),
         "ollama-chat" => ollama::body(&m, &compat, &ctx(), &o),
-        "google-gemini-cli" => crate::gemini_cli::build_request(&m, &compat, &ctx(), &o, "p"),
         api => panic!("no body for {api}"),
     }
 }
@@ -195,8 +194,9 @@ fn vertex_claude_sends_no_effort() {
         json!({"type": "adaptive", "display": "summarized"})
     );
     assert!(b.get("output_config").is_none());
-    // Budget-effort Opus 4.5 keeps its budget, without the level.
-    let b = vertex("google-vertex/claude-opus-4-5@20251101", High);
+    // Budget-effort Opus 4.5 keeps its budget, without the level (Vertex lists no Opus 4.5 since omp 19.7,
+    // so the Anthropic row goes through the Vertex body).
+    let b = vertex("anthropic/claude-opus-4-5", High);
     assert_eq!(b["thinking"]["type"], "enabled");
     assert!(b.get("output_config").is_none());
 }
@@ -430,26 +430,6 @@ fn google_level_and_budget() {
 }
 
 #[test]
-fn antigravity_routes_levels_to_their_ids() {
-    let c = catalog();
-    let b = body(&c, "google-antigravity/gemini-3-pro", Some(High));
-    assert_eq!(b["model"], "gemini-3-pro-high");
-    assert_eq!(
-        b["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-        "HIGH"
-    );
-    // Antigravity's catalog budgets.
-    let b = body(&c, "google-antigravity/gemini-3.1-pro", Some(Low));
-    assert_eq!(b["model"], "gemini-3.1-pro-low");
-    assert_eq!(
-        b["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-        1001
-    );
-    let b = body(&c, "google-antigravity/gemini-3-pro", None);
-    assert_eq!(b["model"], "gemini-3-pro");
-}
-
-#[test]
 fn ollama_think_levels() {
     let c = catalog();
     assert_eq!(
@@ -578,7 +558,7 @@ fn completions_off() {
     );
     // The host switches.
     only(
-        &off("aiand/qwen/qwen3.6-27b"),
+        &off("aiand/qwen/qwen3.8-27b"),
         "enable_thinking",
         json!(false),
     );
@@ -685,25 +665,6 @@ fn google_off() {
     assert_eq!(
         config("google/gemini-2.5-pro"),
         Some(json!({"includeThoughts": true, "thinkingBudget": 128}))
-    );
-}
-
-#[test]
-fn antigravity_off() {
-    let c = catalog();
-    let b = body(&c, "google-antigravity/claude-sonnet-4-5", Some(Off));
-    assert_eq!(b["model"], "claude-sonnet-4-5");
-    // Antigravity Gemini 3 re-applies its default without a config: explicit MINIMAL, `off` id.
-    let b = body(&c, "google-antigravity/gemini-3-pro", Some(Off));
-    assert_eq!(b["model"], "gemini-3-pro-low");
-    assert_eq!(
-        b["request"]["generationConfig"]["thinkingConfig"],
-        json!({"includeThoughts": false, "thinkingLevel": "MINIMAL"})
-    );
-    let b = body(&c, "google-antigravity/gemini-3.1-pro", Some(Off));
-    assert_eq!(
-        b["request"]["generationConfig"]["thinkingConfig"],
-        json!({"includeThoughts": false, "thinkingBudget": 0})
     );
 }
 
@@ -855,7 +816,8 @@ fn claude5_thinking_binding() {
         assert!(b["thinking"].get("block_binding").is_none(), "{r}");
         assert!(body(&c, r, Some(Off)).get("thinking").is_none(), "{r}");
     }
-    // Vertex: the Fable lines bind, the others do not; the effort field stays dropped there.
+    // Vertex takes no binding controls (omp 19.7), not even on the Fable lines; the effort field stays
+    // dropped there.
     let vertex = |r: &str, e: Option<Effort>| {
         let (m, compat) = row(&c, r);
         anthropic::body(&m, &compat, &ctx(), &opts(e), true)
@@ -863,13 +825,9 @@ fn claude5_thinking_binding() {
     let b = vertex("google-vertex/claude-fable-5-1@default", Some(Low));
     assert_eq!(
         b["thinking"],
-        json!({"type": "adaptive", "display": "summarized", "block_binding": bind})
+        json!({"type": "adaptive", "display": "summarized"})
     );
     assert!(b.get("output_config").is_none());
-    assert_eq!(
-        vertex("google-vertex/claude-fable-5-2@default", Some(Off))["thinking"],
-        json!({"type": "adaptive", "block_binding": bind})
-    );
     assert!(
         vertex("google-vertex/claude-opus-5-5@default", Some(Off))
             .get("thinking")
@@ -900,8 +858,10 @@ fn thinking_binding_beta_rides_with_the_binding() {
     let mut headers = BTreeMap::new();
     anthropic::add_binding_beta(&mut b, &mut headers, false);
     assert_eq!(headers["anthropic-beta"], beta);
-    // Vertex rawPredict refuses the header: the beta goes in the body.
-    let (m, compat) = row(&c, "google-vertex/claude-fable-5-1@default");
+    // Vertex rawPredict refuses the header: the beta goes in the body. The catalog binds no Vertex row
+    // since omp 19.7, so the binding is set here.
+    let (m, mut compat) = row(&c, "google-vertex/claude-fable-5-1@default");
+    compat.prefix_binding = true;
     let mut b = anthropic::body(&m, &compat, &ctx(), &opts(Some(Off)), true);
     let mut headers = BTreeMap::new();
     anthropic::add_binding_beta(&mut b, &mut headers, true);

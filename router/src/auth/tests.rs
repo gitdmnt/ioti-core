@@ -59,25 +59,6 @@ fn codex_authorize_url() {
 }
 
 #[test]
-fn google_authorize_url() {
-    let pkce = oauth::pkce();
-    let q = query(&google::authorize_url(
-        &google::CLIENT,
-        &pkce,
-        "st",
-        "http://127.0.0.1:51121/oauth-callback",
-    ));
-    assert!(q["client_id"].starts_with("1071006060591-"));
-    assert_eq!(q["access_type"], "offline");
-    assert_eq!(q["prompt"], "consent");
-    assert_eq!(q["code_challenge"], pkce.challenge);
-    assert!(q["scope"].contains("auth/cclog"));
-    assert!(
-        oauth::b64decode("R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY=").starts_with("GOCSPX-")
-    );
-}
-
-#[test]
 fn copilot_domains_and_base_urls() {
     assert_eq!(copilot::normalize_domain("").unwrap(), None);
     assert_eq!(
@@ -411,46 +392,6 @@ async fn refresh_failure_names_provider_and_fix() {
 }
 
 #[tokio::test]
-async fn google_refresh_keeps_refresh_token_and_project() {
-    let (base, log) = serve(json_handler(|_| {
-        (
-            200,
-            json!({ "access_token": "g2", "expires_in": 3599 }).to_string(),
-        )
-    }))
-    .await;
-    let mut store = AuthStore::in_memory().with_env(&[]);
-    store.net.redirect("https://oauth2.googleapis.com", &base);
-    store.insert_oauth(
-        "google-antigravity",
-        OAuthCred {
-            project_id: Some("proj-1".into()),
-            ..expired("g-refresh")
-        },
-    );
-    let a = store
-        .resolve(&model(
-            "google-antigravity",
-            "gemini-3-pro",
-            "https://daily-cloudcode-pa.googleapis.com",
-        ))
-        .await
-        .unwrap();
-    assert_eq!(a.bearer.as_deref(), Some("g2"));
-    assert_eq!(a.project_id.as_deref(), Some("proj-1"));
-    assert!(a.headers["User-Agent"].starts_with("antigravity/"));
-    let cred = store.oauth_cred("google-antigravity").unwrap();
-    assert_eq!(cred.refresh, "g-refresh");
-    let body = &log.lock().unwrap()[0].body;
-    assert!(
-        body.contains("grant_type=refresh_token")
-            && body.contains("client_id=1071006060591-")
-            && body.contains("client_secret=GOCSPX-"),
-        "{body}"
-    );
-}
-
-#[tokio::test]
 async fn secrets_live_in_keychain_not_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("credentials.json");
@@ -599,48 +540,37 @@ fn file_backend_keeps_secrets_in_file_and_drops_stripped_entries() {
 }
 
 #[test]
-fn retired_gemini_cli_credentials_are_ignored() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("credentials.json");
-    let old = json!({
-        "api_keys": { "google-gemini-cli": "ya29.pasted" },
-        "oauth": {
-            "google-gemini-cli": { "access": "g-acc", "refresh": "g-ref", "expires": 1, "project_id": "proj-1" },
-            "anthropic": { "access": "a", "refresh": "r", "expires": 1 },
-        },
-    });
+fn retired_provider_credentials_are_ignored() {
+    for retired in ["google-gemini-cli", "google-antigravity"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let old = json!({
+            "api_keys": { retired: "ya29.pasted" },
+            "oauth": {
+                retired: { "access": "g-acc", "refresh": "g-ref", "expires": 1, "project_id": "proj-1" },
+                "anthropic": { "access": "a", "refresh": "r", "expires": 1 },
+            },
+        });
 
-    // File backend: loads, ignores the Gemini CLI entries, and the next save drops them.
-    std::fs::write(&path, old.to_string()).unwrap();
-    let store = AuthStore::open_with(&path, None).unwrap().with_env(&[]);
-    assert!(
-        store
-            .status()
-            .iter()
-            .all(|s| s.provider != "google-gemini-cli")
-    );
-    assert!(store.oauth_cred("google-gemini-cli").is_none());
-    assert!(store.oauth_cred("anthropic").is_some());
-    store.set_api_key("xai", "xai-key").unwrap();
-    let file = std::fs::read_to_string(&path).unwrap();
-    assert!(!file.contains("google-gemini-cli"), "{file}");
+        // File backend: loads, ignores the retired entries, and the next save drops them.
+        std::fs::write(&path, old.to_string()).unwrap();
+        let store = AuthStore::open_with(&path, None).unwrap().with_env(&[]);
+        assert!(store.status().iter().all(|s| s.provider != retired));
+        assert!(store.oauth_cred(retired).is_none());
+        assert!(store.oauth_cred("anthropic").is_some());
+        store.set_api_key("xai", "xai-key").unwrap();
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains(retired), "{file}");
 
-    // Keychain backend: the same, and the Keychain item loses the Gemini CLI tokens at once.
-    std::fs::write(&path, old.to_string()).unwrap();
-    let secrets = Arc::new(secrets::MemSecrets::default());
-    let store = AuthStore::open_with(&path, Some(secrets.clone())).unwrap();
-    assert!(
-        store
-            .status()
-            .iter()
-            .all(|s| s.provider != "google-gemini-cli")
-    );
-    let kc = &secrets.0.lock().unwrap()["credentials"];
-    assert!(
-        !kc.contains("google-gemini-cli") && kc.contains("anthropic"),
-        "{kc}"
-    );
-    assert!(!std::fs::read_to_string(&path).unwrap().contains("g-acc"));
+        // Keychain backend: the same, and the Keychain item loses the retired tokens at once.
+        std::fs::write(&path, old.to_string()).unwrap();
+        let secrets = Arc::new(secrets::MemSecrets::default());
+        let store = AuthStore::open_with(&path, Some(secrets.clone())).unwrap();
+        assert!(store.status().iter().all(|s| s.provider != retired));
+        let kc = &secrets.0.lock().unwrap()["credentials"];
+        assert!(!kc.contains(retired) && kc.contains("anthropic"), "{kc}");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("g-acc"));
+    }
 }
 
 #[test]

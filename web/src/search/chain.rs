@@ -65,7 +65,6 @@ const DEFAULT_MODEL_PROVIDER_ORDER: &[&str] = &[
     "together",
     "alibaba-coding-plan",
     "umans",
-    "google-antigravity",
     "opencode-zen",
     "gitlab-duo",
     "opencode-go",

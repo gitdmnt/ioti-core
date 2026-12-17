@@ -1,6 +1,5 @@
-//! Google Gemini web search (omp `providers/gemini.ts`): Google Search grounding through Cloud Code
-//! Assist (`google-gemini-cli` API, e.g. `google-antigravity` OAuth) or the Gemini Developer API
-//! (`google-generative-ai` API key, including Cloudflare AI Gateway endpoints).
+//! Google Gemini web search (omp `providers/gemini.ts`): Google Search grounding through the Gemini
+//! Developer API (`google-generative-ai` API key, including Cloudflare AI Gateway endpoints).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -9,7 +8,6 @@ use std::time::Duration;
 use futures::future::{BoxFuture, join_all};
 use futures::{FutureExt, StreamExt};
 use ioti_router::Model;
-use ioti_router::auth::CredentialSource;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -25,7 +23,6 @@ use crate::search::types::{
 const MAX_RETRIES: u32 = 3;
 const BASE_DELAY_MS: u64 = 1000;
 const RATE_LIMIT_BUDGET_MS: u64 = 5 * 60 * 1000;
-const USER_AGENT: &str = concat!("omp/", env!("CARGO_PKG_VERSION"));
 
 pub struct Provider;
 
@@ -434,132 +431,6 @@ async fn post_with_retry(
     unreachable!()
 }
 
-fn random_base36(len: usize) -> String {
-    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    (0..len)
-        .map(|_| DIGITS[(rand::random::<u32>() % 36) as usize] as char)
-        .collect()
-}
-
-fn uuid_v4() -> String {
-    let mut b: [u8; 16] = rand::random();
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    )
-}
-
-/// Cloud Code Assist `streamGenerateContent` with Google Search grounding.
-async fn call_cloud_code_search(
-    params: &SearchParams<'_>,
-    model: &Model,
-    query: &str,
-) -> Result<GeminiSearchResult, SearchError> {
-    let cx = params.cx;
-    let p = model.provider.as_str();
-    let missing = || {
-        SearchError::Other(format!(
-            "No Gemini OAuth credentials found for selected provider \"{p}\"."
-        ))
-    };
-    let auth = cancellable(&cx.cancel, cx.env.auth.resolve(model))
-        .await?
-        .map_err(|_| missing())?;
-    let (Some(token), Some(project_id)) = (
-        auth.bearer.clone().filter(|t| !t.is_empty()),
-        auth.project_id.clone().filter(|p| !p.is_empty()),
-    ) else {
-        return Err(missing());
-    };
-    let is_antigravity = p == "google-antigravity";
-    let default_base = if is_antigravity {
-        "https://daily-cloudcode-pa.googleapis.com"
-    } else {
-        "https://cloudcode-pa.googleapis.com"
-    };
-    let base = auth
-        .base_url
-        .clone()
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| model.base_url.clone());
-    let endpoint = if base.is_empty() {
-        default_base
-    } else {
-        base.trim_end_matches('/')
-    };
-
-    // ResolvedAuth carries the Antigravity client headers.
-    let mut headers: BTreeMap<String, String> = model.headers.clone();
-    headers.insert("Authorization".into(), format!("Bearer {token}"));
-    headers.insert("Content-Type".into(), "application/json".into());
-    if !is_antigravity {
-        headers.insert("Accept".into(), "text/event-stream".into());
-    }
-    headers.extend(auth.headers.clone());
-
-    let mut request = json!({
-        "contents": [{ "role": "user", "parts": [{ "text": query }] }],
-        "tools": request_tools(),
-    });
-    if !params.system_prompt.is_empty() {
-        let mut instruction = json!({ "parts": [{ "text": params.system_prompt }] });
-        if is_antigravity {
-            instruction["role"] = json!("user");
-        }
-        request["systemInstruction"] = instruction;
-    }
-    if let Some(config) = generation_config(params) {
-        request["generationConfig"] = config;
-    }
-    let mut body = json!({ "project": project_id, "model": model.id, "request": request });
-    if is_antigravity {
-        body["userAgent"] = json!("antigravity");
-        body["requestId"] = json!(format!("agent-{}", uuid_v4()));
-    } else {
-        body["userAgent"] = json!(USER_AGENT);
-        body["requestId"] = json!(format!(
-            "omp-{}-{}",
-            chrono::Utc::now().timestamp_millis(),
-            random_base36(9)
-        ));
-    }
-
-    let url = format!("{endpoint}/v1internal:streamGenerateContent?alt=sse");
-    let run = async {
-        let build = || {
-            let mut req = client().post(&url);
-            for (k, v) in &headers {
-                req = req.header(k, v);
-            }
-            req.json(&body)
-        };
-        match post_with_retry(build, cx).await? {
-            Outcome::Ok(response) => parse_search_stream(response, &model.id).await,
-            Outcome::Failed(status, raw) => {
-                let error_text = raw.replace(&token, "[redacted]");
-                if let Some(c) = classify_provider_http_error("gemini", status, &error_text) {
-                    return Err(c.into());
-                }
-                Err(gemini_error(
-                    format!("Gemini Cloud Code API error ({status}): {error_text}"),
-                    Some(status),
-                ))
-            }
-        }
-    };
-    let result = tokio::time::timeout(params.timeout, run)
-        .await
-        .map_err(|_| SearchError::Other("The operation timed out.".into()))??;
-    finalize_result(result, cx).await
-}
-
 /// Gemini Developer API (`generativelanguage.googleapis.com` or a Cloudflare AI Gateway).
 async fn call_developer_search(
     params: &SearchParams<'_>,
@@ -662,7 +533,6 @@ async fn search_gemini(params: &SearchParams<'_>) -> Result<SearchResponse, Sear
         params.query.to_string()
     };
     let result = match model.api.as_str() {
-        "google-gemini-cli" => call_cloud_code_search(params, model, &query).await?,
         "google-generative-ai" => call_developer_search(params, model, &query).await?,
         _ => {
             return Err(gemini_error(
@@ -695,12 +565,8 @@ async fn search_gemini(params: &SearchParams<'_>) -> Result<SearchResponse, Sear
     })
 }
 
-fn has_source(cx: &WebCx, provider: &str, oauth_only: bool) -> bool {
-    cx.env
-        .auth
-        .status()
-        .iter()
-        .any(|s| s.provider == provider && (!oauth_only || s.source == CredentialSource::Oauth))
+fn has_source(cx: &WebCx, provider: &str) -> bool {
+    cx.env.auth.status().iter().any(|s| s.provider == provider)
 }
 
 impl SearchProvider for Provider {
@@ -714,10 +580,9 @@ impl SearchProvider for Provider {
 
     fn is_available<'a>(&'a self, cx: &'a WebCx, model: Option<&'a Model>) -> BoxFuture<'a, bool> {
         let available = match model {
-            Some(m) if m.api == "google-gemini-cli" => has_source(cx, &m.provider, true),
-            Some(m) if m.api == "google-generative-ai" => has_source(cx, &m.provider, false),
+            Some(m) if m.api == "google-generative-ai" => has_source(cx, &m.provider),
             Some(_) => false,
-            None => has_source(cx, "google-antigravity", true) || has_source(cx, "google", false),
+            None => has_source(cx, "google"),
         };
         async move { available }.boxed()
     }

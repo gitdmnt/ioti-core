@@ -6,6 +6,10 @@ mod tests;
 mod step;
 use step::step;
 
+#[path = "antigravity_cli_image.rs"]
+mod image;
+pub(crate) use image::generate_image;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -25,8 +29,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::auth::{AuthStore, OAuthCred, oauth};
 use crate::wire::{Run, now_ms, with_cancel};
 use crate::{
-    Content, Context, Event, Message, Model, ModelCost, RequestMetrics, StopReason, StreamOptions,
-    Usage,
+    Content, Context, Event, Message, Model, RequestMetrics, StopReason, StreamOptions, Usage,
 };
 
 /// Prefix agy gives the tools of the host's `ide-tools` MCP server, both in the
@@ -44,44 +47,6 @@ impl Sessions {
     pub(crate) fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
-}
-
-pub(crate) fn models() -> Vec<Model> {
-    [
-        ("gemini-4-carbon", "Gemini 4 Carbon", 1048576, 262144),
-        ("gemini-4-argon", "Gemini 4 Argon", 1048576, 65536),
-        ("gemini-4-hydrogen", "Gemini 4 Hydrogen", 1048576, 262144),
-        ("gemini-4-neon", "Gemini 4 Neon", 1048576, 262144),
-        ("gemini-3.8-flash", "Gemini 3.8 Flash", 1048576, 65536),
-        ("claude-opus-5-5", "Claude Opus 5.5", 1000000, 128000),
-        ("claude-sonnet-5-5", "Claude Sonnet 5.5", 1000000, 128000),
-        (
-            "gpt-oss-120b-medium",
-            "GPT-OSS 120B (Medium)",
-            131072,
-            32768,
-        ),
-    ]
-    .into_iter()
-    .map(|(id, name, context_window, max_tokens)| Model {
-        provider: "antigravity-cli".into(),
-        id: id.into(),
-        name: name.into(),
-        api: "antigravity-acp".into(),
-        base_url: "https://antigravity.google".into(),
-        reasoning: id != "gpt-oss-120b-medium",
-        input: if id == "gpt-oss-120b-medium" {
-            vec!["text".into()]
-        } else {
-            vec!["text".into(), "image".into()]
-        },
-        cost: ModelCost::default(),
-        context_window,
-        max_tokens,
-        headers: Default::default(),
-        kind: None,
-    })
-    .collect()
 }
 
 pub(crate) async fn stream(
@@ -203,29 +168,7 @@ impl Host {
     }
 
     async fn start_with(binary: &Path, cred: &OAuthCred, ctx: &Context) -> Result<Self> {
-        if cred.expires <= oauth::now_ms() {
-            bail!("Antigravity CLI credentials have expired");
-        }
-        let dir = tempfile::Builder::new().prefix("ioti-agy-").tempdir()?;
-        let token_dir = dir.path().join("antigravity-cli");
-        std::fs::create_dir(&token_dir)?;
-        let expiry =
-            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(cred.expires) * 1_000_000)?
-                .format(&time::format_description::well_known::Rfc3339)?;
-        let bytes = serde_json::to_vec(
-            &json!({"token":{"access_token":cred.access,"refresh_token":cred.refresh,"token_type":"Bearer","expiry":expiry},"auth_method":"consumer","id_token_email":cred.email}),
-        )?;
-        write_private(&token_dir.join("antigravity-oauth-token"), &bytes)?;
-        // agy 1.5.17 and later bill every `--agent` Markdown agent as `custom_agent`
-        // at four times the quota, so the default agent runs here. A global
-        // `PreToolUse` hook denies every tool outside the host's MCP server; agy
-        // treats a failing hook as a denial too. The empty workspace keeps project
-        // rules, hooks and MCP servers of the caller's directory out of the session.
-        let config = dir.path().join("config");
-        std::fs::create_dir(&config)?;
-        write_private(&config.join("hooks.json"), &serde_json::to_vec(&hooks())?)?;
-        let workspace = dir.path().join("workspace");
-        std::fs::create_dir(&workspace)?;
+        let (dir, workspace) = stage(cred, &hooks(HOST_TOOLS, false))?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port().to_string();
         let mut child = crate::antigravity_cli_binary::command(binary)
@@ -421,17 +364,54 @@ impl Host {
     }
 }
 
-/// `hooks.json` that denies every tool whose name does not start with
-/// [`HOST_TOOLS`]. The matcher is Go RE2, which has no lookahead, so it lists the
-/// names shorter than the prefix and the names that leave it at some character.
-fn hooks() -> Value {
-    let mut names = vec![format!(".{{0,{}}}", HOST_TOOLS.len() - 1)];
+/// Token, hooks and an empty workspace for one `agy acp` launch, in a private
+/// directory that is its `--gemini-dir`. agy 1.5.17 and later bill every
+/// `--agent` Markdown agent as `custom_agent` at four times the quota, so the
+/// default agent runs, held to its tools by the `PreToolUse` hooks in `hooks`;
+/// agy treats a failing hook as a denial too. The empty workspace keeps project
+/// rules, hooks and MCP servers of the caller's directory out of the session.
+fn stage(cred: &OAuthCred, hooks: &Value) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    if cred.expires <= oauth::now_ms() {
+        bail!("Antigravity CLI credentials have expired");
+    }
+    let dir = tempfile::Builder::new().prefix("ioti-agy-").tempdir()?;
+    let token_dir = dir.path().join("antigravity-cli");
+    std::fs::create_dir(&token_dir)?;
+    let expiry =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(cred.expires) * 1_000_000)?
+            .format(&time::format_description::well_known::Rfc3339)?;
+    let bytes = serde_json::to_vec(
+        &json!({"token":{"access_token":cred.access,"refresh_token":cred.refresh,"token_type":"Bearer","expiry":expiry},"auth_method":"consumer","id_token_email":cred.email}),
+    )?;
+    write_private(&token_dir.join("antigravity-oauth-token"), &bytes)?;
+    let config = dir.path().join("config");
+    std::fs::create_dir(&config)?;
+    write_private(&config.join("hooks.json"), &serde_json::to_vec(hooks)?)?;
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace)?;
+    Ok((dir, workspace))
+}
+
+/// `hooks.json` that denies every tool whose name does not start with `allowed`
+/// (`exact`: is not `allowed`). The matcher is Go RE2, which has no lookahead,
+/// so it lists the names shorter than `allowed`, the names that leave it at some
+/// character and, when `exact`, the names that go on after it.
+fn hooks(allowed: &str, exact: bool) -> Value {
+    let mut names = vec![format!(".{{0,{}}}", allowed.len() - 1)];
     names.extend(
-        HOST_TOOLS
+        allowed
             .char_indices()
-            .map(|(i, c)| format!("{}[^{c}].*", &HOST_TOOLS[..i])),
+            .map(|(i, c)| format!("{}[^{c}].*", &allowed[..i])),
     );
-    let deny = json!({"decision":"deny","reason":"Built-in tools are blocked in this session. Use the mcp_ide-tools_ tools."});
+    if exact {
+        names.push(format!("{allowed}.+"));
+    }
+    let reason = if exact {
+        format!("Built-in tools other than {allowed} are blocked in this session.")
+    } else {
+        format!("Built-in tools are blocked in this session. Use the {allowed} tools.")
+    };
+    let deny = json!({"decision":"deny","reason":reason});
     json!({"ioti-host-tools-only":{"PreToolUse":[{
         "matcher": format!("(?s)^(?:{})$", names.join("|")),
         "hooks": [{"type":"command","command":format!("echo '{deny}'"),"timeout":10}],

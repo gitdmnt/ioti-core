@@ -1,6 +1,7 @@
 //! OWNER: RouterCore. Image generation (`Llm::generate_image`): OpenAI Images API (also xAI and
-//! DeepInfra), OpenRouter `/images`, Gemini `generateContent` with image output, and the hosted
-//! Responses `image_generation` tool carried by a chat model (ChatGPT Codex subscription).
+//! DeepInfra), OpenRouter `/images`, Gemini `generateContent` with image output, the hosted
+//! Responses `image_generation` tool carried by a chat model (ChatGPT Codex subscription), and
+//! agy's `generate_image` through the Antigravity CLI.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -52,6 +53,10 @@ pub(crate) async fn generate(
             "google-generative-ai" => gemini(auth, model, req).await,
             "openai-responses" | "openai-codex-responses" => {
                 hosted(catalog, auth, model, req).await
+            }
+            "antigravity-acp" => {
+                crate::antigravity_cli::generate_image(auth, req, aspect_ratio(req.size.as_deref()))
+                    .await
             }
             api => bail!("image generation does not support the `{api}` api"),
         }

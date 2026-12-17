@@ -136,16 +136,12 @@ fn bundled_rows_carry_their_ladder() {
         catalog.efforts(&haiku),
         [Off, Minimal, Low, Medium, High, Xhigh]
     );
-    // Gemini 3 Pro always reasons: no `off`. Antigravity's sends an explicit off instead.
+    // Gemini 3 Pro always reasons: no `off`.
     let pro = catalog.compat(&get("google/gemini-3-pro-preview"));
     assert!(pro.thinking.as_ref().unwrap().requires_effort);
     assert_eq!(
         catalog.efforts(&get("google/gemini-3-pro-preview")),
         [Low, High]
-    );
-    assert_eq!(
-        catalog.efforts(&get("google-antigravity/gemini-3-pro")),
-        [Off, Low, High]
     );
     // Reasoning without an effort dial: nothing to pick.
     assert!(catalog.efforts(&get("xai/grok-4")).is_empty());
@@ -154,11 +150,6 @@ fn bundled_rows_carry_their_ladder() {
         .thinking
         .unwrap();
     assert_eq!(flash.effort_budgets.get(&High), Some(&24_576));
-    let routed = catalog
-        .compat(&get("google-antigravity/gemini-3-pro"))
-        .thinking
-        .unwrap();
-    assert_eq!(routed.effort_routing[&High], "gemini-3-pro-high");
     let grok = catalog.compat(&get("xai/grok-3-mini"));
     assert_eq!(
         grok.reasoning_effort_map.get(&Max).map(String::as_str),

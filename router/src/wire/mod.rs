@@ -53,7 +53,7 @@ pub(crate) enum Protocol {
     Bedrock,
 }
 
-/// `google-gemini-cli` is not listed: `crate::gemini_cli` sends it.
+/// `antigravity-acp` is not listed: `crate::antigravity_cli` sends it.
 pub(crate) fn protocol(api: &str) -> Option<Protocol> {
     Some(match api {
         "anthropic-messages" => Protocol::Anthropic,

@@ -6,7 +6,6 @@ mod codex;
 pub mod codex_version;
 mod copilot;
 mod env;
-mod google;
 pub(crate) mod oauth;
 pub(crate) mod secrets;
 mod signin;
@@ -24,9 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::{Content, Context, Message, Model, StreamOptions};
 
 pub(crate) use anthropic::user_agent as anthropic_user_agent;
+pub(crate) use antigravity_cli::user_agent as antigravity_user_agent;
 pub(crate) use codex::{account_id as codex_account_id, user_agent as codex_user_agent};
 pub(crate) use copilot::cli_user_agent as copilot_user_agent;
-pub(crate) use google::antigravity_headers;
 pub(crate) use oauth::Net;
 pub use signin::{SignInRequest, SignInStatus};
 
@@ -59,13 +58,6 @@ pub const OAUTH_PROVIDERS: &[OAuthProviderInfo] = &[
         warning: None,
     },
     OAuthProviderInfo {
-        id: "google-antigravity",
-        name: "Google Antigravity",
-        warning: Some(
-            "Google's Antigravity terms do not allow third-party sign-in and Google has suspended accounts that used it. Prefer a Gemini API key.",
-        ),
-    },
-    OAuthProviderInfo {
         id: "antigravity-cli",
         name: "Antigravity CLI",
         warning: Some(
@@ -79,8 +71,9 @@ pub const OAUTH_PROVIDERS: &[OAuthProviderInfo] = &[
     },
 ];
 
-/// Logins omp dropped (Gemini CLI, omp 19.1.0). Their stored credentials are ignored on load.
-const RETIRED_PROVIDERS: &[&str] = &["google-gemini-cli"];
+/// Logins that were dropped (Gemini CLI with omp 19.1.0; Google Antigravity, whose terms forbid
+/// third-party sign-in, with omp 19.7.0). Their stored credentials are ignored on load.
+const RETIRED_PROVIDERS: &[&str] = &["google-gemini-cli", "google-antigravity"];
 
 fn display_name(provider: &str) -> &str {
     OAUTH_PROVIDERS
@@ -112,8 +105,6 @@ pub struct ResolvedAuth {
     /// Endpoint override required by the credential (e.g. Copilot enterprise host, Codex backend).
     /// Replaces `Model::base_url`; the wire path (`/responses`, `/chat/completions`, `/v1/messages`) is appended as usual.
     pub base_url: Option<String>,
-    /// Google Cloud project for cloudcode-pa (`google-antigravity`).
-    pub project_id: Option<String>,
     /// Claude Pro/Max OAuth: must be sent as its own first system block, before the caller's system blocks.
     pub system_prefix: Option<String>,
     /// Claude Pro/Max OAuth: prepend to every tool name on the wire (definitions and history) and strip from returned tool calls.
@@ -468,7 +459,6 @@ impl AuthStore {
             "anthropic" => anthropic::login(net, ui).await,
             "openai-codex" => codex::login(net, ui).await,
             "github-copilot" => copilot::login(net, ui).await,
-            "google-antigravity" => google::login(net, ui).await,
             "antigravity-cli" => antigravity_cli::login(ui).await,
             "xai-oauth" => xai::login(net, ui).await,
             _ => bail!("{provider} has no subscription login; add an API key instead"),
@@ -566,7 +556,6 @@ impl AuthStore {
             "anthropic" => anthropic::refresh(net, &cred).await,
             "openai-codex" => codex::refresh(net, &cred).await,
             "github-copilot" => Ok(copilot::refresh(&cred)),
-            "google-antigravity" => google::refresh(net, &cred).await,
             "antigravity-cli" => antigravity_cli::refresh(net, &cred).await,
             "xai-oauth" => xai::refresh(net, &cred).await,
             _ => Err(anyhow!("unknown OAuth provider")),
@@ -663,7 +652,6 @@ fn from_oauth(provider: &str, cred: &OAuthCred) -> ResolvedAuth {
             cred.enterprise_url.as_deref(),
             cred.api_endpoint.as_deref(),
         ),
-        "google-antigravity" => google::resolved(&cred.access, cred.project_id.clone()),
         _ => ResolvedAuth {
             bearer: Some(cred.access.clone()),
             ..Default::default()
@@ -677,7 +665,6 @@ fn from_key(provider: &str, key: String) -> ResolvedAuth {
         "anthropic" if key.contains("sk-ant-oat") => anthropic::resolved(&key),
         "openai-codex" => codex::resolved(&key, None),
         "github-copilot" => copilot::resolved(&key, None, None),
-        "google-antigravity" => google::resolved(&key, None),
         "xai-oauth" => ResolvedAuth {
             bearer: Some(key),
             ..Default::default()

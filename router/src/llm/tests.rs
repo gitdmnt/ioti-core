@@ -298,7 +298,7 @@ fn api_mapping() {
         ("google-generative-ai", Some(Protocol::Google)),
         ("google-vertex", Some(Protocol::Google)),
         ("ollama-chat", Some(Protocol::Ollama)),
-        ("google-gemini-cli", None),
+        ("antigravity-acp", None),
         ("cursor-agent", None),
     ];
     for (api, expected) in cases {
@@ -2058,6 +2058,26 @@ async fn chat_models_cannot_generate_images() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("not an image model"), "{err}");
+}
+
+#[tokio::test]
+async fn agy_image_models_go_to_the_antigravity_cli() {
+    let m = image_model(
+        "antigravity-cli",
+        "gemini-nano-banana-3",
+        "antigravity-acp",
+        "https://antigravity.google",
+    );
+    let router = image_router(vec![m.clone()], Default::default());
+    let err = router
+        .generate_image(&m, &image_req("a fox", None, 1))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Antigravity CLI requires sign-in in Settings"),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

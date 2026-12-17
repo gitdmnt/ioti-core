@@ -1,5 +1,5 @@
 //! OWNER: RouterCore. `Router: Llm`: resolves credentials, shapes the context for them and hands the
-//! request to the wire layer (`crate::wire`) or the Cloud Code Assist adapter (`crate::gemini_cli`).
+//! request to the wire layer (`crate::wire`) or the Antigravity CLI host (`crate::antigravity_cli`).
 
 #[cfg(test)]
 mod tests;
@@ -7,7 +7,7 @@ mod tests;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use futures::{Future, StreamExt, stream};
+use futures::{Future, stream};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::auth::{ResolvedAuth, request_headers};
@@ -126,15 +126,6 @@ where
                 Some(Ok(a)) => a,
             };
             let ctx = with_tail_reminder(ctx, &opts);
-            if run.model.api == "google-gemini-cli" {
-                let mut inner = crate::gemini_cli::stream(&run.model, &compat, &ctx, &opts, auth);
-                while let Some(ev) = inner.next().await {
-                    if !matches!(ev, Event::Start) {
-                        run.send(ev);
-                    }
-                }
-                return;
-            }
             for (k, v) in request_headers(&run.model, &ctx, &opts) {
                 auth.headers.insert(k, v);
             }

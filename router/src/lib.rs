@@ -4,7 +4,6 @@ mod antigravity_cli;
 mod antigravity_cli_binary;
 pub mod auth;
 pub mod catalog;
-pub mod gemini_cli;
 pub mod judge;
 pub mod llm;
 pub mod quota;

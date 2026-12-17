@@ -12,7 +12,7 @@ pub struct Model {
     pub provider: String,
     pub id: String,
     pub name: String,
-    /// omp wire API id, e.g. "openai-completions", "anthropic-messages", "google-gemini-cli".
+    /// omp wire API id, e.g. "openai-completions", "anthropic-messages", "antigravity-acp".
     pub api: String,
     pub base_url: String,
     pub reasoning: bool,

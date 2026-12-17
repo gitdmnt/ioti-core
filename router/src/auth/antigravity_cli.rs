@@ -19,6 +19,20 @@ use super::{
 
 const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 const CLIENT_SECRET: &str = "R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY=";
+const ANTIGRAVITY_VERSION: &str = "2.26.0";
+
+/// `User-Agent` of the native Antigravity build for the host OS, which the quota endpoint requires.
+pub(crate) fn user_agent() -> String {
+    // The native builds exist only for these targets.
+    let (os, arch) = match std::env::consts::OS {
+        "macos" => ("darwin", "arm64"),
+        "windows" => ("windows", "amd64"),
+        _ => ("linux", "amd64"),
+    };
+    format!(
+        "antigravity/hub/{ANTIGRAVITY_VERSION} (aidev_client; os_type={os}; arch={arch}; cl=1005016104)"
+    )
+}
 
 pub(super) async fn login(ui: &dyn LoginUi) -> Result<OAuthCred> {
     let binary = crate::antigravity_cli_binary::resolve().await?;

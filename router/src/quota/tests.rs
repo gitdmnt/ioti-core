@@ -300,22 +300,15 @@ async fn fetch_all_queries_logged_in_providers() {
     .await;
     let mut store = AuthStore::in_memory();
     store.net.redirect("https://api.anthropic.com", &base);
-    store
-        .net
-        .redirect("https://cloudcode-pa.googleapis.com", &base);
-    store
-        .net
-        .redirect("https://daily-cloudcode-pa.googleapis.com", &base);
-    let cred = |project: Option<&str>| crate::auth::OAuthCred {
-        access: "a".into(),
-        refresh: "r".into(),
-        expires: now_ms() + 3_600_000,
-        project_id: project.map(str::to_owned),
-        ..Default::default()
-    };
-    store.insert_oauth("anthropic", cred(None));
-    // Logins without a quota API here (Antigravity) are skipped.
-    store.insert_oauth("google-antigravity", cred(Some("proj-9")));
+    store.insert_oauth(
+        "anthropic",
+        crate::auth::OAuthCred {
+            access: "a".into(),
+            refresh: "r".into(),
+            expires: now_ms() + 3_600_000,
+            ..Default::default()
+        },
+    );
 
     let out = fetch_all(&store).await;
     assert_eq!(out.len(), 1);

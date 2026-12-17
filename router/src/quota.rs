@@ -1,5 +1,5 @@
 //! OWNER: RouterAuth. Subscription quota windows (Claude, Codex, Copilot, xAI, Antigravity CLI).
-//! Ported from omp `pi-ai/src/usage/{claude,openai-codex,github-copilot,xai-oauth,google-antigravity}.ts`.
+//! Ported from omp `pi-ai/src/usage/{claude,openai-codex,github-copilot,xai-oauth,google-antigravity}.ts` (the last for the Antigravity CLI).
 
 use std::collections::BTreeMap;
 
@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::AuthStore;
 use crate::auth::oauth::{Net, now_ms};
-use crate::auth::{OAuthCred, anthropic_user_agent, antigravity_headers, copilot_user_agent};
+use crate::auth::{OAuthCred, anthropic_user_agent, antigravity_user_agent, copilot_user_agent};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct QuotaWindow {
@@ -103,7 +103,7 @@ async fn fetch_antigravity_cli(net: &Net, cred: &OAuthCred) -> Result<Vec<QuotaW
     let url = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
     let headers = [
         bearer(&cred.access),
-        ("User-Agent", antigravity_headers()["User-Agent"].clone()),
+        ("User-Agent", antigravity_user_agent()),
     ];
     let body = match &cred.project_id {
         Some(project) => serde_json::json!({ "project": project }),

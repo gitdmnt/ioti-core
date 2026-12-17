@@ -76,8 +76,9 @@ fn omp_19_models_are_in_the_catalog() {
     }
     let (m, _) = row(&c, "openai-codex/gpt-6.1-terra");
     assert_eq!(m.api, "openai-codex-responses");
-    // The Gemini CLI provider left pi-catalog in omp 19.1.0.
+    // The Gemini CLI provider left pi-catalog in omp 19.1.0, Google Antigravity in 19.7.0.
     assert!(c.get("google-gemini-cli/gemini-2.5-pro").is_none());
+    assert!(c.get("google-antigravity/claude-opus-5-5").is_none());
 }
 
 #[test]

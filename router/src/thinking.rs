@@ -134,32 +134,21 @@ pub(crate) fn gemini_major(model: &Model) -> Option<u32> {
 fn fallback(model: &Model) -> Thinking {
     let mode = match model.api.as_str() {
         "anthropic-messages" | "bedrock-converse-stream" => ThinkingMode::Budget,
-        "google-generative-ai" | "google-vertex" | "google-gemini-cli"
-            if gemini_major(model).is_some_and(|v| v >= 3) =>
-        {
+        "google-generative-ai" | "google-vertex" if gemini_major(model).is_some_and(|v| v >= 3) => {
             ThinkingMode::GoogleLevel
         }
-        "google-generative-ai" | "google-vertex" | "google-gemini-cli" => ThinkingMode::Budget,
+        "google-generative-ai" | "google-vertex" => ThinkingMode::Budget,
         _ => ThinkingMode::Effort,
     };
-    let cli = model.provider == "antigravity-cli";
-    let mut efforts = vec![Effort::Low, Effort::Medium, Effort::High];
-    if cli && matches!(model.id.as_str(), "gemini-4-hydrogen" | "gemini-4-neon") {
-        efforts.push(Effort::Xhigh);
-    }
     Thinking {
         mode,
-        efforts,
-        default_level: cli.then_some(if model.id == "gemini-4-neon" {
-            Effort::High
-        } else {
-            Effort::Medium
-        }),
+        efforts: vec![Effort::Low, Effort::Medium, Effort::High],
+        default_level: None,
         effort_map: BTreeMap::new(),
         effort_budgets: BTreeMap::new(),
         effort_routing: BTreeMap::new(),
         supports_display: None,
-        requires_effort: cli,
+        requires_effort: false,
         suppress_when_off: false,
     }
 }
