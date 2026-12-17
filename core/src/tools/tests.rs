@@ -1103,6 +1103,56 @@ async fn the_shared_user_md_is_writable_from_a_bot_workspace() {
 }
 
 #[tokio::test]
+async fn soul_md_in_the_data_dir_is_writable_and_editable_from_a_bot_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("bots/1");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut c = cx(&work);
+    c.spill_dir = Some(dir.path().join("tool-outputs/1"));
+    let out = tool("write")
+        .call(json!({"path": "../../SOUL.md", "content": "a\nb\n"}), &c)
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    let file = dir.path().join("SOUL.md");
+    let tag = crate::tools::hashline::file_hash(&std::fs::read_to_string(&file).unwrap());
+    let out = tool("edit")
+        .call(
+            json!({"input": format!("[{}#{tag}]\nPUT 2.=2:\n+c\n", file.display())}),
+            &c,
+        )
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nc\n");
+    // Only that file: its neighbours stay outside.
+    for path in ["../../SOUL.md.bak", "../../OTHER.md"] {
+        let out = tool("write")
+            .call(json!({"path": path, "content": "x"}), &c)
+            .await;
+        assert!(out.is_error, "{path}: {}", text(&out));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_soul_md_symlink_in_the_data_dir_cannot_escape_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("bots/1");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("config.json"), dir.path().join("SOUL.md")).unwrap();
+    let mut c = cx(&work);
+    c.spill_dir = Some(dir.path().join("tool-outputs/1"));
+    let out = tool("write")
+        .call(json!({"path": "../../SOUL.md", "content": "x"}), &c)
+        .await;
+    assert!(out.is_error, "{}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
+        "{}"
+    );
+}
+
+#[tokio::test]
 async fn the_shared_skills_are_writable_and_editable_from_a_bot_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("bots/1");
