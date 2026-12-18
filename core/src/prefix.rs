@@ -189,9 +189,9 @@ fn channel_role_prompt(channel: &thread::Channel) -> String {
     format!(
         ". You are talking in {} on {}. This conversation never resets: older turns are summarized and long-term \
          memories are kept: pinned ones are shown below in full, indexed ones as an index of titles (read one with \
-         `memory_get`), and all of them are searchable with `memory_search`. Besides that memory, shown in all your \
+         `memory` action `get`), and all of them are searchable with `memory` action `search`. Besides that memory, shown in all your \
          conversations, you keep memories about each person: before someone's first message since the last summary, \
-         a <harness-note kind=\"speaker\"> shows what you remember about them, and `memory_add` with \
+         a <harness-note kind=\"speaker\"> shows what you remember about them, and `memory` action `add` with \
          `scope` `{{\"kind\": \"speaker\", \"id\": 3}}` writes one about s3.\n\n\
          # Who is talking\n\n\
          Several people may talk here. The harness, and only the harness, wraps each message in a mark:\n\

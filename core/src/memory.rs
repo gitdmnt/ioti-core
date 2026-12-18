@@ -1034,10 +1034,10 @@ fn chronological(mut items: Vec<Memory>, line: fn(&Memory) -> String) -> String 
 }
 
 const INDEX_HEADER: &str =
-    "# Memory index (titles only; read one with `memory_get`, or use `memory_search`)\n\n";
+    "# Memory index (titles only; read one with `memory` action `get`, or use action `search`)\n\n";
 
 fn more_line(n: usize) -> String {
-    format!("- ({n} more not shown; find them with `memory_search`)\n")
+    format!("- ({n} more not shown; find them with `memory` action `search`)\n")
 }
 
 /// The memory section of the frozen prefix over `scopes` (those of the turn whose kind's `Section::prefix` is set,

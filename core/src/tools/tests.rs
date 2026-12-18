@@ -981,6 +981,67 @@ fn a_registered_tool_replaces_one_of_the_same_name() {
     assert_eq!(made, ["grep"]);
 }
 
+/// A list naming the old memory tools (`memory_search`, ..) or actions gives the `memory` group with those actions;
+/// one naming the group gives all of them, and the base tools stay single tools.
+#[tokio::test]
+async fn a_list_of_member_names_narrows_a_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::Core::open_in_memory(
+        dir.path().to_path_buf(),
+        Arc::new(ioti_router::ScriptedLlm::default()),
+        Arc::new(ioti_router::Catalog::from_models(vec![])),
+    )
+    .unwrap();
+    let turn = Turn {
+        thread_id: 1,
+        channel: None,
+        speakers: &[],
+    };
+    let actions = async |names: &[&str]| {
+        let allowed = super::lists::Allowed(Some(names.iter().map(|n| n.to_string()).collect()));
+        let tools = core.tools.for_turn(&core, &turn, &allowed);
+        let mut found = Vec::new();
+        for t in tools {
+            let name = t.def().name;
+            if name == "memory" || name == "routine" {
+                let out = t.call(serde_json::json!({}), &cx(dir.path())).await;
+                let defs: Vec<serde_json::Value> = serde_json::from_str(&text(&out)).unwrap();
+                found.extend(
+                    defs.iter()
+                        .map(|d| format!("{name}.{}", d["action"].as_str().unwrap())),
+                );
+            } else {
+                found.push(name);
+            }
+        }
+        found
+    };
+    assert_eq!(
+        actions(&["memory_search", "memory_get", "read"]).await,
+        ["memory.search", "memory.get", "read"]
+    );
+    assert_eq!(
+        actions(&["update"]).await,
+        ["memory.update", "routine.update"]
+    );
+    assert_eq!(actions(&["memory"]).await.len(), 5);
+    assert_eq!(actions(&["routine"]).await.len(), 5);
+    let base = [
+        "bash",
+        "conversation_search",
+        "edit",
+        "glob",
+        "grep",
+        "image_generate",
+        "read",
+        "skill",
+        "web_fetch",
+        "web_search",
+        "write",
+    ];
+    assert_eq!(actions(&base).await, base);
+}
+
 /// A core whose catalog has the chat test model and one image model, and the model roles with `image_role`.
 fn image_setup(
     dir: &Path,

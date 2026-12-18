@@ -2,6 +2,7 @@
 
 pub mod conversation;
 mod fs;
+pub mod group;
 mod hashline;
 pub mod image;
 pub mod lists;
@@ -24,6 +25,7 @@ use serde_json::Value;
 use crate::Core;
 use crate::agent::{Tool, ToolCx, ToolOutput};
 
+pub use group::{Action, ToolGroup};
 pub use registry::{MakeTool, Sourced, ToolRegistry, ToolSource, Turn};
 
 /// The `web` crate's environment for a call: credentials and catalog of `core`, settings from its DB,
@@ -50,9 +52,9 @@ fn web_env(core: &Core, model: Option<Model>) -> ioti_web::WebEnv {
 
 /// Registers the base tools (design-crate-split 5.2) on `reg`: read, write, edit, grep, glob (confined to
 /// `ToolCx::cwd`), `bash` (following the `sandbox` setting), web_search, web_fetch (public addresses only in a
-/// channel, `ioti_web::guard`), image_generate, the memory tools over the bot's memories and the projects it leads
-/// (described without USER.md in a channel, design-multi-speaker 4.1), skill (read only in a channel), the routine
-/// tools over the bot's own routines, and the MCP servers assigned to the bot.
+/// channel, `ioti_web::guard`), image_generate, conversation_search, the `memory` group over the bot's memories and
+/// the projects it leads (described without USER.md in a channel, design-multi-speaker 4.1), skill (read only in a
+/// channel), the `routine` group over the bot's own routines, and the MCP servers assigned to the bot.
 pub fn register_base(reg: &ToolRegistry) {
     reg.register("read", make(|_, _| Some(Arc::new(fs::Read))));
     reg.register("write", make(|_, _| Some(Arc::new(fs::Write))));
@@ -88,28 +90,13 @@ pub fn register_base(reg: &ToolRegistry) {
         }),
     );
     reg.register(
-        "memory_search",
-        make(|core, turn| memory_tool(turn, memory::Search { core: core.clone() })),
-    );
-    reg.register(
         "conversation_search",
         make(|core, _| Some(Arc::new(conversation::Search { core: core.clone() }))),
     );
-    reg.register(
-        "memory_get",
-        make(|core, turn| memory_tool(turn, memory::Get { core: core.clone() })),
-    );
-    reg.register(
-        "memory_add",
-        make(|core, turn| memory_tool(turn, memory::Add::new(core, turn))),
-    );
-    reg.register(
-        "memory_update",
-        make(|core, turn| memory_tool(turn, memory::Update { core: core.clone() })),
-    );
-    reg.register(
-        "memory_remove",
-        make(|core, turn| memory_tool(turn, memory::Remove { core: core.clone() })),
+    reg.register_group(
+        "memory",
+        members("memory", &MEMORY),
+        make(|core, turn| Some(Arc::new(memory_group(core, turn, &MEMORY)))),
     );
     reg.register(
         "skill",
@@ -124,18 +111,29 @@ pub fn register_base(reg: &ToolRegistry) {
             }))
         }),
     );
-    for name in routines::NAMES {
-        reg.register(
-            name,
-            make(move |core, turn| {
-                Some(Arc::new(routines::Routines {
-                    core: core.clone(),
-                    thread_id: turn.thread_id,
-                    name,
-                }))
-            }),
-        );
-    }
+    reg.register_group(
+        "routine",
+        members("routine", &ROUTINE),
+        make(|core, turn| {
+            let actions = (ROUTINE.iter())
+                .zip(routines::NAMES)
+                .map(|(&(action, summary), name)| Action {
+                    action,
+                    summary,
+                    tool: Arc::new(routines::Routines {
+                        core: core.clone(),
+                        thread_id: turn.thread_id,
+                        name,
+                    }),
+                })
+                .collect();
+            Some(Arc::new(ToolGroup::new(
+                "routine",
+                "Your routines: prompts queued to you on a cron schedule.",
+                actions,
+            )))
+        }),
+    );
     reg.register_source(Arc::new(crate::mcp_config::Servers));
 }
 
@@ -146,16 +144,66 @@ pub fn make(
     Arc::new(f)
 }
 
-/// A memory tool as the turn lists it: `memory::InChannel` in a channel.
-fn memory_tool<T: Tool + memory::Describe + 'static>(
+/// The actions of the `memory` group and their lines in its description.
+const MEMORY: [(&str, &str); 5] = [
+    (
+        "search",
+        "Search your long-term memory and that of projects you lead.",
+    ),
+    ("get", "Read one memory in full by id."),
+    ("add", "Add one long-term memory."),
+    ("update", "Change one memory by id."),
+    ("remove", "Delete one memory by id."),
+];
+
+/// The actions of the `routine` group, in the order of `routines::NAMES`, and their lines in its description.
+const ROUTINE: [(&str, &str); 5] = [
+    ("create", "Create a routine."),
+    ("delete", "Delete a routine for good."),
+    ("list", "List your routines, or show one in full."),
+    ("run", "Run a routine now."),
+    ("update", "Change or pause a routine."),
+];
+
+/// The names a list may allow group `group` by: its actions and their tools' names (`<group>_<action>`).
+fn members(group: &str, actions: &[(&str, &str)]) -> Vec<String> {
+    (actions.iter())
+        .flat_map(|(a, _)| [a.to_string(), format!("{group}_{a}")])
+        .collect()
+}
+
+/// The `memory` group of the turn with the actions of `actions` (a part of `MEMORY`), described for a channel
+/// (`memory::InChannel`) in one.
+fn memory_group(
+    core: &Arc<Core>,
     turn: &Turn<'_>,
-    tool: T,
-) -> Option<Arc<dyn Tool>> {
-    Some(if turn.channel.is_some() {
-        Arc::new(memory::InChannel(tool))
-    } else {
-        Arc::new(tool)
-    })
+    actions: &[(&'static str, &'static str)],
+) -> ToolGroup {
+    fn of<T: Tool + memory::Describe + 'static>(turn: &Turn<'_>, tool: T) -> Arc<dyn Tool> {
+        if turn.channel.is_some() {
+            Arc::new(memory::InChannel(tool))
+        } else {
+            Arc::new(tool)
+        }
+    }
+    let actions = (actions.iter())
+        .map(|&(action, summary)| Action {
+            action,
+            summary,
+            tool: match action {
+                "search" => of(turn, memory::Search { core: core.clone() }),
+                "get" => of(turn, memory::Get { core: core.clone() }),
+                "add" => of(turn, memory::Add::new(core, turn)),
+                "update" => of(turn, memory::Update { core: core.clone() }),
+                _ => of(turn, memory::Remove { core: core.clone() }),
+            },
+        })
+        .collect();
+    ToolGroup::new(
+        "memory",
+        "Your long-term memory and that of projects you lead.",
+        actions,
+    )
 }
 
 /// `skill`: reads (and renames) the skills the bot sees, plus the ones of `project` for a task in one.
@@ -178,14 +226,17 @@ pub fn skill_view_tool(core: &Arc<Core>, view: crate::skills::View) -> Arc<dyn T
     })
 }
 
-/// What the review after a task of `bot` in `project` may run from core (design-skills 6.4): `skill`,
-/// `memory_search` and `memory_get`, with the definitions the task's own list has. It writes skills with the file
-/// tools the host gives it.
+/// What the review after a task of `bot` in `project` may run from core (design-skills 6.4): `skill`, and the
+/// `memory` group with `search` and `get` only. It writes skills with the file tools the host gives it.
 pub fn review_tools(core: &Arc<Core>, bot: i64, project: Option<i64>) -> Vec<Arc<dyn Tool>> {
+    let turn = Turn {
+        thread_id: 0,
+        channel: None,
+        speakers: &[],
+    };
     vec![
         skill_tool(core, bot, project),
-        Arc::new(memory::Search { core: core.clone() }),
-        Arc::new(memory::Get { core: core.clone() }),
+        Arc::new(memory_group(core, &turn, &MEMORY[..2])),
     ]
 }
 

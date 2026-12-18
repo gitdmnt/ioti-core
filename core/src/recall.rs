@@ -40,7 +40,7 @@ pub const MIN_CONTENT_CHARS: usize = 4;
 
 const ATTRS: &str = "kind=\"recall\"";
 /// The note's first line: what the lines are and how to read one (the note's tag says the harness put it).
-const HEAD: &str = "Memory titles; memory_get reads one:";
+const HEAD: &str = "Memory titles; `memory` action `get` reads one:";
 
 /// What the user typed in `content`: its texts, a loaded skill (`slash::expand`) and its `/skill:<name>` left out.
 pub fn typed(content: &[Content]) -> String {

@@ -54,13 +54,28 @@ pub trait ToolSource: Send + Sync {
 #[derive(Default)]
 pub struct ToolRegistry {
     makes: RwLock<BTreeMap<&'static str, Arc<dyn MakeTool>>>,
+    /// The names a list may allow a group by besides its own (`register_group`).
+    members: RwLock<BTreeMap<&'static str, Vec<String>>>,
     sources: RwLock<Vec<Arc<dyn ToolSource>>>,
 }
 
 impl ToolRegistry {
     /// Replaces a tool of the same name.
     pub fn register(&self, name: &'static str, make: Arc<dyn MakeTool>) {
+        self.members.write().unwrap().remove(name);
         self.makes.write().unwrap().insert(name, make);
+    }
+
+    /// Registers a tool group (`ToolGroup`) that a list naming only some of `members` (its actions and their
+    /// tools' names) still gives the turn, narrowed to them (`Tool::restrict`).
+    pub fn register_group(
+        &self,
+        name: &'static str,
+        members: Vec<String>,
+        make: Arc<dyn MakeTool>,
+    ) {
+        self.register(name, make);
+        self.members.write().unwrap().insert(name, members);
     }
 
     pub fn register_source(&self, source: Arc<dyn ToolSource>) {
@@ -73,26 +88,40 @@ impl ToolRegistry {
         make.make(core, turn)
     }
 
-    /// The registered tools of the turn that `allowed` permits, in name order.
+    /// The registered tools of the turn that `allowed` permits, in name order: a group it permits only some
+    /// members of comes narrowed to them.
     pub fn for_turn(
         &self,
         core: &Arc<Core>,
         turn: &Turn<'_>,
         allowed: &Allowed,
     ) -> Vec<Arc<dyn Tool>> {
-        let makes: Vec<Arc<dyn MakeTool>> = self
-            .makes
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(name, _)| allowed.permits(name))
-            .map(|(_, make)| make.clone())
-            .collect();
-        makes.iter().filter_map(|m| m.make(core, turn)).collect()
+        let makes: Vec<(bool, Arc<dyn MakeTool>)> = {
+            let members = self.members.read().unwrap();
+            (self.makes.read().unwrap().iter())
+                .filter_map(|(name, make)| {
+                    let narrow = !allowed.permits(name);
+                    let some = || {
+                        (members.get(name)).is_some_and(|m| m.iter().any(|n| allowed.permits(n)))
+                    };
+                    (!narrow || some()).then(|| (narrow, make.clone()))
+                })
+                .collect()
+        };
+        (makes.iter())
+            .filter_map(|(narrow, m)| {
+                let tool = m.make(core, turn)?;
+                if *narrow {
+                    tool.restrict(allowed)
+                } else {
+                    Some(tool)
+                }
+            })
+            .collect()
     }
 
     /// The sources' tools of the turn that `allowed` permits, and the sources' texts for the prompt. A list that
-    /// names registered tools only asks no source.
+    /// names registered tools (or members of registered groups) only asks no source.
     pub async fn from_sources(
         &self,
         core: &Arc<Core>,
@@ -101,9 +130,11 @@ impl ToolRegistry {
     ) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
         let sources = {
             let makes = self.makes.read().unwrap();
-            if (allowed.0.as_ref())
-                .is_some_and(|a| a.iter().all(|n| makes.contains_key(n.as_str())))
-            {
+            let members = self.members.read().unwrap();
+            let registered = |n: &str| {
+                makes.contains_key(n) || members.values().any(|m| m.iter().any(|x| x == n))
+            };
+            if (allowed.0.as_ref()).is_some_and(|a| a.iter().all(|n| registered(n))) {
                 return Default::default();
             }
             self.sources.read().unwrap().clone()

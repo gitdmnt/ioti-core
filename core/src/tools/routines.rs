@@ -336,8 +336,9 @@ mod tests {
             spill_dir: None,
             model: None,
         };
-        let tool = tools.iter().find(|t| t.def().name == name).unwrap();
-        let out = tool.call(args, &cx).await;
+        let tool = tools.iter().find(|t| t.def().name == "routine").unwrap();
+        let action = name.strip_prefix("routine_").unwrap();
+        let out = (tool.call(json!({"action": action, "args": args}), &cx)).await;
         let text = out
             .content
             .iter()

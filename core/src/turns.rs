@@ -2028,7 +2028,11 @@ mod tests {
     async fn a_speakers_list_refuses_calls_and_keeps_the_definitions() {
         let llm = Arc::new(ScriptedLlm::new(
             [
-                ScriptedLlm::tool_call("c1", "memory_search", serde_json::json!({"query": "x"})),
+                ScriptedLlm::tool_call(
+                    "c1",
+                    "memory",
+                    serde_json::json!({"action": "search", "args": {"query": "x"}}),
+                ),
                 ScriptedLlm::text("done"),
             ]
             .into_iter()
@@ -2056,7 +2060,7 @@ mod tests {
         let first = llm.seen.lock().unwrap()[0].clone();
         let defined: Vec<&str> = first.tools.iter().map(|t| t.name.as_str()).collect();
         assert!(
-            defined.contains(&"memory_search") && defined.contains(&"skill"),
+            defined.contains(&"memory") && defined.contains(&"skill"),
             "{defined:?}"
         );
     }
@@ -2256,6 +2260,11 @@ mod tests {
         assert_eq!(sourced(None).await.0, ["gh__issues", "gh__push"]);
         // A list naming registered tools only asks no source.
         assert_eq!(sourced(Some(vec!["skill"])).await, (vec![], vec![]));
+        // So does one naming members of a registered group (the old memory tool names).
+        assert_eq!(
+            sourced(Some(vec!["memory_search", "skill"])).await,
+            (vec![], vec![])
+        );
     }
 
     /// In a channel `web_fetch` refuses internal addresses whatever the list (design-thread-unification 3.4.6),
@@ -2340,8 +2349,13 @@ mod tests {
     /// stay as they were.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_channel_writes_global_and_speaker_memory() {
-        let add =
-            |id: &str, args: serde_json::Value| ScriptedLlm::tool_call(id, "memory_add", args);
+        let add = |id: &str, args: serde_json::Value| {
+            ScriptedLlm::tool_call(
+                id,
+                "memory",
+                serde_json::json!({"action": "add", "args": args}),
+            )
+        };
         let (core, llm, _dir) = testutil::core_only(
             vec![
                 add(
@@ -2395,12 +2409,24 @@ mod tests {
 
         // The channel's memory_add offers the speakers; the main conversation's does not.
         let def = |tools: Vec<Arc<dyn Tool>>| {
-            tools
+            let group = tools
                 .into_iter()
-                .map(|t| t.def())
-                .find(|d| d.name == "memory_add")
-                .unwrap()
-                .parameters
+                .find(|t| t.def().name == "memory")
+                .unwrap();
+            let cx = agent::ToolCx {
+                thread_id: 0,
+                cwd: std::env::temp_dir(),
+                cancel: Default::default(),
+                spill_dir: None,
+                model: None,
+            };
+            let out = futures::executor::block_on(group.call(serde_json::json!({}), &cx));
+            let ioti_router::Content::Text { text } = &out.content[0] else {
+                panic!("no text");
+            };
+            let defs: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
+            let add = defs.into_iter().find(|d| d["action"] == "add").unwrap();
+            add["parameters"].clone()
         };
         let kinds = |def: &serde_json::Value| {
             def["properties"]["scope"]["properties"]["kind"]["enum"].clone()
