@@ -1,9 +1,10 @@
 //! OWNER: Core. The MCP client.
 
 use anyhow::{Context, bail, ensure};
+use base64::Engine as _;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::{
@@ -15,7 +16,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, oneshot};
 
+/// The legacy version `initialize` asks for.
 const VERSION: &str = "2025-06-18";
+/// The legacy versions `initialize` accepts.
+const LEGACY: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// The modern version (per-request `_meta`, no `initialize`), with form elicitation through `input_required`.
+const MODERN: &str = "2026-07-28";
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -61,6 +67,164 @@ impl std::fmt::Display for SignInRequired {
 
 impl std::error::Error for SignInRequired {}
 
+/// A JSON-RPC error the server answered with, in a `200` body or with the HTTP status of an error response.
+#[derive(Debug, Clone)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
+    /// The HTTP status of the response, when it was not a success (a modern server answers some errors with `400`).
+    pub status: Option<u16>,
+    /// The `reason` of a Google `ErrorInfo` in the error's details, such as `AdminPolicyBlock` or `UserDeniedAction`.
+    pub reason: Option<String>,
+}
+
+impl RpcError {
+    fn parse(error: &Value, status: Option<u16>) -> Option<Self> {
+        Some(Self {
+            code: error.get("code")?.as_i64()?,
+            message: error.get("message")?.as_str()?.to_owned(),
+            data: error.get("data").cloned(),
+            status,
+            reason: error
+                .get("data")
+                .and_then(info_reason)
+                .or_else(|| info_reason(error))
+                .map(str::to_owned),
+        })
+    }
+
+    /// The name of a code the MCP specification defines for modern servers, such as `MissingRequiredClientCapability`.
+    pub fn name(&self) -> Option<&'static str> {
+        match self.code {
+            -32020 => Some("HeaderMismatch"),
+            -32021 => Some("MissingRequiredClientCapability"),
+            -32022 => Some("UnsupportedProtocolVersion"),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MCP error {}", self.code)?;
+        if let Some(name) = self.name() {
+            write!(f, " {name}")?;
+        }
+        if let Some(reason) = &self.reason {
+            write!(f, " {reason}")?;
+        }
+        if let Some(status) = self.status {
+            write!(f, " (HTTP {status})")?;
+        }
+        write!(f, ": {}", self.message)?;
+        if let Some(data) = &self.data {
+            write!(f, "; data: {data}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+/// An HTTP error response whose body is no JSON-RPC error. `body` is its start.
+#[derive(Debug, Clone)]
+pub struct HttpError {
+    pub status: u16,
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the MCP server answered HTTP {}", self.status)?;
+        if !self.body.is_empty() {
+            write!(f, ": {}", self.body)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+/// The `reason` of the first Google `ErrorInfo` in `error.details`.
+fn info_reason(error: &Value) -> Option<&str> {
+    error
+        .get("details")?
+        .as_array()?
+        .iter()
+        .find_map(|d| d.get("reason")?.as_str())
+}
+
+/// The reason of a tool result with `isError` that a Google server explains in `_meta["google.com/error"]`, such
+/// as `UserDeniedAction` or `AdminPolicyBlock`.
+pub fn error_reason(result: &Value) -> Option<&str> {
+    info_reason(result.get("_meta")?.get("google.com/error")?)
+}
+
+/// What a `tools/call` came back with.
+#[derive(Debug, Clone)]
+pub enum CallResult {
+    /// The tool's result (`resultType` `complete` or none, as legacy servers answer).
+    Complete(Value),
+    /// The server needs input before it runs the tool (MRTR); `Client::call_tool_with_input` sends the call again.
+    InputRequired(InputRequired),
+}
+
+/// An `InputRequiredResult`.
+#[derive(Debug, Clone)]
+pub struct InputRequired {
+    /// The server's requests keyed by its identifiers, such as `elicitation/create` with `mode: "form"`. Empty when
+    /// the server sent none, and the call may be sent again at once.
+    pub input_requests: Map<String, Value>,
+    /// Opaque: sent back unchanged with the answers.
+    pub request_state: Option<String>,
+}
+
+impl CallResult {
+    fn parse(result: Value) -> anyhow::Result<Self> {
+        match result.get("resultType") {
+            None => Ok(Self::Complete(result)),
+            Some(kind) if kind == "complete" => Ok(Self::Complete(result)),
+            Some(kind) if kind == "input_required" => {
+                let input_requests = match result.get("inputRequests") {
+                    None => Map::new(),
+                    Some(Value::Object(map)) => map.clone(),
+                    Some(_) => bail!("invalid MCP inputRequests"),
+                };
+                let request_state = match result.get("requestState") {
+                    None => None,
+                    Some(Value::String(state)) => Some(state.clone()),
+                    Some(_) => bail!("invalid MCP requestState"),
+                };
+                ensure!(
+                    result.get("inputRequests").is_some() || request_state.is_some(),
+                    "MCP input_required result has neither inputRequests nor requestState"
+                );
+                Ok(Self::InputRequired(InputRequired {
+                    input_requests,
+                    request_state,
+                }))
+            }
+            Some(kind) => bail!("unsupported MCP resultType {kind}"),
+        }
+    }
+}
+
+/// Answers what a server asks for in the middle of a tool call (`CallResult::InputRequired`): the host puts the
+/// requests (form elicitations, such as an approval) to the user, and the call is sent again with the answers.
+pub trait InputHandler: Send + Sync {
+    /// The responses to `input.input_requests`, keyed as they are; an elicitation's is
+    /// `{"action": "accept" | "decline" | "cancel", "content": {...}}`. `tool` is the qualified name the model
+    /// called. An error ends the call without sending it again.
+    fn respond<'a>(
+        &'a self,
+        tool: &'a str,
+        arguments: &'a Value,
+        input: &'a InputRequired,
+        cx: &'a crate::agent::ToolCx,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<Map<String, Value>>>;
+}
+
 pub struct Client {
     server: Server,
     /// Replaces the static token of `Server::Http`.
@@ -80,6 +244,8 @@ struct Transport {
     process: Option<Process>,
     session: Option<String>,
     version: Option<String>,
+    /// The server speaks `MODERN`: every request carries `_meta`, and there is no `initialize` or session.
+    modern: bool,
     receiver: Option<tokio::task::JoinHandle<()>>,
 }
 struct Process {
@@ -159,13 +325,80 @@ impl Client {
             self.notification_live.store(false, Ordering::Release);
             *transport = Transport::default();
         }
-        let result = self.request("initialize", json!({"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name":"ioti", "version":env!("CARGO_PKG_VERSION")}})).await?;
+        // HTTP tells the eras apart by a modern request (`server/discover`); on stdio a legacy server may not
+        // answer one at all, so `initialize` goes first there, and a modern-only server refuses it.
+        if matches!(self.server, Server::Http { .. }) && self.discover().await? {
+            *initialized = true;
+            return Ok(());
+        }
+        if let Err(e) = self.handshake().await
+            && !(matches!(self.server, Server::Stdio { .. })
+                && e.is::<RpcError>()
+                && self.discover().await.unwrap_or(false))
+        {
+            return Err(e);
+        }
+        *initialized = true;
+        Ok(())
+    }
+
+    /// Asks whether the server speaks `MODERN` (`server/discover`). True leaves the transport modern; false (a
+    /// legacy server's error or answer) leaves it for `initialize`.
+    async fn discover(&self) -> anyhow::Result<bool> {
+        {
+            let mut t = self.transport.lock().await;
+            t.modern = true;
+            t.version = Some(MODERN.to_owned());
+        }
+        let era = |supported: Option<&Value>| -> anyhow::Result<bool> {
+            let supported = supported.and_then(Value::as_array);
+            let has = |v: &str| supported.is_some_and(|s| s.iter().any(|s| s == v));
+            if has(MODERN) {
+                Ok(true)
+            } else if supported.is_none() || LEGACY.iter().any(|v| has(v)) {
+                Ok(false)
+            } else {
+                bail!(
+                    "the MCP server supports none of our protocol versions: {}",
+                    supported.map(|s| json!(s)).unwrap_or_default()
+                )
+            }
+        };
+        let modern = match self.request("server/discover", json!({})).await {
+            Ok(result) => era(result.get("supportedVersions"))?,
+            Err(e) if e.is::<SignInRequired>() || e.is::<reqwest::Error>() => return Err(e),
+            Err(e) => match e.downcast_ref::<RpcError>() {
+                Some(r) if r.code == -32022 => {
+                    era(r.data.as_ref().and_then(|d| d.get("supported")))?
+                }
+                // A recognized modern error tells a modern server.
+                Some(r) => r.name().is_some(),
+                None => false,
+            },
+        };
+        if !modern {
+            let mut t = self.transport.lock().await;
+            t.modern = false;
+            t.version = None;
+            t.session = None;
+        }
+        Ok(modern)
+    }
+
+    /// The legacy `initialize` handshake.
+    async fn handshake(&self) -> anyhow::Result<()> {
+        let result = self
+            .request(
+                "initialize",
+                json!({"protocolVersion": VERSION, "capabilities": {}, "clientInfo": client_info()}),
+            )
+            .await?;
         let version = result
             .get("protocolVersion")
             .and_then(Value::as_str)
             .context("MCP initialize missing protocolVersion")?;
         ensure!(
-            matches!(version, "2025-06-18" | "2025-03-26" | "2024-11-05"),
+            LEGACY.contains(&version),
             "unsupported MCP protocol version {version}"
         );
         self.transport.lock().await.version = Some(version.to_owned());
@@ -198,7 +431,6 @@ impl Client {
             ));
             t.receiver = Some(task);
         }
-        *initialized = true;
         Ok(())
     }
     pub async fn list_tools(&self) -> anyhow::Result<Vec<Value>> {
@@ -245,29 +477,58 @@ impl Client {
         .await
         .context("MCP tools/list timed out")?
     }
-    pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
+    /// Calls tool `name`; a modern server may answer that it needs input first (`CallResult::InputRequired`).
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<CallResult> {
+        self.call(json!({"name":name, "arguments":arguments})).await
+    }
+
+    /// Sends a call again after `CallResult::InputRequired`, with the same `name` and `arguments`, the
+    /// `request_state` it came with, and the answers to its requests (none sent when empty).
+    pub async fn call_tool_with_input(
+        &self,
+        name: &str,
+        arguments: Value,
+        request_state: Option<String>,
+        input_responses: Map<String, Value>,
+    ) -> anyhow::Result<CallResult> {
+        let mut params = json!({"name":name, "arguments":arguments});
+        if let Some(state) = request_state {
+            params["requestState"] = state.into();
+        }
+        if !input_responses.is_empty() {
+            params["inputResponses"] = input_responses.into();
+        }
+        self.call(params).await
+    }
+
+    async fn call(&self, params: Value) -> anyhow::Result<CallResult> {
         let result = tokio::time::timeout(TIMEOUT, async {
             self.initialize().await?;
-            self.request("tools/call", json!({"name":name, "arguments":arguments}))
-                .await
+            CallResult::parse(self.request("tools/call", params).await?)
         })
         .await
         .context("MCP tools/call timed out; its outcome is unknown")?;
-        if result.is_err()
-            || result
-                .as_ref()
-                .ok()
-                .and_then(|v| v.get("isError"))
-                .and_then(Value::as_bool)
-                == Some(true)
-        {
+        if match &result {
+            Ok(CallResult::Complete(value)) => {
+                value.get("isError").and_then(Value::as_bool) == Some(true)
+            }
+            Ok(CallResult::InputRequired(_)) => false,
+            Err(_) => true,
+        } {
             self.changes.fetch_add(1, Ordering::AcqRel);
         }
         result
     }
-    async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+    async fn request(&self, method: &str, mut params: Value) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         ensure!(id != u64::MAX, "MCP request id exhausted");
+        if self.transport.lock().await.modern {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": MODERN,
+                "io.modelcontextprotocol/clientInfo": client_info(),
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+            });
+        }
         let response = self
             .send(
                 json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}),
@@ -284,7 +545,10 @@ impl Client {
             "MCP response id mismatch"
         );
         if let Some(error) = response.get("error") {
-            bail!("MCP error: {error}");
+            return Err(match RpcError::parse(error, None) {
+                Some(e) => e.into(),
+                None => anyhow::anyhow!("MCP error: {error}"),
+            });
         }
         response
             .get("result")
@@ -313,6 +577,15 @@ impl Client {
                 if let Some(version) = &version {
                     request = request.header("mcp-protocol-version", version);
                 }
+                // A modern request mirrors its method and name into headers (Streamable HTTP, Standard Request Headers).
+                if version.as_deref() == Some(MODERN)
+                    && let Some(method) = message.get("method").and_then(Value::as_str)
+                {
+                    request = request.header("mcp-method", method);
+                    if let Some(name) = message.pointer("/params/name").and_then(Value::as_str) {
+                        request = request.header("mcp-name", header_value(name));
+                    }
+                }
                 let response = request.send().await?;
                 if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                     return Err(SignInRequired {
@@ -326,7 +599,10 @@ impl Client {
                     self.expired.store(true, Ordering::Release);
                     self.changes.fetch_add(1, Ordering::AcqRel);
                 }
-                let response = response.error_for_status()?;
+                let status = response.status();
+                if !status.is_success() {
+                    return Err(error_response(status.as_u16(), response).await);
+                }
                 if let Some(session) = response.headers().get("mcp-session-id") {
                     self.transport.lock().await.session = Some(session.to_str()?.to_owned());
                 }
@@ -470,6 +746,53 @@ async fn bearer(
     match signin {
         Some(source) => source().await,
         None => Ok(token.clone()),
+    }
+}
+
+fn client_info() -> Value {
+    json!({"name": "ioti", "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// `value` as an HTTP header value: as it is when it is plain ASCII without surrounding whitespace, else in the
+/// Base64 sentinel form (Streamable HTTP, Value Encoding).
+fn header_value(value: &str) -> String {
+    let plain = value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+        && value.trim() == value
+        && !(value.starts_with("=?base64?") && value.ends_with("?="));
+    if plain {
+        value.to_owned()
+    } else {
+        format!(
+            "=?base64?{}?=",
+            base64::engine::general_purpose::STANDARD.encode(value)
+        )
+    }
+}
+
+/// The error of an HTTP response that is no success: the JSON-RPC error of its body, else its status and the start of
+/// its body.
+async fn error_response(status: u16, response: reqwest::Response) -> anyhow::Error {
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while body.len() <= MAX_MESSAGE
+        && let Some(Ok(chunk)) = stream.next().await
+    {
+        body.extend_from_slice(&chunk);
+    }
+    let rpc = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| RpcError::parse(v.get("error")?, Some(status)));
+    match rpc {
+        Some(e) => e.into(),
+        None => {
+            let mut body = String::from_utf8_lossy(&body).into_owned();
+            if let Some((end, _)) = body.char_indices().nth(1000) {
+                body.truncate(end);
+            }
+            HttpError { status, body }.into()
+        }
     }
 }
 
@@ -635,11 +958,66 @@ struct RemoteTool {
     client: Arc<Client>,
     remote_name: String,
     definition: ioti_router::ToolDef,
+    input: Option<Arc<dyn InputHandler>>,
 }
 
+/// The call was not run, and the reason says why.
+#[derive(Debug)]
+struct NotRun(String);
+
+impl std::fmt::Display for NotRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotRun {}
+
+impl RemoteTool {
+    /// Calls the tool, answering the server's requests for input through `self.input` until it completes.
+    async fn run(&self, args: Value, cx: &crate::agent::ToolCx) -> anyhow::Result<Value> {
+        let mut result = self
+            .client
+            .call_tool(&self.remote_name, args.clone())
+            .await?;
+        loop {
+            let input = match result {
+                CallResult::Complete(value) => return Ok(value),
+                CallResult::InputRequired(input) => input,
+            };
+            let responses = if input.input_requests.is_empty() {
+                Map::new()
+            } else {
+                let Some(handler) = &self.input else {
+                    return Err(NotRun(
+                        "the MCP server needs the user's input or approval for this call (input_required), and this host cannot ask the user for it".into(),
+                    )
+                    .into());
+                };
+                handler
+                    .respond(&self.definition.name, &args, &input, cx)
+                    .await
+                    .map_err(|e| NotRun(format!("{e:#}")))?
+            };
+            result = self
+                .client
+                .call_tool_with_input(
+                    &self.remote_name,
+                    args.clone(),
+                    input.request_state,
+                    responses,
+                )
+                .await?;
+        }
+    }
+}
+
+/// The tools of `client`, named `<namespace>__<name>`. `input` answers what a server asks for during a call;
+/// without it such a call fails as not run.
 pub async fn tools(
     client: Arc<Client>,
     namespace: &str,
+    input: Option<Arc<dyn InputHandler>>,
 ) -> anyhow::Result<Vec<Arc<dyn crate::agent::Tool>>> {
     fn valid_name(s: &str) -> bool {
         !s.is_empty()
@@ -691,6 +1069,7 @@ pub async fn tools(
                 client: client.clone(),
                 remote_name,
                 definition,
+                input: input.clone(),
             })),
             Err(e) => {
                 tracing::warn!(server = namespace, name = ?item.get("name"), "invalid_tool: {e:#}")
@@ -713,7 +1092,7 @@ impl crate::agent::Tool for RemoteTool {
         Box::pin(async move {
             let result = tokio::select! {
                 _ = cx.cancel.cancelled() => return crate::agent::ToolOutput::error("MCP call cancelled; its outcome may be unknown"),
-                result = self.client.call_tool(&self.remote_name, args) => result,
+                result = self.run(args, cx) => result,
             };
             match result {
                 Ok(value) => {
@@ -726,7 +1105,7 @@ impl crate::agent::Tool for RemoteTool {
                             "MCP tool returned no content array",
                         );
                     };
-                    let content = content
+                    let mut content: Vec<_> = content
                         .iter()
                         .map(|item| match item.get("type").and_then(Value::as_str) {
                             Some("text") => ioti_router::Content::Text {
@@ -750,9 +1129,19 @@ impl crate::agent::Tool for RemoteTool {
                             },
                         })
                         .collect();
+                    if is_error && let Some(reason) = error_reason(&value) {
+                        content.push(ioti_router::Content::Text {
+                            text: format!("MCP error reason: {reason}"),
+                        });
+                    }
                     crate::agent::ToolOutput { content, is_error }
                 }
-                Err(e) if e.is::<SignInRequired>() => {
+                Err(e)
+                    if e.is::<SignInRequired>()
+                        || e.is::<NotRun>()
+                        || e.downcast_ref::<RpcError>()
+                            .is_some_and(|e| e.name().is_some()) =>
+                {
                     crate::agent::ToolOutput::error(format!("MCP call was not run: {e}"))
                 }
                 Err(e) => crate::agent::ToolOutput::error(format!(
@@ -824,7 +1213,7 @@ for line in sys.stdin:
             env: BTreeMap::new(),
         })
         .unwrap();
-        let found = tools(client, "server").await.unwrap();
+        let found = tools(client, "server", None).await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].def().name, "server__good");
     }
@@ -1022,8 +1411,8 @@ for line in sys.stdin:
         })
         .await
         .unwrap();
-        assert_eq!(a.unwrap()["value"], "a");
-        assert_eq!(b.unwrap()["value"], "b");
+        assert_eq!(complete(a.unwrap())["value"], "a");
+        assert_eq!(complete(b.unwrap())["value"], "b");
         assert_eq!(client.changes(), 1);
     }
 
@@ -1050,8 +1439,8 @@ for line in sys.stdin:
             .call_tool("echo", json!({"text":"hello"}))
             .await
             .unwrap();
-        assert_eq!(result["content"][0]["text"], "hello");
-        let tools = super::tools(client, "example").await.unwrap();
+        assert_eq!(complete(result)["content"][0]["text"], "hello");
+        let tools = super::tools(client, "example", None).await.unwrap();
         assert_eq!(tools[0].def().name, "example__echo");
         let cx = crate::agent::ToolCx {
             thread_id: 1,
@@ -1072,7 +1461,7 @@ for line in sys.stdin:
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for i in 0..3 {
+            for i in 0..4 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut data = Vec::new();
                 let header_end = loop {
@@ -1088,7 +1477,7 @@ for line in sys.stdin:
                     .unwrap()
                     .to_lowercase();
                 assert!(header.contains("authorization: bearer secret\r\n"));
-                if i > 0 {
+                if i > 1 {
                     assert!(header.contains("mcp-session-id: session\r\n"));
                 }
                 let length: usize = header
@@ -1106,11 +1495,21 @@ for line in sys.stdin:
                 let request: Value =
                     serde_json::from_slice(&data[header_end..header_end + length]).unwrap();
                 let response = match i {
-                    0 => format!(
+                    // A legacy server refuses the modern probe before `initialize`.
+                    0 => {
+                        assert_eq!(request["method"], "server/discover");
+                        assert!(header.contains("mcp-protocol-version: 2026-07-28\r\n"));
+                        let body = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Bad Request: Server not initialized"}}).to_string();
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    1 => format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: session\r\nConnection: close\r\n\r\n{}",
                         json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":"2024-11-05"}})
                     ),
-                    1 => "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    2 => "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .into(),
                     _ => format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\n",
@@ -1140,5 +1539,416 @@ for line in sys.stdin:
                 .is_err()
             );
         }
+    }
+
+    fn complete(result: CallResult) -> Value {
+        match result {
+            CallResult::Complete(value) => value,
+            CallResult::InputRequired(input) => panic!("input required: {input:?}"),
+        }
+    }
+
+    fn cx() -> crate::agent::ToolCx {
+        crate::agent::ToolCx {
+            thread_id: 1,
+            cwd: std::env::temp_dir(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            spill_dir: None,
+            model: None,
+        }
+    }
+
+    /// A request the HTTP mock received: its head in lower case and its JSON body.
+    struct Seen {
+        head: String,
+        body: Value,
+    }
+
+    type Reply = Arc<dyn Fn(&Seen) -> (u16, String) + Send + Sync>;
+
+    /// Serves `reply(request) -> (status, body)` on 127.0.0.1: the MCP endpoint's URL and the requests seen.
+    async fn serve(reply: Reply) -> (String, Arc<std::sync::Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen: Arc<std::sync::Mutex<Vec<Seen>>> = Arc::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let end = loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert_ne!(n, 0);
+                    data.extend_from_slice(&chunk[..n]);
+                    if let Some(p) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .map_or(0, |v| v.parse().unwrap());
+                while data.len() < end + len {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert_ne!(n, 0);
+                    data.extend_from_slice(&chunk[..n]);
+                }
+                let request = Seen {
+                    head,
+                    body: serde_json::from_slice(&data[end..end + len]).unwrap_or(Value::Null),
+                };
+                // The legacy notification stream (`GET`) is not offered.
+                let (status, body) = if request.head.starts_with("get ") {
+                    (405, String::new())
+                } else {
+                    let reply = reply(&request);
+                    log.lock().unwrap().push(request);
+                    reply
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    fn result(request: &Value, result: Value) -> (u16, String) {
+        (
+            200,
+            json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string(),
+        )
+    }
+
+    /// Approves every request, as a host's user would, and keeps what it was asked.
+    #[derive(Default)]
+    struct Approve(std::sync::Mutex<Vec<(String, Value, InputRequired)>>);
+
+    impl InputHandler for Approve {
+        fn respond<'a>(
+            &'a self,
+            tool: &'a str,
+            arguments: &'a Value,
+            input: &'a InputRequired,
+            _: &'a crate::agent::ToolCx,
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<Map<String, Value>>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((tool.to_owned(), arguments.clone(), input.clone()));
+            let answers = input
+                .input_requests
+                .keys()
+                .map(|k| {
+                    (
+                        k.clone(),
+                        json!({"action":"accept","content":{"approval_choice":"ALLOW_ONCE"}}),
+                    )
+                })
+                .collect();
+            Box::pin(async move { Ok(answers) })
+        }
+    }
+
+    #[tokio::test]
+    async fn modern_http_input_required_round_trip() {
+        let reply: Reply = Arc::new(|s: &Seen| {
+            let b = &s.body;
+            let method = b["method"].as_str().unwrap();
+            let meta = &b["params"]["_meta"];
+            assert_eq!(meta["io.modelcontextprotocol/protocolVersion"], MODERN);
+            assert_eq!(meta["io.modelcontextprotocol/clientInfo"]["name"], "ioti");
+            assert_eq!(
+                meta["io.modelcontextprotocol/clientCapabilities"],
+                json!({"elicitation": {"form": {}}})
+            );
+            assert!(s.head.contains("mcp-protocol-version: 2026-07-28\r\n"));
+            assert!(s.head.contains(&format!("mcp-method: {method}\r\n")));
+            match method {
+                "server/discover" => result(
+                    b,
+                    json!({"resultType":"complete","supportedVersions":[MODERN],"capabilities":{"tools":{}}}),
+                ),
+                "tools/list" => result(
+                    b,
+                    json!({"resultType":"complete","tools":[{"name":"send","inputSchema":{"type":"object"}}]}),
+                ),
+                "tools/call" => {
+                    assert!(s.head.contains("mcp-name: send\r\n"));
+                    assert_eq!(b["params"]["name"], "send");
+                    assert_eq!(b["params"]["arguments"], json!({"to":"dana"}));
+                    match b["params"].get("requestState") {
+                        None => {
+                            assert!(b["params"].get("inputResponses").is_none());
+                            result(
+                                b,
+                                json!({"resultType":"input_required","inputRequests":{"approval_choice":{"method":"elicitation/create","params":{"mode":"form","message":"Send to dana?","requestedSchema":{"type":"object","required":["approval_choice"],"properties":{"approval_choice":{"type":"string","enum":["ALLOW_ONCE","DENY_ONCE"]}}}}}},"requestState":"state-1"}),
+                            )
+                        }
+                        Some(state) => {
+                            assert_eq!(state, "state-1");
+                            assert_eq!(
+                                b["params"]["inputResponses"],
+                                json!({"approval_choice":{"action":"accept","content":{"approval_choice":"ALLOW_ONCE"}}})
+                            );
+                            result(
+                                b,
+                                json!({"resultType":"complete","content":[{"type":"text","text":"sent"}]}),
+                            )
+                        }
+                    }
+                }
+                other => panic!("unexpected {other}"),
+            }
+        });
+        let (url, seen) = serve(reply).await;
+        let client = Client::new(Server::Http { url, token: None }).unwrap();
+
+        let CallResult::InputRequired(input) = client
+            .call_tool("send", json!({"to":"dana"}))
+            .await
+            .unwrap()
+        else {
+            panic!("expected input_required");
+        };
+        assert_eq!(input.request_state.as_deref(), Some("state-1"));
+        assert_eq!(
+            input.input_requests["approval_choice"]["params"]["mode"],
+            "form"
+        );
+        let answers = Map::from_iter([(
+            "approval_choice".to_owned(),
+            json!({"action":"accept","content":{"approval_choice":"ALLOW_ONCE"}}),
+        )]);
+        let done = client
+            .call_tool_with_input("send", json!({"to":"dana"}), input.request_state, answers)
+            .await
+            .unwrap();
+        assert_eq!(complete(done)["content"][0]["text"], "sent");
+
+        // Without a handler the tool is not run.
+        let found = tools(client.clone(), "mail", None).await.unwrap();
+        let output = found[0].call(json!({"to":"dana"}), &cx()).await;
+        let text = format!("{:?}", output.content);
+        assert!(
+            output.is_error && text.contains("was not run") && text.contains("input_required"),
+            "{text}"
+        );
+
+        // With one, its answers go back with the state and the call completes.
+        let approve = Arc::new(Approve::default());
+        let found = tools(client.clone(), "mail", Some(approve.clone()))
+            .await
+            .unwrap();
+        let output = found[0].call(json!({"to":"dana"}), &cx()).await;
+        let text = format!("{:?}", output.content);
+        assert!(!output.is_error && text.contains("sent"), "{text}");
+        {
+            let asked = approve.0.lock().unwrap();
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].0, "mail__send");
+            assert_eq!(asked[0].1, json!({"to":"dana"}));
+            assert!(asked[0].2.input_requests.contains_key("approval_choice"));
+        }
+
+        let seen = seen.lock().unwrap();
+        let methods: Vec<_> = seen.iter().map(|s| s.body["method"].clone()).collect();
+        assert_eq!(
+            methods,
+            [
+                "server/discover",
+                "tools/call",
+                "tools/call",
+                "tools/list",
+                "tools/call",
+                "tools/list",
+                "tools/call",
+                "tools/call"
+            ]
+        );
+        let ids: std::collections::HashSet<_> = seen
+            .iter()
+            .map(|s| s.body["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids.len(), seen.len());
+        assert!(seen.iter().all(|s| !s.head.contains("mcp-session-id")));
+    }
+
+    #[tokio::test]
+    async fn modern_http_errors_are_told_apart() {
+        let reply: Reply = Arc::new(|s: &Seen| {
+            let b = &s.body;
+            match b["method"].as_str().unwrap() {
+                "server/discover" => result(b, json!({"supportedVersions":[MODERN]})),
+                "tools/list" => result(
+                    b,
+                    json!({"tools":[{"name":"denied","inputSchema":{"type":"object"}}]}),
+                ),
+                _ => match b["params"]["name"].as_str().unwrap() {
+                    "blocked" => (
+                        400,
+                        json!({"jsonrpc":"2.0","id":b["id"],"error":{"code":-32021,"message":"needs confirmation","data":{"requiredCapabilities":{"elicitation":{"form":{}}}}}}).to_string(),
+                    ),
+                    "policy" => (
+                        200,
+                        json!({"jsonrpc":"2.0","id":b["id"],"error":{"code":-32603,"message":"blocked","data":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AdminPolicyBlock"}]}}}).to_string(),
+                    ),
+                    "forbidden" => (403, "no access".into()),
+                    _ => result(
+                        b,
+                        json!({"resultType":"complete","isError":true,"content":[{"type":"text","text":"Action canceled. The user declined the confirmation request."}],"_meta":{"google.com/error":{"code":400,"status":"FAILED_PRECONDITION","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UserDeniedAction","domain":"mcp.googleapis.com"}]}}}),
+                    ),
+                },
+            }
+        });
+        let (url, _) = serve(reply).await;
+        let client = Client::new(Server::Http { url, token: None }).unwrap();
+
+        let e = client.call_tool("blocked", json!({})).await.unwrap_err();
+        let rpc = e.downcast_ref::<RpcError>().unwrap();
+        assert_eq!(
+            (rpc.code, rpc.name(), rpc.status),
+            (-32021, Some("MissingRequiredClientCapability"), Some(400))
+        );
+        assert_eq!(
+            rpc.data.as_ref().unwrap()["requiredCapabilities"],
+            json!({"elicitation":{"form":{}}})
+        );
+        assert!(e.to_string().contains("MissingRequiredClientCapability"));
+
+        let e = client.call_tool("policy", json!({})).await.unwrap_err();
+        let rpc = e.downcast_ref::<RpcError>().unwrap();
+        assert_eq!(
+            (rpc.code, rpc.status, rpc.reason.as_deref()),
+            (-32603, None, Some("AdminPolicyBlock"))
+        );
+
+        let e = client.call_tool("forbidden", json!({})).await.unwrap_err();
+        let http = e.downcast_ref::<HttpError>().unwrap();
+        assert_eq!((http.status, http.body.as_str()), (403, "no access"));
+
+        let denied = complete(client.call_tool("denied", json!({})).await.unwrap());
+        assert_eq!(error_reason(&denied), Some("UserDeniedAction"));
+        let found = tools(client, "drive", None).await.unwrap();
+        let output = found[0].call(json!({}), &cx()).await;
+        let text = format!("{:?}", output.content);
+        assert!(
+            output.is_error && text.contains("declined") && text.contains("UserDeniedAction"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_http_server_falls_back_to_initialize() {
+        let reply: Reply = Arc::new(|s: &Seen| {
+            let b = &s.body;
+            let method = b["method"].as_str().unwrap();
+            if method != "server/discover" {
+                assert!(b["params"].get("_meta").is_none(), "{b}");
+                assert!(!s.head.contains("mcp-method"));
+            }
+            match method {
+                // A stateless legacy server does not know the method.
+                "server/discover" => (
+                    200,
+                    json!({"jsonrpc":"2.0","id":b["id"],"error":{"code":-32601,"message":"Method not found"}}).to_string(),
+                ),
+                "initialize" => {
+                    assert_eq!(b["params"]["protocolVersion"], VERSION);
+                    result(b, json!({"protocolVersion":VERSION}))
+                }
+                "notifications/initialized" => (202, String::new()),
+                "tools/list" => {
+                    assert!(s.head.contains("mcp-protocol-version: 2025-06-18\r\n"));
+                    result(
+                        b,
+                        json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
+                    )
+                }
+                _ => result(b, json!({"content":[{"type":"text","text":"echoed"}]})),
+            }
+        });
+        let (url, seen) = serve(reply).await;
+        let client = Client::new(Server::Http { url, token: None }).unwrap();
+        assert_eq!(client.list_tools().await.unwrap()[0]["name"], "echo");
+        let done = client.call_tool("echo", json!({})).await.unwrap();
+        assert_eq!(complete(done)["content"][0]["text"], "echoed");
+        let seen = seen.lock().unwrap();
+        let methods: Vec<_> = seen
+            .iter()
+            .filter(|s| s.body.is_object())
+            .map(|s| s.body["method"].clone())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_legacy_server_gets_no_probe_or_meta() {
+        let script = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if 'id' not in m: continue
+ if m['method']=='server/discover' or '_meta' in m.get('params',{}):
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'error':{'code':-1,'message':'modern request'}}),flush=True)
+  continue
+ result={'protocolVersion':'2025-06-18'} if m['method']=='initialize' else {'content':[{'type':'text','text':'ok'}]}
+ print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
+"#;
+        let client = Client::new(Server::Stdio {
+            command: server_command(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        })
+        .unwrap();
+        let done = client.call_tool("any", json!({})).await.unwrap();
+        assert_eq!(complete(done)["content"][0]["text"], "ok");
+    }
+
+    #[tokio::test]
+    async fn stdio_modern_server_is_found_after_initialize_is_refused() {
+        let script = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if 'id' not in m: continue
+ if m['method']=='initialize':
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'error':{'code':-32601,'message':'Method not found; supported versions: 2026-07-28'}}),flush=True)
+  continue
+ assert m['params']['_meta']['io.modelcontextprotocol/clientCapabilities']=={'elicitation':{'form':{}}}
+ if m['method']=='server/discover': result={'resultType':'complete','supportedVersions':['2026-07-28']}
+ elif 'requestState' in m['params']: result={'resultType':'complete','content':[{'type':'text','text':m['params']['inputResponses']['q']['content']['a']}]}
+ else: result={'resultType':'input_required','inputRequests':{'q':{'method':'elicitation/create','params':{'mode':'form','message':'?','requestedSchema':{'type':'object'}}}},'requestState':'s'}
+ print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
+"#;
+        let client = Client::new(Server::Stdio {
+            command: server_command(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        })
+        .unwrap();
+        let CallResult::InputRequired(input) = client.call_tool("ask", json!({})).await.unwrap()
+        else {
+            panic!("expected input_required");
+        };
+        let answers = Map::from_iter([(
+            "q".to_owned(),
+            json!({"action":"accept","content":{"a":"yes"}}),
+        )]);
+        let done = client
+            .call_tool_with_input("ask", json!({}), input.request_state, answers)
+            .await
+            .unwrap();
+        assert_eq!(complete(done)["content"][0]["text"], "yes");
     }
 }

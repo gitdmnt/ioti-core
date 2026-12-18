@@ -227,10 +227,22 @@ pub fn set(core: &Core, config: &Config) -> anyhow::Result<()> {
 }
 
 #[derive(Default)]
+#[allow(clippy::type_complexity)]
 struct Connections(
     std::sync::Mutex<std::collections::HashMap<String, Arc<SharedServer>>>,
     std::sync::atomic::AtomicU64,
+    /// What answers the servers' requests for input (`set_input_handler`).
+    std::sync::RwLock<Option<Arc<dyn mcp::InputHandler>>>,
 );
+
+/// Sets what answers a server's request for input in the middle of a tool call (`mcp::InputHandler`), such as
+/// the user's approval a Google Workspace server asks for. Without one, such a call fails as not run. The tools
+/// listed before are dropped, so that those listed next have it.
+pub fn set_input_handler(core: &Core, handler: Arc<dyn mcp::InputHandler>) {
+    let connections = core.state::<Connections>();
+    *connections.2.write().unwrap() = Some(handler);
+    connections.0.lock().unwrap().clear();
+}
 
 struct SharedServer {
     fingerprint: [u8; 32],
@@ -369,7 +381,8 @@ async fn cached_tools(
         }
     }
     let before = client.changes();
-    let tools = mcp::tools(client.clone(), name).await?;
+    let input = connections.2.read().unwrap().clone();
+    let tools = mcp::tools(client.clone(), name, input).await?;
     state.tools = Some((std::time::Instant::now(), before, tools.clone()));
     Ok(tools)
 }
@@ -379,6 +392,7 @@ pub async fn test_connection(core: &Core, server: &ServerConfig) -> anyhow::Resu
     let tools = mcp::tools(
         connect(&core.auth, &server.name, &connection).await?,
         &server.name,
+        None,
     )
     .await?;
     Ok(tools.iter().map(|tool| tool.def().name).collect())
@@ -942,6 +956,7 @@ for line in sys.stdin:
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             for method in [
+                "server/discover",
                 "initialize",
                 "notifications/initialized",
                 "tools/list",
@@ -993,6 +1008,10 @@ for line in sys.stdin:
                 let response = if method.starts_with("notifications/") {
                     "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .to_owned()
+                } else if method == "server/discover" {
+                    // A legacy server refuses the modern probe.
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
                 } else {
                     let body = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
                     format!(
@@ -1017,6 +1036,7 @@ for line in sys.stdin:
             .await
             .unwrap(),
             "duralumined",
+            None,
         )
         .await
         .unwrap();
@@ -1421,5 +1441,98 @@ for line in sys.stdin:
 
         sign_out(&core, "mail").unwrap();
         assert!(sign_in_status(&core, "mail").unwrap().is_none());
+    }
+
+    /// Answers each request with `ALLOW_ONCE`, as a host's user would, and counts the questions.
+    struct Answer(std::sync::atomic::AtomicUsize);
+
+    impl mcp::InputHandler for Answer {
+        fn respond<'a>(
+            &'a self,
+            tool: &'a str,
+            _: &'a Value,
+            input: &'a mcp::InputRequired,
+            _: &'a ToolCx,
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<serde_json::Map<String, Value>>>
+        {
+            assert_eq!(tool, "gws__send");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answers = input
+                .input_requests
+                .keys()
+                .map(|k| {
+                    (
+                        k.clone(),
+                        json!({"action":"accept","content":{"approval_choice":"ALLOW_ONCE"}}),
+                    )
+                })
+                .collect();
+            Box::pin(async move { Ok(answers) })
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_call_hands_input_required_to_the_host() {
+        let (core, _, dir) = crate::agent::testutil::core_only(vec![], 200_000);
+        // A modern-only server: it refuses `initialize`, and asks for an approval before it sends.
+        let script = r#"import sys,json
+for line in sys.stdin:
+ m=json.loads(line)
+ if 'id' not in m: continue
+ p=m.get('params',{})
+ if m['method']=='initialize':
+  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'error':{'code':-32601,'message':'Method not found'}}),flush=True)
+  continue
+ if m['method']=='server/discover': result={'supportedVersions':['2026-07-28']}
+ elif m['method']=='tools/list': result={'tools':[{'name':'send','inputSchema':{'type':'object'}}]}
+ elif p.get('requestState')=='state-1' and p['inputResponses']['approval_choice']['content']['approval_choice']=='ALLOW_ONCE':
+  result={'resultType':'complete','content':[{'type':'text','text':'sent'}]}
+ else: result={'resultType':'input_required','inputRequests':{'approval_choice':{'method':'elicitation/create','params':{'mode':'form','message':'Send?','requestedSchema':{'type':'object'}}}},'requestState':'state-1'}
+ print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)
+"#;
+        core.db
+            .set_setting(
+                KEY,
+                &Config {
+                    servers: vec![ServerConfig {
+                        name: "gws".into(),
+                        bot_ids: vec![55],
+                        connection: Connection::Stdio {
+                            command: mcp::tests::server_command(),
+                            args: vec!["-u".into(), "-c".into(), script.into()],
+                            env: Default::default(),
+                        },
+                    }],
+                    projects: vec![],
+                },
+            )
+            .unwrap();
+        let cx = ToolCx {
+            thread_id: 1,
+            cwd: dir.path().to_owned(),
+            cancel: Default::default(),
+            spill_dir: None,
+            model: None,
+        };
+        let send = |tools: Vec<Arc<dyn Tool>>| {
+            let cx = &cx;
+            async move {
+                tools[0].call(json!({}), cx).await;
+                let out = tools[1]
+                    .call(json!({"name":"gws__send","arguments":{}}), cx)
+                    .await;
+                (out.is_error, format!("{:?}", out.content))
+            }
+        };
+
+        // No handler: the call is not run.
+        let (is_error, text) = send(configured(&core, 55, None).await.0).await;
+        assert!(is_error && text.contains("was not run"), "{text}");
+
+        let answer = Arc::new(Answer(Default::default()));
+        set_input_handler(&core, answer.clone());
+        let (is_error, text) = send(configured(&core, 55, None).await.0).await;
+        assert!(!is_error && text.contains("sent"), "{text}");
+        assert_eq!(answer.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
