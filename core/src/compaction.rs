@@ -34,6 +34,8 @@ pub fn threshold(model: &Model) -> u64 {
 }
 
 /// Tokens of the live context: the larger of chars/4 and the last reported usage (plus what followed it).
+/// `antigravity-acp` replies are skipped: agy reports one usage summed over every step of the turn, not
+/// the context length.
 pub fn estimate(ctx: &Context) -> u64 {
     let chars: u64 = ctx.system.iter().map(|b| b.text.len() as u64).sum::<u64>()
         + serde_json::to_string(&ctx.tools).map_or(0, |t| t.len() as u64)
@@ -45,7 +47,7 @@ pub fn estimate(ctx: &Context) -> u64 {
     let by_usage = ctx
         .messages
         .iter()
-        .rposition(|m| matches!(m, Message::Assistant { usage, .. } if usage.input + usage.cache_read + usage.cache_write > 0))
+        .rposition(|m| matches!(m, Message::Assistant { usage, api, .. } if api != "antigravity-acp" && usage.input + usage.cache_read + usage.cache_write > 0))
         .map_or(0, |i| {
             let Message::Assistant { usage, .. } = &ctx.messages[i] else { unreachable!() };
             let after: u64 = ctx.messages[i + 1..].iter().map(|m| thread::plain_text(m).len() as u64 / 4).sum();
@@ -480,5 +482,61 @@ mod tests {
         let (summary, live) = thread::load_live(&core, thread_id).unwrap();
         assert_eq!(summary.as_deref(), Some("short summary"));
         assert_eq!(live.len(), 1);
+    }
+
+    /// agy sums usage over a turn's tool steps, so it overstates the context: estimate falls back to chars/4.
+    #[tokio::test]
+    async fn antigravity_summed_usage_does_not_trigger_compaction() {
+        let (core, _llm, _dir) = testutil::core_only(vec![], 1_000_000);
+        let thread_id = thread::create(&core, None).unwrap();
+        let assistant = |api: &str, input: u64| Message::Assistant {
+            content: vec![Content::Text {
+                text: "x".repeat(400),
+            }],
+            provider: "p".into(),
+            model: "m".into(),
+            api: api.into(),
+            usage: ioti_router::Usage {
+                input,
+                ..Default::default()
+            },
+            stop_reason: ioti_router::StopReason::Stop,
+            error: None,
+            timestamp: 0,
+        };
+        let user = Message::User {
+            content: vec![Content::Text {
+                text: "y".repeat(4_000),
+            }],
+            timestamp: 0,
+        };
+        let agy = Context {
+            messages: vec![user.clone(), assistant("antigravity-acp", 250_000)],
+            ..Default::default()
+        };
+        let chars = estimate(&agy);
+        assert!(chars < 2_000, "{chars}");
+        assert!(
+            !maybe_compact(
+                &core,
+                thread_id,
+                &testutil::model(1_000_000),
+                &agy,
+                &StreamOptions::default(),
+                &Attribution::default()
+            )
+            .await
+            .unwrap()
+        );
+        // Other APIs still count their usage, plus what followed it.
+        let mixed = Context {
+            messages: vec![
+                user,
+                assistant("anthropic-messages", 5_000),
+                assistant("antigravity-acp", 250_000),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(estimate(&mixed), 5_000 + 100);
     }
 }
