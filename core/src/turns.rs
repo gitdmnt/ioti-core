@@ -513,10 +513,16 @@ fn take_queued(core: &Core, thread_id: i64) -> Option<Vec<Content>> {
         .ok()
 }
 
-/// Warms the provider cache for the next request of the conversation on `thread_id`: same prefix, tools and
-/// history, `max_tokens` 1. No-op while a turn runs or when the cache was touched within the last 4 minutes.
+/// Warms the provider cache for the next request of the conversation on `thread_id`: same prefix, tools (MCP
+/// ones included) and history, `max_tokens` 1. No-op while a turn runs, when the cache was touched within the
+/// last 4 minutes, and on agy (`antigravity-acp`), where a warm-up would spend a whole CLI request.
 pub async fn prewarm(core: &Arc<Core>, thread_id: i64) -> anyhow::Result<()> {
     let h = handle(core, thread_id)?;
+    let setup = core.turn_setup(thread_id)?;
+    let model = turn_model(core, &setup)?;
+    if model.api == "antigravity-acp" {
+        return Ok(());
+    }
     {
         let mut last = h.last_request.lock().unwrap();
         if h.busy.load(Ordering::SeqCst) || last.is_some_and(|t| t.elapsed() < PREWARM_INTERVAL) {
@@ -524,11 +530,13 @@ pub async fn prewarm(core: &Arc<Core>, thread_id: i64) -> anyhow::Result<()> {
         }
         *last = Some(Instant::now());
     }
-    let setup = core.turn_setup(thread_id)?;
-    let model = turn_model(core, &setup)?;
     let channel = thread::channel(core, thread_id)?;
     let turn = turn_of(thread_id, channel.as_ref());
     let (mut ctx, _) = build_context(core, &setup, &turn)?;
+    // The turn's MCP tools after the registered ones, as `run_turn` adds them.
+    let allowed = tools::lists::allowed(core, &turn)?;
+    let (extra, _) = core.tools.from_sources(core, &turn, &allowed).await;
+    ctx.tools.extend(agent::tool_defs(&extra));
     if !matches!(ctx.messages.last(), Some(Message::User { .. })) {
         ctx.messages.push(Message::User {
             content: vec![Content::Text {
@@ -1681,10 +1689,12 @@ mod tests {
         );
     }
 
+    /// Prewarm sends what the turn sent: the same prefix and tools, MCP ones included.
     #[tokio::test(flavor = "multi_thread")]
     async fn start_resumes_journaled_turn_and_prewarm_reuses_prefix() {
         let (core, llm, _dir) =
             testutil::core_only((0..4).map(|_| ScriptedLlm::text(NOOP)).collect(), 200_000);
+        core.tools.register_source(Arc::new(Gh));
         let bot = new_bot(&core);
         // Simulate a crash right after the user message was stored.
         thread::append_message(&core, bot.thread_id, &user("pending".into())).unwrap();
@@ -1698,14 +1708,35 @@ mod tests {
             .unwrap() = None;
         prewarm(&core, bot.id).await.unwrap();
         let seen = llm.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "turn, memory pass and warm-up");
         let (turn, warm) = (&seen[0], seen.last().unwrap());
         assert_eq!(turn.system, warm.system);
+        assert!(turn.tools.iter().any(|t| t.name == "gh__issues"));
         assert_eq!(turn.tools, warm.tools);
         assert_eq!(
             live(&core, &bot).len(),
             2,
             "prewarm must not write to the thread"
         );
+    }
+
+    /// On agy (`antigravity-acp`) prewarm sends nothing.
+    #[tokio::test]
+    async fn prewarm_sends_nothing_on_agy() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![ScriptedLlm::text(NOOP)]));
+        let model = ioti_router::Model {
+            api: "antigravity-acp".into(),
+            ..testutil::model(200_000)
+        };
+        let catalog = Arc::new(ioti_router::Catalog::from_models(vec![model]));
+        let core = Core::open_in_memory(dir.path().to_path_buf(), llm.clone(), catalog).unwrap();
+        core.set_setup(Arc::new(testutil::Fixed(testutil::turn_setup(dir.path()))))
+            .unwrap();
+        let bot = new_bot(&core);
+        thread::append_message(&core, bot.thread_id, &user("hi".into())).unwrap();
+        prewarm(&core, bot.id).await.unwrap();
+        assert!(llm.seen.lock().unwrap().is_empty());
     }
 
     /// A skill put down mid-epoch is told once at the next turn's head; the frozen prefix stays as it was.
@@ -2202,41 +2233,45 @@ mod tests {
         assert!(said.iter().any(|t| t == "hi") && said.iter().any(|t| t == "first"));
     }
 
+    /// A tool that only has a name.
+    struct Named(&'static str);
+    impl Tool for Named {
+        fn def(&self) -> ioti_router::ToolDef {
+            ioti_router::ToolDef {
+                name: self.0.into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }
+        }
+        fn call<'a>(
+            &'a self,
+            _: serde_json::Value,
+            _: &'a ToolCx,
+        ) -> futures::future::BoxFuture<'a, agent::ToolOutput> {
+            Box::pin(async { agent::ToolOutput::error("") })
+        }
+    }
+
+    /// A stand-in for an MCP server `gh` with two tools.
+    struct Gh;
+    impl tools::ToolSource for Gh {
+        fn tools<'a>(
+            &'a self,
+            _: &'a Arc<Core>,
+            _: &'a tools::Turn<'a>,
+        ) -> futures::future::BoxFuture<'a, tools::Sourced> {
+            Box::pin(async {
+                let tools: Vec<Arc<dyn Tool>> =
+                    vec![Arc::new(Named("gh__issues")), Arc::new(Named("gh__push"))];
+                (tools, Some("gh".into()))
+            })
+        }
+    }
+
     /// The list narrows MCP tools by their `<server>__<tool>` names like any other (design-thread-unification
     /// 3.4.2).
     #[tokio::test]
     async fn the_list_narrows_mcp_tools_by_name() {
-        struct Named(&'static str);
-        impl Tool for Named {
-            fn def(&self) -> ioti_router::ToolDef {
-                ioti_router::ToolDef {
-                    name: self.0.into(),
-                    description: String::new(),
-                    parameters: serde_json::json!({}),
-                }
-            }
-            fn call<'a>(
-                &'a self,
-                _: serde_json::Value,
-                _: &'a ToolCx,
-            ) -> futures::future::BoxFuture<'a, agent::ToolOutput> {
-                Box::pin(async { agent::ToolOutput::error("") })
-            }
-        }
-        struct Gh;
-        impl tools::ToolSource for Gh {
-            fn tools<'a>(
-                &'a self,
-                _: &'a Arc<Core>,
-                _: &'a tools::Turn<'a>,
-            ) -> futures::future::BoxFuture<'a, tools::Sourced> {
-                Box::pin(async {
-                    let tools: Vec<Arc<dyn Tool>> =
-                        vec![Arc::new(Named("gh__issues")), Arc::new(Named("gh__push"))];
-                    (tools, Some("gh".into()))
-                })
-            }
-        }
         let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
         core.tools.register_source(Arc::new(Gh));
         let turn = tools::Turn {
