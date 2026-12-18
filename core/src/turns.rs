@@ -731,9 +731,14 @@ async fn compact_between_turns(
     })
 }
 
+/// The `StreamOptions::session_id` of a conversation's requests.
+pub fn session_id(thread_id: i64) -> String {
+    format!("thread-{thread_id}")
+}
+
 pub fn turn_opts(setup: &TurnSetup, thread_id: i64) -> StreamOptions {
     StreamOptions {
-        session_id: Some(format!("thread-{thread_id}")),
+        session_id: Some(session_id(thread_id)),
         message_cache: Some(ioti_router::CacheTtl::Short),
         reasoning: setup.effort,
         // SOUL.md again at the end of every request: see `persona::render_soul_reminder`.

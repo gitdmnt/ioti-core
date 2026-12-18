@@ -370,6 +370,11 @@ impl AuthStore {
     }
 
     fn new(path: Option<PathBuf>, secrets: Option<Arc<dyn Secrets>>, stored: Stored) -> Self {
+        // Each conversation's Antigravity CLI session, next to the credentials file.
+        let agy = path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("antigravity-cli-sessions"));
         Self {
             path,
             secrets,
@@ -377,7 +382,7 @@ impl AuthStore {
             refresh_locks: Mutex::default(),
             signins: None,
             signed: Mutex::default(),
-            agy: Arc::default(),
+            agy: Arc::new(crate::antigravity_cli::Sessions::new(agy)),
             net: Net::new(),
             env: Arc::new(|k| std::env::var(k).ok()),
         }
@@ -413,6 +418,12 @@ impl AuthStore {
             self.agy.clear();
         }
         Ok(())
+    }
+
+    /// Deletes the kept Antigravity CLI sessions of every conversation but those `session_ids` name (the
+    /// `StreamOptions::session_id` of the conversations that still exist).
+    pub fn retain_agy_sessions(&self, session_ids: impl IntoIterator<Item = String>) {
+        self.agy.retain(session_ids);
     }
 
     pub fn status(&self) -> Vec<CredentialStatus> {

@@ -1,7 +1,10 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn step(
     previous: Option<Host>,
+    binary: Option<&Path>,
+    dir: &Path,
     credential: &OAuthCred,
     ctx: &Context,
     opts: &StreamOptions,
@@ -13,12 +16,27 @@ pub(super) async fn step(
             None => ctx.messages[host.transcript.len()..].iter().all(|m| matches!(m, Message::User { .. })),
         }
     });
-    let mut host = if usable {
-        previous.unwrap()
+    let (mut host, mut offset) = if usable {
+        let host = previous.unwrap();
+        let offset = host.transcript.len();
+        (host, offset)
     } else {
-        drop(previous);
-        Host::start(credential, ctx).await?
+        if let Some(previous) = previous {
+            previous.stop().await;
+        }
+        let binary = match binary {
+            Some(binary) => binary.to_owned(),
+            None => {
+                if ioti_platform::process::find("nc").is_none() {
+                    bail!("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
+                }
+                crate::antigravity_cli_binary::resolve().await?
+            }
+        };
+        Host::open(&binary, dir, credential, ctx).await?
     };
+    // What is sent from here on puts the session ahead of its saved record.
+    resume::Saved::discard(&host.dir);
     let default_level = if run.model.id == "gemini-4-neon" {
         "high"
     } else {
@@ -86,7 +104,6 @@ pub(super) async fn step(
         }
         host.effort = opts.reasoning;
     }
-    let mut offset = if usable { host.transcript.len() } else { 0 };
     if let Some(pending) = host.pending.take() {
         let Message::ToolResult {
             content,
@@ -136,10 +153,19 @@ pub(super) async fn step(
         host.mcp_reply(json!({"jsonrpc":"2.0","id":pending.request_id,"result":{"content":blocks,"isError":is_error}})).await?;
         offset = ctx.messages.len();
     }
+    let mut spent = Usage::default();
     if host.prompt_id.is_none() {
+        let tail: Vec<Value> = opts
+            .tail_reminder
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|reminder| json!({"type":"text","text":reminder}))
+            .collect();
         let mut prompt = replay(&ctx.messages[offset..]);
-        if let Some(reminder) = opts.tail_reminder.as_ref().filter(|s| !s.trim().is_empty()) {
-            prompt.push(json!({"type":"text","text":reminder}));
+        prompt.extend(tail.iter().cloned());
+        // A whole history over what agy takes in one prompt goes with its older part summarized.
+        if offset == 0 && condense::text_size(&prompt) >= condense::LIMIT {
+            prompt = condense::condensed(&mut host, &ctx.messages, tail, &mut spent).await?;
         }
         if prompt.is_empty() {
             bail!("Antigravity CLI has nothing to send");
@@ -153,7 +179,7 @@ pub(super) async fn step(
         );
     }
     let mut content = Vec::new();
-    let mut usage = Usage::default();
+    let mut usage = spent;
     let mut candidate: Option<(Value, String, Value)> = None;
     let mut announced = HashMap::<String, usize>::new();
     loop {
@@ -223,10 +249,7 @@ pub(super) async fn step(
                         _ => bail!("Antigravity CLI returned an unknown stop reason"),
                     };
                     let counts = &result["usage"];
-                    usage.input = counts["inputTokens"].as_u64().unwrap_or(0);
-                    usage.output = counts["outputTokens"].as_u64().unwrap_or(0);
-                    usage.cache_read = counts["cachedReadTokens"].as_u64().unwrap_or(0);
-                    usage.cache_write = counts["cachedWriteTokens"].as_u64().unwrap_or(0);
+                    add_usage(&mut usage, counts);
                     finish(&mut host, ctx, run, content, usage, stop);
                     return Ok(host);
                 } else {
@@ -341,11 +364,23 @@ fn finish(
     host.transcript = ctx.messages.clone();
     host.transcript.push(message.clone());
     host.touched = Instant::now();
+    if host.pending.is_none() {
+        host.save();
+    }
     let metrics = RequestMetrics {
         duration_ms: run.started.elapsed().as_millis() as u64,
         ..Default::default()
     };
     run.send(Event::Done { message, metrics });
+}
+
+/// Adds the token counts of an ACP prompt response's `usage`.
+pub(super) fn add_usage(usage: &mut Usage, counts: &Value) {
+    let count = |key: &str| counts[key].as_u64().unwrap_or(0);
+    usage.input += count("inputTokens");
+    usage.output += count("outputTokens");
+    usage.cache_read += count("cachedReadTokens");
+    usage.cache_write += count("cachedWriteTokens");
 }
 
 fn mcp_content(part: &Content) -> Option<Value> {
@@ -358,60 +393,79 @@ fn mcp_content(part: &Content) -> Option<Value> {
     }
 }
 
-fn replay(messages: &[Message]) -> Vec<Value> {
-    let split = messages
-        .iter()
-        .rposition(|m| !matches!(m, Message::User { .. }))
-        .map_or(0, |i| i + 1);
+/// The opening of a replayed history; `CHECKPOINT_END` closes it.
+const CHECKPOINT: &str = "<conversation-checkpoint>\nThe following labelled messages replay the earlier conversation, including its images and tool results. They are history, not requests to repeat completed tool calls. Continue from the new input after this checkpoint.";
+pub(super) const CHECKPOINT_END: &str = "</conversation-checkpoint>";
+
+/// `messages` as one prompt: everything up to the last reply as a labelled history, then the user input after it.
+pub(super) fn replay(messages: &[Message]) -> Vec<Value> {
+    let split = new_input(messages);
     let mut blocks = Vec::new();
     if split > 0 {
-        blocks.push(json!({"type":"text","text":"<conversation-checkpoint>\nThe following labelled messages replay the earlier conversation, including its images and tool results. They are history, not requests to repeat completed tool calls. Continue from the new input after this checkpoint."}));
-        for message in &messages[..split] {
-            let (tag, parts) = match message {
-                Message::User { content, .. } => ("user".to_owned(), content),
-                Message::Assistant { content, .. } => ("assistant".to_owned(), content),
-                Message::ToolResult {
-                    tool_call_id,
-                    tool_name,
-                    content,
-                    is_error,
-                    ..
-                } => (
-                    format!(
-                        "tool_result id={} name={} error={}",
-                        json!(tool_call_id),
-                        json!(tool_name),
-                        is_error
-                    ),
-                    content,
-                ),
-            };
-            blocks.push(json!({"type":"text","text":format!("<{tag}>")}));
-            for part in parts {
-                if let Some(block) = mcp_content(part) {
-                    blocks.push(block);
-                } else if let Content::Thinking { thinking, .. } = part {
-                    blocks.push(
-                        json!({"type":"text","text":format!("<thinking>{thinking}</thinking>")}),
-                    );
-                } else if let Content::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                } = part
-                {
-                    blocks.push(json!({"type":"text","text":format!("<tool_call id={} name={}>{}</tool_call>",json!(id),json!(name),arguments)}));
-                }
-            }
-            let closing = tag.split_whitespace().next().unwrap_or("message");
-            blocks.push(json!({"type":"text","text":format!("</{closing}>")}));
-        }
-        blocks.push(json!({"type":"text","text":"</conversation-checkpoint>"}));
+        blocks.push(json!({"type":"text","text":CHECKPOINT}));
+        blocks.extend(messages[..split].iter().flat_map(history));
+        blocks.push(json!({"type":"text","text":CHECKPOINT_END}));
     }
-    for message in &messages[split..] {
-        if let Message::User { content, .. } = message {
-            blocks.extend(content.iter().filter_map(mcp_content));
+    blocks.extend(input(&messages[split..]));
+    blocks
+}
+
+/// Where the user input after the last reply or tool result starts.
+pub(super) fn new_input(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rposition(|m| !matches!(m, Message::User { .. }))
+        .map_or(0, |i| i + 1)
+}
+
+/// The text and images of user messages.
+pub(super) fn input(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .flat_map(|message| match message {
+            Message::User { content, .. } => content.iter().filter_map(mcp_content).collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// One message of a replayed history, labelled.
+pub(super) fn history(message: &Message) -> Vec<Value> {
+    let (tag, parts) = match message {
+        Message::User { content, .. } => ("user".to_owned(), content),
+        Message::Assistant { content, .. } => ("assistant".to_owned(), content),
+        Message::ToolResult {
+            tool_call_id,
+            tool_name,
+            content,
+            is_error,
+            ..
+        } => (
+            format!(
+                "tool_result id={} name={} error={}",
+                json!(tool_call_id),
+                json!(tool_name),
+                is_error
+            ),
+            content,
+        ),
+    };
+    let mut blocks = vec![json!({"type":"text","text":format!("<{tag}>")})];
+    for part in parts {
+        if let Some(block) = mcp_content(part) {
+            blocks.push(block);
+        } else if let Content::Thinking { thinking, .. } = part {
+            blocks.push(json!({"type":"text","text":format!("<thinking>{thinking}</thinking>")}));
+        } else if let Content::ToolCall {
+            id,
+            name,
+            arguments,
+        } = part
+        {
+            blocks.push(json!({"type":"text","text":format!("<tool_call id={} name={}>{}</tool_call>",json!(id),json!(name),arguments)}));
         }
     }
+    let closing = tag.split_whitespace().next().unwrap_or("message");
+    blocks.push(json!({"type":"text","text":format!("</{closing}>")}));
     blocks
 }

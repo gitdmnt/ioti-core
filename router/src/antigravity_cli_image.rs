@@ -56,7 +56,8 @@ pub(super) async fn run(
     credential: &OAuthCred,
     prompt: &str,
 ) -> Result<ImageResult> {
-    let (dir, workspace) = stage(credential, &hooks(TOOL, true))?;
+    let dir = tempfile::Builder::new().prefix("ioti-agy-").tempdir()?;
+    let workspace = stage(dir.path(), credential, &hooks(TOOL, true))?;
     let agents = dir.path().join("config").join("agents");
     std::fs::create_dir(&agents)?;
     write_private(

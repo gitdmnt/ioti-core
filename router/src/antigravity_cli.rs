@@ -10,8 +10,15 @@ use step::step;
 mod image;
 pub(crate) use image::generate_image;
 
+#[path = "antigravity_cli_resume.rs"]
+mod resume;
+pub(crate) use resume::Sessions;
+
+#[path = "antigravity_cli_condense.rs"]
+mod condense;
+
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,14 +47,6 @@ const MAX_FRAME: usize = 32 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(300);
 
 type Slot = Arc<tokio::sync::Mutex<Option<Host>>>;
-#[derive(Default)]
-pub(crate) struct Sessions(Mutex<HashMap<String, Slot>>);
-
-impl Sessions {
-    pub(crate) fn clear(&self) {
-        self.0.lock().unwrap().clear();
-    }
-}
 
 pub(crate) async fn stream(
     sessions: Arc<Sessions>,
@@ -72,20 +71,18 @@ pub(crate) async fn stream(
         Some(Err(e)) => return run.fail(vec![], StopReason::Error, format!("{e:#}")),
     };
     let key = opts.session_id.clone().unwrap_or_else(|| "default".into());
-    let slot = {
-        let mut map = sessions.0.lock().unwrap();
-        map.retain(|_, slot| {
-            Arc::strong_count(slot) > 1 || slot.try_lock().map_or(true, |guard| guard.is_some())
-        });
-        map.entry(key).or_default().clone()
+    let dir = match sessions.dir(&key) {
+        Ok(dir) => dir,
+        Err(e) => return run.fail(vec![], StopReason::Error, format!("{e:#}")),
     };
+    let slot = sessions.slot(&key);
     let slot_ref = slot.clone();
     let outcome = with_cancel(&opts.cancel, async {
         let mut slot = slot.lock().await;
         let previous = slot.take();
         let result = tokio::time::timeout(
             Duration::from_secs(600),
-            step(previous, &credential, &ctx, &opts, &mut run),
+            step(previous, None, &dir, &credential, &ctx, &opts, &mut run),
         )
         .await;
         match result {
@@ -124,8 +121,9 @@ struct Pending {
     since: Instant,
 }
 struct Host {
-    _child: Child,
-    _dir: tempfile::TempDir,
+    child: Child,
+    /// The `--gemini-dir`, kept for `session/resume` (`antigravity_cli_resume.rs`).
+    dir: PathBuf,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     acp_buffer: Vec<u8>,
@@ -146,6 +144,8 @@ struct Host {
     config: Value,
     effort: Option<crate::Effort>,
     touched: Instant,
+    /// `resume::digest_text` of the system prompt the session was made with.
+    system_digest: String,
 }
 
 enum Incoming {
@@ -154,26 +154,61 @@ enum Incoming {
 }
 
 impl Host {
-    async fn start(cred: &OAuthCred, ctx: &Context) -> Result<Self> {
-        if ioti_platform::process::find("nc").is_none() {
-            bail!("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
+    /// agy in `dir` with the conversation of `ctx`, and how many of its messages the session already has: the
+    /// saved session again when it can go on (`resume::Saved::resumes`) and agy resumes it, else, after any
+    /// error, a new session in a directory started over.
+    async fn open(
+        binary: &Path,
+        dir: &Path,
+        cred: &OAuthCred,
+        ctx: &Context,
+    ) -> Result<(Self, usize)> {
+        let system = system_prompt(ctx);
+        if let Some(saved) = resume::Saved::load(dir)
+            && let Some(count) = saved.resumes(&system, &ctx.messages)
+        {
+            resume::keep_only(dir, &saved.session);
+            match Self::start(binary, dir, cred, ctx, Some(&saved)).await {
+                Ok(mut host) => {
+                    host.transcript = ctx.messages[..count].to_vec();
+                    return Ok((host, count));
+                }
+                Err(e) => tracing::warn!("Antigravity CLI could not resume its session: {e:#}"),
+            }
         }
-        let binary = crate::antigravity_cli_binary::resolve().await?;
+        resume::forget(dir);
+        Ok((Self::start(binary, dir, cred, ctx, None).await?, 0))
+    }
+
+    async fn start(
+        binary: &Path,
+        dir: &Path,
+        cred: &OAuthCred,
+        ctx: &Context,
+        saved: Option<&resume::Saved>,
+    ) -> Result<Self> {
         tokio::time::timeout(
             Duration::from_secs(60),
-            Self::start_with(&binary, cred, ctx),
+            Self::start_with(binary, dir, cred, ctx, saved),
         )
         .await
         .map_err(|_| anyhow!("Antigravity CLI startup timed out"))?
     }
 
-    async fn start_with(binary: &Path, cred: &OAuthCred, ctx: &Context) -> Result<Self> {
-        let (dir, workspace) = stage(cred, &hooks(HOST_TOOLS, false))?;
+    /// agy in `dir` with a new session, or `saved` resumed.
+    async fn start_with(
+        binary: &Path,
+        dir: &Path,
+        cred: &OAuthCred,
+        ctx: &Context,
+        saved: Option<&resume::Saved>,
+    ) -> Result<Self> {
+        let workspace = stage(dir, cred, &hooks(HOST_TOOLS, false))?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port().to_string();
         let mut child = crate::antigravity_cli_binary::command(binary)
             .args(["acp", "--gemini-dir"])
-            .arg(dir.path())
+            .arg(dir)
             .args(["--ide-mcp-port", &port, "--dangerously-skip-permissions"])
             .current_dir(&workspace)
             .stdin(Stdio::piped())
@@ -194,9 +229,10 @@ impl Host {
                 .take()
                 .ok_or_else(|| anyhow!("Antigravity CLI stdout unavailable"))?,
         );
+        let system = system_prompt(ctx);
         let mut host = Self {
-            _dir: dir,
-            _child: child,
+            child,
+            dir: dir.to_owned(),
             input,
             output,
             acp_buffer: Vec::new(),
@@ -217,18 +253,35 @@ impl Host {
             config: Value::Null,
             effort: None,
             touched: Instant::now(),
+            system_digest: resume::digest_text(&system),
         };
         let init = host.request("initialize", json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bridge","title":"Host tool bridge","version":"1"}})).await?;
         host.wait_response(init).await?;
         let cwd = workspace.to_string_lossy().into_owned();
-        let system = ctx
-            .system
-            .iter()
-            .map(|s| s.text.as_str())
-            .chain([NOTE])
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let create = host.request("session/new", json!({"cwd":cwd,"mcpServers":[],"_meta":{"antigravity":{"systemPrompt":{"append":system}}}})).await?;
+        let meta = json!({"antigravity":{"systemPrompt":{"append":system}}});
+        if let Some(saved) = saved {
+            // A resumed session is back on agy's default model and level; `step` sets both again.
+            let id = host
+                .request(
+                    "session/resume",
+                    json!({"sessionId":saved.session,"cwd":cwd,"mcpServers":[],"_meta":meta}),
+                )
+                .await?;
+            let response = host.wait_response(id).await?;
+            host.config = if response["configOptions"].is_array() {
+                response["configOptions"].clone()
+            } else {
+                saved.config.clone()
+            };
+            host.session.clone_from(&saved.session);
+            return Ok(host);
+        }
+        let create = host
+            .request(
+                "session/new",
+                json!({"cwd":cwd,"mcpServers":[],"_meta":meta}),
+            )
+            .await?;
         let response = host.wait_response(create).await?;
         host.config = response["configOptions"].clone();
         host.session = response["sessionId"]
@@ -237,6 +290,23 @@ impl Host {
             .ok_or_else(|| anyhow!("Antigravity CLI did not create a session"))?
             .to_owned();
         Ok(host)
+    }
+
+    /// Stops agy and waits for it, so another process may open its directory.
+    async fn stop(mut self) {
+        let _ = self.child.kill().await;
+    }
+
+    /// Records what the session has seen once a turn ends with nothing pending (`resume::Saved`).
+    fn save(&self) {
+        resume::Saved {
+            session: self.session.clone(),
+            system: self.system_digest.clone(),
+            count: self.transcript.len(),
+            digest: resume::digest(&self.transcript),
+            config: self.config.clone(),
+        }
+        .store(&self.dir);
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -364,32 +434,42 @@ impl Host {
     }
 }
 
-/// Token, hooks and an empty workspace for one `agy acp` launch, in a private
-/// directory that is its `--gemini-dir`. agy 1.5.17 and later bill every
+/// Token, hooks and an empty workspace for an `agy acp` launch, in `dir`, its
+/// `--gemini-dir`; token and hooks are written again over an earlier launch's.
+/// agy 1.5.17 and later bill every
 /// `--agent` Markdown agent as `custom_agent` at four times the quota, so the
 /// default agent runs, held to its tools by the `PreToolUse` hooks in `hooks`;
 /// agy treats a failing hook as a denial too. The empty workspace keeps project
 /// rules, hooks and MCP servers of the caller's directory out of the session.
-fn stage(cred: &OAuthCred, hooks: &Value) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+fn stage(dir: &Path, cred: &OAuthCred, hooks: &Value) -> Result<PathBuf> {
     if cred.expires <= oauth::now_ms() {
         bail!("Antigravity CLI credentials have expired");
     }
-    let dir = tempfile::Builder::new().prefix("ioti-agy-").tempdir()?;
-    let token_dir = dir.path().join("antigravity-cli");
-    std::fs::create_dir(&token_dir)?;
+    let token_dir = dir.join("antigravity-cli");
+    std::fs::create_dir_all(&token_dir)?;
     let expiry =
         time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(cred.expires) * 1_000_000)?
             .format(&time::format_description::well_known::Rfc3339)?;
     let bytes = serde_json::to_vec(
         &json!({"token":{"access_token":cred.access,"refresh_token":cred.refresh,"token_type":"Bearer","expiry":expiry},"auth_method":"consumer","id_token_email":cred.email}),
     )?;
-    write_private(&token_dir.join("antigravity-oauth-token"), &bytes)?;
-    let config = dir.path().join("config");
-    std::fs::create_dir(&config)?;
-    write_private(&config.join("hooks.json"), &serde_json::to_vec(hooks)?)?;
-    let workspace = dir.path().join("workspace");
-    std::fs::create_dir(&workspace)?;
-    Ok((dir, workspace))
+    rewrite_private(&token_dir.join("antigravity-oauth-token"), &bytes)?;
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config)?;
+    rewrite_private(&config.join("hooks.json"), &serde_json::to_vec(hooks)?)?;
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    Ok(workspace)
+}
+
+/// The system prompt a session is made with.
+fn system_prompt(ctx: &Context) -> String {
+    ctx.system
+        .iter()
+        .map(|s| s.text.as_str())
+        .chain([NOTE])
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// `hooks.json` that denies every tool whose name does not start with `allowed`
@@ -426,6 +506,14 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
         .open(path)?
         .write_all(data)?;
     Ok(())
+}
+
+fn rewrite_private(path: &Path, data: &[u8]) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    write_private(path, data)
 }
 
 async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(

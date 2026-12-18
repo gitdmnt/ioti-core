@@ -59,7 +59,13 @@ async fn acp_tool_continuation_and_user_turn() {
     let opts = StreamOptions::default();
     let host = tokio::time::timeout(
         Duration::from_secs(5),
-        Host::start_with(&mock(dir.path(), &[]), &cred, &ctx),
+        Host::start_with(
+            &mock(dir.path(), &[]),
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            None,
+        ),
     )
     .await
     .unwrap()
@@ -68,7 +74,15 @@ async fn acp_tool_continuation_and_user_turn() {
     let mut run = Run::new(tx.clone(), model.clone());
     let host = tokio::time::timeout(
         Duration::from_secs(5),
-        step(Some(host), &cred, &ctx, &opts, &mut run),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &opts,
+            &mut run,
+        ),
     )
     .await
     .unwrap()
@@ -113,7 +127,15 @@ async fn acp_tool_continuation_and_user_turn() {
     let mut run = Run::new(tx.clone(), model.clone());
     let host = tokio::time::timeout(
         Duration::from_secs(5),
-        step(Some(host), &cred, &ctx, &opts, &mut run),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &opts,
+            &mut run,
+        ),
     )
     .await
     .unwrap()
@@ -138,7 +160,15 @@ async fn acp_tool_continuation_and_user_turn() {
     let mut run = Run::new(tx, model);
     let _host = tokio::time::timeout(
         Duration::from_secs(5),
-        step(Some(host), &cred, &ctx, &opts, &mut run),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &opts,
+            &mut run,
+        ),
     )
     .await
     .unwrap()
@@ -152,11 +182,17 @@ async fn acp_tool_continuation_and_user_turn() {
 #[tokio::test]
 async fn absent_cli_is_reported_without_credentials() {
     let dir = tempfile::tempdir().unwrap();
-    let err = Host::start_with(&dir.path().join("not-installed"), &credential(), &context())
-        .await
-        .err()
-        .unwrap()
-        .to_string();
+    let err = Host::start_with(
+        &dir.path().join("not-installed"),
+        &dir.path().join("s"),
+        &credential(),
+        &context(),
+        None,
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
     assert!(err.contains("could not be started"));
     assert!(!err.contains("fake-access"));
 }
@@ -173,15 +209,26 @@ async fn invalid_tool_arguments_never_reach_host() {
     );
     let cred = credential();
     let ctx = context();
-    let host = tokio::time::timeout(Duration::from_secs(5), Host::start_with(&path, &cred, &ctx))
-        .await
-        .unwrap()
-        .unwrap();
+    let host = tokio::time::timeout(
+        Duration::from_secs(5),
+        Host::start_with(&path, &dir.path().join("s"), &cred, &ctx, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let (tx, mut rx) = unbounded_channel();
     let mut run = Run::new(tx, model());
     let _host = tokio::time::timeout(
         Duration::from_secs(5),
-        step(Some(host), &cred, &ctx, &StreamOptions::default(), &mut run),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &StreamOptions::default(),
+            &mut run,
+        ),
     )
     .await
     .unwrap()
@@ -213,11 +260,17 @@ async fn cli_errors_do_not_expose_output() {
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"message":"fake-secret"}}'"#,
     )
     .unwrap();
-    let err = Host::start_with(&path, &credential(), &context())
-        .await
-        .err()
-        .unwrap()
-        .to_string();
+    let err = Host::start_with(
+        &path,
+        &dir.path().join("s"),
+        &credential(),
+        &context(),
+        None,
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
     assert!(err.contains("rejected"));
     assert!(!err.contains("fake-secret"));
 }
@@ -344,13 +397,23 @@ async fn tool_result_images_are_steered_before_the_mcp_result() {
     );
     let cred = credential();
     let mut ctx = context();
-    let host = Host::start_with(&path, &cred, &ctx).await.unwrap();
+    let host = Host::start_with(&path, &dir.path().join("s"), &cred, &ctx, None)
+        .await
+        .unwrap();
     let (tx, mut rx) = unbounded_channel();
     let model = model();
     let mut run = Run::new(tx.clone(), model.clone());
     let host = tokio::time::timeout(
         Duration::from_secs(5),
-        step(Some(host), &cred, &ctx, &StreamOptions::default(), &mut run),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &StreamOptions::default(),
+            &mut run,
+        ),
     )
     .await
     .unwrap()
@@ -390,7 +453,15 @@ async fn tool_result_images_are_steered_before_the_mcp_result() {
     let mut run = Run::new(tx, model);
     let _host = tokio::time::timeout(
         Duration::from_secs(5),
-        step(Some(host), &cred, &ctx, &StreamOptions::default(), &mut run),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &StreamOptions::default(),
+            &mut run,
+        ),
     )
     .await
     .unwrap()
@@ -413,12 +484,22 @@ async fn unannounced_tool_call_is_rejected() {
     );
     let cred = credential();
     let ctx = context();
-    let host = Host::start_with(&path, &cred, &ctx).await.unwrap();
+    let host = Host::start_with(&path, &dir.path().join("s"), &cred, &ctx, None)
+        .await
+        .unwrap();
     let (tx, mut rx) = unbounded_channel();
     let mut run = Run::new(tx, model());
     let error = tokio::time::timeout(
         Duration::from_secs(15),
-        step(Some(host), &cred, &ctx, &StreamOptions::default(), &mut run),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &StreamOptions::default(),
+            &mut run,
+        ),
     )
     .await
     .unwrap()
@@ -443,12 +524,22 @@ async fn completed_builtin_tool_stops_the_turn() {
     );
     let cred = credential();
     let ctx = context();
-    let host = Host::start_with(&path, &cred, &ctx).await.unwrap();
+    let host = Host::start_with(&path, &dir.path().join("s"), &cred, &ctx, None)
+        .await
+        .unwrap();
     let (tx, mut rx) = unbounded_channel();
     let mut run = Run::new(tx, model());
     let error = tokio::time::timeout(
         Duration::from_secs(5),
-        step(Some(host), &cred, &ctx, &StreamOptions::default(), &mut run),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &StreamOptions::default(),
+            &mut run,
+        ),
     )
     .await
     .unwrap()
@@ -530,4 +621,351 @@ fn one_image_prompt_calls_the_tool_once() {
         text.ends_with(r#"{"Prompt":"a fox","ImageName":"image"}"#),
         "{text}"
     );
+}
+
+/// The stand-in that resumes sessions (`antigravity_cli_resume_mock.sh`), in `dir`.
+fn resume_mock(dir: &Path) -> std::path::PathBuf {
+    let source = include_str!("antigravity_cli_resume_mock.sh").replace('\r', "");
+    ioti_platform::process::script(&dir.join("agy"), &source).unwrap()
+}
+
+fn user(text: &str) -> Message {
+    Message::User {
+        content: vec![Content::Text { text: text.into() }],
+        timestamp: 1,
+    }
+}
+
+fn reply(text: &str) -> Message {
+    Message::Assistant {
+        content: vec![Content::Text { text: text.into() }],
+        provider: "antigravity-cli".into(),
+        model: "gemini-4-carbon".into(),
+        api: "antigravity-acp".into(),
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        error: None,
+        timestamp: 2,
+    }
+}
+
+/// The requests the resume stand-in logged beside `dir`.
+fn requests(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.parent().unwrap().join("requests.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn methods(requests: &[Value]) -> Vec<&str> {
+    requests
+        .iter()
+        .map(|r| r["method"].as_str().unwrap_or(""))
+        .collect()
+}
+
+/// The reply of one `step` that starts or resumes agy in `dir`, and the host it leaves.
+async fn turn(agy: &Path, dir: &Path, ctx: &Context, opts: &StreamOptions) -> (Host, Message) {
+    let (tx, mut rx) = unbounded_channel();
+    let mut run = Run::new(tx, model());
+    let host = tokio::time::timeout(
+        Duration::from_secs(20),
+        step(None, Some(agy), dir, &credential(), ctx, opts, &mut run),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let message = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|e| match e {
+            Event::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    (host, message)
+}
+
+fn prompt_text(request: &Value) -> String {
+    request["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn restarted_agy_resumes_the_session_and_sends_only_the_new_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let agy = resume_mock(dir.path());
+    let session = dir.path().join("thread-1");
+    let opts = StreamOptions {
+        reasoning: Some(crate::Effort::High),
+        ..Default::default()
+    };
+    let mut ctx = context();
+    ctx.messages = vec![user("hello")];
+    let (host, first) = turn(&agy, &session, &ctx, &opts).await;
+    assert!(
+        matches!(&first, Message::Assistant { content, .. } if matches!(&content[0], Content::Text { text } if text == "answer"))
+    );
+    host.stop().await;
+    let saved = resume::Saved::load(&session).unwrap();
+    assert_eq!((saved.session.as_str(), saved.count), ("s-1", 2));
+    // A conversation agy kept for another session (a summary, say) goes before the resume.
+    let conversations = session.join("antigravity-cli").join("conversations");
+    std::fs::write(conversations.join("other.db"), "").unwrap();
+    std::fs::create_dir_all(session.join("antigravity-cli").join("brain").join("other")).unwrap();
+
+    ctx.messages.push(first);
+    ctx.messages.push(user("again"));
+    let before = requests(&session).len();
+    let (host, _) = turn(&agy, &session, &ctx, &opts).await;
+    host.stop().await;
+    let log = requests(&session);
+    let after = &log[before..];
+    assert_eq!(
+        methods(after),
+        [
+            "initialize",
+            "session/resume",
+            "session/set_config_option",
+            "session/set_config_option",
+            "session/prompt"
+        ]
+    );
+    assert_eq!(after[1]["params"]["sessionId"], "s-1");
+    // agy resumes on its default model and level: both are set again.
+    assert_eq!(after[2]["params"]["configId"], "model");
+    assert_eq!(after[2]["params"]["value"], "gemini-4-carbon");
+    assert_eq!(after[3]["params"]["configId"], "thought_level");
+    assert_eq!(after[3]["params"]["value"], "high");
+    assert_eq!(prompt_text(&after[4]), "again");
+    assert!(conversations.join("s-1.db").exists());
+    assert!(!conversations.join("other.db").exists());
+    assert!(
+        !session
+            .join("antigravity-cli")
+            .join("brain")
+            .join("other")
+            .exists()
+    );
+    assert_eq!(resume::Saved::load(&session).unwrap().count, 4);
+}
+
+#[tokio::test]
+async fn failed_resume_replays_the_history_in_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let agy = resume_mock(dir.path());
+    let session = dir.path().join("thread-1");
+    let opts = StreamOptions::default();
+    let mut ctx = context();
+    ctx.messages = vec![user("hello")];
+    let (host, first) = turn(&agy, &session, &ctx, &opts).await;
+    host.stop().await;
+    // agy lost the conversation: session/resume fails with -32603.
+    std::fs::remove_file(
+        session
+            .join("antigravity-cli")
+            .join("conversations")
+            .join("s-1.db"),
+    )
+    .unwrap();
+    std::fs::write(session.join("workspace").join("left-over"), "").unwrap();
+    ctx.messages.push(first);
+    ctx.messages.push(user("again"));
+    let before = requests(&session).len();
+    let (host, _) = turn(&agy, &session, &ctx, &opts).await;
+    host.stop().await;
+    let log = requests(&session);
+    let after = &log[before..];
+    assert_eq!(
+        methods(after),
+        [
+            "initialize",
+            "session/resume",
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/prompt"
+        ]
+    );
+    let prompt = prompt_text(&after[5]);
+    assert!(prompt.starts_with("<conversation-checkpoint>"), "{prompt}");
+    assert!(
+        prompt.contains("hello") && prompt.ends_with("again"),
+        "{prompt}"
+    );
+    // The directory started over for the new session.
+    assert!(!session.join("workspace").join("left-over").exists());
+    assert_eq!(resume::Saved::load(&session).unwrap().session, "s-2");
+}
+
+#[tokio::test]
+async fn changed_history_or_system_prompt_starts_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let agy = resume_mock(dir.path());
+    let session = dir.path().join("thread-1");
+    let opts = StreamOptions::default();
+    let mut ctx = context();
+    ctx.messages = vec![user("hello")];
+    let (host, _) = turn(&agy, &session, &ctx, &opts).await;
+    host.stop().await;
+    // A compaction rewrote the history.
+    let mut compacted = context();
+    compacted.messages = vec![user("summary"), reply("ok"), user("again")];
+    let before = requests(&session).len();
+    let (host, answer) = turn(&agy, &session, &compacted, &opts).await;
+    host.stop().await;
+    assert!(!methods(&requests(&session)[before..]).contains(&"session/resume"));
+    let saved = resume::Saved::load(&session).unwrap();
+    assert!(
+        saved
+            .resumes(&system_prompt(&compacted), &compacted.messages[..1])
+            .is_none()
+    );
+    let mut other = compacted.clone();
+    other.messages.push(answer.clone());
+    other.messages.push(user("more"));
+    assert_eq!(
+        saved.resumes(&system_prompt(&compacted), &other.messages),
+        Some(4)
+    );
+    // The same history under another system prompt.
+    other.system[0].text = "changed".into();
+    assert!(
+        saved
+            .resumes(&system_prompt(&other), &other.messages)
+            .is_none()
+    );
+    // Only user input may follow what the session has.
+    let mut tool = compacted.clone();
+    tool.messages.push(answer);
+    tool.messages.push(Message::ToolResult {
+        tool_call_id: "x".into(),
+        tool_name: "lookup".into(),
+        content: vec![],
+        is_error: false,
+        timestamp: 3,
+    });
+    assert!(
+        saved
+            .resumes(&system_prompt(&tool), &tool.messages)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_replay_over_the_limit_goes_with_its_older_part_summarized() {
+    let dir = tempfile::tempdir().unwrap();
+    let agy = resume_mock(dir.path());
+    let session = dir.path().join("thread-1");
+    let mut ctx = context();
+    ctx.messages = vec![
+        user("first question"),
+        reply(&"a".repeat(120_000)),
+        user("second question"),
+        reply(&"b".repeat(120_000)),
+        user("third question"),
+        reply(&"c".repeat(60_000)),
+        user("newest"),
+    ];
+    let opts = StreamOptions {
+        tail_reminder: Some("reminder".into()),
+        ..Default::default()
+    };
+    let (host, message) = turn(&agy, &session, &ctx, &opts).await;
+    host.stop().await;
+    let log = requests(&session);
+    let prompts: Vec<&Value> = log
+        .iter()
+        .filter(|r| r["method"] == "session/prompt")
+        .collect();
+    for prompt in &prompts {
+        assert!(prompt_text(prompt).len() < condense::LIMIT);
+    }
+    // The 240 KB before the newest history go to a summarizing session in two parts.
+    let (summarizing, main): (Vec<&Value>, Vec<&Value>) = prompts
+        .into_iter()
+        .partition(|p| p["params"]["sessionId"] == "s-2");
+    assert_eq!(summarizing.len(), 2);
+    assert!(prompt_text(summarizing[0]).contains("Reply only with OK"));
+    assert!(prompt_text(summarizing[1]).contains("Reply with the summary only"));
+    assert_eq!(main.len(), 1);
+    let text = prompt_text(main[0]);
+    assert!(text.contains("SUMMARY-TEXT"));
+    assert!(text.contains(&"c".repeat(60_000)) && text.contains("third question"));
+    assert!(!text.contains(&"a".repeat(1_000)));
+    assert!(
+        text.ends_with("newestreminder"),
+        "{}",
+        &text[text.len() - 50..]
+    );
+    // The summary's requests count in the turn's usage.
+    assert!(matches!(message, Message::Assistant { usage, .. } if usage.input == 3));
+    // The summarizing session goes when the directory is next opened.
+    ctx.messages.push(message);
+    ctx.messages.push(user("after"));
+    let (host, _) = turn(&agy, &session, &ctx, &opts).await;
+    host.stop().await;
+    let conversations: Vec<String> =
+        std::fs::read_dir(session.join("antigravity-cli").join("conversations"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+    assert_eq!(conversations, ["s-1.db"]);
+}
+
+#[test]
+fn chunks_split_long_text_at_character_boundaries() {
+    let long = "あ".repeat(100);
+    let blocks = vec![
+        json!({"type":"text","text":"ab"}),
+        json!({"type":"text","text":long}),
+        json!({"type":"image","data":"x","mimeType":"image/png"}),
+    ];
+    let chunks = condense::chunks(blocks, 100);
+    assert!(chunks.iter().all(|c| condense::text_size(c) <= 100));
+    let text: String = chunks
+        .iter()
+        .flatten()
+        .filter_map(|b| b["text"].as_str())
+        .collect();
+    assert_eq!(text, format!("ab{long}"));
+    assert_eq!(chunks.last().unwrap().last().unwrap()["type"], "image");
+}
+
+#[test]
+fn sessions_of_deleted_conversations_are_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = Sessions::new(Some(root.path().to_owned()));
+    for key in ["thread-1", "thread-2", "default", "a/b"] {
+        let dir = sessions.dir(key).unwrap();
+        assert_eq!(dir.parent().unwrap(), root.path());
+        std::fs::create_dir_all(dir.join("antigravity-cli")).unwrap();
+        std::fs::write(dir.with_extension("json"), "{}").unwrap();
+    }
+    sessions.retain(["thread-1".to_owned(), "a/b".to_owned()]);
+    let mut left: Vec<String> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    let hashed = sessions
+        .dir("a/b")
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut expected = vec![
+        hashed.clone(),
+        format!("{hashed}.json"),
+        "thread-1".to_owned(),
+        "thread-1.json".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(left, expected);
+    sessions.clear();
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }

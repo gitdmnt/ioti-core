@@ -107,6 +107,14 @@ impl Core {
         // brought in line with whatever is on disk.
         skills::init(&core);
         stats::start_sampling(&core);
+        // The Antigravity CLI sessions of deleted conversations go.
+        let threads: Vec<i64> = core.db.with(|c| {
+            Ok(c.prepare("SELECT id FROM threads")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })?;
+        core.auth
+            .retain_agy_sessions(threads.into_iter().map(turns::session_id));
         Ok(core)
     }
 
