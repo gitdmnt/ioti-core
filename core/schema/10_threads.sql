@@ -146,6 +146,17 @@ CREATE TABLE IF NOT EXISTS routines (
   last_result TEXT
 );
 
+-- A prompt queued once to `thread_id` at `run_at` (`schedules.rs`). fired_at: when it was queued to the
+-- conversation; the row goes once the conversation has taken it (its system input is in `events`).
+CREATE TABLE IF NOT EXISTS schedules (
+  id INTEGER PRIMARY KEY,
+  thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  run_at INTEGER NOT NULL,
+  prompt TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  fired_at INTEGER
+);
+
 -- Messages the user queued for a busy conversation (Ctrl/Cmd+Enter, `bots::queue_user_message`), oldest first; each
 -- starts a turn of its own once the running one ends. Forget does not search it: a row lives only until that turn.
 CREATE TABLE IF NOT EXISTS queued_inputs (

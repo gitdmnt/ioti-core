@@ -1,4 +1,4 @@
-//! OWNER: Core. Built-in tools (fs, shell, search, web, memory, skills, routines, images) and their registry.
+//! OWNER: Core. Built-in tools (fs, shell, search, web, memory, skills, routines, schedules, images) and their registry.
 
 pub mod conversation;
 mod fs;
@@ -9,6 +9,7 @@ pub mod lists;
 pub mod memory;
 mod registry;
 mod routines;
+mod schedules;
 mod search;
 pub mod shell;
 mod skills;
@@ -54,7 +55,8 @@ fn web_env(core: &Core, model: Option<Model>) -> ioti_web::WebEnv {
 /// `ToolCx::cwd`), `bash` (following the `sandbox` setting), web_search, web_fetch (public addresses only in a
 /// channel, `ioti_web::guard`), image_generate, conversation_search, the `memory` group over the bot's memories and
 /// the projects it leads (described without USER.md in a channel, design-multi-speaker 4.1), skill (read only in a
-/// channel), the `routine` group over the bot's own routines, and the MCP servers assigned to the bot.
+/// channel), the `routine` group over the bot's own routines, the `schedule` group over its own one-time schedules,
+/// and the MCP servers assigned to the bot.
 pub fn register_base(reg: &ToolRegistry) {
     reg.register("read", make(|_, _| Some(Arc::new(fs::Read))));
     reg.register("write", make(|_, _| Some(Arc::new(fs::Write))));
@@ -134,6 +136,29 @@ pub fn register_base(reg: &ToolRegistry) {
             )))
         }),
     );
+    reg.register_group(
+        "schedule",
+        members("schedule", &SCHEDULE),
+        make(|core, turn| {
+            let actions = (SCHEDULE.iter())
+                .zip(schedules::NAMES)
+                .map(|(&(action, summary), name)| Action {
+                    action,
+                    summary,
+                    tool: Arc::new(schedules::Schedules {
+                        core: core.clone(),
+                        thread_id: turn.thread_id,
+                        name,
+                    }),
+                })
+                .collect();
+            Some(Arc::new(ToolGroup::new(
+                "schedule",
+                "Your schedules: prompts queued to you once at a later time.",
+                actions,
+            )))
+        }),
+    );
     reg.register_source(Arc::new(crate::mcp_config::Servers));
 }
 
@@ -163,6 +188,16 @@ const ROUTINE: [(&str, &str); 5] = [
     ("list", "List your routines, or show one in full."),
     ("run", "Run a routine now."),
     ("update", "Change or pause a routine."),
+];
+
+/// The actions of the `schedule` group, in the order of `schedules::NAMES`, and their lines in its description.
+const SCHEDULE: [(&str, &str); 3] = [
+    (
+        "create",
+        "Wake yourself once later, instead of waiting inside a tool.",
+    ),
+    ("list", "List your schedules, or show one in full."),
+    ("cancel", "Cancel a schedule that has not run yet."),
 ];
 
 /// The names a list may allow group `group` by: its actions and their tools' names (`<group>_<action>`).

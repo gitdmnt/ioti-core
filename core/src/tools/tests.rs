@@ -1003,7 +1003,7 @@ async fn a_list_of_member_names_narrows_a_group() {
         let mut found = Vec::new();
         for t in tools {
             let name = t.def().name;
-            if name == "memory" || name == "routine" {
+            if ["memory", "routine", "schedule"].contains(&name.as_str()) {
                 let out = t.call(serde_json::json!({}), &cx(dir.path())).await;
                 let defs: Vec<serde_json::Value> = serde_json::from_str(&text(&out)).unwrap();
                 found.extend(
@@ -1026,6 +1026,11 @@ async fn a_list_of_member_names_narrows_a_group() {
     );
     assert_eq!(actions(&["memory"]).await.len(), 5);
     assert_eq!(actions(&["routine"]).await.len(), 5);
+    assert_eq!(actions(&["schedule"]).await.len(), 3);
+    assert_eq!(
+        actions(&["schedule_cancel", "list"]).await,
+        ["routine.list", "schedule.list", "schedule.cancel"]
+    );
     let base = [
         "bash",
         "conversation_search",

@@ -21,6 +21,7 @@ pub mod recall;
 pub mod roles;
 pub mod routines;
 pub mod sandbox;
+pub mod schedules;
 pub mod scopes;
 pub mod slots;
 pub mod thread;

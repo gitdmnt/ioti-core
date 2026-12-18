@@ -69,6 +69,12 @@ pub enum CoreEvent {
         /// It never started, ended early or is still running; false when the turn answered.
         failed: bool,
     },
+    /// A schedule (`schedules.rs`) was created, cancelled, fired or taken by its conversation; read the list again.
+    ScheduleChanged {
+        schedule_id: i64,
+        /// Where its prompt goes.
+        thread_id: i64,
+    },
     /// The status of a conversation with a channel (`thread::Conversation`), the same values as `BotStatus`.
     /// Kept in memory only: `bots.status` is the default conversation's.
     ChannelStatus {

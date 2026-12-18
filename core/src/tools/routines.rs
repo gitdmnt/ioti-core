@@ -65,10 +65,10 @@ struct UpdateArgs {
 /// The conversations with a channel whose connection's main conversation is the tool's (`Core::connection_of`,
 /// `Core::main_thread`): where its routines may go besides its own thread. A channel has one once someone wrote to
 /// the bot there.
-struct Destinations(Vec<(i64, Channel)>);
+pub(super) struct Destinations(pub(super) Vec<(i64, Channel)>);
 
 impl Destinations {
-    fn of(core: &Core, main: i64) -> Self {
+    pub(super) fn of(core: &Core, main: i64) -> Self {
         let all = core.conversations().unwrap_or_default();
         Self(
             all.into_iter()
@@ -81,12 +81,13 @@ impl Destinations {
         )
     }
 
-    fn get(&self, thread_id: i64) -> Option<&Channel> {
+    pub(super) fn get(&self, thread_id: i64) -> Option<&Channel> {
         self.0.iter().find(|(t, _)| *t == thread_id).map(|(_, c)| c)
     }
 
-    /// `channel: "1/50" #general, ...` for the model to name one by, or how one comes to be.
-    fn listed(&self) -> String {
+    /// `channel: "1/50" #general, ...` for the model to name one by, or how one comes to be; `what` is what posts
+    /// (`routine`, `schedule`).
+    pub(super) fn listed(&self, what: &str) -> String {
         if self.0.is_empty() {
             return "No channel has a conversation with you yet (one starts when someone writes to you there)."
                 .into();
@@ -95,9 +96,29 @@ impl Destinations {
             .map(|(_, c)| format!("`{}` {}", c.address, c.label))
             .collect();
         format!(
-            "Channels a routine can post in (`channel`): {}",
+            "Channels a {what} can post in (`channel`): {}",
             all.join(", ")
         )
+    }
+
+    /// The thread of `channel`, an address of these (empty: `here`, the tool's own conversation's); `what` as
+    /// in `listed`.
+    pub(super) fn thread_of(
+        &self,
+        here: i64,
+        channel: &str,
+        what: &str,
+    ) -> Result<i64, ToolOutput> {
+        let channel = channel.trim();
+        if channel.is_empty() {
+            return Ok(here);
+        }
+        (self.0.iter())
+            .find(|(_, c)| c.address == channel)
+            .map(|(t, _)| *t)
+            .ok_or_else(|| {
+                ToolOutput::error(format!("No channel `{channel}`. {}", self.listed(what)))
+            })
     }
 }
 
@@ -149,7 +170,8 @@ impl Routines {
             "routine_create" => {
                 "Create a routine: `prompt` is queued to you whenever `cron` matches (local time), here or, with \
                  `channel`, in your conversation in that channel. Occurrences missed while the app is closed are \
-                 skipped. Ask the user before creating one they did not request."
+                 skipped. Ask the user before creating one they did not request. For a single run at one time, \
+                 use schedule (action create) instead."
             }
             "routine_update" => {
                 "Change a routine's cron, prompt, enabled state or channel; only the given fields change. Use \
@@ -181,14 +203,7 @@ impl Routines {
 
     /// The thread of `channel` (an address of `to`; empty: this conversation).
     fn thread_of(&self, channel: &str, to: &Destinations) -> Result<i64, ToolOutput> {
-        let channel = channel.trim();
-        if channel.is_empty() {
-            return Ok(self.thread_id);
-        }
-        (to.0.iter())
-            .find(|(_, c)| c.address == channel)
-            .map(|(t, _)| *t)
-            .ok_or_else(|| ToolOutput::error(format!("No channel `{channel}`. {}", to.listed())))
+        to.thread_of(self.thread_id, channel, "routine")
     }
 
     async fn run(&self, args: Value) -> Result<String, ToolOutput> {
@@ -214,7 +229,7 @@ impl Routines {
                 };
                 // Without a channel the list reads as before channels could have routines.
                 if !to.0.is_empty() {
-                    out = format!("{out}\n{}", to.listed());
+                    out = format!("{out}\n{}", to.listed("routine"));
                 }
                 Ok(out)
             }

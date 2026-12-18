@@ -172,8 +172,10 @@ pub fn due(
         .collect())
 }
 
-/// Minute ticker. Occurrences missed while the app was closed are not replayed.
+/// Minute ticker. Occurrences missed while the app was closed are not replayed. Starts the timer of the one-time
+/// schedules too (`schedules::start`), so a host that starts routines runs them.
 pub fn start(core: Arc<Core>) {
+    crate::schedules::start(core.clone());
     core.clone().spawn(async move {
         let mut since = Local::now();
         loop {
