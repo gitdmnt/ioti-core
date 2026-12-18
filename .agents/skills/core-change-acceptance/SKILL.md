@@ -33,6 +33,8 @@ cd $R/mh/src-tauri && CARGO_TARGET_DIR=$R/target cargo check && CARGO_TARGET_DIR
 - 列を動かしたときは app の SQL を `grep -rnE "SELECT|INSERT|UPDATE |DELETE FROM" src-tauri/src` で洗い、触る表と列を報告に書く。
 - cargo check が通っても画面は壊れうる。core の型の JSON (項目名、serde の形、列挙の値) を変えたら、`src/api.ts` の型と `src/views/` で `\.(<旧項目名>)\b` を grep し、DB に入る文字列の値 (例 `archive_reason`) を変えたら `src/i18n/*.ts` の訳の表を見る。読む所がない古い項目は型だけのずれ、訳のない値は生で出ると分けて書く。
 - 組み込みコマンド (`slash::Builtin`、`slash::Done`) を足すときは特に注意する。画面の `src/views/Transcript.tsx` は候補の説明を `const [desc, hint] = t.slash.builtin[e.builtin]` で引くので、訳のない値が `slash::entries` に出ると候補の一覧の描画が落ちる。画面に訳が入るまで `entries` からは外す。`src/views/BotView.tsx` の `slashDoneText` は知らない `kind` の `Done` に何も出さない (落ちはしない)。app が使う `slash::submit(core, bot_id, text)`、`builtin`、`entries` の形は保つ。
+- `register_base` に組み込みツールを足すと、app の `src-tauri/src/bots.rs` のテストの `ORCHESTRATION` (既定の会話のツール名の一覧) と、app の `src-tauri/src/testdata/s2_tools_golden.json`、`u1_golden.json` が変わる。名前の差分が足したツールだけかを確かめる。タスクには入らない (app の `tasks.rs` の `task_tools` はレジストリから `tools::names()` だけを取る)。チャンネルの会話の初めの一覧は `discord/src/lib.rs` の `CHANNEL_DEFAULT` で決まる。
+- core に常駐のループを足すときは、ホストが起こす入口を確かめる。ioti app は `src-tauri/src/lib.rs` の `start_core`、udamanami は `~/programs/udamanami/manami/src/main.rs` で、どちらも `turns::start` と `routines::start` を呼ぶ。新しい `start` を両方に足させるより、既存の `start` から呼ぶとホストの呼び忘れが起きない。
 
 ## 2. 実 DB の写しでの移行テスト
 
