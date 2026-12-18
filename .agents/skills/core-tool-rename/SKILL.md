@@ -23,6 +23,13 @@ description: ioti-core の組み込みツールの名前を変える、ToolGroup
    - `core/src/turns.rs` の `ScriptedLlm::tool_call(.., "<旧名>", ..)` と、`d.name == "<旧名>"` で定義を探している箇所。グループの中の定義は、引数 `{}` で `call` した結果の JSON から取る。
    - `core/src/agent.rs` の `testutil::CHANNEL_TOOLS` は旧名のまま残す。旧名での後方互換を確かめるテストになるため。
 
+## 旧名のない新しいまとまりを足すとき
+
+- `routine` の登録（`ROUTINE` の表、`routines::NAMES` との `zip`、`members(group, &TABLE)`）をそのまま真似る。`members` は `<group>_<action>` も入れておくと、設計書やユーザーの書く個別名でも絞り込める。
+- アクション名が他のまとまりと重なる（`create`、`list` など）と、アクション名だけのリストは両方のまとまりに効く。`a_list_of_member_names_narrows_a_group` の `name == ...` の判定に新しいまとまりを足し、重なる名前の結果も確かめる。
+- 新しいツールの説明文とエラー文で他のツールを案内するときは `routine (action create)` のようにまとまりとアクションで書く。
+- 他のまとまりのツールと共有したい部品（`tools/routines.rs` の `Destinations` など）は、写さずに `pub(super)` にして使う。
+
 ## 注意
 
 - `for_turn` で `restrict` を試すのは `register_group` で登録したものだけにする。全ツールを作ると、許可されていない `web_search` の初回生成で外部への確認（`x_search_available`）が走る。
