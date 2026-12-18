@@ -45,14 +45,20 @@ pub(super) async fn step(
     let requested = opts.reasoning.map(|e| match e {
         crate::Effort::Off | crate::Effort::Minimal => default_level,
         crate::Effort::Max => {
-            if matches!(run.model.id.as_str(), "gemini-4-hydrogen" | "gemini-4-neon") {
+            if matches!(
+                run.model.id.as_str(),
+                "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-helium"
+            ) {
                 "xhigh"
             } else {
                 "high"
             }
         }
         crate::Effort::Xhigh
-            if !matches!(run.model.id.as_str(), "gemini-4-hydrogen" | "gemini-4-neon") =>
+            if !matches!(
+                run.model.id.as_str(),
+                "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-helium"
+            ) =>
         {
             "high"
         }
