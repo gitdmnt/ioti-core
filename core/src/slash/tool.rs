@@ -65,21 +65,31 @@ pub async fn run(
                 .names(core, &crate::turns::turn_of(cx.thread_id, channel.as_ref()))
                 .await;
             let in_list = |n: &str| now.as_ref().is_some_and(|l| l.iter().any(|x| x == n));
+            // `all` means every tool: `add all` adds each known one, `remove all` empties the list.
+            let all = names == ["all"];
             // A name that is gone from the registry may still be removed from a list.
-            if let Some(bad) = names
-                .iter()
-                .find(|n| !known.iter().any(|k| k == *n) && !(verb == "remove" && in_list(n)))
-            {
+            if let Some(bad) = names.iter().find(|n| {
+                !all && !known.iter().any(|k| k == *n) && !(verb == "remove" && in_list(n))
+            }) {
                 return Ok(Msg::ToolUnknownName {
                     name: bad,
                     known: &known.join(", "),
                 }
                 .text(lang));
             }
+            let names: Vec<String> = match (all, verb) {
+                (true, "add") => known.clone(),
+                (true, _) => now.clone().unwrap_or_else(|| known.clone()),
+                (false, _) => names.iter().map(|n| n.to_string()).collect(),
+            };
             let joined = names.join(", ");
             if verb == "add" {
                 let mut list = now.clone().unwrap_or_default();
-                list.extend(names.iter().map(|n| n.to_string()));
+                for n in names {
+                    if !list.contains(&n) {
+                        list.push(n);
+                    }
+                }
                 lists::set(core, scope, Some(&list))?;
                 let mut t = Msg::ToolAdded {
                     scope: &label,
@@ -93,8 +103,12 @@ pub async fn run(
                 }
                 t
             } else {
-                let mut list = now.clone().unwrap_or(known);
-                list.retain(|n| !names.contains(&n.as_str()));
+                let mut list = if all {
+                    Vec::<String>::new()
+                } else {
+                    now.clone().unwrap_or(known)
+                };
+                list.retain(|n| !names.contains(n));
                 lists::set(core, scope, Some(&list))?;
                 Msg::ToolRemoved {
                     scope: &label,

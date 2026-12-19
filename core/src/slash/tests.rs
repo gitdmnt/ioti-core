@@ -553,6 +553,19 @@ async fn tool_adds_removes_and_resets_a_scopes_list() {
     tool("reset").await;
     assert_eq!(list(here), None);
 
+    // `all` as the name: every known tool, or an empty list.
+    tool("add read").await;
+    let added = tool("add all").await;
+    assert!(added.contains("web_fetch"), "{added}");
+    let every = list(here).unwrap();
+    assert!(every.contains(&"bash".to_string()) && every.contains(&"web_fetch".to_string()));
+    assert_eq!(every.iter().filter(|n| *n == "read").count(), 1);
+    let emptied = tool("remove all").await;
+    assert!(emptied.contains("nothing is allowed"), "{emptied}");
+    assert_eq!(list(here), Some(vec![]));
+    tool("reset").await;
+    assert_eq!(list(here), None);
+
     // An explicit scope; `all` needs no id and says it applies everywhere.
     let removed = tool("all remove bash").await;
     assert!(removed.contains("every conversation"), "{removed}");
