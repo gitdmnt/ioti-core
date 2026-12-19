@@ -350,8 +350,8 @@ impl Msg<'_> {
                 En => format!("There is no tool {name}. The tools: {known}"),
             },
             ToolUsage => match lang {
-                Ja => "使い方: /tool で今のツールを見る。/tool add <名前> と /tool remove <名前> でこの会話の一覧を変える。範囲を選ぶときは /tool <種類> <番号> add <名前> のように前に書く (all は番号を省ける)。/tool <種類> <番号> reset で一覧をなくす。".into(),
-                En => "Usage: /tool shows the tools. /tool add <name> and /tool remove <name> change this conversation's list. Put a scope in front to pick it, as in /tool <kind> <id> add <name> (all needs no id). /tool <kind> <id> reset removes the list.".into(),
+                Ja => "使い方: /tool で今のツールを見る。/tool add <名前> と /tool remove <名前> でこの会話の一覧を変える。名前に all と書くと、add は全部のツールを足し、remove は一覧を空にする。範囲を選ぶときは /tool <種類> <番号> add <名前> のように前に書く (all は番号を省ける)。/tool <種類> <番号> reset で一覧をなくす。".into(),
+                En => "Usage: /tool shows the tools. /tool add <name> and /tool remove <name> change this conversation's list; with the name all, add adds every tool and remove empties the list. Put a scope in front to pick it, as in /tool <kind> <id> add <name> (all needs no id). /tool <kind> <id> reset removes the list.".into(),
             },
         }
     }
