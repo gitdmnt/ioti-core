@@ -35,7 +35,7 @@ pub struct Config {
     pub image: String,
     /// `false` = `--network=none`.
     pub network: bool,
-    /// `--memory`, e.g. "512m".
+    /// `--memory`, e.g. "8g".
     pub memory: String,
     /// `--cpus`.
     pub cpus: String,
@@ -50,7 +50,7 @@ impl Default for Config {
             podman: "podman".into(),
             image: "localhost/ioti-sandbox:latest".into(),
             network: false,
-            memory: "512m".into(),
+            memory: "8g".into(),
             cpus: "1".into(),
             pids: 256,
         }
@@ -143,7 +143,7 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"backend":"podman","pids":8}"#).unwrap();
         assert_eq!(c.backend, Backend::Podman);
         assert_eq!(c.pids, 8);
-        assert_eq!(c.memory, "512m");
+        assert_eq!(c.memory, "8g");
     }
 
     #[test]
@@ -154,7 +154,7 @@ mod tests {
             "--rm",
             "--read-only",
             "--network=none",
-            "--memory=512m",
+            "--memory=8g",
             "--cpus=1",
             "--pids-limit=256",
             "--cap-drop=all",

@@ -12,7 +12,7 @@ settings の `sandbox` キーに JSON オブジェクトを入れる。全項目
   "podman": "podman",
   "image": "localhost/ioti-sandbox:latest",
   "network": false,
-  "memory": "512m",
+  "memory": "8g",
   "cpus": "1",
   "pids": 256
 }
@@ -24,7 +24,7 @@ settings の `sandbox` キーに JSON オブジェクトを入れる。全項目
 | podman | podman | 実行ファイル |
 | image | localhost/ioti-sandbox:latest | 使うイメージ |
 | network | false | false で `--network=none` |
-| memory | 512m | `--memory` (swap も同値) |
+| memory | 8g | `--memory` (swap も同値) |
 | cpus | 1 | `--cpus` |
 | pids | 256 | `--pids-limit` |
 
