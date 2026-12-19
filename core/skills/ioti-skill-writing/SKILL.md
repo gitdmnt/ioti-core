@@ -14,12 +14,13 @@ a rule below is left out of the Skills list, and `skill` answers with the reason
 
 | Who reads it | Directory |
 |---|---|
-| You (a bot) and your tasks | `{{DATA_DIR}}/bots/<your bot id>/skills/<name>/` (`skills/<name>/` in a bot's own working directory) |
+| You (a bot) and your tasks | `{{DATA_DIR}}/bots/<your bot id>/skills/<name>/` (`../skills/<name>/` from a bot's own working directory) |
 | Every bot and task | `{{DATA_DIR}}/skills/<name>/`. Ask the user when it is not clear that every bot needs it |
 | The tasks of one project | `.agents/skills/<name>/` in the project's repository. Write it in your task's worktree and commit it; it reaches the project with the merge. Never write into the project's main checkout |
 | The user's other tools too | `~/.claude/skills/<name>/` and `~/.agents/skills/<name>/`, which Claude Code and others read. You may change these. Leave `~/.claude/skills/synced/` alone |
 
 - Do not write under `{{DATA_DIR}}/skills-bundled/`: the app writes it again at every start.
+- A bot's skills are not under its working directory: `skills/<name>/SKILL.md` there is never read. Write to `../skills/<name>/SKILL.md` or the full path above, and read it with `skill` after you create or change it.
 - Two skills of one name: the stronger is read, in this order: the repository's, the bot's, every bot's, the user's other tools', the bundled ones.
 
 ## The form the app checks
