@@ -5,8 +5,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
-use std::sync::LazyLock;
 use std::sync::atomic::AtomicU64;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -74,6 +74,11 @@ pub fn exit_signal(status: &ExitStatus) -> Option<i32> {
 pub struct TreeHandle(imp::Handle);
 
 impl TreeHandle {
+    /// The process id of the command at the head of the tree; on Unix also the id of its process group.
+    pub fn id(&self) -> u32 {
+        self.0.id()
+    }
+
     /// Asks every process of the tree to end (TERM). Windows has no such request: there this is [`kill`](Self::kill).
     pub fn terminate(&self) {
         self.0.terminate()
@@ -82,6 +87,57 @@ impl TreeHandle {
     /// Ends every process of the tree at once. Nothing happens when they are gone already.
     pub fn kill(&self) {
         self.0.kill()
+    }
+}
+
+/// Trees to end together, as when the app quits. A tree stays in the set while a process of it runs, also one
+/// the command left in the background after it ended (in its process group on Unix; on Windows the job ends with
+/// its tree, see [`AsyncTree`]). A process that left the group (`setsid`) is not followed.
+pub struct TreeSet(Mutex<Vec<imp::Kept>>);
+
+impl TreeSet {
+    pub const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn trees(&self) -> std::sync::MutexGuard<'_, Vec<imp::Kept>> {
+        let mut trees = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        trees.retain(|t| t.get().is_some());
+        trees
+    }
+
+    pub fn insert(&self, tree: &TreeHandle) {
+        self.trees().push(tree.0.keep());
+    }
+
+    /// The [ids](TreeHandle::id) of the trees in the set that still run.
+    pub fn ids(&self) -> Vec<u32> {
+        self.trees().iter().map(imp::Kept::id).collect()
+    }
+
+    /// Ends every tree of the set and empties it: TERM, and KILL for what is left `grace` later (or as soon as all
+    /// are gone). Blocks the thread for up to `grace`.
+    pub fn kill_all(&self, grace: Duration) {
+        let trees: Vec<imp::Handle> = std::mem::take(&mut *self.trees())
+            .iter()
+            .filter_map(imp::Kept::get)
+            .collect();
+        for tree in &trees {
+            tree.terminate();
+        }
+        let start = std::time::Instant::now();
+        while trees.iter().any(imp::Handle::alive) && start.elapsed() < grace {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for tree in &trees {
+            tree.kill();
+        }
+    }
+}
+
+impl Default for TreeSet {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -343,6 +399,44 @@ mod tests {
         child.wait().unwrap();
         assert!(!alive(pid));
         assert!(alive(std::process::id()));
+    }
+
+    /// What a command left in the background lives on after it ended, in the set, until `kill_all` ends it: by
+    /// TERM, or by KILL `grace` later for a process that ignores TERM.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_all_ends_what_the_commands_left_in_the_background() {
+        let set = TreeSet::new();
+        let mut c = async_command(bash());
+        c.args([
+            "-c",
+            "nohup sleep 30 >/dev/null 2>&1 & echo $!; (trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $!",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let tree = AsyncTree::spawn(c).unwrap();
+        let id = tree.handle().id();
+        set.insert(&tree.handle());
+        let out = tree.output().await.unwrap();
+        assert!(out.status.success());
+        let pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        assert!(pids.iter().all(|&p| alive(p)));
+        assert_eq!(set.ids(), [id]);
+
+        let start = Instant::now();
+        set.kill_all(Duration::from_millis(300));
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        // Gone means reaped too, by the system now that their parent is gone.
+        while pids.iter().any(|&p| alive(p)) {
+            assert!(start.elapsed() < Duration::from_secs(10), "lived on");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(set.ids().is_empty());
     }
 
     #[test]

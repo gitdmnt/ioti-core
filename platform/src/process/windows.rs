@@ -1,13 +1,19 @@
 use std::any::Any;
 use std::io;
+use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use process_wrap::std::JobObjectHandle;
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, STILL_ACTIVE};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, STILL_ACTIVE};
+use windows::Win32::System::JobObjects::{
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+    QueryInformationJobObject,
+};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -90,16 +96,71 @@ pub fn resident(_pid: u32) -> Option<u64> {
 /// also when this process ends.
 #[derive(Clone)]
 pub struct Handle {
-    job: JobObjectHandle,
+    job: Arc<JobObjectHandle>,
+    id: u32,
 }
 
 impl Handle {
+    fn new(job: &JobObjectHandle, id: u32) -> Self {
+        Self {
+            job: Arc::new(job.clone()),
+            id,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// A process of the job runs.
+    pub fn alive(&self) -> bool {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: `info` is a writable JOBOBJECT_BASIC_ACCOUNTING_INFORMATION of the size given.
+        let got = unsafe {
+            QueryInformationJobObject(
+                Some(HANDLE(self.job.as_handle().as_raw_handle())),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                None,
+            )
+        };
+        got.is_ok() && info.ActiveProcesses > 0
+    }
+
     pub fn terminate(&self) {
         self.kill()
     }
 
     pub fn kill(&self) {
         let _ = self.job.terminate(1);
+    }
+
+    /// What a `TreeSet` keeps: a weak reference, so the job still closes (and is killed) when the tree and its
+    /// handles are dropped.
+    pub fn keep(&self) -> Kept {
+        Kept {
+            job: Arc::downgrade(&self.job),
+            id: self.id,
+        }
+    }
+}
+
+pub struct Kept {
+    job: Weak<JobObjectHandle>,
+    id: u32,
+}
+
+impl Kept {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The kept job, while a handle to it is held and a process of it runs.
+    pub fn get(&self) -> Option<Handle> {
+        let job = self.job.upgrade()?;
+        let handle = Handle { job, id: self.id };
+        handle.alive().then_some(handle)
     }
 }
 
@@ -128,9 +189,10 @@ impl Tree {
             .ok_or_else(no_job)?
             .job_handle()
             .clone();
+        let handle = Handle::new(&job, child.id());
         Ok(Self {
             child,
-            handle: Handle { job },
+            handle,
             waited: false,
         })
     }
@@ -182,10 +244,8 @@ impl AsyncTree {
             .ok_or_else(no_job)?
             .job_handle()
             .clone();
-        Ok(Self {
-            child,
-            handle: Handle { job },
-        })
+        let handle = Handle::new(&job, child.id().unwrap_or_default());
+        Ok(Self { child, handle })
     }
 
     pub fn handle(&self) -> Handle {

@@ -823,6 +823,33 @@ async fn bash_runs_in_cwd_and_times_out() {
     assert!(started.elapsed().as_secs() < 10);
 }
 
+/// A command's tree stays in the set `shell::kill_all` ends while what it left in the background runs. The set is
+/// shared by every test here, so this one ends its own tree instead.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_keeps_a_tree_that_left_a_process_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let cx = cx(dir.path());
+    let out = tool("bash")
+        .call(
+            json!({"command": "nohup sleep 30 >/dev/null 2>&1 & echo $$"}),
+            &cx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    let id: u32 = text(&out).trim().parse().unwrap();
+    assert!(shell::live_trees().contains(&id));
+    let out = tool("bash")
+        .call(json!({"command": format!("kill -KILL -- -{id}")}), &cx)
+        .await;
+    assert!(!out.is_error, "{}", text(&out));
+    let started = std::time::Instant::now();
+    while shell::live_trees().contains(&id) {
+        assert!(started.elapsed().as_secs() < 10, "lived on");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 #[test]
 fn descriptions_are_short() {
     let dir = tempfile::tempdir().unwrap();

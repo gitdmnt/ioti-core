@@ -23,6 +23,21 @@ pub fn set_command_env(env: CommandEnv) {
     let _ = COMMAND_ENV.set(env);
 }
 
+/// The trees of every command `bash` ran: the host's to end when it quits (`kill_all`).
+static TREES: ioti_platform::process::TreeSet = ioti_platform::process::TreeSet::new();
+
+/// The ids of the trees of `bash` commands that still run, also of ones that ended but left a process in the
+/// background (on Unix the ids of their process groups).
+pub fn live_trees() -> Vec<u32> {
+    TREES.ids()
+}
+
+/// Ends what every `bash` command started and left running: TERM, then KILL `grace` later for what is left.
+/// Blocks the thread for up to `grace`; for the host to call as it quits.
+pub fn kill_all(grace: Duration) {
+    TREES.kill_all(grace)
+}
+
 const DEFAULT_TIMEOUT_S: u64 = 120;
 const MAX_TIMEOUT_S: u64 = 1_200;
 
@@ -141,6 +156,7 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         }
     };
     let handle = tree.handle();
+    TREES.insert(&handle);
     // Memory is measured on the host only: in the sandbox the command runs in podman's machine, not here.
     let measure = _guard.is_none();
     let peak = AtomicU64::new(0);

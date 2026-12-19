@@ -35,21 +35,40 @@ pub struct Handle {
 }
 
 impl Handle {
-    fn signal(&self, signal: i32) {
+    fn signal(&self, signal: i32) -> bool {
         // ESRCH: the group is gone already.
-        unsafe {
-            libc::killpg(self.pgid as libc::pid_t, signal);
-        }
+        unsafe { libc::killpg(self.pgid as libc::pid_t, signal) == 0 }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.pgid
+    }
+
+    /// A process of the group runs (or is a zombie not reaped yet).
+    pub fn alive(&self) -> bool {
+        self.signal(0)
     }
 
     pub fn terminate(&self) {
-        self.signal(libc::SIGTERM)
+        self.signal(libc::SIGTERM);
     }
 
     pub fn kill(&self) {
-        self.signal(libc::SIGKILL)
+        self.signal(libc::SIGKILL);
+    }
+
+    /// What a `TreeSet` keeps: the group's id.
+    pub fn keep(&self) -> Kept {
+        *self
+    }
+
+    /// The kept group, while it is there.
+    pub fn get(&self) -> Option<Handle> {
+        self.alive().then_some(*self)
     }
 }
+
+pub type Kept = Handle;
 
 /// The watcher of a tied tree: a process in the group that reads a pipe whose write end only this process holds
 /// (closed on exec in every other child). When this process ends in any way, the pipe closes and the watcher ends
