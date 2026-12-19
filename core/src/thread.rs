@@ -112,7 +112,7 @@ pub fn find_channel(core: &Core, channel: &Channel) -> anyhow::Result<Option<i64
 pub fn ensure_channel(core: &Core, channel: &Channel, initial: &[String]) -> anyhow::Result<i64> {
     let list = crate::tools::lists::list_json(initial)?;
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let found: Option<i64> = tx
             .query_row(
                 "SELECT id FROM threads WHERE platform = ?1 AND address = ?2",
@@ -239,7 +239,7 @@ fn append(
     let body = serde_json::to_string(msg)?;
     let text = plain_text(msg);
     let id = core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let epoch = epoch_of(&tx, thread_id)?;
         let id = insert_event(&tx, thread_id, epoch, "message", &body, &text, input)?;
         tx.commit()?;
@@ -376,7 +376,7 @@ pub fn epoch(core: &Core, thread_id: i64) -> anyhow::Result<i64> {
 /// frozen prefix so the next request re-renders it. Returns the new epoch.
 pub fn bump_epoch(core: &Core, thread_id: i64) -> anyhow::Result<i64> {
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let epoch = next_epoch(&tx, thread_id)?;
         tx.commit()?;
         Ok(epoch)
@@ -396,7 +396,7 @@ pub fn commit_compaction(
         .map(|m| Ok((serde_json::to_string(m)?, plain_text(m))))
         .collect::<anyhow::Result<_>>()?;
     let epoch = core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let epoch = next_epoch(&tx, thread_id)?;
         insert_event(
             &tx,

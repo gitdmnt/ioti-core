@@ -730,7 +730,7 @@ fn sync_unlocked(core: &Core, home: Option<&Path>) -> anyhow::Result<SyncReport>
     }
     let found = scan(&roots);
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let report = apply(&tx, &found, now_ms(), lock_new)?;
         tx.commit()?;
         Ok(report)

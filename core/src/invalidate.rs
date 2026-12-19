@@ -136,7 +136,7 @@ pub async fn check(
         return Ok(Report::default());
     }
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for m in &items {
             tx.execute(
                 "UPDATE memories SET invalidate_checked_at = ?2 WHERE id = ?1",

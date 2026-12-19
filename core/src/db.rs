@@ -73,7 +73,8 @@ impl Db {
         // Forget is a hard delete: freed pages must not keep plaintext.
         conn.pragma_update(None, "secure_delete", true)?;
         // One transaction: a crash mid-migration leaves the old schema intact.
-        let tx = conn.unchecked_transaction()?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
         // A table set aside and copied back is pointed at by rows of others: checked at the commit.
         tx.pragma_update(None, "defer_foreign_keys", true)?;
         let memories_v1 = memories_v2_prepare(&tx)?;
@@ -242,7 +243,7 @@ fn skills_plain_set_aside(conn: &Connection) -> anyhow::Result<()> {
     conn.pragma_update(None, "foreign_keys", false)?;
     conn.pragma_update(None, "legacy_alter_table", true)?;
     let renamed = conn.execute_batch(
-        "BEGIN;
+        "BEGIN IMMEDIATE;
          DROP INDEX IF EXISTS skills_name;
          ALTER TABLE skills RENAME TO skills_v1;
          COMMIT;",
@@ -382,7 +383,7 @@ pub fn s4_set_aside(conn: &Connection, tables: &[&'static str]) -> anyhow::Resul
     if old.is_empty() {
         return Ok(());
     }
-    let mut sql = String::from("BEGIN;\n");
+    let mut sql = String::from("BEGIN IMMEDIATE;\n");
     for table in &old {
         if *table == "memories" {
             sql.push_str(
@@ -1035,5 +1036,68 @@ mod tests {
                 (t, n)
             })
             .collect()
+    }
+
+    /// Another connection writes all along. A transaction that reads first and begins deferred fails at its
+    /// first write with SQLITE_BUSY_SNAPSHOT (517), which `busy_timeout` does not wait out: the migration and
+    /// the writes begin immediate.
+    #[test]
+    fn writes_wait_for_another_writer() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness.db");
+        let db = super::Db::open(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let (path, stop) = (path.clone(), stop.clone());
+            move || {
+                let c = Connection::open(&path).unwrap();
+                let mut i = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    c.execute(
+                        "INSERT INTO settings(key, value) VALUES ('writer', ?1)
+                           ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        [i],
+                    )
+                    .unwrap();
+                    i += 1;
+                }
+            }
+        });
+        let mut migrations = Vec::new();
+        for _ in 0..20 {
+            migrations.push(super::Db::open(&path).err());
+        }
+        let core = crate::Core::with_db(
+            db,
+            dir.path().to_path_buf(),
+            None,
+            Arc::new(ioti_router::ScriptedLlm::new([])),
+            Arc::new(ioti_router::Catalog::from_models(vec![])),
+            Arc::new(ioti_router::AuthStore::in_memory()),
+            crate::fallback_runtime(),
+        );
+        let mut writes = Vec::new();
+        for i in 0..20 {
+            let w = ioti_router::quota::QuotaWindow {
+                provider: "anthropic".into(),
+                window: "5h".into(),
+                used_fraction: f64::from(i) / 100.0,
+                resets_at: None,
+                limited: false,
+            };
+            writes.push(crate::stats::record_quota_headers(&core, &[w]).err());
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        let failed = |r: Vec<Option<anyhow::Error>>| {
+            r.into_iter()
+                .flatten()
+                .map(|e| format!("{e:?}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!((failed(migrations), failed(writes)), (vec![], vec![]));
     }
 }

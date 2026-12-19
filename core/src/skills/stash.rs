@@ -99,7 +99,7 @@ pub fn restore(core: &Core, skill_id: i64) -> anyhow::Result<Skill> {
     }
     std::fs::create_dir_all(origin.parent().expect("a skill directory has a parent"))?;
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE skills SET state = 'active', archived_at = NULL, archive_reason = NULL, origin_dir = NULL,
                stash_dir = NULL, dir = ?2, missing_at = NULL

@@ -207,7 +207,7 @@ fn candidates_in(
 pub fn delete_cards(core: &Core, speaker: i64) -> anyhow::Result<()> {
     let card = card_start(speaker);
     let threads = core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let found: Vec<(i64, i64, String)> = {
             let mut st = tx.prepare(
                 "SELECT id, thread_id, body FROM events WHERE origin = 'note' AND kind = 'message'",

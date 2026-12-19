@@ -4,4 +4,6 @@ disallowed-methods = [
     { path = "tokio::process::Command::new", reason = "use ioti_platform::process::async_command: it opens no console window on Windows" },
     { path = "std::fs::canonicalize", reason = "use ioti_platform::fs::canonicalize: no \\\\?\\ prefix on Windows" },
     { path = "std::path::Path::canonicalize", reason = "use ioti_platform::fs::canonicalize: no \\\\?\\ prefix on Windows" },
+    { path = "rusqlite::Connection::transaction", reason = "use transaction_with_behavior(TransactionBehavior::Immediate): a deferred transaction that read first fails with SQLITE_BUSY_SNAPSHOT (517) when another connection wrote" },
+    { path = "rusqlite::Connection::unchecked_transaction", reason = "use Transaction::new_unchecked(&conn, TransactionBehavior::Immediate): a deferred transaction that read first fails with SQLITE_BUSY_SNAPSHOT (517) when another connection wrote" },
 ]

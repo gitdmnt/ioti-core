@@ -292,7 +292,7 @@ pub fn delete_trigger(core: &Core, id: i64) -> anyhow::Result<()> {
 pub fn fire(core: &Core, kind: &str, target_id: i64, events: &[&str]) -> anyhow::Result<usize> {
     let now = now_ms();
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut fired = 0;
         for event in events {
             let rows: Vec<(i64, i64, String)> = {
@@ -367,7 +367,7 @@ pub fn add(core: &Core, scope: Scope, m: &NewMemory) -> anyhow::Result<i64> {
         &m.source
     };
     let id = core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO memories(scope_kind, scope_id, visibility, title, text, source, created_at, updated_at, expires_at, invalidate_note)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)",
@@ -467,7 +467,7 @@ pub fn update(core: &Core, id: i64, p: &Patch) -> anyhow::Result<()> {
         .to_string();
     let stale = p.stale.unwrap_or(false);
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE memories SET text = ?2, visibility = ?3, title = ?4, expires_at = ?5, invalidate_note = ?6, stale = ?7, updated_at = ?8 WHERE id = ?1",
             params![id, text, visibility, title, expires_at, note, stale, now],
@@ -496,7 +496,7 @@ pub fn delete(core: &Core, id: i64) -> anyhow::Result<()> {
 pub fn touch(core: &Core, ids: &[i64]) -> anyhow::Result<()> {
     let now = now_ms();
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for id in ids {
             tx.execute(
                 "UPDATE memories SET hit_count = hit_count + 1, last_used_at = ?2 WHERE id = ?1",

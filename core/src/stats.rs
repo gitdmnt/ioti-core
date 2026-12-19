@@ -77,7 +77,7 @@ pub fn record_request(core: &Core, r: &RequestRecord) -> anyhow::Result<i64> {
 
     let ts = now_ms();
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut epoch = None;
         let mut cache_break = None;
         let mut miss_cost = Some(0.0);
@@ -330,7 +330,7 @@ pub fn record_process_sample(core: &Core) -> anyhow::Result<()> {
     };
     let agents = core.state::<RunningAgents>().snapshot();
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO process_samples (ts, rss_bytes) VALUES (?1, ?2)",
             rusqlite::params![now_ms(), rss as i64],
@@ -529,7 +529,7 @@ pub fn record_quota(
 ) -> anyhow::Result<()> {
     let ts = now_ms();
     core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for w in windows {
             insert_quota(&tx, ts, w)?;
         }
@@ -555,7 +555,7 @@ pub fn record_quota_headers(
     }
     let ts = now_ms();
     let stored: Vec<&ioti_router::quota::QuotaWindow> = core.db.with(|c| {
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut stored = Vec::new();
         for w in windows {
             let last: Option<(i64, f64, Option<i64>, bool)> = tx
