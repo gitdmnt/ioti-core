@@ -44,8 +44,9 @@ impl Tool for Search {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: SEARCH.into(),
-            description: "Search what was said in your other conversations (messages and compaction summaries) \
-                of the scopes you see. Returns `(thread 12 #general, time[, summary][, by speaker 3]) text` lines. \
+            description: "Search what was said in the conversations of the scopes you see, this one included \
+                (messages and compaction summaries). \
+                Returns `(thread 12 #general, time[, summary][, by speaker 3]) text` lines. \
                 `scope` is a scope kind and id as memory_search takes it; `thread` with an `id` is one conversation."
                 .into(),
             parameters: schema(),
@@ -165,8 +166,8 @@ mod tests {
         found(core, thread_id, json!({"query": query})).await
     }
 
-    /// What was said in a thread linked to a scope the turn sees is found from another thread, with the thread's
-    /// scope, name and time; a compaction summary is found too.
+    /// What was said in a thread linked to a scope the turn sees is found from another thread and from the thread
+    /// itself, with the thread's scope, name and time; a compaction summary is found too.
     #[tokio::test]
     async fn finds_other_threads_with_their_source() {
         let (core, _llm, _dir) = testutil::core_only(vec![], 200_000);
@@ -184,8 +185,12 @@ mod tests {
         assert!(out.contains(&format!("thread {a} #general")), "{out}");
         assert!(out.contains("quarterly zebra budget"), "{out}");
         assert!(out.contains(&when(Some(crate::now_ms()))[..10]), "{out}");
-        // Not the thread itself.
-        assert!(!find(&core, a, "zebra").await.contains("thread "));
+        // The thread itself too.
+        let out = find(&core, a, "zebra").await;
+        assert!(out.contains(&format!("thread {a} #general")), "{out}");
+        // A thread no scope links is not searched, even from itself.
+        thread::append_input(&core, main, &text("a lonely yak"), "human").unwrap();
+        assert!(!find(&core, main, "yak").await.contains("thread "));
         thread::commit_compaction(&core, a, "They agreed on the walrus plan.", &[]).unwrap();
         let out = find(&core, main, "walrus").await;
         assert!(
@@ -274,6 +279,7 @@ mod tests {
         say(y, Some(8), "y");
         say(z, Some(7), "z");
         let out = find(&core, x, "secret").await;
+        assert!(out.contains(&format!("thread {x} ")), "{out}");
         assert!(out.contains(&format!("thread {z} ")), "{out}");
         assert!(!out.contains(&format!("thread {y} ")), "{out}");
         assert!(!out.contains(&format!("thread {main} ")), "{out}");

@@ -616,8 +616,8 @@ pub(crate) fn backfill_scopes(c: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// The other threads whose conversation `turn` may read (design-multi-speaker 4.5), optionally those of the scope
-/// `kind` (and `id`); kind `thread` names one thread by its id:
+/// The threads whose conversation `turn` may read (design-multi-speaker 4.5), its own included, optionally those of
+/// the scope `kind` (and `id`); kind `thread` names one thread by its id:
 /// - Those linked (`link_scope`) to a scope `turn` sees for its memory (`memory::scopes`).
 /// - When someone but the owner has written in the turn's thread, only the threads where someone but the owner
 ///   wrote and nobody but the speakers of this one did: what the owner said alone (the main conversation, a DM)
@@ -643,9 +643,9 @@ pub fn readable_threads(
         .join(" OR ");
     let mut ids: Vec<i64> = core.db.with(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT DISTINCT s.thread_id FROM thread_scopes s WHERE ({any}) AND s.thread_id != ?1 ORDER BY s.thread_id"
+            "SELECT DISTINCT s.thread_id FROM thread_scopes s WHERE ({any}) ORDER BY s.thread_id"
         ))?;
-        let rows = st.query_map([turn.thread_id], |r| r.get(0))?;
+        let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })?;
     if thread_kind && let Some(id) = id {
