@@ -90,7 +90,8 @@ impl IdMap {
 /// - drops thinking produced by another provider/api (and the possibly half-signed last block of failed turns),
 /// - rewrites tool-call ids the target rejects, consistently in calls and results,
 /// - synthesizes an error result for every tool call left without one, drops results without a call,
-/// - drops assistant messages left empty.
+/// - drops assistant messages left empty,
+/// - replaces audio the target does not take with `AUDIO_OMITTED`.
 pub(crate) fn transform_messages(
     messages: &[Message],
     target: &Model,
@@ -186,6 +187,9 @@ pub(crate) fn transform_messages(
     }
     let timestamp = out.last().map(message_timestamp).unwrap_or_default();
     flush(&mut pending, &mut out, timestamp);
+    for msg in &mut out {
+        super::audio::omit_audio(msg, |mime| super::audio::accepts_audio(target, mime));
+    }
     out
 }
 

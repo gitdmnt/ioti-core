@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::hashline::{self, FileText};
+use super::media::{self, Media};
 use super::{display, parse, resolve, resolve_readable};
 use crate::agent::{Tool, ToolCx, ToolOutput};
 use ioti_web::fetch::selector::{LineRange, parse_line_ranges, parse_tail_count};
@@ -53,7 +54,7 @@ fn read_schema() -> Value {
     })
 }
 
-const READ_DESCRIPTION: &str = "Read a text file as `[PATH#TAG]` plus `LINE:TEXT` rows, or list a directory.
+const READ_DESCRIPTION: &str = "Read a text file as `[PATH#TAG]` plus `LINE:TEXT` rows, list a directory, or read an image, PDF or audio file.
 
 Put line ranges in `path`, never a separate range/offset/limit parameter:
 - `{\"path\":\"notes.txt:450-455\"}` reads lines 450-455; `{\"path\":\"notes.txt:-5\"}` reads the last 5.
@@ -71,7 +72,10 @@ Output:
 - A file `edit` cannot change (not UTF-8, or where it cannot write, such as outside the working directory) shows as `[PATH]` with `LINE|TEXT` rows, without a tag.
 - A page holds about 10 KB; its closing notice names the selector that continues. Lines over 512 chars are cut with `…`; read them with :raw before editing them.
 - Markdown read bare that exceeds a page: the text before the first heading, then a heading outline (`## Title :325-557 12.3KB`; not file lines, not edit anchors). Read a section by its range; :1- or :raw for the whole file.
-- Directory: one entry per line, `/` marks a subdirectory.";
+- Directory: one entry per line, `/` marks a subdirectory.
+- Image (PNG, JPEG, GIF, WebP): a line with its type, size and pixels, then the image inline, resized to fit.
+- PDF: its text as `[PATH]` with `LINE|TEXT` rows; page through it with the line selectors.
+- Audio (WAV, MP3, FLAC, Ogg, AAC, M4A, AIFF, ...): a line with its format, length, sample rate, channels and size, then the audio itself when this model accepts audio.";
 
 /// What part of the file to show.
 #[derive(Debug, PartialEq, Eq)]
@@ -555,15 +559,32 @@ impl Tool for Read {
                     ));
                 }
             };
-            if bytes[..bytes.len().min(8192)].contains(&0) {
+            let shown_path = display(cx, &path);
+            // A PDF's text stands in for the file; `edit` cannot change it, so it gets no tag.
+            let mut pdf = None;
+            match media::sniff(&bytes, &path) {
+                Some(Media::Image(mime)) => return media::image(bytes, mime, &shown_path).await,
+                Some(Media::Audio(info)) => {
+                    return media::audio_output(&bytes, &info, &shown_path, cx.model.as_ref());
+                }
+                Some(Media::Pdf) => match media::pdf_text(&bytes, &shown_path, &cx.cancel).await {
+                    Ok(text) => pdf = Some(text),
+                    // A text file that merely starts like a PDF reads as text.
+                    Err(e) if !media::looks_like_text(&bytes) => return e,
+                    Err(_) => {}
+                },
+                None => {}
+            }
+            if pdf.is_none() && bytes[..bytes.len().min(8192)].contains(&0) {
                 return ToolOutput::error(format!(
                     "`{shown}` is a binary file; inspect it with `bash` (e.g. `file`, `xxd | head`)."
                 ));
             }
             // Not UTF-8: show it lossily, without a tag, because `edit` refuses it.
-            let (file, invalid_at) = match FileText::decode(&bytes) {
-                Ok(file) => (file, None),
-                Err(valid_up_to) => (
+            let (file, invalid_at) = match (&pdf, FileText::decode(&bytes)) {
+                (Some(text), _) => (FileText::new(text), None),
+                (None, Ok(file)) => (file, None),
+                (None, Err(valid_up_to)) => (
                     FileText::new(&String::from_utf8_lossy(&bytes)),
                     Some(valid_up_to),
                 ),
@@ -573,7 +594,6 @@ impl Tool for Read {
             if text.is_empty() || text.ends_with('\n') {
                 lines.pop();
             }
-            let shown_path = display(cx, &path);
             let mut page = match render_page(&lines, &selection, raw, &shown_path, MAX_BYTES) {
                 Ok(page) => page,
                 Err(e) => return ToolOutput::error(e),
@@ -593,9 +613,12 @@ impl Tool for Read {
                 ));
             }
             let mut out = String::new();
-            // A file `edit` refuses (not UTF-8, or where it cannot write) gets no tag: `[PATH]` and
+            // A file `edit` refuses (a PDF, not UTF-8, or where it cannot write) gets no tag: `[PATH]` and
             // `LINE|TEXT` rows, as `grep` shows it.
-            if invalid_at.is_none() && resolve(cx, &path.display().to_string()).is_ok() {
+            if pdf.is_none()
+                && invalid_at.is_none()
+                && resolve(cx, &path.display().to_string()).is_ok()
+            {
                 // An empty set would mean "unrestricted": 0 marks "restricted, nothing shown".
                 let seen = if page.seen.is_empty() && !lines.is_empty() {
                     vec![0]
@@ -617,7 +640,11 @@ impl Tool for Read {
                 }
             }
             if lines.is_empty() && page.notices.is_empty() {
-                page.notices.push("[Empty file]".into());
+                page.notices.push(if pdf.is_some() {
+                    "[No text could be extracted from this PDF]".into()
+                } else {
+                    "[Empty file]".into()
+                });
             }
             out.push_str(&page.rows.join("\n"));
             if !page.notices.is_empty() {

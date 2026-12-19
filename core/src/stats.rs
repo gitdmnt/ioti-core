@@ -293,7 +293,7 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Bytes of the text, images (base64), thinking and tool arguments a message history holds: a cheap stand-in for
+/// Bytes of the text, images and audio (base64), thinking and tool arguments a message history holds: a cheap stand-in for
 /// the memory an agent loop keeps for its conversation.
 pub fn history_bytes(messages: &[Message]) -> u64 {
     use ioti_router::Content;
@@ -304,7 +304,7 @@ pub fn history_bytes(messages: &[Message]) -> u64 {
             signature,
             ..
         } => thinking.len() + signature.as_ref().map_or(0, String::len),
-        Content::Image { data, .. } => data.len(),
+        Content::Image { data, .. } | Content::Audio { data, .. } => data.len(),
         Content::ToolCall {
             id,
             name,

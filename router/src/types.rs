@@ -16,7 +16,7 @@ pub struct Model {
     pub api: String,
     pub base_url: String,
     pub reasoning: bool,
-    /// "text", "image".
+    /// "text", "image", "audio".
     pub input: Vec<String>,
     /// USD per million tokens.
     pub cost: ModelCost,
@@ -101,6 +101,12 @@ pub enum Content {
         redacted: bool,
     },
     Image {
+        mime_type: String,
+        /// base64
+        data: String,
+    },
+    /// Audio as read from a file (`read`); wires that take none get `AUDIO_OMITTED` instead.
+    Audio {
         mime_type: String,
         /// base64
         data: String,

@@ -271,6 +271,17 @@ for (const row of rows) {
 	if (fix.long_context) row.long_context = fix.long_context;
 }
 
+// Gemini chat models take audio input (https://ai.google.dev/gemini-api/docs/audio); pi-catalog lists
+// text and image only. Image, Live, robotics and computer-use rows are left as they are.
+const AUDIO_PROVIDERS = new Set(["google", "google-vertex", "antigravity-cli"]);
+for (const row of rows) {
+	const id = row.id as string;
+	const input = row.input as string[];
+	if (!AUDIO_PROVIDERS.has(row.provider as string) || row.kind || !id.startsWith("gemini-")) continue;
+	if (/image|live|robotics|computer-use/.test(id) || input.includes("audio")) continue;
+	row.input = [...input, "audio"];
+}
+
 rows.sort((a, b) => `${a.provider}/${a.id}`.localeCompare(`${b.provider}/${b.id}`));
 const out = join(import.meta.dir, "../router/catalog.json");
 await Bun.write(out, `[\n${rows.map(r => JSON.stringify(r)).join(",\n")}\n]\n`);

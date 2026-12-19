@@ -371,7 +371,7 @@ fn assistant_block(c: &Content) -> Option<Value> {
         // Unsigned thinking cannot be replayed.
         Content::Thinking { .. } => return None,
         Content::Text { text } if !text.is_empty() => json!({"type": "text", "text": text}),
-        Content::Text { .. } | Content::Image { .. } => return None,
+        Content::Text { .. } | Content::Image { .. } | Content::Audio { .. } => return None,
         Content::ToolCall {
             id,
             name,

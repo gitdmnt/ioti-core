@@ -85,6 +85,16 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
         }
     };
 
+    // `transform_messages` leaves only wav and mp3, the formats `input_audio` takes.
+    let audio_part = |mime_type: &str, data: &str| {
+        let format = if super::audio::canonical(mime_type) == "audio/mpeg" {
+            "mp3"
+        } else {
+            "wav"
+        };
+        json!({"type": "input_audio", "input_audio": {"data": data, "format": format}})
+    };
+
     let history = transform_messages(&ctx.messages, model, compat);
     let mut i = 0;
     while i < history.len() {
@@ -101,6 +111,7 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
                         .filter_map(|c| match c {
                             Content::Text { text } => Some(json!({"type": "text", "text": text})),
                             Content::Image { mime_type, data } => Some(image_part(mime_type, data)),
+                            Content::Audio { mime_type, data } => Some(audio_part(mime_type, data)),
                             _ => None,
                         })
                         .collect();
@@ -116,6 +127,7 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
             }
             Message::ToolResult { .. } => {
                 let mut tool_images = Vec::new();
+                let mut tool_audio = Vec::new();
                 while let Some(Message::ToolResult {
                     tool_call_id,
                     tool_name,
@@ -132,14 +144,27 @@ pub(crate) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
                         Content::Image { mime_type, data } => Some(image_part(mime_type, data)),
                         _ => None,
                     }));
+                    tool_audio.extend(content.iter().filter_map(|c| match c {
+                        Content::Audio { mime_type, data } => Some(audio_part(mime_type, data)),
+                        _ => None,
+                    }));
                     i += 1;
                 }
-                // Tool messages only carry text; images follow as a user message.
+                // Tool messages only carry text; images and audio follow as a user message.
+                let mut parts = Vec::new();
                 if !tool_images.is_empty() {
-                    let mut parts = vec![
+                    parts.push(
                         json!({"type": "text", "text": "Images from the tool results above:"}),
-                    ];
+                    );
                     parts.extend(tool_images);
+                }
+                if !tool_audio.is_empty() {
+                    parts.push(
+                        json!({"type": "text", "text": "Audio from the tool results above:"}),
+                    );
+                    parts.extend(tool_audio);
+                }
+                if !parts.is_empty() {
                     push_user(&mut messages, Value::Array(parts));
                 }
             }

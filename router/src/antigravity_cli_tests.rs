@@ -377,6 +377,175 @@ async fn router_stream_uses_the_same_cli_for_tool_continuation() {
     )));
 }
 
+/// Runs the `use tool` turn on a mock whose `initialize` answers `init` and whose steering prompt must
+/// match `steer_check`, then answers the tool call with `result`.
+async fn steer_tool_result(init: &str, steer_check: &str, result: Vec<Content>) {
+    let dir = tempfile::tempdir().unwrap();
+    let steer = format!(
+        r#"        IFS= read -r steer
+        [[ $steer == {steer_check} ]]
+        rpc "$id" '{{"stopReason":"cancelled"}}'
+        [[ $steer =~ $id_re ]]
+        id=${{BASH_REMATCH[1]}}
+        IFS= read -r result <&3
+"#
+    );
+    let init_line = format!("      rpc \"$id\" '{init}'\n");
+    let path = mock(
+        dir.path(),
+        &[
+            ("        IFS= read -r result <&3\n", steer.as_str()),
+            (
+                "      rpc \"$id\" '{\"protocolVersion\":1,\"agentCapabilities\":{}}'\n",
+                init_line.as_str(),
+            ),
+        ],
+    );
+    let cred = credential();
+    let mut ctx = context();
+    let host = Host::start_with(&path, &dir.path().join("s"), &cred, &ctx, None)
+        .await
+        .unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    let model = model();
+    let mut run = Run::new(tx.clone(), model.clone());
+    let opts = StreamOptions::default();
+    let host = tokio::time::timeout(
+        Duration::from_secs(5),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &opts,
+            &mut run,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let first = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|e| match e {
+            Event::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    let Message::Assistant { content, .. } = &first else {
+        panic!("missing assistant")
+    };
+    let id = content
+        .iter()
+        .find_map(|c| match c {
+            Content::ToolCall { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    ctx.messages.push(first);
+    ctx.messages.push(Message::ToolResult {
+        tool_call_id: id,
+        tool_name: "lookup".into(),
+        content: result,
+        is_error: false,
+        timestamp: 2,
+    });
+    let mut run = Run::new(tx, model);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        step(
+            Some(host),
+            None,
+            &dir.path().join("s"),
+            &cred,
+            &ctx,
+            &opts,
+            &mut run,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| matches!(e, Event::TextDelta { delta, .. } if delta == "continued"))
+    );
+}
+
+fn tool_audio() -> Vec<Content> {
+    vec![
+        Content::Text {
+            text: "tool answer".into(),
+        },
+        Content::Audio {
+            mime_type: "audio/wav".into(),
+            data: "UklGRg==".into(),
+        },
+    ]
+}
+
+/// agy that advertises `promptCapabilities.audio` gets tool audio as an ACP `audio` block.
+#[tokio::test]
+async fn tool_result_audio_is_steered_to_an_agy_that_takes_audio() {
+    steer_tool_result(
+        r#"{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"audio":true}}}"#,
+        r#"*'{"type":"audio","data":"UklGRg==","mimeType":"audio/wav"}'*"#,
+        tool_audio(),
+    )
+    .await;
+}
+
+/// agy older than 1.5.27 advertises no audio: the steering prompt carries the note instead.
+#[tokio::test]
+async fn an_agy_without_audio_gets_the_note() {
+    steer_tool_result(
+        r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
+        r#"*'"text":"[audio omitted: this model does not accept audio]"'*"#,
+        tool_audio(),
+    )
+    .await;
+}
+
+/// A model the catalog lists without audio gets the note before agy sees the history.
+#[test]
+fn audio_is_dropped_for_agy_models_without_audio() {
+    let mut ctx = Context {
+        messages: vec![Message::User {
+            content: tool_audio(),
+            timestamp: 1,
+        }],
+        ..Default::default()
+    };
+    let mut claude = model();
+    claude.input.retain(|i| i != "audio");
+    omit_unaccepted_audio(&mut ctx, &claude);
+    assert_eq!(
+        ctx.messages[0],
+        Message::User {
+            content: vec![
+                Content::Text {
+                    text: "tool answer".into()
+                },
+                Content::Text {
+                    text: crate::AUDIO_OMITTED.into()
+                },
+            ],
+            timestamp: 1,
+        }
+    );
+    let mut ctx = Context {
+        messages: vec![Message::User {
+            content: tool_audio(),
+            timestamp: 1,
+        }],
+        ..Default::default()
+    };
+    omit_unaccepted_audio(&mut ctx, &model());
+    assert!(matches!(
+        &ctx.messages[0],
+        Message::User { content, .. } if matches!(content[1], Content::Audio { .. })
+    ));
+}
+
 #[tokio::test]
 async fn tool_result_images_are_steered_before_the_mcp_result() {
     let dir = tempfile::tempdir().unwrap();

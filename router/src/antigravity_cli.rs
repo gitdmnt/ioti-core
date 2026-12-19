@@ -56,6 +56,8 @@ pub(crate) async fn stream(
     opts: StreamOptions,
     tx: UnboundedSender<Event>,
 ) {
+    let mut ctx = ctx;
+    omit_unaccepted_audio(&mut ctx, &model);
     let mut run = Run::new(tx, model);
     run.send(Event::Start);
     let credential = match with_cancel(&opts.cancel, auth.oauth_fresh("antigravity-cli")).await {
@@ -115,6 +117,13 @@ pub(crate) async fn stream(
     }
 }
 
+/// Audio `model` takes per the catalog stays; agy gets the rest as `AUDIO_OMITTED`.
+fn omit_unaccepted_audio(ctx: &mut Context, model: &Model) {
+    for message in &mut ctx.messages {
+        crate::wire::audio::omit_audio(message, |mime| crate::accepts_audio(model, mime));
+    }
+}
+
 struct Pending {
     request_id: Value,
     call_id: String,
@@ -146,6 +155,8 @@ struct Host {
     touched: Instant,
     /// `resume::digest_text` of the system prompt the session was made with.
     system_digest: String,
+    /// agy advertised `promptCapabilities.audio` (agy 1.5.27+); without it prompts carry no audio.
+    audio: bool,
 }
 
 enum Incoming {
@@ -254,9 +265,11 @@ impl Host {
             effort: None,
             touched: Instant::now(),
             system_digest: resume::digest_text(&system),
+            audio: false,
         };
         let init = host.request("initialize", json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bridge","title":"Host tool bridge","version":"1"}})).await?;
-        host.wait_response(init).await?;
+        let init = host.wait_response(init).await?;
+        host.audio = init["agentCapabilities"]["promptCapabilities"]["audio"] == true;
         let cwd = workspace.to_string_lossy().into_owned();
         let meta = json!({"antigravity":{"systemPrompt":{"append":system}}});
         if let Some(saved) = saved {
@@ -309,7 +322,15 @@ impl Host {
         .store(&self.dir);
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
+    async fn request(&mut self, method: &str, mut params: Value) -> Result<u64> {
+        if method == "session/prompt"
+            && !self.audio
+            && let Some(blocks) = params["prompt"].as_array_mut()
+        {
+            for block in blocks.iter_mut().filter(|b| b["type"] == "audio") {
+                *block = json!({"type":"text","text":crate::AUDIO_OMITTED});
+            }
+        }
         let id = self.next_id;
         self.next_id += 1;
         write_json(

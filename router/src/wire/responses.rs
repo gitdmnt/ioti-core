@@ -132,6 +132,11 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
             json!({"type": "input_text", "text": IMAGE_OMITTED})
         }
     };
+    // `transform_messages` leaves only audio the model takes.
+    let audio = |mime_type: &str, data: &str| {
+        let mime_type = super::audio::canonical(mime_type);
+        json!({"type": "input_audio", "audio_url": format!("data:{mime_type};base64,{data}")})
+    };
     let instructions = ctx
         .system
         .iter()
@@ -168,6 +173,7 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
                     .filter_map(|c| match c {
                         Content::Text { text } => Some(json!({"type": "input_text", "text": text})),
                         Content::Image { mime_type, data } => Some(image(mime_type, data)),
+                        Content::Audio { mime_type, data } => Some(audio(mime_type, data)),
                         _ => None,
                     })
                     .collect();
@@ -238,10 +244,29 @@ pub(super) fn body(model: &Model, compat: &Compat, ctx: &Context, opts: &StreamO
                     ..
                 }) = history.get(i)
                 {
+                    let text = super::joined_text(content);
+                    // Tool output takes audio parts next to its text (`input_audio`).
+                    let audio_parts: Vec<Value> = content
+                        .iter()
+                        .filter_map(|c| match c {
+                            Content::Audio { mime_type, data } => Some(audio(mime_type, data)),
+                            _ => None,
+                        })
+                        .collect();
+                    let output = if audio_parts.is_empty() {
+                        json!(text)
+                    } else {
+                        let mut parts = Vec::new();
+                        if !text.is_empty() {
+                            parts.push(json!({"type": "input_text", "text": text}));
+                        }
+                        parts.extend(audio_parts);
+                        Value::Array(parts)
+                    };
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": tool_call_id,
-                        "output": super::joined_text(content),
+                        "output": output,
                     }));
                     tool_images.extend(content.iter().filter_map(|c| match c {
                         Content::Image { mime_type, data } => Some(image(mime_type, data)),

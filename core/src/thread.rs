@@ -470,7 +470,7 @@ pub fn plain_text(msg: &Message) -> String {
             Content::ToolCall {
                 name, arguments, ..
             } => parts.push(format!("{name} {arguments}")),
-            Content::Thinking { .. } | Content::Image { .. } => {}
+            Content::Thinking { .. } | Content::Image { .. } | Content::Audio { .. } => {}
         }
     }
     parts.join("\n")

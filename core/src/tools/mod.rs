@@ -6,6 +6,9 @@ pub mod group;
 mod hashline;
 pub mod image;
 pub mod lists;
+mod media;
+#[cfg(test)]
+mod media_tests;
 pub mod memory;
 mod registry;
 mod routines;

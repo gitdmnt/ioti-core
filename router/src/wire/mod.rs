@@ -2,6 +2,7 @@
 //! built directly from `crate` types. Bedrock (SigV4) is the only protocol still sent through genai.
 
 mod anthropic;
+pub(crate) mod audio;
 mod bedrock;
 mod completions;
 pub(crate) mod endpoint;

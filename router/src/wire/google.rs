@@ -252,6 +252,15 @@ fn image_part(mime_type: &str, data: &str) -> Value {
     json!({ "inlineData": { "mimeType": mime_type, "data": data } })
 }
 
+/// Gemini names M4A `audio/m4a` (https://ai.google.dev/gemini-api/docs/audio#supported-formats).
+fn audio_part(mime_type: &str, data: &str) -> Value {
+    let mime_type = match super::audio::canonical(mime_type) {
+        "audio/mp4" => "audio/m4a",
+        other => other,
+    };
+    image_part(mime_type, data)
+}
+
 /// Our messages -> Gemini `contents`.
 fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
     let supports_images = model.input.iter().any(|i| i == "image");
@@ -279,6 +288,10 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                             parts.push(image_part(mime_type, data))
                         }
                         Content::Image { .. } => omitted = true,
+                        // `transform_messages` left only audio the model takes.
+                        Content::Audio { mime_type, data } => {
+                            parts.push(audio_part(mime_type, data))
+                        }
                         _ => {}
                     }
                 }
@@ -369,15 +382,18 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
+                // Images and audio (Gemini 3 takes both in `functionResponse.parts`).
                 let images: Vec<Value> = content
                     .iter()
                     .filter_map(|c| match c {
                         Content::Image { mime_type, data } if supports_images => {
                             Some(image_part(mime_type, data))
                         }
+                        Content::Audio { mime_type, data } => Some(audio_part(mime_type, data)),
                         _ => None,
                     })
                     .collect();
+                let has_audio = content.iter().any(|c| matches!(c, Content::Audio { .. }));
                 let has_omitted =
                     !supports_images && content.iter().any(|c| matches!(c, Content::Image { .. }));
                 let mut value = text;
@@ -391,7 +407,12 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                     .collect::<Vec<_>>()
                     .join("\n");
                 } else if value.is_empty() && !images.is_empty() {
-                    value = "(see attached image)".into();
+                    value = if has_audio {
+                        "(see attached media)"
+                    } else {
+                        "(see attached image)"
+                    }
+                    .into();
                 }
                 let name = call_names
                     .iter()
@@ -423,7 +444,7 @@ fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                     contents.push(json!({ "role": "user", "parts": [part] }));
                 }
                 if !images.is_empty() && !multimodal_responses {
-                    pending_images.push(json!({ "text": "Tool result image:" }));
+                    pending_images.push(json!({ "text": if has_audio { "Tool result media:" } else { "Tool result image:" } }));
                     pending_images.extend(images);
                 }
             }

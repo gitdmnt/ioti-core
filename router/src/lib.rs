@@ -17,6 +17,8 @@ pub use catalog::Catalog;
 pub use llm::Router;
 pub use scripted::ScriptedLlm;
 pub use types::*;
+/// Audio input: which models take which formats, the omitted-audio note, the providers' size limits.
+pub use wire::audio::{AUDIO_OMITTED, accepts_audio, check_audio_size};
 /// URL and full header set a model's request goes to (web search groundings reuse the router's transport).
 pub use wire::endpoint::{Endpoint as WireEndpoint, target as wire_endpoint};
 /// Mime type of image bytes from their magic number (png, jpeg, gif, webp).

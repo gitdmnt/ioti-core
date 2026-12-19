@@ -122,14 +122,14 @@ pub(super) async fn step(
         };
         offset += 1;
         let mut steer = Vec::new();
-        let images: Vec<Value> = content
+        let media: Vec<Value> = content
             .iter()
-            .filter(|c| matches!(c, Content::Image { .. }))
+            .filter(|c| matches!(c, Content::Image { .. } | Content::Audio { .. }))
             .filter_map(mcp_content)
             .collect();
-        if !images.is_empty() {
+        if !media.is_empty() {
             steer.push(json!({"type":"text","text":format!("<tool_result id={} name={} error={is_error}>", json!(pending.call_id), json!(tool_name))}));
-            steer.extend(images);
+            steer.extend(media);
             steer.push(json!({"type":"text","text":"</tool_result>"}));
         }
         steer.extend(replay(&ctx.messages[offset..]));
@@ -155,6 +155,9 @@ pub(super) async fn step(
             .collect();
         if content.iter().any(|c| matches!(c, Content::Image { .. })) {
             blocks.push(json!({"type":"text","text":format!("[Images delivered in the matching tool_result prompt block for {}]", pending.call_id)}));
+        }
+        if content.iter().any(|c| matches!(c, Content::Audio { .. })) {
+            blocks.push(json!({"type":"text","text":format!("[Audio delivered in the matching tool_result prompt block for {}]", pending.call_id)}));
         }
         host.mcp_reply(json!({"jsonrpc":"2.0","id":pending.request_id,"result":{"content":blocks,"isError":is_error}})).await?;
         offset = ctx.messages.len();
@@ -394,6 +397,9 @@ fn mcp_content(part: &Content) -> Option<Value> {
         Content::Text { text } => Some(json!({"type":"text","text":text})),
         Content::Image { data, mime_type } => {
             Some(json!({"type":"image","data":data,"mimeType":mime_type}))
+        }
+        Content::Audio { data, mime_type } => {
+            Some(json!({"type":"audio","data":data,"mimeType":mime_type}))
         }
         _ => None,
     }
