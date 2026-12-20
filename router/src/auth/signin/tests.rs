@@ -123,7 +123,7 @@ async fn sign_in_discovers_the_server_and_refreshes_from_the_keychain() {
 
     let mut store = AuthStore::in_memory();
     let keychain = Arc::new(MemSecrets::default());
-    store.signins = Some(keychain.clone());
+    store.signins = Some(Signins::Store(keychain.clone()));
     store.set_client_secret("mcp:x", Some("shh")).unwrap();
     assert_eq!(store.signed_in_token("mcp:x").await.unwrap(), None);
 
@@ -185,7 +185,7 @@ async fn sign_in_discovers_the_server_and_refreshes_from_the_keychain() {
 
     // A new store reads the sign-in back from the Keychain.
     let mut reopened = AuthStore::in_memory();
-    reopened.signins = Some(keychain.clone());
+    reopened.signins = Some(Signins::Store(keychain.clone()));
     assert_eq!(
         reopened
             .sign_in_status("mcp:x")
@@ -231,14 +231,175 @@ async fn refresh_failure_says_to_sign_in_again() {
 }
 
 #[test]
-fn sign_ins_use_the_keychain_in_every_build_and_llm_credentials_do_not_move() {
+fn sign_ins_go_where_the_other_secrets_go() {
+    let keychain: Arc<dyn Secrets> = Arc::new(MemSecrets::default());
+    assert!(matches!(
+        Signins::new(true, Some(keychain.clone())),
+        Some(Signins::Store(_))
+    ));
+    assert!(Signins::new(true, None).is_none());
+    assert!(matches!(
+        Signins::new(false, Some(keychain)),
+        Some(Signins::File {
+            earlier: Some(_),
+            ..
+        })
+    ));
+
+    // `open` only picks the store; nothing is read until a sign-in is needed.
     let dir = tempfile::tempdir().unwrap();
     let store = AuthStore::open(&dir.path().join("auth.json"), "test.service").unwrap();
     let available = ioti_platform::secrets::available();
-    assert_eq!(store.signins.is_some(), available);
-    let env = crate::env_var("HARNESS_KEYCHAIN");
+    let wanted = super::super::secrets::wanted();
+    assert_eq!(store.secrets.is_some(), available && wanted);
+    match &store.signins {
+        Some(Signins::Store(_)) => assert!(wanted && available),
+        Some(Signins::File { earlier, .. }) => {
+            assert!(!wanted);
+            assert_eq!(earlier.is_some(), available);
+        }
+        None => assert!(wanted && !available),
+    }
+    // A debug build (as `tauri dev`) keeps sign-ins in the file unless `HARNESS_KEYCHAIN=1`.
+    if cfg!(debug_assertions) && crate::env_var("HARNESS_KEYCHAIN").is_none() {
+        assert!(matches!(store.signins, Some(Signins::File { .. })));
+    }
+}
+
+/// Counts what is asked of a store; `panic` makes any use fail the test.
+#[derive(Default)]
+struct Counted {
+    items: MemSecrets,
+    gets: Mutex<Vec<String>>,
+    writes: Mutex<usize>,
+    panic: bool,
+}
+
+impl Secrets for Counted {
+    fn get(&self, account: &str) -> Result<Option<String>> {
+        assert!(!self.panic, "read {account} from the Keychain");
+        self.gets.lock().unwrap().push(account.to_string());
+        self.items.get(account)
+    }
+
+    fn set(&self, account: &str, _: &str) -> Result<()> {
+        assert!(!self.panic, "wrote {account} to the Keychain");
+        *self.writes.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        assert!(!self.panic, "deleted {account} from the Keychain");
+        *self.writes.lock().unwrap() += 1;
+        Ok(())
+    }
+}
+
+fn file_store(path: &std::path::Path, earlier: Arc<Counted>) -> AuthStore {
+    let mut store = AuthStore::open_with(path, None).unwrap();
+    store.signins = Signins::new(false, Some(earlier));
+    store
+}
+
+#[tokio::test]
+async fn without_the_store_sign_ins_move_from_the_keychain_once_and_then_stay_in_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let far = oauth::now_ms() + 3_600_000;
+    let cred = |access: &str| SignedIn {
+        access: access.into(),
+        refresh: "refresh-1".into(),
+        expires: far,
+        token_url: "https://as.example.com/token".into(),
+        client_id: "client-1".into(),
+        resource: "https://mcp.example.com/mcp".into(),
+        email: Some("me@example.com".into()),
+    };
+    // What an earlier build left in the Keychain: a sign-in with its client secret, and a client secret alone.
+    let keychain = Arc::new(Counted::default());
+    let k = &keychain.items;
+    k.set("mcp:g:oauth", &serde_json::to_string(&cred("old")).unwrap())
+        .unwrap();
+    k.set("mcp:g:client_secret", "shh").unwrap();
+    k.set("mcp:h:client_secret", "shh-h").unwrap();
+
+    let store = file_store(&path, keychain.clone());
     assert_eq!(
-        store.secrets.is_some(),
-        available && super::super::secrets::use_keychain(env.as_deref(), cfg!(debug_assertions))
+        store.signed_in_token("mcp:g").await.unwrap().as_deref(),
+        Some("old")
     );
+    assert_eq!(
+        store.signin_item("mcp:g:client_secret").unwrap().as_deref(),
+        Some("shh")
+    );
+    // Asked again: from the file, not the Keychain; one never signed in to is asked for once too.
+    assert_eq!(
+        store.signin_item("mcp:g:client_secret").unwrap().as_deref(),
+        Some("shh")
+    );
+    assert_eq!(store.sign_in_status("mcp:none").unwrap(), None);
+    assert_eq!(store.sign_in_status("mcp:none").unwrap(), None);
+    assert_eq!(
+        *keychain.gets.lock().unwrap(),
+        ["mcp:g:oauth", "mcp:g:client_secret", "mcp:none:oauth"]
+    );
+    assert_eq!(*keychain.writes.lock().unwrap(), 0);
+    drop(store);
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains("refresh-1") && file.contains("shh"), "{file}");
+
+    // After a restart (a new build too) the moved items never reach the Keychain: reading, saving, a new
+    // client secret and a sign-out all stay in the file.
+    let untouched = Arc::new(Counted {
+        panic: true,
+        ..Default::default()
+    });
+    let store = file_store(&path, untouched.clone());
+    assert_eq!(
+        store
+            .sign_in_status("mcp:g")
+            .unwrap()
+            .unwrap()
+            .email
+            .as_deref(),
+        Some("me@example.com")
+    );
+    assert_eq!(
+        store.signed_in_token("mcp:g").await.unwrap().as_deref(),
+        Some("old")
+    );
+    store.save_signed_in("mcp:g", cred("new")).unwrap();
+    store.set_client_secret("mcp:g", Some("shh-2")).unwrap();
+    store.set_client_secret("mcp:new", Some("fresh")).unwrap();
+    assert_eq!(
+        store
+            .signin_item("mcp:new:client_secret")
+            .unwrap()
+            .as_deref(),
+        Some("fresh")
+    );
+    drop(store);
+    let store = file_store(&path, untouched.clone());
+    assert_eq!(
+        store.signed_in_token("mcp:g").await.unwrap().as_deref(),
+        Some("new")
+    );
+    assert_eq!(
+        store.signin_item("mcp:g:client_secret").unwrap().as_deref(),
+        Some("shh-2")
+    );
+    store.sign_out("mcp:g").unwrap();
+    store.set_client_secret("mcp:g", None).unwrap();
+    drop(store);
+
+    // A sign-out is not undone by the copy the Keychain keeps; an item never asked for still moves.
+    let store = file_store(&path, keychain.clone());
+    assert_eq!(store.sign_in_status("mcp:g").unwrap(), None);
+    assert_eq!(store.signin_item("mcp:g:client_secret").unwrap(), None);
+    assert_eq!(
+        store.signin_item("mcp:h:client_secret").unwrap().as_deref(),
+        Some("shh-h")
+    );
+    assert_eq!(keychain.gets.lock().unwrap()[3..], ["mcp:h:client_secret"]);
+    assert_eq!(*keychain.writes.lock().unwrap(), 0);
 }

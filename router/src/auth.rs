@@ -162,6 +162,10 @@ struct Stored {
     api_keys: BTreeMap<String, String>,
     #[serde(default)]
     oauth: BTreeMap<String, OAuthCred>,
+    /// The items of `sign_in` when they live in this file (`signin::Signins::File`), by item name; `None`
+    /// marks one deleted, so the store of earlier builds is not read for it again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    signins: BTreeMap<String, Option<String>>,
 }
 
 /// All secrets, stored as one Keychain item so a signed build prompts at most once.
@@ -292,8 +296,8 @@ pub struct AuthStore {
     secrets: Option<Arc<dyn Secrets>>,
     stored: Mutex<Stored>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Where `sign_in` keeps its tokens: the Keychain in every build (`secrets::keychain`).
-    signins: Option<Arc<dyn Secrets>>,
+    /// Where `sign_in` keeps its items; `None` when it wants the credential store of the system and there is none.
+    signins: Option<signin::Signins>,
     /// `signins` items read so far, by account (`None` = signed out).
     signed: Mutex<HashMap<String, Option<signin::SignedIn>>>,
     pub(crate) agy: Arc<crate::antigravity_cli::Sessions>,
@@ -304,10 +308,11 @@ pub struct AuthStore {
 impl AuthStore {
     /// Credentials file inside the app data dir (private to the user); secrets go to the credential store of
     /// the system (the Keychain on macOS) in release builds (see `secrets::system`), under the service name
-    /// `keychain_service`. Sign-ins (`sign_in`) go to that store in every build.
+    /// `keychain_service`. Sign-ins (`sign_in`) go where the other secrets go (`signin::Signins::new`).
     pub fn open(path: &Path, keychain_service: &str) -> Result<Self> {
         let mut store = Self::open_with(path, secrets::system(keychain_service))?;
-        store.signins = secrets::keychain(keychain_service);
+        store.signins =
+            signin::Signins::new(secrets::wanted(), secrets::keychain(keychain_service));
         Ok(store)
     }
 
@@ -365,7 +370,7 @@ impl AuthStore {
     /// Unpersisted store for tests; reads the process environment like `open`. Sign-ins stay in memory.
     pub fn in_memory() -> Self {
         let mut store = Self::new(None, None, Stored::default());
-        store.signins = Some(Arc::new(secrets::MemSecrets::default()));
+        store.signins = signin::Signins::new(false, None);
         store
     }
 

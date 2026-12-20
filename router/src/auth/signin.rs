@@ -2,15 +2,45 @@
 //! server comes from the resource's metadata (RFC 9728, then RFC 8414 or OpenID discovery); the login is the
 //! authorization-code flow with PKCE and a loopback redirect; the refresh uses the token URL stored with the tokens.
 //!
-//! Each sign-in lives in the Keychain (`secrets::keychain`) as `<account>:oauth`, its client secret as
-//! `<account>:client_secret`.
+//! Each sign-in is kept as the item `<account>:oauth`, its client secret as `<account>:client_secret`, where
+//! the other secrets of the build go (`Signins`).
+
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::oauth::{self, Callback, Net};
-use super::{AuthStore, LoginUi, REFRESH_SKEW_MS};
+use super::{AuthStore, LoginUi, REFRESH_SKEW_MS, Secrets};
+
+/// Where the items of the sign-ins live.
+pub(crate) enum Signins {
+    /// The credential store of the system (release builds).
+    Store(Arc<dyn Secrets>),
+    /// The credentials file (`Stored::signins`), as the other secrets of a build without the store. Builds
+    /// before this one kept the items in `earlier` in every build: an item the file has no entry for is read
+    /// from there once and moved in (`earlier` keeps its copy). `moving` keeps two reads of one item from
+    /// both asking the store.
+    File {
+        earlier: Option<Arc<dyn Secrets>>,
+        moving: Mutex<()>,
+    },
+}
+
+impl Signins {
+    /// `keychain` when the other secrets go to the credential store (`wanted`), else the file with `keychain`
+    /// as the earlier store; `None` when the store is wanted but the system has none.
+    pub(crate) fn new(wanted: bool, keychain: Option<Arc<dyn Secrets>>) -> Option<Self> {
+        if wanted {
+            return keychain.map(Self::Store);
+        }
+        Some(Self::File {
+            earlier: keychain,
+            moving: Mutex::default(),
+        })
+    }
+}
 
 /// What `AuthStore::sign_in` signs in to.
 pub struct SignInRequest<'a> {
@@ -143,32 +173,67 @@ fn secret_item(account: &str) -> String {
 }
 
 impl AuthStore {
-    fn signin_store(&self) -> Result<&dyn super::Secrets> {
+    fn signin_store(&self) -> Result<&Signins> {
         self.signins
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| anyhow!("signing in to a server needs the credential store of the system (Keychain, Credential Manager, Secret Service)"))
+    }
+
+    /// The item `name` of the sign-ins; `None` when there is none.
+    fn signin_item(&self, name: &str) -> Result<Option<String>> {
+        match self.signin_store()? {
+            Signins::Store(store) => store.get(name),
+            Signins::File { earlier, moving } => {
+                let _moving = moving.lock().unwrap();
+                if let Some(value) = self.stored.lock().unwrap().signins.get(name) {
+                    return Ok(value.clone());
+                }
+                let Some(earlier) = earlier else {
+                    return Ok(None);
+                };
+                let value = earlier.get(name)?;
+                self.update(|s| {
+                    s.signins.insert(name.to_string(), value.clone());
+                })?;
+                Ok(value)
+            }
+        }
+    }
+
+    /// Saves (`Some`) or deletes (`None`) the item `name` of the sign-ins.
+    fn set_signin_item(&self, name: &str, value: Option<&str>) -> Result<()> {
+        match self.signin_store()? {
+            Signins::Store(store) => match value {
+                Some(v) => store.set(name, v),
+                None => store.delete(name),
+            },
+            Signins::File { moving, .. } => {
+                let _moving = moving.lock().unwrap();
+                self.update(|s| {
+                    s.signins
+                        .insert(name.to_string(), value.map(str::to_string));
+                })
+            }
+        }
     }
 
     /// Saves (`Some`, non-empty) or deletes the client secret `sign_in` and the refresh send for `account`.
     pub fn set_client_secret(&self, account: &str, secret: Option<&str>) -> Result<()> {
-        let store = self.signin_store()?;
-        match secret.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => store.set(&secret_item(account), s),
-            None => store.delete(&secret_item(account)),
-        }
+        let secret = secret.map(str::trim).filter(|s| !s.is_empty());
+        self.set_signin_item(&secret_item(account), secret)
     }
 
     fn signed_in(&self, account: &str) -> Result<Option<SignedIn>> {
         if let Some(c) = self.signed.lock().unwrap().get(account) {
             return Ok(c.clone());
         }
-        let Some(store) = self.signins.as_deref() else {
+        if self.signins.is_none() {
             return Ok(None);
-        };
-        let cred = match store.get(&oauth_item(account))? {
+        }
+        let cred = match self.signin_item(&oauth_item(account))? {
             Some(json) => Some(
                 serde_json::from_str::<SignedIn>(&json)
-                    .with_context(|| format!("Keychain item {} is corrupt", oauth_item(account)))?,
+                    .with_context(|| format!("sign-in item {} is corrupt", oauth_item(account)))?,
             ),
             None => None,
         };
@@ -180,8 +245,7 @@ impl AuthStore {
     }
 
     fn save_signed_in(&self, account: &str, cred: SignedIn) -> Result<()> {
-        self.signin_store()?
-            .set(&oauth_item(account), &serde_json::to_string(&cred)?)?;
+        self.set_signin_item(&oauth_item(account), Some(&serde_json::to_string(&cred)?))?;
         self.signed
             .lock()
             .unwrap()
@@ -197,8 +261,7 @@ impl AuthStore {
         req: &SignInRequest<'_>,
         ui: &dyn LoginUi,
     ) -> Result<SignInStatus> {
-        let store = self.signin_store()?;
-        let secret = store.get(&secret_item(account))?;
+        let secret = self.signin_item(&secret_item(account))?;
         let net = &self.net;
         let resource_meta = first_json(net, &resource_metadata_urls(req.resource)?)
             .await
@@ -283,8 +346,8 @@ impl AuthStore {
 
     /// Forgets the tokens of `account`; its client secret stays (it belongs to the server's settings).
     pub fn sign_out(&self, account: &str) -> Result<()> {
-        if let Some(store) = self.signins.as_deref() {
-            store.delete(&oauth_item(account))?;
+        if self.signins.is_some() {
+            self.set_signin_item(&oauth_item(account), None)?;
         }
         self.signed
             .lock()
@@ -315,7 +378,7 @@ impl AuthStore {
             Some(c) if fresh(&c) => return Ok(Some(c.access)),
             Some(c) => c,
         };
-        let secret = self.signin_store()?.get(&secret_item(account))?;
+        let secret = self.signin_item(&secret_item(account))?;
         let form = token_form(
             vec![
                 ("grant_type", "refresh_token"),
