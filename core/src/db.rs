@@ -1040,7 +1040,8 @@ mod tests {
 
     /// Another connection writes all along. A transaction that reads first and begins deferred fails at its
     /// first write with SQLITE_BUSY_SNAPSHOT (517), which `busy_timeout` does not wait out: the migration and
-    /// the writes begin immediate.
+    /// the writes begin immediate. The writer leaves the lock free between its writes as a real one does:
+    /// one that takes it back within microseconds starves `busy_timeout`, which polls up to 100 ms apart.
     #[test]
     fn writes_wait_for_another_writer() {
         use std::sync::Arc;
@@ -1053,15 +1054,22 @@ mod tests {
         let writer = std::thread::spawn({
             let (path, stop) = (path.clone(), stop.clone());
             move || {
-                let c = Connection::open(&path).unwrap();
+                let mut c = Connection::open(&path).unwrap();
+                let pause = std::time::Duration::from_millis(1);
                 let mut i = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    c.execute(
+                    let tx = c
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .unwrap();
+                    tx.execute(
                         "INSERT INTO settings(key, value) VALUES ('writer', ?1)
                            ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                         [i],
                     )
                     .unwrap();
+                    std::thread::sleep(pause);
+                    tx.commit().unwrap();
+                    std::thread::sleep(pause);
                     i += 1;
                 }
             }
