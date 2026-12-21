@@ -2,9 +2,11 @@
 //!
 //! Setting `sandbox` (JSON object in `settings`; every field optional, see [`Config`]). Unset means the host.
 //! The container gets no network, capped memory/CPU/processes, a read-only root, a tmpfs `/tmp`, no
-//! capabilities, and only the tool's working directory bind-mounted (writable) at [`WORKDIR`]. Nothing else of the
-//! host (home, credentials, the data dir) is mounted. Each run is `--rm` and named; [`Guard`] force-removes the
-//! container whenever the run ends (finished, timed out, cancelled, or the future dropped).
+//! capabilities, the tool's working directory bind-mounted (writable) at [`WORKDIR`], and, unless
+//! [`Config::home_volume`] is off, a named podman volume as `HOME` at [`HOME_DIR`] so installed tools and caches
+//! (`uv`, pip packages) survive between runs. Nothing of the host (home, credentials, the data dir) is mounted.
+//! Each run is `--rm` and named; [`Guard`] force-removes the container whenever the run ends (finished, timed out,
+//! cancelled, or the future dropped). The home volume outlives the containers.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +18,8 @@ use crate::Core;
 pub const KEY: &str = "sandbox";
 /// Where the working directory appears inside the container.
 pub const WORKDIR: &str = "/work";
+/// `HOME` inside the container when [`Config::home_volume`] is set.
+pub const HOME_DIR: &str = "/home/sandbox";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,6 +45,8 @@ pub struct Config {
     pub cpus: String,
     /// `--pids-limit`.
     pub pids: u32,
+    /// Named podman volume mounted as `HOME` at [`HOME_DIR`]; `None` or blank = `HOME=/tmp`, nothing kept.
+    pub home_volume: Option<String>,
 }
 
 impl Default for Config {
@@ -53,6 +59,7 @@ impl Default for Config {
             memory: "8g".into(),
             cpus: "1".into(),
             pids: 256,
+            home_volume: Some("ioti-sandbox-home".into()),
         }
     }
 }
@@ -106,7 +113,22 @@ pub fn run_args(cfg: &Config, cwd: &Path, name: &str, command: &str) -> Vec<Stri
     // The container user is the host user, so files written to the mount are the caller's own.
     push("--userns=keep-id".into());
     push("--tmpfs=/tmp:rw,nosuid,size=256m".into());
-    push("--env=HOME=/tmp".into());
+    match cfg
+        .home_volume
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(vol) => {
+            push(format!("--volume={vol}:{HOME_DIR}:rw"));
+            push(format!("--env=HOME={HOME_DIR}"));
+            // `~/.local/bin` is where `uv`, `pip install --user` and the like put their commands.
+            push(format!(
+                "--env=PATH={HOME_DIR}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            ));
+        }
+        None => push("--env=HOME=/tmp".into()),
+    }
     push(format!("--volume={}:{WORKDIR}:rw", cwd.display()));
     push(format!("--workdir={WORKDIR}"));
     push(cfg.image.clone());
@@ -140,10 +162,15 @@ mod tests {
     #[test]
     fn default_is_host() {
         assert_eq!(Config::default().backend, Backend::Host);
+        assert_eq!(
+            Config::default().home_volume.as_deref(),
+            Some("ioti-sandbox-home")
+        );
         let c: Config = serde_json::from_str(r#"{"backend":"podman","pids":8}"#).unwrap();
         assert_eq!(c.backend, Backend::Podman);
         assert_eq!(c.pids, 8);
         assert_eq!(c.memory, "8g");
+        assert_eq!(c.home_volume.as_deref(), Some("ioti-sandbox-home"));
     }
 
     #[test]
@@ -159,17 +186,47 @@ mod tests {
             "--pids-limit=256",
             "--cap-drop=all",
             "--volume=/data/ws:/work:rw",
+            "--volume=ioti-sandbox-home:/home/sandbox:rw",
+            "--env=HOME=/home/sandbox",
+            "--env=PATH=/home/sandbox/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "--workdir=/work",
             "localhost/ioti-sandbox:latest",
         ] {
             assert!(has(s), "{s} in {a:?}");
         }
-        assert_eq!(a.iter().filter(|x| x.starts_with("--volume")).count(), 1);
+        assert_eq!(a.iter().filter(|x| x.starts_with("--volume")).count(), 2);
+        assert!(!a.iter().any(|x| x == "--env=HOME=/tmp"));
         assert_eq!(&a[a.len() - 3..], ["bash", "-c", "echo hi"]);
         let net = Config {
             network: true,
             ..Config::default()
         };
         assert!(!run_args(&net, Path::new("/w"), "n", "x").contains(&"--network=none".to_string()));
+    }
+
+    #[test]
+    fn home_volume_custom_name() {
+        let c: Config = serde_json::from_str(r#"{"home_volume":" my-home "}"#).unwrap();
+        let a = run_args(&c, Path::new("/w"), "n", "x");
+        assert!(
+            a.contains(&"--volume=my-home:/home/sandbox:rw".to_string()),
+            "{a:?}"
+        );
+        assert!(a.contains(&"--env=HOME=/home/sandbox".to_string()));
+    }
+
+    #[test]
+    fn home_volume_off() {
+        for json in [
+            r#"{"home_volume":null}"#,
+            r#"{"home_volume":""}"#,
+            r#"{"home_volume":"  "}"#,
+        ] {
+            let c: Config = serde_json::from_str(json).unwrap();
+            let a = run_args(&c, Path::new("/w"), "n", "x");
+            assert!(a.contains(&"--env=HOME=/tmp".to_string()), "{json}: {a:?}");
+            assert!(!a.iter().any(|x| x.contains(HOME_DIR)), "{json}: {a:?}");
+            assert_eq!(a.iter().filter(|x| x.starts_with("--volume")).count(), 1);
+        }
     }
 }

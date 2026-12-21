@@ -14,7 +14,8 @@ settings の `sandbox` キーに JSON オブジェクトを入れる。全項目
   "network": false,
   "memory": "8g",
   "cpus": "1",
-  "pids": 256
+  "pids": 256,
+  "home_volume": "ioti-sandbox-home"
 }
 ```
 
@@ -27,6 +28,7 @@ settings の `sandbox` キーに JSON オブジェクトを入れる。全項目
 | memory | 8g | `--memory` (swap も同値) |
 | cpus | 1 | `--cpus` |
 | pids | 256 | `--pids-limit` |
+| home_volume | ioti-sandbox-home | `HOME` (`/home/sandbox`) に使う podman の名前付きボリューム。`null` か空文字で無効になり、`HOME=/tmp` で何も残さない |
 
 イメージは `podman build -t localhost/ioti-sandbox:latest containers/sandbox` で作る (bash、coreutils、git、python3、curl、ripgrep など)。
 
@@ -34,9 +36,14 @@ settings の `sandbox` キーに JSON オブジェクトを入れる。全項目
 
 ## コンテナの形
 
-`podman run --rm --name ioti-sbox-… --read-only --network=none --memory --memory-swap --cpus --pids-limit --cap-drop=all --security-opt=no-new-privileges --userns=keep-id --tmpfs=/tmp --env=HOME=/tmp --volume=<cwd>:/work:rw --workdir=/work <image> bash -c <command>`
+`podman run --rm --name ioti-sbox-… --read-only --network=none --memory --memory-swap --cpus --pids-limit --cap-drop=all --security-opt=no-new-privileges --userns=keep-id --tmpfs=/tmp --volume=ioti-sandbox-home:/home/sandbox:rw --env=HOME=/home/sandbox --env=PATH=/home/sandbox/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --volume=<cwd>:/work:rw --workdir=/work <image> bash -c <command>`
 
-- ルートは読み取り専用。書けるのは `/work` (ツールの作業ディレクトリ) と tmpfs の `/tmp` だけ。
+`home_volume` を無効にしたときは、ホーム用の `--volume` と `PATH` を渡さず `--env=HOME=/tmp` になる。
+
+- ルートは読み取り専用。書けるのは `/work` (ツールの作業ディレクトリ)、tmpfs の `/tmp`、ホーム用ボリュームの `/home/sandbox` だけ。
+- コンテナは実行ごとに消えるが、ホーム用ボリュームは残る。`uv` や `pip install --user` で入れたコマンドとパッケージ、各種キャッシュが次の実行でも使える。`~/.local/bin` に入るコマンドに `PATH` を通してある。ボリュームは初回の実行で podman が自動で作る。
+- ホーム用ボリュームは全ての `bash` 実行 (場やタスクの区別なし) で共有される。別にしたいときは `home_volume` に別の名前を入れる。
+- 片付け: ホームを初期化したいときや使わなくなったときは、実行中のコンテナが無い状態で `podman volume rm ioti-sandbox-home` を実行する (名前を変えた場合はその名前)。中身と大きさは `podman volume inspect ioti-sandbox-home` で場所を調べて確認できる。使われていないボリュームをまとめて消すなら `podman volume prune`。
 - `--userns=keep-id` でコンテナ内のユーザーはホストの実行ユーザーと同じ UID になり、`/work` に書いたファイルの所有者が揃う。ホストの root にはならない。
 - ホストの環境変数 (API キーなど) は渡さない。ホスト実行時の `build_env` の変数もコンテナには入らない。
 - 後始末: 実行を抜けるとき (正常終了、タイムアウト、キャンセル、future の破棄) に必ず `podman rm -f -t 0 --ignore <name>` を実行する。podman クライアントだけを kill してもコンテナは生き残ることを実機で確認したため、`--rm` に頼らず名前で消している。
@@ -51,13 +58,13 @@ settings の `sandbox` キーに JSON オブジェクトを入れる。全項目
 - ホストのファイルの読み出しと改変 (見えるのは作業ディレクトリだけ)。
 - ネットワーク経由の持ち出しと内部ネットワークへの到達 (既定)。
 - メモリ、CPU、プロセス数の枯渇 (fork bomb を含む)。
-- 常駐 (コンテナは実行ごとに消える。作業ディレクトリに置いたファイルは残る)。
+- 常駐 (コンテナは実行ごとに消える。作業ディレクトリとホーム用ボリュームに置いたファイルは残る)。
 
 防げないもの:
-- 作業ディレクトリの中身の破壊と、そこに置かれた秘密の読み出し。作業ディレクトリには資格情報を置かないこと。
+- 作業ディレクトリとホーム用ボリュームの中身の破壊と、そこに置かれた秘密の読み出し。どちらにも資格情報を置かないこと。ホーム用ボリュームに置かれたファイル (シェルの設定や `~/.local/bin` のコマンド) は次の実行に影響するので、怪しいときは `podman volume rm` で消す。
 - カーネルやランタイムの脆弱性によるコンテナ脱出。rootless と cap-drop で被害は実行ユーザー (ai) の権限に限られる。ai に余計な権限を持たせない。
 - `network: true` にした場合の外部通信。
-- ディスク容量 (作業ディレクトリは書き放題)。必要ならホスト側でクォータを掛ける。
+- ディスク容量 (作業ディレクトリとホーム用ボリュームは書き放題)。必要ならホスト側でクォータを掛ける。
 
 ## 他のツールについての見解
 
