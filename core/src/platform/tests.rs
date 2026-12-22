@@ -1197,3 +1197,165 @@ async fn a_role_hosts_channels_find_each_other() {
         assert!(!search(from, "walrus").await.contains("thread "));
     }
 }
+
+/// Serves `body` to every request on a local port; returns the server's base URL.
+fn serve(body: Vec<u8>) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut req = Vec::new();
+            let mut buf = [0; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&body);
+        }
+    });
+    url
+}
+
+fn png() -> Vec<u8> {
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png
+}
+
+fn attachment(name: &str, mime: &str, body: &[u8]) -> Attachment {
+    Attachment {
+        name: name.into(),
+        mime: Some(mime.into()),
+        size: body.len() as u64,
+        url: format!("{}/{name}", serve(body.to_vec())),
+    }
+}
+
+#[test]
+fn an_attachments_name_is_made_a_safe_file_name() {
+    for (name, safe) in [
+        ("notes.txt", "notes.txt"),
+        ("../../etc/passwd", "passwd"),
+        ("a\\b\\c.png", "c.png"),
+        ("..", "attachment"),
+        ("dir/", "attachment"),
+        ("", "attachment"),
+        ("  .env ", "env"),
+        ("a\nb.txt", "ab.txt"),
+        ("報告 1.pdf", "報告 1.pdf"),
+    ] {
+        assert_eq!(upload_name(name), safe, "{name:?}");
+    }
+}
+
+#[test]
+fn a_taken_name_is_numbered_and_nothing_is_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = dir.path().join(UPLOAD_DIR);
+    let saved: Vec<String> = [
+        ("a.txt", "1"),
+        ("a.txt", "2"),
+        ("x/a.txt", "3"),
+        ("b", "4"),
+        ("b", "5"),
+    ]
+    .iter()
+    .map(|(n, b)| save_upload(&up, n, b.as_bytes()).unwrap())
+    .collect();
+    assert_eq!(saved, ["a.txt", "a-1.txt", "a-2.txt", "b", "b-1"]);
+    for (name, body) in saved.iter().zip(["1", "2", "3", "4", "5"]) {
+        assert_eq!(std::fs::read_to_string(up.join(name)).unwrap(), body);
+    }
+}
+
+/// An image is fetched once: saved, and read for the model when it takes images; counted as skipped when not.
+#[tokio::test]
+async fn an_image_is_saved_and_passed_to_the_model_from_the_same_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = dir.path().join(UPLOAD_DIR);
+    let png = png();
+    let a = attachment("cat.png", "image/png", &png);
+    let (line, img, skipped) = take_attachment(&a, Some(&up), true).await;
+    let size = png.len();
+    assert_eq!(
+        line.as_deref(),
+        Some(format!("[attachment cat.png ({size} bytes) saved: .user_uploaded/cat.png]").as_str())
+    );
+    assert!(matches!(img, Some(Content::Image { .. })));
+    assert!(!skipped);
+    assert_eq!(std::fs::read(up.join("cat.png")).unwrap(), png);
+    let (line, img, skipped) = take_attachment(&a, Some(&up), false).await;
+    assert!(line.unwrap().contains("saved: .user_uploaded/cat-1.png]"));
+    assert!(img.is_none());
+    assert!(skipped, "the model takes no images");
+    let (line, _, skipped) = take_attachment(&a, None, false).await;
+    assert_eq!(line, None, "an image not saved has no line");
+    assert!(skipped);
+}
+
+/// The main conversation's attachments are saved in its working directory and named in its input; an image the
+/// model cannot take is still saved and counted as skipped.
+#[tokio::test]
+async fn the_main_conversation_saves_attachments_in_its_working_directory() {
+    let (core, bot, fake, dir) = setup(vec![
+        ScriptedLlm::text("ok"),
+        ScriptedLlm::text(r#"{"ops":[]}"#),
+    ]);
+    let png = png();
+    let mut m = message(10, OWNER, None, "見て");
+    m.attachments = vec![
+        attachment("notes.txt", "text/plain", b"hello"),
+        attachment("cat.png", "image/png", &png),
+    ];
+    let urls: Vec<String> = m.attachments.iter().map(|a| a.url.clone()).collect();
+    receive(&core, bot.id, "discord", vec![m]).await.unwrap();
+    eventually(|| fake.texts().iter().any(|t| t == "ok")).await;
+    let up = dir.path().join("work").join(UPLOAD_DIR);
+    assert_eq!(std::fs::read(up.join("notes.txt")).unwrap(), b"hello");
+    assert_eq!(std::fs::read(up.join("cat.png")).unwrap(), png);
+    let input = texts_of(&core, bot.thread_id).join("\n");
+    assert!(
+        input.contains(&format!(
+            "[attachment notes.txt (5 bytes) saved: .user_uploaded/notes.txt] {}",
+            urls[0]
+        )),
+        "{input}"
+    );
+    let image_line = format!(
+        "[attachment cat.png ({} bytes) saved: .user_uploaded/cat.png]",
+        png.len()
+    );
+    assert!(input.contains(&image_line), "{input}");
+    let notice = Msg::DiscordImagesSkipped {
+        n: 1,
+        unsupported: true,
+    }
+    .text(i18n::lang(&core));
+    assert!(fake.texts().contains(&notice));
+}
+
+/// A channel's message with only an image goes in with the line naming where it was saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channels_image_only_message_goes_in_with_where_it_was_saved() {
+    let (core, bot, fake, _llm, dir) = public_setup(echo);
+    let png = png();
+    let mut m = in_channel(10, 7, "50", "");
+    m.attachments = vec![attachment("cat.png", "image/png", &png)];
+    receive(&core, bot.id, "discord", vec![m]).await.unwrap();
+    eventually(|| replies(&fake).iter().any(|(_, t)| t.starts_with("re: "))).await;
+    let up = dir.path().join("work").join(UPLOAD_DIR);
+    assert_eq!(std::fs::read(up.join("cat.png")).unwrap(), png);
+    let t = conversation_of(&core, "1/50");
+    let input = texts_of(&core, t).join("\n");
+    assert!(input.contains("saved: .user_uploaded/cat.png]"), "{input}");
+}
