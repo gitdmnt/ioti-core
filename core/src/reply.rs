@@ -184,6 +184,12 @@ fn html_ext(p: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("html"))
 }
 
+fn stl_ext(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("stl"))
+}
+
 struct Collect<'a> {
     roots: &'a Roots,
     images: Vec<Image>,
@@ -208,6 +214,7 @@ impl Collect<'_> {
         let (ext, fallback) = match ioti_router::sniff_image(&data) {
             Some(mime) => (image_ext_of(mime), "image"),
             None if is_wav(&data) => ("wav", "audio"),
+            None if stl_ext(real) => ("stl", "model"),
             None => return None,
         };
         let hash: [u8; 32] = sha2::Sha256::digest(&data).into();
