@@ -5,12 +5,12 @@
 //!
 //! A reply shows an image when the final text has a Markdown image of a local file (`![alt](path)`, the
 //! path absolute, relative to the bot's working directory, or a `file://` URL), or when `image_generate`
-//! saved it during the turn (the images the app shows under that tool block). Only image files in directories
-//! the host configured for image attachments are sent. Files the reply embeds (`![[path]]`) are expanded first
+//! saved it during the turn (the images the app shows under that tool block). Files of any type in directories
+//! the host configured for attachments are sent. Files the reply embeds (`![[path]]`) are expanded first
 //! (`embeds`); a long one is attached like an image, with a mark where the embed stood. A Markdown link to a
 //! local `.html` file (`[label](path)`) in those directories is attached the same way, the link becoming its label.
 //!
-//! A reply in a channel attaches Markdown images only from directories allowed by the host, and generated
+//! A reply in a channel attaches Markdown images (files of any type) only from directories allowed by the host, and generated
 //! images under those same roots; embedded files are not expanded and `.html` links are not attached.
 //!
 //! The text keeps a mark (one private-use character) where each image goes: the Markdown image becomes
@@ -193,7 +193,7 @@ struct Collect<'a> {
 }
 
 impl Collect<'_> {
-    /// The index of the image or WAV audio at `real`, reading it the first time.
+    /// The index of the file at `real`, reading it the first time.
     fn add(&mut self, real: &Path) -> Option<usize> {
         if let Some(i) = self.keys.iter().position(|(p, _)| p == real) {
             return Some(i);
@@ -205,10 +205,18 @@ impl Collect<'_> {
             return None;
         }
         let data = std::fs::read(real).ok()?;
+        let own;
         let (ext, fallback) = match ioti_router::sniff_image(&data) {
             Some(mime) => (image_ext_of(mime), "image"),
-            None if is_wav(&data) => ("wav", "audio"),
-            None => return None,
+            None => {
+                own = clean_ext(real);
+                let ext = match own.as_str() {
+                    "" if is_wav(&data) => "wav",
+                    "" => "bin",
+                    e => e,
+                };
+                (ext, "file")
+            }
         };
         let hash: [u8; 32] = sha2::Sha256::digest(&data).into();
         if let Some(i) = self.keys.iter().position(|(_, h)| *h == hash) {
@@ -242,10 +250,11 @@ impl Collect<'_> {
         if self.images.len() >= MAX_IMAGES {
             return None;
         }
-        let p = Path::new(name);
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("txt");
-        let ext: String = ext.chars().filter(char::is_ascii_alphanumeric).collect();
+        let ext = clean_ext(Path::new(name));
+        let stem = Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
         let name = self.unique_name(stem, if ext.is_empty() { "txt" } else { &ext }, "file");
         // No path: a path names an image (`add`), and embeds of one file may show different lines.
         self.keys.push((PathBuf::new(), hash));
@@ -275,6 +284,12 @@ impl Collect<'_> {
         }
         name
     }
+}
+
+/// The extension of `p` with only its ASCII letters and digits, empty when it has none.
+fn clean_ext(p: &Path) -> String {
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default();
+    ext.chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
 /// Takes the images out of the final text and expands the files it embeds (see the module docs and
@@ -509,14 +524,14 @@ mod tests {
     }
 
     #[test]
-    fn public_rejects_disallowed_nonimages_and_urls() {
+    fn public_rejects_disallowed_files_and_urls() {
         let (dir, roots) = setup();
         if ioti_platform::fs::symlinks_allowed(dir.path()) {
             ioti_platform::fs::symlink(dir.path().join("secret.png"), roots.cwd.join("link.png"))
                 .unwrap();
         }
         let text = format!(
-            "![absolute]({}) ![parent](../../secret.png) ![link](link.png) ![text](notes.txt) ![url](https://example.com/cat.png)",
+            "![absolute]({}) ![parent](../../secret.png) ![link](link.png) ![url](https://example.com/cat.png)",
             dir.path().join("secret.png").display()
         );
         let r = prepare_public(&text, &[], &roots, Lang::En);
@@ -542,7 +557,7 @@ mod tests {
         let secret = dir.path().join("secret.png").display().to_string();
         let text = format!(
             "```md\n![a](cat.png)\n```\n`![b](cat.png)` ![c](https://example.com/x.png) ![d](missing.png) \
-             ![e](notes.txt) ![f]({secret}) ![g](../../secret.png)"
+             ![f]({secret}) ![g](../../secret.png)"
         );
         let r = prepare(&text, &[], &roots, Lang::En);
         assert!(r.images.is_empty(), "{:?}", r.images.len());
@@ -571,10 +586,54 @@ mod tests {
             prepare_public(&text, &[], &roots, Lang::En),
         ] {
             let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
-            assert_eq!(names, ["voice.wav"]);
+            assert_eq!(
+                names,
+                ["voice.wav", "fake.wav"],
+                "a fake WAV goes as a plain file"
+            );
             assert_eq!(r.images[0].data, wav(1));
-            assert_eq!(marks(&r.text), [0]);
-            assert!(unmark(&r.text).contains("![偽](fake.wav)"));
+            assert_eq!(marks(&r.text), [0, 1]);
+            assert!(unmark(&r.text).contains("![秘密]("));
+        }
+    }
+
+    #[test]
+    fn files_of_any_type_become_attachments_in_both_replies() {
+        let (dir, roots) = setup();
+        std::fs::write(roots.cwd.join("page.html"), "<p>page</p>").unwrap();
+        std::fs::write(roots.cwd.join("README"), "readme").unwrap();
+        std::fs::write(roots.cwd.join("voice"), wav(3)).unwrap();
+        std::fs::write(roots.cwd.join("odd.t-x~t"), "odd").unwrap();
+        std::fs::write(roots.cwd.join("pic.txt"), png(4, 4, 5)).unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "secret").unwrap();
+        let secret = dir.path().join("secret.txt").display().to_string();
+        let text = format!(
+            "![メモ](notes.txt) ![頁](page.html) ![読](README) ![声](voice) ![変](odd.t-x~t) ![絵](pic.txt) \
+             ![秘密]({secret}) ![親](../../secret.txt) ![url](https://example.com/notes.txt)"
+        );
+        for r in [
+            prepare(&text, &[], &roots, Lang::En),
+            prepare_public(&text, &[], &roots, Lang::En),
+        ] {
+            let names: Vec<&str> = r.images.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(
+                names,
+                [
+                    "notes.txt",
+                    "page.html",
+                    "README.bin",
+                    "voice.wav",
+                    "odd.txt",
+                    "pic.png"
+                ]
+            );
+            assert_eq!(r.images[0].data, b"not an image");
+            assert_eq!(marks(&r.text), [0, 1, 2, 3, 4, 5]);
+            let shown = unmark(&r.text);
+            assert!(shown.starts_with("メモ 頁 読 声 変 絵 "), "{shown}");
+            assert!(shown.contains(&format!("![秘密]({secret})")));
+            assert!(shown.contains("![親](../../secret.txt)"));
+            assert!(shown.contains("![url](https://example.com/notes.txt)"));
         }
     }
 
@@ -654,7 +713,7 @@ mod tests {
             urlencoding::encode(&report).replace("%2F", "/")
         );
         let rest = format!(
-            "`[c](b.html)` [w](https://example.com/a.html) [m](a.md) [s]({}) ![](b.html)",
+            "`[c](b.html)` [w](https://example.com/a.html) [m](a.md) [s]({})",
             dir.path().join("secret.html").display()
         );
         let text = format!(
