@@ -728,17 +728,19 @@ pub async fn receive(
             });
         }
         for a in &m.attachments {
-            if !is_image(a) {
-                // Signed CDN links stay readable for about a day; the bot can fetch them.
-                content.push(Content::Text {
-                    text: format!("[attachment {} ({} bytes)] {}", a.name, a.size, a.url),
-                });
-            } else if !images_ok {
-                skipped += 1;
-            } else {
-                match fetch_image(a).await {
-                    Some(img) => content.push(img),
-                    None => skipped += 1,
+            // Signed CDN links stay readable for about a day; keep them for all attachments
+            // (including images) so tools can download and process the original file.
+            content.push(Content::Text {
+                text: format!("[attachment {} ({} bytes)] {}", a.name, a.size, a.url),
+            });
+            if is_image(a) {
+                if !images_ok {
+                    skipped += 1;
+                } else {
+                    match fetch_image(a).await {
+                        Some(img) => content.push(img),
+                        None => skipped += 1,
+                    }
                 }
             }
         }
@@ -999,17 +1001,19 @@ async fn to_channel(
     let images_ok = takes_images(core, thread_id);
     let (mut images, mut skipped) = (Vec::new(), 0);
     for a in &m.attachments {
-        if !is_image(a) {
-            text.push_str(&format!(
-                "\n[attachment {} ({} bytes)] {}",
-                a.name, a.size, a.url
-            ));
-        } else if !images_ok {
-            skipped += 1;
-        } else {
-            match fetch_image(a).await {
-                Some(img) => images.push(img),
-                None => skipped += 1,
+        // Keep signed CDN links for all attachments (including images) so tools can fetch them.
+        text.push_str(&format!(
+            "\n[attachment {} ({} bytes)] {}",
+            a.name, a.size, a.url
+        ));
+        if is_image(a) {
+            if !images_ok {
+                skipped += 1;
+            } else {
+                match fetch_image(a).await {
+                    Some(img) => images.push(img),
+                    None => skipped += 1,
+                }
             }
         }
     }
