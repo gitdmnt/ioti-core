@@ -17,6 +17,7 @@
 //! shows in each from the input until the thread is idle again.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -630,31 +631,124 @@ fn is_image(a: &Attachment) -> bool {
     }
 }
 
-async fn fetch_image(a: &Attachment) -> Option<Content> {
-    if a.size > MAX_IMAGE_BYTES {
-        return None;
+/// Where a conversation's received attachments are saved, under its working directory.
+const UPLOAD_DIR: &str = ".user_uploaded";
+/// The largest attachment fetched to be saved.
+const MAX_ATTACHMENT_BYTES: u64 = 100 << 20;
+
+/// What one attachment adds to a message: its line (always for a file, for an image once it is saved), its image
+/// for the model (`images_ok`), and whether an image could not go to the model. It is fetched once, saved under
+/// `uploads` and read as an image from the same bytes.
+async fn take_attachment(
+    a: &Attachment,
+    uploads: Option<&Path>,
+    images_ok: bool,
+) -> (Option<String>, Option<Content>, bool) {
+    let image = is_image(a);
+    let (saved, img) = fetch_attachment(a, uploads, image && images_ok).await;
+    let head = format!("[attachment {} ({} bytes)", a.name, a.size);
+    let line = match (saved, image) {
+        // Signed CDN links stay readable for about a day; the bot can fetch them.
+        (Some(s), false) => Some(format!("{head} saved: {UPLOAD_DIR}/{s}] {}", a.url)),
+        (Some(s), true) => Some(format!("{head} saved: {UPLOAD_DIR}/{s}]")),
+        (None, false) => Some(format!("{head}] {}", a.url)),
+        (None, true) => None,
+    };
+    let skipped = image && img.is_none();
+    (line, img, skipped)
+}
+
+/// Fetches `a` when it is to be saved in `uploads` or read as an image (`want_image`): the name it was saved
+/// under, and the image.
+async fn fetch_attachment(
+    a: &Attachment,
+    uploads: Option<&Path>,
+    want_image: bool,
+) -> (Option<String>, Option<Content>) {
+    let want_image = want_image && a.size <= MAX_IMAGE_BYTES;
+    if (uploads.is_none() && !want_image) || a.size > MAX_ATTACHMENT_BYTES {
+        return (None, None);
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .ok()?;
-    let resp = client
-        .get(&a.url)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let bytes = resp.bytes().await.ok()?;
-    let img = tokio::task::spawn_blocking(move || {
-        ioti_web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET)
+    let bytes = match download(&a.url).await {
+        Ok(b) if b.len() as u64 <= MAX_ATTACHMENT_BYTES => b,
+        Ok(_) => return (None, None),
+        Err(e) => {
+            tracing::warn!("attachment {}: {e:#}", a.name);
+            return (None, None);
+        }
+    };
+    let want_image = want_image && bytes.len() as u64 <= MAX_IMAGE_BYTES;
+    let (uploads, name) = (uploads.map(Path::to_path_buf), a.name.clone());
+    tokio::task::spawn_blocking(move || {
+        let saved = uploads.and_then(|d| match save_upload(&d, &name, &bytes) {
+            Ok(saved) => Some(saved),
+            Err(e) => {
+                tracing::warn!("saving attachment {name} in {}: {e:#}", d.display());
+                None
+            }
+        });
+        let img = want_image
+            .then(|| ioti_web::fetch::binary::resize_image(&bytes, IMAGE_BUDGET))
+            .flatten()
+            .map(|img| Content::Image {
+                mime_type: img.mime_type,
+                data: base64::engine::general_purpose::STANDARD.encode(img.buffer),
+            });
+        (saved, img)
     })
     .await
-    .ok()??;
-    Some(Content::Image {
-        mime_type: img.mime_type,
-        data: base64::engine::general_purpose::STANDARD.encode(img.buffer),
-    })
+    .unwrap_or((None, None))
+}
+
+async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let resp = client.get(url).send().await?.error_for_status()?;
+    Ok(resp.bytes().await?.into())
+}
+
+/// Writes `bytes` in `dir` (made when missing) as `name` made safe (`upload_name`), numbered (`a-1.txt`) when that
+/// name is taken; returns the name written.
+fn save_upload(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<String> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(dir)?;
+    let name = upload_name(name);
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name.as_str(), ""),
+    };
+    let mut n = 0;
+    loop {
+        let candidate = match n {
+            0 => name.clone(),
+            _ => format!("{stem}-{n}{ext}"),
+        };
+        let path = dir.join(&candidate);
+        match std::fs::File::create_new(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// An attachment's name as a file name: its last path part, without control characters and leading dots (no
+/// `..`), or `attachment` when nothing is left.
+fn upload_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim().trim_start_matches('.').trim();
+    match clean {
+        "" => "attachment".into(),
+        c => c.into(),
+    }
 }
 
 /// The channel `m` came from, to answer there.
@@ -678,6 +772,7 @@ pub async fn receive(
     let aud = p.audience(bot_id);
     let thread_id = main_thread(core, bot_id)?;
     let images_ok = takes_images(core, thread_id);
+    let uploads = uploads(core, thread_id);
     let lang = i18n::lang(core);
     let mut content = Vec::new();
     let mut commands = Vec::new();
@@ -728,18 +823,13 @@ pub async fn receive(
             });
         }
         for a in &m.attachments {
-            if !is_image(a) {
-                // Signed CDN links stay readable for about a day; the bot can fetch them.
-                content.push(Content::Text {
-                    text: format!("[attachment {} ({} bytes)] {}", a.name, a.size, a.url),
-                });
-            } else if !images_ok {
+            let (line, img, skip) = take_attachment(a, uploads.as_deref(), images_ok).await;
+            if let Some(text) = line {
+                content.push(Content::Text { text });
+            }
+            content.extend(img);
+            if skip {
                 skipped += 1;
-            } else {
-                match fetch_image(a).await {
-                    Some(img) => content.push(img),
-                    None => skipped += 1,
-                }
             }
         }
     }
@@ -852,6 +942,13 @@ fn takes_images(core: &Core, thread_id: i64) -> bool {
         .ok()
         .and_then(|s| core.catalog.get(&s.model))
         .is_some_and(|m| m.input.iter().any(|i| i == "image"))
+}
+
+/// Where the attachments of the conversation on `thread_id` are saved (`UPLOAD_DIR` in its working directory).
+fn uploads(core: &Core, thread_id: i64) -> Option<std::path::PathBuf> {
+    core.turn_setup(thread_id)
+        .ok()
+        .map(|s| s.cwd.join(UPLOAD_DIR))
 }
 
 /// Sends `text` like `send_plain`, noting that core spoke last at `to` (the reply to a channel then refers to the
@@ -997,20 +1094,17 @@ async fn to_channel(
         Err(e) => return say(core, p, bot_id, &at, &e).await,
     };
     let images_ok = takes_images(core, thread_id);
+    let uploads = uploads(core, thread_id);
     let (mut images, mut skipped) = (Vec::new(), 0);
     for a in &m.attachments {
-        if !is_image(a) {
-            text.push_str(&format!(
-                "\n[attachment {} ({} bytes)] {}",
-                a.name, a.size, a.url
-            ));
-        } else if !images_ok {
+        let (line, img, skip) = take_attachment(a, uploads.as_deref(), images_ok).await;
+        if let Some(line) = line {
+            text.push('\n');
+            text.push_str(&line);
+        }
+        images.extend(img);
+        if skip {
             skipped += 1;
-        } else {
-            match fetch_image(a).await {
-                Some(img) => images.push(img),
-                None => skipped += 1,
-            }
         }
     }
     if skipped > 0 {
