@@ -123,7 +123,13 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         };
         let name = crate::sandbox::new_name();
         let mut c = ioti_platform::process::async_command(&sb.podman);
-        c.args(crate::sandbox::run_args(&sb, &cwd, &name, &a.command));
+        let extra = match core {
+            Some(core) => extra_mounts(core, &cwd, cx),
+            None => Vec::new(),
+        };
+        c.args(crate::sandbox::run_args_with(
+            &sb, &cwd, &name, &a.command, &extra,
+        ));
         guard = Some(crate::sandbox::Guard {
             podman: sb.podman.clone(),
             name,
@@ -222,6 +228,41 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
     }
 }
 
+/// The data dir subdirectories the sandboxed `bash` sees besides `cwd` (already canonical), each only when it is
+/// a directory: `skills` and `mcp` writable, `skills-bundled`, the thread's spilled tool outputs and, when `cwd`
+/// lies below `<data_dir>/work`, that `work` read-only. Never the data dir itself (DB, `auth.json`, `config.json`).
+fn extra_mounts(
+    core: &crate::Core,
+    cwd: &std::path::Path,
+    cx: &ToolCx,
+) -> Vec<crate::sandbox::Mount> {
+    let canon = |p: std::path::PathBuf| ioti_platform::fs::canonicalize(&p).unwrap_or(p);
+    let data_dir = canon(core.data_dir.clone());
+    let spill = cx
+        .spill_dir
+        .clone()
+        .unwrap_or_else(|| crate::agent::spill_dir(core, cx.thread_id));
+    let work = data_dir.join("work");
+    let mut candidates = vec![
+        (data_dir.join("skills"), "/skills", true),
+        (data_dir.join("mcp"), "/mcp", true),
+        (data_dir.join("skills-bundled"), "/skills-bundled", false),
+        (canon(spill), "/tool-outputs", false),
+    ];
+    if cwd != work && cwd.starts_with(&work) {
+        candidates.push((work, "/parent-work", false));
+    }
+    candidates
+        .into_iter()
+        .filter(|(host, ..)| host.is_dir())
+        .map(|(host, container, writable)| crate::sandbox::Mount {
+            host,
+            container,
+            writable,
+        })
+        .collect()
+}
+
 /// `bash` of a task that works in a git worktree: refuses a command that names the project's main checkout,
 /// where other tasks and the user work (design-projects 5.3). A plain text match: it stops the usual mistake
 /// (`cd <absolute repo path>` copied from the instruction), not a determined one.
@@ -287,7 +328,99 @@ impl Tool for WorktreeBash {
 
 #[cfg(test)]
 mod tests {
-    use super::names_path;
+    use super::{extra_mounts, names_path};
+    use crate::sandbox::Mount;
+
+    fn core(dir: &std::path::Path) -> std::sync::Arc<crate::Core> {
+        crate::Core::open_in_memory(
+            dir.to_path_buf(),
+            std::sync::Arc::new(ioti_router::ScriptedLlm::default()),
+            std::sync::Arc::new(ioti_router::Catalog::from_models(vec![])),
+        )
+        .unwrap()
+    }
+
+    fn cx(cwd: &std::path::Path) -> crate::agent::ToolCx {
+        crate::agent::ToolCx {
+            thread_id: 3,
+            cwd: cwd.to_path_buf(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            spill_dir: None,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn extra_mounts_existing_dirs_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = ioti_platform::fs::canonicalize(tmp.path()).unwrap();
+        let core = core(&d);
+        let ws = d.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // Nothing extra exists yet.
+        assert_eq!(extra_mounts(&core, &ws, &cx(&ws)), vec![]);
+        for sub in ["skills", "mcp", "skills-bundled", "tool-outputs/3"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let m = extra_mounts(&core, &ws, &cx(&ws));
+        let mount = |sub: &str, container, writable| Mount {
+            host: d.join(sub),
+            container,
+            writable,
+        };
+        assert_eq!(
+            m,
+            vec![
+                mount("skills", "/skills", true),
+                mount("mcp", "/mcp", true),
+                mount("skills-bundled", "/skills-bundled", false),
+                mount("tool-outputs/3", "/tool-outputs", false),
+            ]
+        );
+        let args = crate::sandbox::run_args_with(&Default::default(), &ws, "n", "x", &m);
+        for (sub, tail) in [
+            ("skills", "/skills:rw"),
+            ("mcp", "/mcp:rw"),
+            ("skills-bundled", "/skills-bundled:ro"),
+            ("tool-outputs/3", "/tool-outputs:ro"),
+        ] {
+            let want = format!("--volume={}:{tail}", d.join(sub).display());
+            assert!(args.contains(&want), "{want} in {args:?}");
+        }
+        // An explicit spill dir wins over the default one; a missing one is skipped.
+        let mut c = cx(&ws);
+        c.spill_dir = Some(d.join("elsewhere"));
+        assert!(
+            !extra_mounts(&core, &ws, &c)
+                .iter()
+                .any(|m| m.container == "/tool-outputs")
+        );
+    }
+
+    #[test]
+    fn extra_mounts_parent_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = ioti_platform::fs::canonicalize(tmp.path()).unwrap();
+        let core = core(&d);
+        let work = d.join("work");
+        let task = work.join("tasks").join("12");
+        std::fs::create_dir_all(&task).unwrap();
+        let parent = |cwd: &std::path::Path| {
+            extra_mounts(&core, cwd, &cx(cwd))
+                .into_iter()
+                .find(|m| m.container == "/parent-work")
+        };
+        assert_eq!(
+            parent(&task),
+            Some(Mount {
+                host: work.clone(),
+                container: "/parent-work",
+                writable: false,
+            })
+        );
+        assert_eq!(parent(&work), None);
+        assert_eq!(parent(&d), None);
+    }
 
     #[test]
     fn names_path_matches_whole_paths_only() {

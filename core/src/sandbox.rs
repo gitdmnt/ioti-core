@@ -4,11 +4,13 @@
 //! The container gets no network, capped memory/CPU/processes, a read-only root, a tmpfs `/tmp`, no
 //! capabilities, the tool's working directory bind-mounted (writable) at [`WORKDIR`], and, unless
 //! [`Config::home_volume`] is off, a named podman volume as `HOME` at [`HOME_DIR`] so installed tools and caches
-//! (`uv`, pip packages) survive between runs. Nothing of the host (home, credentials, the data dir) is mounted.
+//! (`uv`, pip packages) survive between runs. Besides those, only the extra [`Mount`]s the caller passes to
+//! [`run_args_with`] are mounted (the `bash` tool picks a few data dir subdirectories); nothing else of the host
+//! (home, credentials, the data dir as a whole) is.
 //! Each run is `--rm` and named; [`Guard`] force-removes the container whenever the run ends (finished, timed out,
 //! cancelled, or the future dropped). The home volume outlives the containers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -89,9 +91,28 @@ pub fn new_name() -> String {
     )
 }
 
+/// A host directory bind-mounted into the container besides the working directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub host: PathBuf,
+    pub container: &'static str,
+    pub writable: bool,
+}
+
 /// Arguments of `podman` (without the program) that run `command` with `bash -c` in a new container `name`.
 /// `cwd` must be absolute.
 pub fn run_args(cfg: &Config, cwd: &Path, name: &str, command: &str) -> Vec<String> {
+    run_args_with(cfg, cwd, name, command, &[])
+}
+
+/// [`run_args`] that also bind-mounts each of `extra`.
+pub fn run_args_with(
+    cfg: &Config,
+    cwd: &Path,
+    name: &str,
+    command: &str,
+    extra: &[Mount],
+) -> Vec<String> {
     let mut a: Vec<String> = ["run", "--rm", "--name", name, "--read-only"]
         .map(String::from)
         .into();
@@ -130,6 +151,14 @@ pub fn run_args(cfg: &Config, cwd: &Path, name: &str, command: &str) -> Vec<Stri
         None => push("--env=HOME=/tmp".into()),
     }
     push(format!("--volume={}:{WORKDIR}:rw", cwd.display()));
+    for m in extra {
+        push(format!(
+            "--volume={}:{}:{}",
+            m.host.display(),
+            m.container,
+            if m.writable { "rw" } else { "ro" }
+        ));
+    }
     push(format!("--workdir={WORKDIR}"));
     push(cfg.image.clone());
     push("bash".into());
@@ -228,5 +257,32 @@ mod tests {
             assert!(!a.iter().any(|x| x.contains(HOME_DIR)), "{json}: {a:?}");
             assert_eq!(a.iter().filter(|x| x.starts_with("--volume")).count(), 1);
         }
+    }
+
+    #[test]
+    fn run_args_with_extra_mounts() {
+        let extra = [
+            Mount {
+                host: "/d/skills".into(),
+                container: "/skills",
+                writable: true,
+            },
+            Mount {
+                host: "/d/tool-outputs/3".into(),
+                container: "/tool-outputs",
+                writable: false,
+            },
+        ];
+        let a = run_args_with(&Config::default(), Path::new("/w"), "n", "x", &extra);
+        assert!(
+            a.contains(&"--volume=/d/skills:/skills:rw".to_string()),
+            "{a:?}"
+        );
+        assert!(
+            a.contains(&"--volume=/d/tool-outputs/3:/tool-outputs:ro".to_string()),
+            "{a:?}"
+        );
+        assert_eq!(a.iter().filter(|x| x.starts_with("--volume")).count(), 4);
+        assert_eq!(&a[a.len() - 3..], ["bash", "-c", "x"]);
     }
 }
