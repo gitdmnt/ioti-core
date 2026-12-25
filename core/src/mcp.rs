@@ -1448,6 +1448,7 @@ for line in sys.stdin:
             cancel: tokio_util::sync::CancellationToken::new(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let output = tools[0].call(json!({"text":"through adapter"}), &cx).await;
         assert!(!output.is_error);
@@ -1555,6 +1556,7 @@ for line in sys.stdin:
             cancel: tokio_util::sync::CancellationToken::new(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         }
     }
 

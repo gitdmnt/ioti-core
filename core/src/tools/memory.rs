@@ -687,6 +687,7 @@ mod tests {
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let add = Add::new(
             &core,
@@ -761,6 +762,7 @@ mod tests {
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let search = Search { core: core.clone() };
         let out = search.call(json!({"query": "kestrel"}), &cx).await;
@@ -800,6 +802,7 @@ mod tests {
                         cancel: Default::default(),
                         spill_dir: None,
                         model: None,
+                        writable: Vec::new(),
                     },
                 )
                 .await;

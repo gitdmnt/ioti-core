@@ -871,6 +871,7 @@ for line in sys.stdin:
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let result = list.call(json!({}), &cx).await;
         let text = format!("{:?}", result.content);
@@ -1047,6 +1048,7 @@ for line in sys.stdin:
             cancel: tokio_util::sync::CancellationToken::new(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let output = tools[0].call(json!({"path":"note.md"}), &cx).await;
         assert!(!output.is_error);
@@ -1191,6 +1193,7 @@ for line in sys.stdin:
             cancel: tokio_util::sync::CancellationToken::new(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let read = tools[0].call(json!({"path":"brief.md"}), &cx).await;
         assert!(!read.is_error);
@@ -1396,6 +1399,7 @@ for line in sys.stdin:
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let (tools, _) = configured(&core, bot, None).await;
         let call = |tools: &[Arc<dyn Tool>]| {
@@ -1513,6 +1517,7 @@ for line in sys.stdin:
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let send = |tools: Vec<Arc<dyn Tool>>| {
             let cx = &cx;

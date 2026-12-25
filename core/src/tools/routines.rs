@@ -350,6 +350,7 @@ mod tests {
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let tool = tools.iter().find(|t| t.def().name == "routine").unwrap();
         let action = name.strip_prefix("routine_").unwrap();

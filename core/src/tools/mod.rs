@@ -18,6 +18,8 @@ pub mod shell;
 mod skills;
 mod web_fetch;
 mod web_search;
+#[cfg(test)]
+mod writable_tests;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -331,11 +333,14 @@ pub fn parse<T: DeserializeOwned>(
 }
 
 /// Resolves `path` (relative to `cx.cwd`, or absolute) for `write` and `edit` and rejects anything outside
-/// `cx.cwd` (except the shared USER.md, `data_dir/SOUL.md`, the skill directories of `skill_dirs` and
-/// `data_dir/mcp`), symlinks included.
+/// `cx.cwd` and `cx.writable` (except the shared USER.md, `data_dir/SOUL.md`, the skill directories of
+/// `skill_dirs` and `data_dir/mcp`), symlinks included.
 fn resolve(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
     let (root, real) = absolute(cx, path, false);
-    if real.starts_with(&root) {
+    let inside = |d: &Path| {
+        real.starts_with(ioti_platform::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+    };
+    if real.starts_with(&root) || cx.writable.iter().any(|d| d.is_absolute() && inside(d)) {
         return Ok(real);
     }
     // The shared USER.md, the SOUL.md some hosts keep in the data dir (their bots work in a subdirectory of
@@ -354,12 +359,22 @@ fn resolve(cx: &ToolCx, path: &str) -> Result<PathBuf, ToolOutput> {
         if skill_dirs(&data_dir, ioti_platform::dirs::home().as_deref())
             .iter()
             .chain([&mcp])
-            .any(|d| {
-                real.starts_with(ioti_platform::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
-            })
+            .any(|d| inside(d))
         {
             return Ok(real);
         }
+    }
+    if !cx.writable.is_empty() {
+        let dirs: Vec<_> = cx
+            .writable
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect();
+        return Err(ToolOutput::error(format!(
+            "`{path}` is outside the working directory {} and the other directories where `write` and `edit` can write ({}). Use a path inside one of them (relative paths resolve against the working directory).",
+            root.display(),
+            dirs.join(", ")
+        )));
     }
     Err(ToolOutput::error(format!(
         "`{path}` is outside the working directory {}, where `write` and `edit` cannot write. Use a path inside it (relative paths resolve against it).",

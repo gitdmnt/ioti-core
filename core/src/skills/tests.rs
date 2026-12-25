@@ -836,6 +836,7 @@ async fn the_tool_reads_a_skill_written_as_a_file() {
         cancel: Default::default(),
         spill_dir: None,
         model: None,
+        writable: Vec::new(),
     };
     let skill = crate::tools::skill_tool(&e.core, a.id, None);
     let text = |o: &crate::agent::ToolOutput| match &o.content[0] {
@@ -1360,6 +1361,7 @@ async fn the_tool_renames_outside_a_channel_only() {
         cancel: Default::default(),
         spill_dir: None,
         model: None,
+        writable: Vec::new(),
     };
     let tool = crate::tools::skill_tool(&e.core, a.id, None);
     let def = tool.def();

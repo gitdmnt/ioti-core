@@ -69,7 +69,7 @@ Path suffixes:
 
 Output:
 - Selected file: `[foo.ts#1A2B]` snapshot+lines. Copy `[FILENAME#TAG]` for anchored edits; NEVER invent tag.
-- A file `edit` cannot change (not UTF-8, or where it cannot write, such as outside the working directory) shows as `[PATH]` with `LINE|TEXT` rows, without a tag.
+- A file `edit` cannot change (not UTF-8, or where it cannot write, such as outside the working directory and the other directories this conversation may write) shows as `[PATH]` with `LINE|TEXT` rows, without a tag.
 - A page holds about 10 KB; its closing notice names the selector that continues. Lines over 512 chars are cut with `…`; read them with :raw before editing them.
 - Markdown read bare that exceeds a page: the text before the first heading, then a heading outline (`## Title :325-557 12.3KB`; not file lines, not edit anchors). Read a section by its range; :1- or :raw for the whole file.
 - Directory: one entry per line, `/` marks a subdirectory.
@@ -789,6 +789,7 @@ mod tests {
             cancel: CancellationToken::new(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         }
     }
 

@@ -14,6 +14,7 @@ fn cx(dir: &Path, model: Option<Model>) -> ToolCx {
         cancel: CancellationToken::new(),
         spill_dir: None,
         model,
+        writable: Vec::new(),
     }
 }
 

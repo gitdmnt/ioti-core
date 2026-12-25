@@ -215,6 +215,7 @@ mod tests {
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let open = WebFetch::new(&core, false)
             .call(json!({"url": format!("http://127.0.0.1:{port}/")}), &cx)

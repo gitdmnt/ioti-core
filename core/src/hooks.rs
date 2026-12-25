@@ -35,6 +35,9 @@ pub struct TurnSetup {
     pub cwd: PathBuf,
     /// Tools the host takes from the conversation after the tool lists (the ioti app's bot settings).
     pub without: Vec<String>,
+    /// Directories besides `cwd` where the turn's `write` and `edit` may write (the ioti app: the registered
+    /// projects); read again every turn. Empty: `cwd` only, as for every run that does not come through here.
+    pub writable: Vec<PathBuf>,
 }
 
 pub trait Setup: Send + Sync {

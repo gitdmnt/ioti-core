@@ -48,6 +48,9 @@ pub struct ToolCx {
     /// The model driving the calling thread (`hosted` web search runs through its provider).
     /// `run` always sets it from `LoopParams::model`; construct with `None`.
     pub model: Option<Model>,
+    /// Directories besides `cwd` where `write` and `edit` may write, symlinks resolved the same way
+    /// (`tools::resolve`). `turns::run_turn` sets it from `TurnSetup::writable`; construct with none.
+    pub writable: Vec<PathBuf>,
 }
 
 /// Where oversized tool results of a thread are written.
@@ -909,6 +912,7 @@ pub mod testutil {
             soul: dir.join("SOUL.md"),
             cwd: dir.join("work"),
             without: Vec::new(),
+            writable: Vec::new(),
         }
     }
 
@@ -1430,6 +1434,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 spill_dir: None,
                 model: None,
+                writable: Vec::new(),
             },
             attribution: Attribution {
                 thread_kind: "task".into(),

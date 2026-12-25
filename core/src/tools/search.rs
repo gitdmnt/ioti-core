@@ -220,7 +220,7 @@ impl Tool for Grep {
             description: format!(
                 "Search file contents with a regex (Rust syntax), matched per line. Respects .gitignore and skips hidden and binary files.
 
-Output: one section per file, `[PATH#TAG]` then `*LINE:TEXT` per matching line (` LINE:TEXT` for context, `...` between separated rows). The tag is the file's `read` snapshot tag: `edit` can patch the shown lines directly under that `[PATH#TAG]`, no `read` needed first. Lines not shown (behind `...` or outside the section) and rows cut with `…` are unseen: `read` them before editing. A file shown as `[PATH]` with `LINE|TEXT` rows (not UTF-8, over 64 MiB, or where `edit` cannot write, such as outside the working directory) cannot be edited.
+Output: one section per file, `[PATH#TAG]` then `*LINE:TEXT` per matching line (` LINE:TEXT` for context, `...` between separated rows). The tag is the file's `read` snapshot tag: `edit` can patch the shown lines directly under that `[PATH#TAG]`, no `read` needed first. Lines not shown (behind `...` or outside the section) and rows cut with `…` are unseen: `read` them before editing. A file shown as `[PATH]` with `LINE|TEXT` rows (not UTF-8, over 64 MiB, or where `edit` cannot write, such as outside the working directory and the other directories this conversation may write) cannot be edited.
 At most {MULTI_FILE_PER_FILE_MATCHES} matches per file when searching a directory ({SINGLE_FILE_MATCHES} when `path` is one file), {MAX_MATCHES} in total and about {} KB of rows per call.",
                 MAX_BYTES / 1024
             ),
@@ -309,7 +309,7 @@ At most {MULTI_FILE_PER_FILE_MATCHES} matches per file when searching a director
                     out.matches += hits.len();
                     // omp tags a file when it is UTF-8 and at most 64 MiB; untagged files
                     // show `LINE|TEXT` rows that `edit` cannot use. Files `edit` may not touch
-                    // (outside the working directory, spilled outputs included) get no tag either,
+                    // (outside the working directory and `ToolCx::writable`, spilled outputs included) get no tag either,
                     // like omp's immutable sources.
                     let tag = (utf8
                         && bytes.len() <= hashline::MAX_TAGGED_FILE_BYTES

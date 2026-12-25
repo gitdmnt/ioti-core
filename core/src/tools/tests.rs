@@ -10,6 +10,7 @@ fn cx(dir: &Path) -> ToolCx {
         cancel: CancellationToken::new(),
         spill_dir: None,
         model: None,
+        writable: Vec::new(),
     }
 }
 

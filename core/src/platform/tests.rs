@@ -1184,6 +1184,7 @@ async fn a_role_hosts_channels_find_each_other() {
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let out = crate::tools::conversation::Search { core: core.clone() }
             .call(serde_json::json!({ "query": q }), &cx)

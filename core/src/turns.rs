@@ -1096,6 +1096,7 @@ pub async fn run_turn(
             cancel: cancel.clone(),
             spill_dir: None,
             model: None,
+            writable: setup.writable.clone(),
         },
         attribution: attribution.clone(),
         slot,
@@ -1861,6 +1862,31 @@ mod tests {
         assert_eq!(tools_called, ["bash"]);
     }
 
+    /// The conversation's `write` and `edit` may write the directories of `TurnSetup::writable` besides the working
+    /// directory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_writes_the_directories_its_setup_allows() {
+        let proj = tempfile::tempdir().unwrap();
+        let file = proj.path().join("new.txt");
+        let mut turns = vec![
+            ScriptedLlm::tool_call(
+                "c1",
+                "write",
+                serde_json::json!({"path": file.display().to_string(), "content": "hi\n"}),
+            ),
+            ScriptedLlm::text("done"),
+        ];
+        turns.extend((0..5).map(|_| ScriptedLlm::text(NOOP)));
+        let (core, _llm, _dir) = testutil::core_only_as(turns, 200_000, |s| {
+            s.writable = vec![proj.path().to_path_buf()];
+        });
+        let bot = new_bot(&core);
+        let (tx, rx) = oneshot::channel();
+        enqueue(&core, bot.id, "go".into(), Some(tx)).unwrap();
+        assert_eq!(rx.await.unwrap(), "done");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hi\n");
+    }
+
     fn system_input(text: &str) -> Input {
         Input::System {
             text: text.into(),
@@ -2326,6 +2352,7 @@ mod tests {
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let url = serde_json::json!({"url": "http://127.0.0.1:9/"});
         for full in [false, true] {
@@ -2459,6 +2486,7 @@ mod tests {
                 cancel: Default::default(),
                 spill_dir: None,
                 model: None,
+                writable: Vec::new(),
             };
             let out = futures::executor::block_on(group.call(serde_json::json!({}), &cx));
             let ioti_router::Content::Text { text } = &out.content[0] else {

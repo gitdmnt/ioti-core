@@ -363,6 +363,7 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         }
     }
 

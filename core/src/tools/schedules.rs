@@ -236,6 +236,7 @@ mod tests {
             cancel: Default::default(),
             spill_dir: None,
             model: None,
+            writable: Vec::new(),
         };
         let tool = tools.iter().find(|t| t.def().name == "schedule").unwrap();
         let out = (tool.call(json!({"action": action, "args": args}), &cx)).await;
