@@ -40,6 +40,9 @@ pub fn kill_all(grace: Duration) {
 
 const DEFAULT_TIMEOUT_S: u64 = 120;
 const MAX_TIMEOUT_S: u64 = 1_200;
+/// How long a timed-out command's output is still read after its tree was killed. Killing the tree closes its
+/// pipes, so this is only reached when a process that left the tree (`setsid`) holds them open.
+const KILLED_OUTPUT_WAIT: Duration = Duration::from_secs(2);
 
 pub struct Bash;
 
@@ -179,14 +182,21 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
             tree.output().await
         }
     };
+    tokio::pin!(output);
     let out = tokio::select! {
-        out = output => out,
+        out = &mut output => out,
         _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
             handle.kill();
+            let out = tokio::time::timeout(KILLED_OUTPUT_WAIT, &mut output).await;
             report(&peak);
+            let shown = match out {
+                Ok(Ok(o)) => streams(&o),
+                _ => "(the output could not be collected)".into(),
+            };
             return ToolOutput::error(format!(
                 "Command timed out after {timeout}s and was killed. Pass a larger `timeout` (max {MAX_TIMEOUT_S}) \
-                 or split the work into shorter commands."
+                 or split the work into shorter commands.\nOutput before the kill:\n{}",
+                if shown.is_empty() { "(no output)" } else { &shown }
             ));
         }
         _ = cx.cancel.cancelled() => {
@@ -204,15 +214,7 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
             ));
         }
     };
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !stderr.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str("[stderr]\n");
-        text.push_str(&stderr);
-    }
+    let mut text = streams(&out);
     let ok = out.status.success();
     match out.status.code() {
         Some(0) => {}
@@ -226,6 +228,20 @@ async fn run(core: Option<&std::sync::Arc<crate::Core>>, args: Value, cx: &ToolC
         content: vec![ioti_router::Content::Text { text }],
         is_error: !ok,
     }
+}
+
+/// What the command wrote: stdout, then stderr after a `[stderr]` line.
+fn streams(out: &std::process::Output) -> String {
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(&stderr);
+    }
+    text
 }
 
 /// The data dir subdirectories the sandboxed `bash` sees besides `cwd` (already canonical), each only when it is

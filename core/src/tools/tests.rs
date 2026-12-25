@@ -820,7 +820,57 @@ async fn bash_runs_in_cwd_and_times_out() {
         .call(json!({"command": "sleep 30", "timeout": 1}), &cx)
         .await;
     assert!(out.is_error && text(&out).contains("timed out"));
+    assert!(text(&out).ends_with("Output before the kill:\n(no output)"));
     assert!(started.elapsed().as_secs() < 10);
+}
+
+/// A timed-out command gives what it wrote before the kill, also when a process it left in the background holds
+/// its pipes.
+#[tokio::test]
+async fn bash_gives_the_output_of_a_timed_out_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let cx = cx(dir.path());
+    let started = std::time::Instant::now();
+    let out = tool("bash")
+        .call(
+            json!({"command": "echo before; echo oops >&2; sleep 30 & sleep 30", "timeout": 1}),
+            &cx,
+        )
+        .await;
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    assert!(out.is_error);
+    let shown = text(&out);
+    assert!(
+        shown.starts_with("Command timed out after 1s and was killed. Pass a larger `timeout`"),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("Output before the kill:\nbefore\n[stderr]\noops\n"),
+        "{shown}"
+    );
+}
+
+/// A process that left the command's tree (`setsid`) and holds its pipes does not keep the result back.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_returns_soon_when_an_escaped_process_holds_the_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cx = cx(dir.path());
+    let started = std::time::Instant::now();
+    let out = tool("bash")
+        .call(
+            json!({"command": "echo before; perl -e 'use POSIX; POSIX::setsid(); sleep 6' & sleep 30", "timeout": 1}),
+            &cx,
+        )
+        .await;
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    assert!(out.is_error);
+    let shown = text(&out);
+    assert!(shown.contains("timed out"), "{shown}");
+    assert!(
+        shown.ends_with("Output before the kill:\n(the output could not be collected)"),
+        "{shown}"
+    );
 }
 
 /// A command's tree stays in the set `shell::kill_all` ends while what it left in the background runs. The set is
